@@ -735,7 +735,7 @@ impl ServiceHandler {
                 reach,
             });
         }
-        let read = UnixIncus::new(self.cfg.incus.socket.clone());
+        let read = UnixIncus::new(crate::handlers::incus_socket(&self.cfg, "route_add")?);
         let full = read
             .get(&format!(
                 "/1.0/instances/{instance}?project={project}&recursion=1"

@@ -87,6 +87,7 @@ pub fn init(flags: &Flags) -> Result<Option<Value>, Failure> {
     // says which config it found when the flag did not name it, before it reads or writes anything.
     let does = if back { Does::Removes } else { Does::Acts };
     let (_, cfg) = crate::load_found(chosen, does)?;
+    crate::handlers::require_incus(&cfg, "arca init").map_err(crate::call_failure)?;
     let text = fs::read_to_string(&path).map_err(|error| {
         Failure::Runtime(format!(
             "the config {} cannot be read ({})",
@@ -178,11 +179,13 @@ impl Node<'_> {
         };
 
         // The machine: Incus answers, and no object on it carries another manager's marks.
-        let incus = UnixIncus::new(self.cfg.incus.socket.clone());
+        let socket =
+            crate::handlers::incus_socket(&self.cfg, "arca init").map_err(crate::call_failure)?;
+        let incus = UnixIncus::new(socket.clone());
         if incus.get("/1.0").is_err() {
             return Err(Failure::Runtime(format!(
                 "init changed nothing: Incus does not answer on {}. This user must be able to open that socket (on most machines through the group that owns it, which is the administrator's to grant)",
-                self.cfg.incus.socket.display()
+                socket.display()
             )));
         }
         let others = other_managers(&incus)?;

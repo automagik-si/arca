@@ -14,7 +14,8 @@ use arca_alerts::eval::{Timed, WatchReading};
 use arca_alerts::{AlertSnapshot, Engine, TickStore, export, health, inputs};
 use arca_api::Scope;
 use arca_api::refusals::{
-    Limit, PROPOSE_AGAIN, RATE_LIMITED, Room, TOO_MANY_PROPOSALS, Whose, retry_after, seconds_until,
+    Limit, PROPOSE_AGAIN, RATE_LIMITED, Room, SUBSTRATE_ABSENT, TOO_MANY_PROPOSALS, Whose,
+    retry_after, seconds_until,
 };
 use arca_approval::{ApprovalCard, ApprovalKind, ApprovalRefusal, parse_statement};
 use arca_incus::{IncusRead, UnixIncus};
@@ -26,8 +27,8 @@ use arca_kernel::ownership::ObjectRef;
 use arca_kernel::plugin::EffectRefusal;
 use arca_mcp::{CallError, Caller, GetHandler, GetReply, TokenStore, ToolHandler};
 use arca_metrics::{
-    DEFAULT_MINUTES, HostModeChoice, HostSample, MODE_PROBE_TIMEOUT, ModeRetry, OsUpdate, Sampler,
-    SamplerConfig, choose_host_mode, metrics_row,
+    DEFAULT_MINUTES, HostMode, HostModeChoice, HostSample, MODE_PROBE_TIMEOUT, ModeRetry, OsUpdate,
+    Sampler, SamplerConfig, choose_host_mode, metrics_row,
 };
 use arca_providers::ReadOnlyIncusProvider;
 use arca_reconcile::{Outcome, PLAN_TTL_MS};
@@ -193,38 +194,74 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// A sampler over the host's procfs and sysfs, reading the configured pools through the Incus socket, and the chosen mode
 /// with the reason it was chosen. The mode is resolved once, here, from the server the socket reaches: the explicit
 /// `incus.local` wins, then the Incus server name against the local host name, then the socket path rule.
-pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeChoice>>) {
-    let probe = UnixIncus::new(cfg.incus.socket.clone()).with_timeout(MODE_PROBE_TIMEOUT);
-    let choice = choose_host_mode(
-        &probe,
-        cfg.incus.local,
-        cfg.incus.socket_is_local(),
-        Path::new(PROC_ROOT),
-    );
-    eprintln!(
-        "arca: metrics source {}: {}",
-        choice.mode.as_str(),
-        choice.reason
-    );
+pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<MetricsIncus>, Arc<Mutex<HostModeChoice>>) {
+    let (reader, choice, pools, retry) = if let Some(incus) = &cfg.incus {
+        let reader = UnixIncus::new(incus.socket.clone());
+        let probe = reader.clone().with_timeout(MODE_PROBE_TIMEOUT);
+        let choice = choose_host_mode(
+            &probe,
+            incus.local,
+            incus.socket_is_local(),
+            Path::new(PROC_ROOT),
+        );
+        let retry = choice.provisional.then_some(ModeRetry {
+            explicit: incus.local,
+            path_is_local: incus.socket_is_local(),
+        });
+        eprintln!(
+            "arca: metrics source {}: {}",
+            choice.mode.as_str(),
+            choice.reason
+        );
+        (Some(reader), choice, incus.pools.clone(), retry)
+    } else {
+        (
+            None,
+            HostModeChoice {
+                mode: HostMode::Local,
+                reason: "this node runs without Incus".into(),
+                provisional: false,
+                verified: true,
+            },
+            Vec::new(),
+            None,
+        )
+    };
     let shared = Arc::new(Mutex::new(choice.clone()));
-    let retry = choice.provisional.then_some(ModeRetry {
-        explicit: cfg.incus.local,
-        path_is_local: cfg.incus.socket_is_local(),
-    });
     let sampler = Sampler::new(
         SamplerConfig {
             proc_root: PathBuf::from(PROC_ROOT),
             sys_root: PathBuf::from(SYS_ROOT),
-            pools: cfg.incus.pools.clone(),
+            pools,
             interval_ms: u64::try_from(SAMPLE_INTERVAL.as_millis()).unwrap_or(u64::MAX),
             history_minutes: HISTORY_MINUTES,
             incus_local: choice.is_local(),
             mode_retry: retry,
         },
-        UnixIncus::new(cfg.incus.socket.clone()),
+        MetricsIncus(reader),
     )
     .with_mode_choice(Arc::clone(&shared));
     (sampler, shared)
+}
+
+/// The sampler keeps collecting local host metrics when there is no Incus reader.
+pub struct MetricsIncus(Option<UnixIncus>);
+
+impl IncusRead for MetricsIncus {
+    fn get(&self, path: &str) -> Result<Value, arca_incus::IncusError> {
+        self.0.as_ref().ok_or_else(metrics_incus_absent)?.get(path)
+    }
+
+    fn get_within(&self, path: &str, timeout: Duration) -> Result<Value, arca_incus::IncusError> {
+        self.0
+            .as_ref()
+            .ok_or_else(metrics_incus_absent)?
+            .get_within(path, timeout)
+    }
+}
+
+fn metrics_incus_absent() -> arca_incus::IncusError {
+    arca_incus::IncusError::Refused("this node runs without Incus".into())
 }
 
 /// How many times a watch reads the project index around its listing. The listing is filtered to the projects read before it,
@@ -355,8 +392,8 @@ impl AlertsPublished {
 
 /// The sampler thread's tick: one host sample, the health checks and the newest watch sweep, the alert engine over them, and
 /// the alert snapshot published. The checks and the watch are optional, so a ticker with neither reads only the host.
-pub struct Ticker<S: TickStore> {
-    sampler: Sampler<UnixIncus>,
+pub struct Ticker<S: TickStore, R: IncusRead = UnixIncus> {
+    sampler: Sampler<R>,
     engine: Engine<S>,
     published: Published,
     alerts: AlertsPublished,
@@ -368,9 +405,9 @@ pub struct Ticker<S: TickStore> {
     kernel_update: Option<std::path::PathBuf>,
 }
 
-impl<S: TickStore> Ticker<S> {
+impl<S: TickStore, R: IncusRead> Ticker<S, R> {
     pub fn new(
-        sampler: Sampler<UnixIncus>,
+        sampler: Sampler<R>,
         engine: Engine<S>,
         published: Published,
         alerts: AlertsPublished,
@@ -495,7 +532,7 @@ pub struct StatusHandler {
     pub mode: &'static str,
     pub applied_seq: AppliedSeq,
     pub started: Instant,
-    pub socket: PathBuf,
+    pub socket: Option<PathBuf>,
     /// The host-reading mode chosen at startup, and why. A provisional choice is replaced by the sampler when a later
     /// server-name probe succeeds.
     pub metrics_source: Arc<Mutex<HostModeChoice>>,
@@ -828,7 +865,10 @@ fn peer_status(peer: &arca_approval::PeerPasskeys) -> Value {
 impl ToolHandler for StatusHandler {
     fn call(&self, _args: Value, _caller: &Caller) -> Result<Value, CallError> {
         let applied_seq = self.applied_seq.load();
-        let incus_reachable = UnixIncus::new(self.socket.clone()).get("/1.0").is_ok();
+        let incus_reachable = self
+            .socket
+            .as_ref()
+            .is_some_and(|socket| UnixIncus::new(socket.clone()).get("/1.0").is_ok());
         let metrics_source = self
             .metrics_source
             .lock()
@@ -839,6 +879,7 @@ impl ToolHandler for StatusHandler {
             "node": self.node,
             "mode": self.mode,
             "uptimeS": self.started.elapsed().as_secs(),
+            "incusConfigured": self.socket.is_some(),
             "incusReachable": incus_reachable,
             "appliedSeq": applied_seq,
             "metricsSource": metrics_source.mode.as_str(),
@@ -917,7 +958,7 @@ impl CanvasStats {
         let mut status = self.status.call(json!({}), caller)?;
         status["node"] = json!(self.node_name);
         let metrics = self.metrics.call(json!({}), caller)?;
-        let services = (status["incusReachable"] == true)
+        let services = (status["incusConfigured"] != false && status["incusReachable"] == true)
             .then(|| self.service_list.call(json!({}), caller).ok())
             .flatten();
         let linked = crate::local_onboard::linked_peer_summary(&self.state_dir);
@@ -946,28 +987,33 @@ fn canvas_stats(
     linked: Option<Value>,
 ) -> Value {
     let latest = &metrics["latest"];
-    let services = services
-        .and_then(|result| result["services"].as_array())
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let name = row["name"].as_str()?;
-                    let status = match row["state"].as_str() {
-                        Some("running" | "up") => "Running",
-                        Some("stopped" | "down") => "Stopped",
-                        Some("creating") => "Starting",
-                        Some("failed") => "Needs attention",
-                        Some("recorded") => "Not checked",
-                        _ => "Unknown",
-                    };
-                    Some(json!({ "name": name, "status": status }))
-                })
-                .collect::<Vec<_>>()
-        });
+    let incus_absent = status["incusConfigured"] == false;
+    let services = if incus_absent {
+        Some(Vec::new())
+    } else {
+        services
+            .and_then(|result| result["services"].as_array())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let name = row["name"].as_str()?;
+                        let status = match row["state"].as_str() {
+                            Some("running" | "up") => "Running",
+                            Some("stopped" | "down") => "Stopped",
+                            Some("creating") => "Starting",
+                            Some("failed") => "Needs attention",
+                            Some("recorded") => "Not checked",
+                            _ => "Unknown",
+                        };
+                        Some(json!({ "name": name, "status": status }))
+                    })
+                    .collect::<Vec<_>>()
+            })
+    };
     json!({
         "node": {
             "name": status["node"],
-            "status": if status["incusReachable"] == true { "Available" } else { "Unavailable" },
+            "status": if incus_absent || status["incusReachable"] == true { "Available" } else { "Unavailable" },
             "uptimeSeconds": status["uptimeS"],
         },
         "resources": {
@@ -1514,6 +1560,7 @@ pub fn plan_handlers_versioned(
     node: Option<Arc<NodeConfig>>,
     versions: Arc<crate::image_version::VersionLookup>,
 ) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
+    let incus_absent = node.as_ref().is_some_and(|node| node.incus.is_none());
     let rate = Arc::new(ProposalRateLimiter::default());
     let instance_handlers =
         crate::lifecycle::handlers(Arc::clone(&kernel), Arc::clone(&clock), lifecycle.clone());
@@ -1624,6 +1671,25 @@ pub fn plan_handlers_versioned(
     .into_iter()
     .chain(instance_handlers)
     .chain(import_handlers)
+    .map(|(verb, handler)| {
+        if incus_absent
+            && matches!(
+                verb,
+                "storage_add"
+                    | "snapshot_create"
+                    | "snapshot_delete"
+                    | "gpu_attach"
+                    | "gpu_detach"
+                    | "instance_import"
+                    | "instance_import_undo"
+                    | "approval_submit"
+            )
+        {
+            (verb, absent_incus_handler(verb))
+        } else {
+            (verb, handler)
+        }
+    })
     .collect()
 }
 
@@ -1803,6 +1869,18 @@ impl ToolHandler for ActionPropose {
             .get("args")
             .cloned()
             .ok_or_else(|| CallError::Invalid("args is required".to_string()))?;
+        if self.node.as_ref().is_some_and(|node| node.incus.is_none()) {
+            match action {
+                ActionKind::GithubLink | ActionKind::HostNetworkRestore => {}
+                action if action.is_lifecycle() => {
+                    self.lifecycle
+                        .as_deref()
+                        .ok_or_else(|| substrate_absent(name))?
+                        .require_workspace(&payload, name)?;
+                }
+                _ => return Err(substrate_absent(name)),
+            }
+        }
         let is_gpu = matches!(action, ActionKind::GpuAttach | ActionKind::GpuDetach);
         let now = (self.clock)();
         let storage = if action.is_storage() {
@@ -3362,6 +3440,70 @@ pub(crate) fn internal() -> CallError {
     CallError::Internal("the kernel could not complete the call".to_string())
 }
 
+/// Lets the kernel keep its own state without attempting or settling any Incus effects.
+pub(crate) struct NoIncusProvider;
+
+impl arca_kernel::plugin::Provider for NoIncusProvider {
+    fn observe(
+        &self,
+        _entry: &EntryId,
+        _projects: &[String],
+        _query: &arca_kernel::plugin::Observe,
+    ) -> Result<Value, EffectRefusal> {
+        Err(no_incus_effect())
+    }
+
+    fn plan(
+        &self,
+        _entry: &EntryId,
+        _op: &arca_kernel::plugin::EffectOp,
+    ) -> Result<arca_kernel::plugin::Planned, EffectRefusal> {
+        Err(no_incus_effect())
+    }
+
+    fn effect(
+        &mut self,
+        _entry: &EntryId,
+        _op: &arca_kernel::plugin::EffectOp,
+        _planned: &arca_kernel::plugin::Planned,
+    ) -> Result<(ObjectRef, arca_kernel::journal::Inverse), EffectRefusal> {
+        Err(no_incus_effect())
+    }
+}
+
+fn no_incus_effect() -> EffectRefusal {
+    EffectRefusal::Provider("this node runs without Incus".into())
+}
+
+/// The operation has no Incus daemon to act on at this node.
+pub(crate) fn substrate_absent(what: &str) -> CallError {
+    CallError::Refused {
+        code: SUBSTRATE_ABSENT.into(),
+        message: format!("{what} requires Incus, but this node runs without Incus."),
+    }
+}
+
+pub(crate) fn require_incus<'a>(
+    cfg: &'a NodeConfig,
+    what: &str,
+) -> Result<&'a crate::config::IncusConfig, CallError> {
+    cfg.incus.as_ref().ok_or_else(|| substrate_absent(what))
+}
+
+pub(crate) fn incus_socket(cfg: &NodeConfig, what: &str) -> Result<PathBuf, CallError> {
+    Ok(require_incus(cfg, what)?.socket.clone())
+}
+
+pub(crate) fn absent_incus_handler(verb: &'static str) -> Arc<dyn ToolHandler> {
+    struct Absent(&'static str);
+    impl ToolHandler for Absent {
+        fn call(&self, _args: Value, _caller: &Caller) -> Result<Value, CallError> {
+            Err(substrate_absent(self.0))
+        }
+    }
+    Arc::new(Absent(verb))
+}
+
 fn no_such_plan() -> CallError {
     CallError::Refused {
         code: "NoSuchPlan".to_string(),
@@ -3567,6 +3709,16 @@ mod tests {
     }
 
     #[test]
+    fn canvas_on_a_node_without_incus_is_available_with_no_services() {
+        let status = json!({
+            "node": "Firecracker node", "uptimeS": 50, "incusConfigured": false, "incusReachable": false
+        });
+        let canvas = canvas_stats(&status, &json!({"latest": null}), None, None);
+        assert_eq!(canvas["node"]["status"], "Available");
+        assert_eq!(canvas["services"], json!([]));
+    }
+
+    #[test]
     fn canvas_snapshot_uses_recorded_state_and_skips_listing_when_incus_is_unreachable() {
         struct Reads(Mutex<VecDeque<Value>>);
 
@@ -3580,7 +3732,7 @@ mod tests {
             node_name: "Example node".into(),
             status: Arc::new(Reads(Mutex::new(VecDeque::from([
                 json!({"incusReachable": true}),
-                json!({"incusReachable": false}),
+                json!({"incusConfigured": true, "incusReachable": false}),
             ])))),
             metrics: Arc::new(MetricsHandler {
                 published: Published::default(),
@@ -4205,7 +4357,8 @@ pub fn service_entry(id: &str, plugin: &str, config: Value) -> arca_kernel::desi
 
 /// Read the host's default profile once; the service project's own profile has no root disk.
 pub fn service_pool(cfg: &NodeConfig) -> Result<String, CallError> {
-    let profile = UnixIncus::new(cfg.incus.socket.clone())
+    let socket = incus_socket(cfg, "service storage")?;
+    let profile = UnixIncus::new(socket)
         .get("/1.0/profiles/default?project=default")
         .map_err(|_| pg_invalid("default profile root pool is unavailable"))?;
     profile["devices"]["root"]["pool"]
@@ -4799,6 +4952,7 @@ fn enrich_service_create(
     card_uses: &mut Option<String>,
     now: u64,
 ) -> Result<Value, CallError> {
+    let socket = incus_socket(cfg, "service_create")?;
     // First, as in the create: the tenant the proposal names, and what the node's config and records refuse before
     // any template is read.
     let tenant = tenants::tenant_arg(cfg, payload, entries)?;
@@ -4827,7 +4981,7 @@ fn enrich_service_create(
     // An address of the node's own is refused now when Incus can be asked, so the owner is never shown a card for it;
     // the create asks again.
     if named
-        && let Ok(hosts) = host_observation(&UnixIncus::new(cfg.incus.socket.clone()))
+        && let Ok(hosts) = host_observation(&UnixIncus::new(socket.clone()))
         && let Some(why) = own_address_refusal(
             payload["name"].as_str().unwrap_or_default(),
             &destinations,
@@ -4908,7 +5062,7 @@ fn enrich_service_create(
         let hosts = template
             .private_port
             .as_ref()
-            .and_then(|_| host_observation(&UnixIncus::new(cfg.incus.socket.clone())).ok());
+            .and_then(|_| host_observation(&UnixIncus::new(socket.clone())).ok());
         private_port_for(
             cfg,
             &template,
@@ -4941,8 +5095,7 @@ fn enrich_service_create(
         // low-level container config for this template.
         if tenant.is_none()
             && needs_low_level(&template)
-            && let Some(why) =
-                low_level_refusal(&UnixIncus::new(cfg.incus.socket.clone()), &template)
+            && let Some(why) = low_level_refusal(&UnixIncus::new(socket.clone()), &template)
         {
             return Err(service_refused(why));
         }
@@ -6057,6 +6210,7 @@ fn enrich_postgres_create(
     card_fact: &mut Option<String>,
     card_uses: &mut Option<String>,
 ) -> Result<Value, CallError> {
+    let socket = incus_socket(cfg, "postgres_create")?;
     if cfg.kernel.postgres_image.is_some() || !payload.is_object() {
         return Ok(payload.clone());
     }
@@ -6104,7 +6258,7 @@ fn enrich_postgres_create(
     let hosts = template
         .private_port
         .as_ref()
-        .and_then(|_| host_observation(&UnixIncus::new(cfg.incus.socket.clone())).ok());
+        .and_then(|_| host_observation(&UnixIncus::new(socket)).ok());
     let private = private_port_for(
         cfg,
         &template,
@@ -6339,6 +6493,7 @@ fn previous_pg_secret(path: &std::path::Path) -> Result<Option<String>, CallErro
 }
 impl ToolHandler for PostgresHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
+        let socket = incus_socket(&self.cfg, self.verb)?;
         if self.verb != "postgres_list" && caller.scope < Scope::Doctor {
             return Err(CallError::Forbidden {
                 verb: self.verb.into(),
@@ -6394,7 +6549,7 @@ impl ToolHandler for PostgresHandler {
         };
         let entries = lock(&self.kernel)?.entries().to_vec();
         if self.verb == "postgres_list" {
-            let read = UnixIncus::new(self.cfg.incus.socket.clone());
+            let read = UnixIncus::new(socket);
             let mut rows = Vec::new();
             for entry in entries.iter().filter(|e| e.plugin.0 == "arca.postgres") {
                 let cfg: arca_postgres::PostgresConfig =
@@ -6794,7 +6949,7 @@ fn service_handlers_with_reach_and_exec(
     // One gate for every handler that picks an address or a block: the kernel's own.
     let writes = write_gate(&kernel);
     let reach = crate::reach::page_reads(kernel.clone(), cfg.clone(), exec.clone());
-    let function_verbs: &[&'static str] = if functions.is_some() {
+    let function_verbs: &[&'static str] = if functions.is_some() || cfg.incus.is_none() {
         &FUNCTION_VERBS
     } else {
         &[]
@@ -7286,9 +7441,9 @@ pub(crate) fn only_looks() -> CallError {
     service_refused(arca_mcp::jsonrpc::ONLY_LOOKS_NOTE)
 }
 
-/// Whether the node only looks: it has no kernel project, so it makes no change.
+/// An Incus-backed node with no kernel project serves in watch-only mode.
 pub(crate) fn node_only_looks(cfg: &NodeConfig) -> bool {
-    cfg.kernel.projects.is_empty()
+    cfg.incus.is_some() && cfg.kernel.projects.is_empty()
 }
 
 /// The command that turns changes on.
@@ -7962,10 +8117,11 @@ fn adopt_services(
     gateway: &str,
     now: u64,
 ) -> Result<BTreeSet<(String, String)>, CallError> {
+    let socket = incus_socket(cfg, "service adoption")?;
     // Writing callers already hold the write gate. Never acquire it after the kernel lock.
     // Removal owns this same lock through its instance deletion and journal settlement.
     let mut kernel = lock(kernel)?;
-    let read = UnixIncus::new(cfg.incus.socket.clone());
+    let read = UnixIncus::new(socket);
     let entries = kernel.entries().to_vec();
     let mut changes = Vec::new();
     let mut skipped = BTreeSet::new();
@@ -8743,6 +8899,7 @@ impl ToolHandler for ServiceHandler {
                 if up { "up" } else { "down" },
             )));
         }
+        require_incus(&self.cfg, self.verb)?;
         if self.verb == "reach_list" {
             if caller.scope < Scope::Doctor {
                 return Err(CallError::Forbidden {
@@ -8817,6 +8974,7 @@ impl ServiceHandler {
         caller: &Caller,
         direction: &str,
     ) -> Result<Value, CallError> {
+        let socket = incus_socket(&self.cfg, self.verb)?;
         let live_logs = matches!(&call, ServiceCall::LogStream(_));
         let (mut args, database_approval, ingress_content, held, ingress_approved) = match call {
             ServiceCall::Direct(args) | ServiceCall::LogStream(args) => {
@@ -9096,9 +9254,10 @@ impl ServiceHandler {
                     approved: true,
                 }),
             )?;
-            let hosts = template.private_port.as_ref().and_then(|_| {
-                host_observation(&UnixIncus::new(self.cfg.incus.socket.clone())).ok()
-            });
+            let hosts = template
+                .private_port
+                .as_ref()
+                .and_then(|_| host_observation(&UnixIncus::new(socket.clone())).ok());
             private_port_for(
                 &self.cfg,
                 template,
@@ -9194,7 +9353,7 @@ impl ServiceHandler {
             let _write = self.writes.lock().map_err(|_| internal())?;
             return self.update_vm_settings(&args);
         }
-        let read = UnixIncus::new(self.cfg.incus.socket.clone());
+        let read = UnixIncus::new(socket.clone());
         let subject = read_subject(self.verb, &args);
         // No call waits for every instance's live state: a create reads that of the instances its address or MAC check
         // is about, when it makes that check.

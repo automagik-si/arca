@@ -146,7 +146,7 @@ fn the_status_exposes_the_chosen_mode_and_reason() {
         mode: "watch-only",
         applied_seq: AppliedSeq::default(),
         started: Instant::now(),
-        socket: fake.socket().to_path_buf(),
+        socket: Some(fake.socket().to_path_buf()),
         metrics_source: choice,
         approval: None,
         loopback: None,

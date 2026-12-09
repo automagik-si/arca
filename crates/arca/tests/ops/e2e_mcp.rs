@@ -776,6 +776,110 @@ fn a_token_directory_that_is_unsafe_or_missing_exits_with_a_clear_code() {
     let _ = rig.shim.stop();
 }
 
+fn incus_free_node(scratch: &Scratch) -> (Serve, Vec<(String, String)>) {
+    let (hash_dir, secrets) = mint_tokens(scratch);
+    let config = write_config(scratch, &scratch.at("unused.sock"), &hash_dir);
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    cfg.as_object_mut().unwrap().remove("incus");
+    cfg["update"] = json!({"automatic": false});
+    fs::write(&config, cfg.to_string()).unwrap();
+    let mut serve = start_serve(&config);
+    wait_for_server(&mut serve, &scratch.at("arca.sock"));
+    (serve, secrets)
+}
+
+#[test]
+fn incus_free_node_serves_status_and_canvas() {
+    let scratch = Scratch::new("firecracker");
+    let (mut serve, secrets) = incus_free_node(&scratch);
+    let socket = scratch.at("arca.sock");
+    let viewer = secret_of(&secrets, "viewer-1");
+    let (status, text) = post(
+        &socket,
+        &[bearer(viewer)],
+        &call(1, "arca_status", json!({})),
+    );
+    assert_eq!(status, 200);
+    let node = tool_result(&text);
+    conforming("arca_status", &node);
+    assert_eq!(node["incusConfigured"], false);
+    assert_eq!(node["incusReachable"], false);
+    assert_eq!(node["mode"], "kernel");
+    assert_eq!(node["node"].as_str().unwrap().len(), 64);
+    assert!(node["version"].is_string());
+    assert_eq!(node["metricsSource"], "local");
+
+    let response = get_canvas(&socket, Some(viewer));
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let canvas: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(canvas["node"]["status"], "Available");
+    assert_eq!(canvas["services"], json!([]));
+    assert_eq!(serve.terminate().code(), Some(0));
+}
+
+#[test]
+fn incus_free_node_refuses_incus_verbs_and_proposals() {
+    let scratch = Scratch::new("no-incus");
+    let (mut serve, secrets) = incus_free_node(&scratch);
+    let socket = scratch.at("arca.sock");
+    let operator = secret_of(&secrets, "operator-1");
+    let check = |name: &str, args: Value, operation: &str| {
+        let (status, body) = post(&socket, &[bearer(operator)], &call(1, name, args));
+        assert_eq!(status, 200, "{operation}: {body}");
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            reply["error"]["data"]["refusal"], "substrate_absent",
+            "{operation}: {reply}"
+        );
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("this node runs without Incus"),
+            "{operation}: {reply}"
+        );
+    };
+    let proposals = (verb("action_propose").unwrap().params)();
+    let proposal_cases = proposals["properties"]["args"]["anyOf"].as_array().unwrap();
+    for branch in proposal_cases {
+        let name = branch["title"].as_str().unwrap();
+        if matches!(name, "host_network_restore" | "github_link") {
+            continue;
+        }
+        let args = branch["examples"][0].clone();
+        check(
+            "action_propose",
+            json!({"action": name, "args": args}),
+            name,
+        );
+        if matches!(
+            name,
+            "service_create"
+                | "ingress_setup"
+                | "function_create"
+                | "instance_start"
+                | "instance_move"
+        ) {
+            let mut args = args;
+            if name == "instance_move" {
+                args["approval"] = json!("unused");
+                args["confirm"] = json!(true);
+            }
+            check(name, args, name);
+        }
+    }
+    for name in [
+        "service_list",
+        "storage_list",
+        "tenant_list",
+        "route_list",
+        "watch_report",
+    ] {
+        check(name, json!({}), name);
+    }
+    assert_eq!(serve.terminate().code(), Some(0));
+}
+
 #[test]
 fn a_hanging_incus_does_not_hold_up_serve_or_node_metrics() {
     // The Incus socket accepts a connection and never answers. `serve` must listen at once, and `node_metrics` must answer

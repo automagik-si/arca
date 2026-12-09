@@ -95,7 +95,7 @@ impl ServiceHandler {
             .map_err(|_| partial("saving its start settings"))?;
         let kernel = self.kernel.clone();
         let life = crate::lifecycle::InstanceLifecycle::new(
-            self.cfg.incus.socket.clone(),
+            crate::handlers::incus_socket(&self.cfg, "reach_connect")?,
             arca_incus::ProjectFamily::new([arca_netproject::PROJECT], [])
                 .map_err(|_| partial("starting it"))?,
             move || {

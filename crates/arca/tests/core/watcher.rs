@@ -102,7 +102,7 @@ mod watcher_schedule {
         let store = Store::open(&state, NOW).expect("the store opens").store;
         let engine = Engine::start(store, Rules::default(), false, NOW).expect("the engine starts");
         let targets = CheckTargets {
-            incus: incus.to_path_buf(),
+            incus: Some(incus.to_path_buf()),
             arca: arca.to_path_buf(),
             shim: None,
         };
@@ -225,7 +225,7 @@ mod watcher_schedule {
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
         let arca = arca_socket(&scratch, &runtime);
         let targets = CheckTargets {
-            incus: scratch.path("absent.sock"),
+            incus: Some(scratch.path("absent.sock")),
             arca,
             shim: None,
         };

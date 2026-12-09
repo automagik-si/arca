@@ -208,8 +208,13 @@ fn current(cfg: &NodeConfig, entries: &[Entry], args: &Value) -> Result<Plan, Ca
     let scope = tenants::tenant_arg(cfg, args, entries)
         .map_err(|_| fault("StaleCard", None, fingerprint, Writes::default()))?
         .ok_or_else(tenants::no_tenants)?;
-    let writer = ImageWriter::new(cfg.incus.socket.clone(), &scope.project, fingerprint, alias)
-        .map_err(|_| fault("ImportFailed", None, fingerprint, Writes::default()))?;
+    let writer = ImageWriter::new(
+        crate::handlers::incus_socket(cfg, "tenant_image_import")?,
+        &scope.project,
+        fingerprint,
+        alias,
+    )
+    .map_err(|_| fault("ImportFailed", None, fingerprint, Writes::default()))?;
     let unavailable = || {
         fault(
             "ImportFailed",
@@ -218,7 +223,7 @@ fn current(cfg: &NodeConfig, entries: &[Entry], args: &Value) -> Result<Plan, Ca
             Writes::default(),
         )
     };
-    let read = UnixIncus::new(cfg.incus.socket.clone());
+    let read = UnixIncus::new(crate::handlers::incus_socket(cfg, "tenant_image_import")?);
     for project in [SOURCE_PROJECT, scope.project.as_str()] {
         let state = read
             .get(&format!("/1.0/projects/{project}"))
@@ -284,7 +289,7 @@ pub(super) fn enrich(
         .map_err(CallError::Invalid)?;
     let plan = current(cfg, entries, &args)?;
     let writer = ImageWriter::new(
-        cfg.incus.socket.clone(),
+        crate::handlers::incus_socket(cfg, "tenant_image_import")?,
         &plan.project,
         &plan.fingerprint,
         &plan.alias,
@@ -313,6 +318,7 @@ pub(super) struct Handler {
 }
 impl ToolHandler for Handler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
+        crate::handlers::require_incus(&self.cfg, "tenant_image_import")?;
         if caller.scope < Scope::Doctor {
             return Err(CallError::Forbidden {
                 verb: "tenant_image_import".into(),
@@ -353,7 +359,7 @@ impl ToolHandler for Handler {
                 )
             })?;
             let writer = ImageWriter::new(
-                self.cfg.incus.socket.clone(),
+                crate::handlers::incus_socket(&self.cfg, "tenant_image_import")?,
                 &plan.project,
                 &plan.fingerprint,
                 &plan.alias,

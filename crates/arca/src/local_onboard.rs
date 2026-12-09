@@ -41,7 +41,7 @@ const DOCTOR_CONTEXT_LIMIT: usize = 12;
 pub(crate) struct LocalOnboard {
     node_name: String,
     state_dir: PathBuf,
-    incus_socket: PathBuf,
+    incus_socket: Option<PathBuf>,
     has_managed_services: Box<dyn Fn() -> bool + Send + Sync>,
     service_facts: Box<dyn Fn() -> Option<ServiceFacts> + Send + Sync>,
     provider_path: Option<std::ffi::OsString>,
@@ -69,7 +69,7 @@ impl LocalOnboard {
         Self {
             node_name,
             state_dir: cfg.state_dir.clone(),
-            incus_socket: cfg.incus.socket.clone(),
+            incus_socket: cfg.incus.as_ref().map(|incus| incus.socket.clone()),
             has_managed_services: Box::new(has_managed_services),
             service_facts: Box::new(service_facts),
             provider_path: env::var_os("PATH"),
@@ -102,10 +102,13 @@ impl LocalOnboard {
 
     async fn facts(self: Arc<Self>) -> Result<NodeFacts, ApiError> {
         tokio::task::spawn_blocking(move || {
-            let client = UnixIncus::new(self.incus_socket.clone()).with_total_budget(INCUS_BUDGET);
-            let incus_ready = client.get("/1.0").is_ok();
-            let incus_projects = incus_ready
-                && client
+            let client = self
+                .incus_socket
+                .as_ref()
+                .map(|socket| UnixIncus::new(socket.clone()).with_total_budget(INCUS_BUDGET));
+            let ready_client = client.filter(|client| client.get("/1.0").is_ok());
+            let incus_projects = ready_client.as_ref().is_some_and(|client| {
+                client
                     .get("/1.0/projects?recursion=1")
                     .is_ok_and(|projects| {
                         projects.as_array().is_some_and(|projects| {
@@ -115,11 +118,12 @@ impl LocalOnboard {
                                     .is_some_and(|name| name != "default")
                             })
                         })
-                    });
+                    })
+            });
             let adopted = AdoptionRecord::open(&self.state_dir)
                 .is_ok_and(|record| !record.adopted().is_empty());
             NodeFacts {
-                incus_ready,
+                incus_ready: ready_client.is_some(),
                 has_projects: incus_projects || adopted || (self.has_managed_services)(),
                 peers: LinkState::new(&self.state_dir)
                     .map_or_else(|_| Vec::new(), |state| peers(&state)),

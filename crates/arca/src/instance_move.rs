@@ -1552,8 +1552,11 @@ impl Moves {
             .unwrap_or_else(|| "this node".to_string())
     }
 
-    fn source(&self) -> MoveWriter {
-        MoveWriter::new(self.cfg.incus.socket.clone())
+    fn source(&self) -> Option<MoveWriter> {
+        self.cfg
+            .incus
+            .as_ref()
+            .map(|incus| MoveWriter::new(incus.socket.clone()))
     }
 
     /// Plans a move: the whole preflight again, then a frozen record for containers that all pass.
@@ -1576,7 +1579,9 @@ impl Moves {
                 limits: Default::default(),
             },
         )?;
-        let source = self.source();
+        let source = self
+            .source()
+            .ok_or_else(|| crate::handlers::substrate_absent("instance_move_plan"))?;
         let target = linked_target(&self.cfg, target_name);
         let target_writer = target
             .as_ref()
@@ -1929,7 +1934,7 @@ impl Moves {
             .unwrap_or_default();
         let mut plan = json!({
             "version": 2,
-            "source": { "node": self.source_name(), "incusSocket": self.cfg.incus.socket.display().to_string() },
+            "source": { "node": self.source_name(), "incusSocket": crate::handlers::require_incus(&self.cfg, "instance_move_plan")?.socket.display().to_string() },
             "target": { "name": target_name, "incusSocket": socket },
             "credential": format!("Arca writes to {target_name}'s Incus through the linked host's incusSocket {socket}, which the owner configured"),
             "transport": transport,
@@ -2426,7 +2431,9 @@ impl Moves {
                 return "failed";
             }
         };
-        let source = self.source();
+        let Some(source) = self.source() else {
+            return "failed";
+        };
         let dest = MoveWriter::new(target.socket.clone());
         let mut made = Made::default();
         let outcome = self.attempt(id, plan, one, &source, &dest, &mut made);
@@ -3741,7 +3748,9 @@ impl Moves {
     fn recover_one(&self, record: &MoveRecord) {
         let stopped = "the kernel stopped during the move";
         let target = linked_target(&self.cfg, &record.target);
-        let source = self.source();
+        let Some(source) = self.source() else {
+            return;
+        };
         let mut results: Vec<&str> = Vec::new();
         for instance in &record.instances {
             if let Some(result) = instance.result.as_deref() {
@@ -4845,6 +4854,7 @@ pub fn check_proposal(
     args: &Value,
     now: u64,
 ) -> Result<String, CallError> {
+    crate::handlers::require_incus(cfg, action.as_str())?;
     let journal = Journal::at(&cfg.state_dir);
     let rows = match action {
         ActionKind::InstanceMove => {
@@ -4943,6 +4953,7 @@ pub struct MoveHandler {
 impl ToolHandler for MoveHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
         let verb = ActionKind::InstanceMove.as_str();
+        crate::handlers::require_incus(&self.moves.cfg, verb)?;
         if caller.scope < Scope::Doctor {
             return Err(CallError::Forbidden {
                 verb: verb.to_string(),
@@ -5020,6 +5031,10 @@ pub struct MoveFinishHandler {
 impl ToolHandler for MoveFinishHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
         let verb = ActionKind::InstanceMoveFinish.as_str();
+        let source = self
+            .moves
+            .source()
+            .ok_or_else(|| crate::handlers::substrate_absent(verb))?;
         if caller.scope < Scope::Doctor {
             return Err(CallError::Forbidden {
                 verb: verb.to_string(),
@@ -5043,7 +5058,6 @@ impl ToolHandler for MoveFinishHandler {
             ));
         }
         spend(&self.moves.kernel, verb, &args, &grant)?;
-        let source = self.moves.source();
         let dest = linked_target(&self.moves.cfg, &record.target)
             .ok()
             .map(|target| MoveWriter::new(target.socket));

@@ -491,6 +491,7 @@ struct GroupHandler {
 
 impl ToolHandler for GroupHandler {
     fn call(&self, args: Value, _caller: &Caller) -> Result<Value, CallError> {
+        crate::handlers::require_incus(&self.groups.cfg, self.verb)?;
         let name = text(&args, "name")?;
         let tenant = args["tenant"].as_str();
         let id = entry_id(tenant, name);
@@ -692,6 +693,9 @@ impl Groups {
         let Some((id, config, uuid)) = service else {
             return view("missing", Some(false));
         };
+        let Some(incus) = &self.cfg.incus else {
+            return view("unknown", None);
+        };
         let Ok(changer) = state_changer_for(&self.cfg, &config) else {
             return view("unknown", None);
         };
@@ -730,7 +734,7 @@ impl Groups {
         } else {
             json!(
                 arca_incus::read::writing_on(
-                    &arca_incus::UnixIncus::new(self.cfg.incus.socket.clone()),
+                    &arca_incus::UnixIncus::new(incus.socket.clone()),
                     arca_kernel::ownership::IncusKind::Instance,
                     &config.project,
                     None,

@@ -147,6 +147,7 @@ impl ServiceFacts {
     }
 }
 
+#[derive(Default)]
 struct Inventory {
     reachable: bool,
     projects: Option<Vec<String>>,
@@ -204,7 +205,10 @@ struct Inspection {
 impl Inspection {
     async fn read(local: Arc<LocalOnboard>) -> Result<Self, ()> {
         tokio::task::spawn_blocking(move || {
-            let inventory = Inventory::read(&local.incus_socket);
+            let inventory = local
+                .incus_socket
+                .as_deref()
+                .map_or_else(Inventory::default, Inventory::read);
             let managed = (local.service_facts)();
             let peer_count = LinkState::new(&local.state_dir)
                 .ok()

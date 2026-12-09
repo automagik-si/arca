@@ -1338,7 +1338,7 @@ fn after_adoption_the_watch_shows_the_instance_kernel_owned_with_no_drift() {
     };
     let served = || {
         // watch_report never sweeps: one sweep runs first, as the watcher thread's would.
-        let handler = watch_handler(&cfg);
+        let handler = watch_handler(&cfg).unwrap();
         let mut last = None;
         watcher_step(&handler, now_ms(), &mut last);
         handler.call(json!({}), &viewer()).expect("watch_report")

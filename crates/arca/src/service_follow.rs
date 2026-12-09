@@ -661,7 +661,7 @@ impl Follower {
         // volume the first is making. Nothing moves while an operation that may write names the instance, or while the
         // listing cannot be read.
         let busy = arca_incus::read::writing_on(
-            &arca_incus::UnixIncus::new(self.handler.cfg.incus.socket.clone()),
+            &arca_incus::UnixIncus::new(self.handler.cfg.incus.as_ref()?.socket.clone()),
             arca_kernel::ownership::IncusKind::Instance,
             &config.project,
             None,

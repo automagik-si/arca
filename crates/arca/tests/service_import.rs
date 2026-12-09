@@ -498,7 +498,7 @@ fn an_approved_import_writes_one_key_and_makes_the_adopted_record() {
     // The watch reports no drift: the instance carries both managers' marks, which no entry's mark satisfies and no drift
     // kind names, and the import's record owns no object.
     let node = rig.node();
-    let watch = arca::cmd_serve::watch_kernel_handler(&node.cfg, Arc::clone(&node.kernel));
+    let watch = arca::cmd_serve::watch_kernel_handler(&node.cfg, Arc::clone(&node.kernel)).unwrap();
     let mut last = None;
     watcher_step(&watch, NOW, &mut last);
     let report = watch.newest().expect("a sweep").1;
@@ -1137,7 +1137,8 @@ fn a_restart_reads_the_imported_record_back_and_writes_nothing() {
             "running"
         );
         let node = rig.node();
-        let watch = arca::cmd_serve::watch_kernel_handler(&node.cfg, Arc::clone(&node.kernel));
+        let watch =
+            arca::cmd_serve::watch_kernel_handler(&node.cfg, Arc::clone(&node.kernel)).unwrap();
         let mut last = None;
         watcher_step(&watch, NOW, &mut last);
         assert_eq!(watch.newest().expect("a sweep").1["drift"], json!([]));

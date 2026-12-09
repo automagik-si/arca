@@ -191,7 +191,7 @@ fn status_of(peer: Option<PeerPasskeys>) -> Value {
         mode: "kernel",
         applied_seq: AppliedSeq::default(),
         started: Instant::now(),
-        socket: PathBuf::from("/nonexistent/incus.sock"),
+        socket: Some(PathBuf::from("/nonexistent/incus.sock")),
         metrics_source: Arc::new(Mutex::new(HostModeChoice {
             mode: HostMode::Local,
             reason: "the test names the local mode".to_string(),
@@ -784,7 +784,7 @@ impl Sources {
             mode: "kernel",
             applied_seq: AppliedSeq::default(),
             started: Instant::now(),
-            socket: PathBuf::from("/nonexistent/incus.sock"),
+            socket: Some(PathBuf::from("/nonexistent/incus.sock")),
             metrics_source: Arc::new(Mutex::new(HostModeChoice {
                 mode: HostMode::Local,
                 reason: "the test names the local mode".to_string(),
@@ -1329,7 +1329,7 @@ impl Remote {
                 mode: "kernel",
                 applied_seq: AppliedSeq::default(),
                 started: Instant::now(),
-                socket: PathBuf::from("/nonexistent/incus.sock"),
+                socket: Some(PathBuf::from("/nonexistent/incus.sock")),
                 metrics_source: Arc::new(Mutex::new(HostModeChoice {
                     mode: HostMode::Remote,
                     reason: "gamma is another machine".to_string(),

@@ -1939,7 +1939,7 @@ fn ingress_setup_proposals_reject_credentials_and_sign_as_an_ingress_action() {
     let address = "198.51.100.7";
     let mut node = node_with_page(None);
     node.state_dir = rig._scratch.dir.clone();
-    node.incus.socket = rig._fake.socket().to_path_buf();
+    node.incus.as_mut().unwrap().socket = rig._fake.socket().to_path_buf();
     node.kernel.service_listen_addresses = vec![address.into()];
     rig._fake
         .set_host_interfaces(vec![("eth0".into(), vec![address.parse().unwrap()])]);

@@ -145,11 +145,12 @@ impl FunctionRunner {
             [arca_netproject::PROJECT],
             cfg.kernel.droidd_projects.iter().map(String::as_str),
         )?;
+        let incus = cfg.incus.as_ref().ok_or("this node runs without Incus")?;
         let dir = cfg.state_dir.join(RUNS_DIR);
         // A run log that cannot be read is not a reason to run nothing: the lines held in memory start empty.
         let log = RunLog::open(dir);
         Ok(FunctionRunner {
-            writer: FunctionRun::new(cfg.incus.socket.clone(), family),
+            writer: FunctionRun::new(incus.socket.clone(), family),
             kernel,
             cfg,
             clock,

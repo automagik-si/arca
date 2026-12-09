@@ -197,7 +197,7 @@ pub(super) fn front_address(cfg: &NodeConfig, entries: &[Entry]) -> Option<Strin
         // A kernel that holds no record of the front (a scratch run beside the node's own kernel) reads the address
         // the front's NIC reserves on the managed bridge.
         .or_else(|| {
-            let row = UnixIncus::new(cfg.incus.socket.clone())
+            let row = UnixIncus::new(cfg.incus.as_ref()?.socket.clone())
                 .get(&format!(
                     "/1.0/instances/{front}?project={}",
                     arca_netproject::PROJECT
@@ -1435,6 +1435,9 @@ fn usage_row(row: &Value) -> Option<Value> {
 
 impl ToolHandler for TenantHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
+        if self.verb != "tenant_label_set" {
+            crate::handlers::require_incus(&self.cfg, self.verb)?;
+        }
         if self.verb == "tenant_caps_set" {
             check_caps_caller(caller)?;
         }
@@ -1567,7 +1570,7 @@ impl ToolHandler for TenantHandler {
             return self.set_caps(&args, now);
         }
         let entries = lock(&self.kernel)?.entries().to_vec();
-        let read = UnixIncus::new(self.cfg.incus.socket.clone());
+        let read = UnixIncus::new(crate::handlers::incus_socket(&self.cfg, self.verb)?);
         match self.verb {
             "tenant_list" => {
                 let mut rows: Vec<Value> = tenants(&entries)

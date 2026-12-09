@@ -67,9 +67,9 @@ impl MovePreflightHandler {
     pub fn new(cfg: Arc<NodeConfig>) -> Self {
         let storage_root = cfg
             .incus
-            .socket_is_local()
-            .then(|| cfg.incus.socket.parent().map(Path::to_path_buf))
-            .flatten()
+            .as_ref()
+            .filter(|incus| incus.socket_is_local())
+            .and_then(|incus| incus.socket.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from(STANDARD_INCUS_DIR));
         Self { cfg, storage_root }
     }
@@ -2311,8 +2311,11 @@ impl MovePreflightHandler {
 
 impl ToolHandler for MovePreflightHandler {
     fn call(&self, args: Value, _caller: &Caller) -> Result<Value, CallError> {
+        let source = Host::new(crate::handlers::incus_socket(
+            &self.cfg,
+            "instance_move_preflight",
+        )?);
         let (references, target_name, live) = parse_args(&args)?;
-        let source = Host::new(self.cfg.incus.socket.clone());
         let opened = self.open_target(&target_name);
         let (target, target_why) = match opened {
             Ok(host) => (Some(host), None),

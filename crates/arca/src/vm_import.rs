@@ -49,7 +49,7 @@ impl ImportBackend {
     pub fn from_node(node: &NodeConfig) -> Option<Self> {
         let import = node.kernel.instance_import.as_ref()?;
         Some(Self::new(
-            node.incus.socket.clone(),
+            node.incus.as_ref()?.socket.clone(),
             &import.source_pool,
             Arc::new(RbdCopy::new(
                 &import.ceph_cluster,
@@ -307,7 +307,7 @@ pub fn check_proposal(node: &NodeConfig, args: &Value) -> Result<String, CallErr
             message,
         })?;
     let pool = &plan.request.pool;
-    let read = VmImportWriter::new(node.incus.socket.clone())
+    let read = VmImportWriter::new(crate::handlers::incus_socket(node, "instance_import")?)
         .with_deadline(POOL_READ)
         .pool(pool)
         .ok()

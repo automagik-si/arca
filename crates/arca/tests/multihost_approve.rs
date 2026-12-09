@@ -898,7 +898,7 @@ fn an_unreadable_trust_file_adds_no_key_and_arca_status_says_why() {
         mode: "kernel",
         applied_seq: AppliedSeq::default(),
         started: Instant::now(),
-        socket: PathBuf::from("/nonexistent/incus.sock"),
+        socket: Some(PathBuf::from("/nonexistent/incus.sock")),
         metrics_source: Arc::new(Mutex::new(HostModeChoice {
             mode: HostMode::Local,
             reason: "the test names the local mode".to_string(),
@@ -1505,7 +1505,7 @@ fn status_of(node: &str) -> StatusHandler {
         mode: "kernel",
         applied_seq: AppliedSeq::default(),
         started: Instant::now(),
-        socket: PathBuf::from("/nonexistent/incus.sock"),
+        socket: Some(PathBuf::from("/nonexistent/incus.sock")),
         metrics_source: Arc::new(Mutex::new(HostModeChoice {
             mode: HostMode::Local,
             reason: "the test names the local mode".to_string(),

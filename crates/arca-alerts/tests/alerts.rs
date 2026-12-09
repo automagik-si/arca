@@ -1902,7 +1902,11 @@ mod checks {
     }
 
     fn targets(incus: PathBuf, arca: PathBuf, shim: Option<PathBuf>) -> CheckTargets {
-        CheckTargets { incus, arca, shim }
+        CheckTargets {
+            incus: Some(incus),
+            arca,
+            shim,
+        }
     }
 
     #[test]
@@ -2129,7 +2133,7 @@ mod get_only {
             Answer::Status("401 Unauthorized"),
         );
         let targets = arca_alerts::checks::CheckTargets {
-            incus: fake.socket().to_path_buf(),
+            incus: Some(fake.socket().to_path_buf()),
             arca: arca.socket().to_path_buf(),
             shim: None,
         };

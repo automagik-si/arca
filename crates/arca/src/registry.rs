@@ -123,12 +123,15 @@ impl ImageSweep {
         if !ever_set(&self.cfg) {
             return Ok(swept);
         }
+        let Some(incus) = &self.cfg.incus else {
+            return Ok(swept);
+        };
         let project = arca_netproject::PROJECT;
         let family = arca_incus::ProjectFamily::new(
             [project],
             self.cfg.kernel.droidd_projects.iter().map(String::as_str),
         )?;
-        let run = arca_incus::function_run::FunctionRun::new(self.cfg.incus.socket.clone(), family);
+        let run = arca_incus::function_run::FunctionRun::new(incus.socket.clone(), family);
         let at = (self.clock)();
         // Incus's words are never said whole: only that it did not do what was asked.
         let images = run

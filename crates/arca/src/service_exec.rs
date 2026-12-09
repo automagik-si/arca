@@ -898,6 +898,9 @@ impl ServiceExec {
     }
     /// Only validated audit op rows without an end are eligible. No instance file listing is consulted.
     fn sweep(&self) {
+        let Some(incus) = &self.cfg.incus else {
+            return;
+        };
         let Ok(file) = fs::File::open(self.path()) else {
             return;
         };
@@ -942,7 +945,7 @@ impl ServiceExec {
             return;
         };
         let writer = UnixIncusWriter::new(
-            self.cfg.incus.socket.clone(),
+            incus.socket.clone(),
             EntryId("service-sweep".into()),
             BTreeMap::new(),
             family,
@@ -985,7 +988,11 @@ pub fn writer_for(
         None => family,
     };
     Ok(UnixIncusWriter::new(
-        cfg.incus.socket.clone(),
+        cfg.incus
+            .as_ref()
+            .ok_or(ExecError::Refused("this node runs without Incus"))?
+            .socket
+            .clone(),
         target.entry.clone(),
         target.retained.clone(),
         family,

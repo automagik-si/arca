@@ -613,7 +613,7 @@ fn read_live_volume_size(
         "/1.0/storage-pools/{}/volumes/custom/{}?project={}",
         locator.pool, locator.name, locator.project
     );
-    let volume = UnixIncus::new(node.incus.socket.clone())
+    let volume = UnixIncus::new(crate::handlers::incus_socket(node, "service_reconfigure")?)
         .get(&path)
         .map_err(|_| {
             service_refused(format!(

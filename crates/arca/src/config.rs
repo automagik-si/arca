@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 // enables it (docs/OWNERSHIP.md, Rule 28).
 pub use arca_incus::adopt::AdoptTarget;
 use arca_mcp::{loopback_addr_ok, proxy_addr_ok, services_path_ok, tailnet_addr_ok};
+use arca_runners::{LauncherKind, config::UnresolvedLauncher};
 use serde::Deserialize;
 use serde_json::error::Category;
 
@@ -31,11 +32,13 @@ const SCRATCH_PREFIX: &str = "arcak-scratch-";
 
 /// The whole node config.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct NodeConfig {
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(bound(deserialize = "L: Default + Deserialize<'de>"))]
+pub struct NodeConfig<L = LauncherKind> {
     /// The directory of the node's own state: the node key lives in it.
     pub state_dir: PathBuf,
-    pub incus: IncusConfig,
+    #[serde(default)]
+    pub incus: Option<IncusConfig>,
     /// The names of the phones that are this node's identity phones. The watch flags an instance with one of these names.
     #[serde(default)]
     pub identity_phones: Vec<String>,
@@ -83,7 +86,7 @@ pub struct NodeConfig {
     /// The GitHub Actions runner pools this node runs: one fresh virtual machine per job (`docs/RUNNERS.md`). Absent,
     /// none. Served only by a kernel-mode node.
     #[serde(default)]
-    pub runners: Option<RunnersConfig>,
+    pub runners: Option<RunnersConfig<L>>,
     /// The machine's own console (Arca OS's screen): the file `serve` writes the console's token to. Absent, no such token
     /// is made.
     #[serde(default)]
@@ -92,6 +95,41 @@ pub struct NodeConfig {
     /// install one. Absent, it looks every six hours, for releases only, and installs at any hour.
     #[serde(default)]
     pub update: UpdateConfig,
+}
+
+impl<'de> Deserialize<'de> for NodeConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = NodeConfig::<UnresolvedLauncher>::deserialize(deserializer)?;
+        let has_incus = raw.incus.is_some();
+        Ok(Self {
+            state_dir: raw.state_dir,
+            incus: raw.incus,
+            identity_phones: raw.identity_phones,
+            listen: raw.listen,
+            tokens: raw.tokens,
+            kernel: raw.kernel,
+            approval_host: raw.approval_host,
+            approval_origin: raw.approval_origin,
+            canvas_origin: raw.canvas_origin,
+            serve_host: raw.serve_host,
+            tailnet: raw.tailnet,
+            link: raw.link,
+            fabric: raw.fabric,
+            group_tunnels: raw.group_tunnels,
+            approval: raw.approval,
+            follow: raw.follow,
+            host_network: raw.host_network,
+            runners: raw.runners.map(|runners| RunnersConfig {
+                pools: runners
+                    .pools
+                    .into_iter()
+                    .map(|pool| pool.resolve_launcher(has_incus))
+                    .collect(),
+            }),
+            console: raw.console,
+            update: raw.update,
+        })
+    }
 }
 
 /// The `update` key: the kernel updater (`crate::self_update`).
@@ -204,27 +242,10 @@ pub fn update_source_ok(source: &str) -> bool {
 /// The `runners` key.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RunnersConfig {
+#[serde(bound(deserialize = "L: Default + Deserialize<'de>"))]
+pub struct RunnersConfig<L = LauncherKind> {
     /// The pools. Each signs in with the GitHub signer's connection its `binding` names.
-    #[serde(deserialize_with = "deserialize_runner_pools")]
-    pub pools: Vec<arca_runners::PoolConfig>,
-}
-
-fn deserialize_runner_pools<'de, D>(
-    deserializer: D,
-) -> Result<Vec<arca_runners::PoolConfig>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let pools =
-        Vec::<arca_runners::PoolConfig<arca_runners::config::UnresolvedLauncher>>::deserialize(
-            deserializer,
-        )?;
-    // NodeConfig currently requires Incus. Resolve here before pool validation.
-    Ok(pools
-        .into_iter()
-        .map(|pool| pool.resolve_launcher(true))
-        .collect())
+    pub pools: Vec<arca_runners::PoolConfig<L>>,
 }
 
 /// The `console` key. `tokenFile` is an absolute path to a file in a directory only the node's user enters: at each start
@@ -1005,6 +1026,12 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
         let mut names = std::collections::BTreeSet::new();
         let mut ranges = std::collections::BTreeSet::new();
         for pool in &runners.pools {
+            if config.incus.is_none() && pool.launcher == LauncherKind::Incus {
+                return Err(ConfigError::Runners(format!(
+                    "pool {} needs Incus, but this node runs without Incus",
+                    pool.name
+                )));
+            }
             pool.check().map_err(ConfigError::Runners)?;
             if !names.insert(pool.name.as_str()) {
                 return Err(ConfigError::Runners("two pools share a name".to_string()));
@@ -1738,6 +1765,41 @@ mod tests {
             arca_runners::LauncherKind::Incus
         );
         check(&cfg).expect("validate the node config");
+    }
+
+    #[test]
+    fn incus_free_node_defaults_to_firecracker_and_rejects_incus_pools() {
+        use serde_json::json;
+
+        let mut node = plain();
+        node.as_object_mut().unwrap().remove("incus");
+        node["runners"] = json!({"pools": [{
+            "name": "acme", "binding": "example",
+            "budget": {"cpu": 2, "memory": "2GiB"},
+            "classes": [{"labels": ["example"], "cpu": 2, "memory": "2GiB", "max": 1}],
+            "firecracker": {"kernel": "vmlinux", "rootfs": "root.ext4", "subnet": "10.0.0.0/24"}
+        }]});
+        for node in [node.clone(), {
+            let mut explicit_null = node.clone();
+            explicit_null["incus"] = json!(null);
+            explicit_null
+        }] {
+            let cfg = parse(&node.to_string()).unwrap();
+            assert!(cfg.incus.is_none());
+            assert_eq!(
+                cfg.runners.as_ref().unwrap().pools[0].launcher,
+                LauncherKind::Firecracker
+            );
+            check(&cfg).unwrap();
+        }
+        node["runners"]["pools"][0]["launcher"] = json!("incus");
+        let cfg = parse(&node.to_string()).unwrap();
+        assert!(
+            check(&cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("pool acme needs Incus")
+        );
     }
 
     #[test]
@@ -2846,20 +2908,21 @@ mod tests {
     #[test]
     fn the_incus_socket_path_rule_marks_only_the_standard_local_sockets() {
         let mut config = config_with(None);
-        assert_eq!(config.incus.local, None);
-        config.incus.socket = PathBuf::from(LOCAL_INCUS_SOCKET);
+        let incus = config.incus.as_mut().unwrap();
+        assert_eq!(incus.local, None);
+        incus.socket = PathBuf::from(LOCAL_INCUS_SOCKET);
         assert!(
-            config.incus.socket_is_local(),
+            incus.socket_is_local(),
             "the standard local daemon socket is local"
         );
-        config.incus.socket = PathBuf::from("/var/lib/incus/unix.socket.user");
+        incus.socket = PathBuf::from("/var/lib/incus/unix.socket.user");
         assert!(
-            config.incus.socket_is_local(),
+            incus.socket_is_local(),
             "the local daemon's unprivileged socket is the same daemon"
         );
-        config.incus.socket = PathBuf::from("/nonexistent/incus-proxy.sock");
+        incus.socket = PathBuf::from("/nonexistent/incus-proxy.sock");
         assert!(
-            !config.incus.socket_is_local(),
+            !incus.socket_is_local(),
             "any other path is a proxy for the fallback"
         );
     }
@@ -2875,7 +2938,7 @@ mod tests {
         });
         let config: NodeConfig =
             serde_json::from_value(value.clone()).expect("the local key parses");
-        assert_eq!(config.incus.local, Some(true));
+        assert_eq!(config.incus.unwrap().local, Some(true));
 
         value["incus"]["local"] = serde_json::json!("yes");
         assert!(

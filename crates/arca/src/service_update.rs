@@ -605,8 +605,11 @@ pub(crate) fn state_changer_for(
         cfg.kernel.droidd_projects.iter().map(String::as_str),
     )
     .map_err(|_| internal())?;
-    let mut changer =
-        StateChanger::new(cfg.incus.socket.clone(), family).with_deadline(STEP_DEADLINE);
+    let mut changer = StateChanger::new(
+        crate::handlers::incus_socket(cfg, "service_update")?,
+        family,
+    )
+    .with_deadline(STEP_DEADLINE);
     if config.tenant.is_some() {
         changer = changer
             .with_tenants([config.project.as_str()])
@@ -814,7 +817,10 @@ pub(super) fn check_proposal(
             }
             if wanted
                 && let Some(why) = crate::handlers::no_new_privileges_refusal(
-                    &arca_incus::UnixIncus::new(cfg.incus.socket.clone()),
+                    &arca_incus::UnixIncus::new(crate::handlers::incus_socket(
+                        cfg,
+                        "service_update",
+                    )?),
                     &config.template,
                 )
             {
@@ -1375,7 +1381,10 @@ impl ServiceHandler {
         }
         if wanted
             && let Some(why) = crate::handlers::no_new_privileges_refusal(
-                &arca_incus::UnixIncus::new(self.cfg.incus.socket.clone()),
+                &arca_incus::UnixIncus::new(crate::handlers::incus_socket(
+                    &self.cfg,
+                    "service_update",
+                )?),
                 &config.template,
             )
         {

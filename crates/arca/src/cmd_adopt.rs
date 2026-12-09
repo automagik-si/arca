@@ -147,7 +147,9 @@ fn plan(flags: &Flags) -> Result<Option<Value>, Failure> {
         .required("expect-ip")?
         .parse()
         .map_err(|_| Failure::Usage("--expect-ip is an IPv4 address".to_string()))?;
-    let read = UnixIncus::new(cfg.incus.socket.clone());
+    let read = UnixIncus::new(
+        crate::handlers::incus_socket(&cfg, "arca adopt").map_err(crate::call_failure)?,
+    );
     let found = preflight(&read, &cfg, &target, Some(expect))?;
     describe(&cfg, &target, &found, false)
 }
@@ -186,7 +188,9 @@ fn apply(flags: &Flags, halt: Halt<'_>) -> Result<Option<Value>, Failure> {
     if !open.is_empty() || record.complete(&target.instance) {
         return resume(&cfg, &target, record, digest, expect, dry_run, halt);
     }
-    let read = UnixIncus::new(cfg.incus.socket.clone());
+    let read = UnixIncus::new(
+        crate::handlers::incus_socket(&cfg, "arca adopt").map_err(crate::call_failure)?,
+    );
     let found = preflight(&read, &cfg, &target, expect)?;
     if found.plan.digest != digest {
         return Err(refuse(
@@ -344,7 +348,9 @@ fn still_stopped(cfg: &NodeConfig, target: &AdoptTarget, moves_back: bool) -> Re
     } else {
         SOURCE_PROJECT
     };
-    let read = UnixIncus::new(cfg.incus.socket.clone());
+    let read = UnixIncus::new(
+        crate::handlers::incus_socket(cfg, "arca adopt").map_err(crate::call_failure)?,
+    );
     let body = match read.get(&format!(
         "/1.0/instances/{}?project={project}",
         target.instance
@@ -369,7 +375,9 @@ fn still_stopped(cfg: &NodeConfig, target: &AdoptTarget, moves_back: bool) -> Re
 /// refuses an unpinned instance, so the release would otherwise stop and unmark it and only then stop. An instance not in the
 /// adoption project is left to the steps, which read it again.
 fn pin_kept(cfg: &NodeConfig, target: &AdoptTarget, writer: &AdoptWriter) -> Result<(), Failure> {
-    let read = UnixIncus::new(cfg.incus.socket.clone());
+    let read = UnixIncus::new(
+        crate::handlers::incus_socket(cfg, "arca adopt").map_err(crate::call_failure)?,
+    );
     let failed =
         |error: IncusError| Failure::Runtime(format!("the release's pin read failed: {error}"));
     let body = match read.get(&format!(
@@ -1082,7 +1090,9 @@ fn verify_command(flags: &Flags) -> Result<Option<Value>, Failure> {
             target.instance
         )));
     };
-    let read = UnixIncus::new(cfg.incus.socket.clone());
+    let read = UnixIncus::new(
+        crate::handlers::incus_socket(&cfg, "arca adopt").map_err(crate::call_failure)?,
+    );
     let uuid = recorded_uuid(&record, &plan);
     let Some(service) = service else {
         verify_stopped(&read, &plan, &uuid, project)?;
@@ -1138,7 +1148,9 @@ fn status(flags: &Flags) -> Result<Option<Value>, Failure> {
     let record = AdoptionRecord::open(&cfg.state_dir)?;
     let plan = record.plan(&target.instance);
     let last = record.last(&target.instance);
-    let read = UnixIncus::new(cfg.incus.socket.clone());
+    let read = UnixIncus::new(
+        crate::handlers::incus_socket(&cfg, "arca adopt").map_err(crate::call_failure)?,
+    );
     let mut live = json!(null);
     for project in [SOURCE_PROJECT, target.to.as_str()] {
         match read.get(&format!(
@@ -1197,7 +1209,7 @@ fn writer(
     uuid: &str,
 ) -> Result<AdoptWriter, Failure> {
     AdoptWriter::new_allowing(
-        cfg.incus.socket.clone(),
+        crate::handlers::incus_socket(cfg, "arca adopt").map_err(crate::call_failure)?,
         target.clone(),
         cfg.kernel.attach_networks.clone(),
         plan.pre_image.clone(),
