@@ -406,6 +406,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

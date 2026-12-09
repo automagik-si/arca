@@ -8,8 +8,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response, Version,
 use hyper::body::{Frame, SizeHint};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
-use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::sync::{oneshot, watch};
+use tokio::time::{sleep, timeout};
 
 use super::{Lease, ProxyError, aborted};
 
@@ -44,6 +44,8 @@ pub(super) async fn send(
     peer: IpAddr,
     from_edge: bool,
     abort: watch::Receiver<bool>,
+    connect_timeout: Duration,
+    response_header_timeout: Duration,
 ) -> Result<Response<Body>, ProxyError> {
     let host = request.headers().get(header::HOST).cloned();
     strip_hop(request.headers_mut());
@@ -58,13 +60,13 @@ pub(super) async fn send(
         .map_or("/", |part| part.as_str())
         .parse()
         .expect("request path and query is a valid URI");
-    let exchange = async {
+    let connect = async {
         let stream = TcpStream::connect(target)
             .await
-            .map_err(|_| ProxyError::Upstream)?;
+            .map_err(|_| ProxyError::DeadBackend)?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
-            .map_err(|_| ProxyError::Upstream)?;
+            .map_err(|_| ProxyError::DeadBackend)?;
         let disconnect = abort.clone();
         tokio::spawn(async move {
             tokio::select! {
@@ -72,13 +74,30 @@ pub(super) async fn send(
                 _ = connection => {}
             }
         });
-        let request = request.map(|body| Body::new(Guarded(body)));
-        let answer = sender.send_request(request).await.map_err(|error| {
-            // A client upload that failed is not evidence of a dead backend.
+        sender.ready().await.map_err(|_| ProxyError::DeadBackend)?;
+        Ok(sender)
+    };
+    let exchange = async {
+        let mut sender = timeout(connect_timeout, connect)
+            .await
+            .map_err(|_| ProxyError::DeadBackend)??;
+        let (finished, uploaded) = oneshot::channel();
+        let request = request.map(|body| Upload::new(body, finished));
+        let header_deadline = async {
+            // Hyper can also drop the body if the upstream replies before reading it.
+            let _ = uploaded.await;
+            sleep(response_header_timeout).await;
+        };
+        let answer = tokio::select! {
+            biased;
+            answer = sender.send_request(request) => answer,
+            () = header_deadline => return Err(ProxyError::ResponseTimeout),
+        }
+        .map_err(|error| {
             if error.is_user() {
-                ProxyError::Draining
+                ProxyError::ClientError
             } else {
-                ProxyError::Upstream
+                ProxyError::UpstreamError
             }
         })?;
         let (mut parts, body) = answer.into_parts();
@@ -88,9 +107,57 @@ pub(super) async fn send(
     tokio::select! {
         biased;
         () = aborted(abort.clone()) => Err(ProxyError::Draining),
-        answer = timeout(Duration::from_secs(15), exchange) => {
-            answer.unwrap_or(Err(ProxyError::Upstream))
+        answer = exchange => answer,
+    }
+}
+
+struct Upload {
+    body: Guarded<Body>,
+    finished: Option<oneshot::Sender<()>>,
+}
+
+impl Upload {
+    fn new(body: Body, finished: oneshot::Sender<()>) -> Self {
+        let mut upload = Self {
+            body: Guarded(body),
+            finished: Some(finished),
+        };
+        if upload.is_end_stream() {
+            upload.finish();
         }
+        upload
+    }
+
+    fn finish(&mut self) {
+        if let Some(finished) = self.finished.take() {
+            let _ = finished.send(());
+        }
+    }
+}
+
+impl HttpBody for Upload {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(&frame, Poll::Ready(None))
+            || matches!(&frame, Poll::Ready(Some(Ok(frame))) if frame.is_trailers() || self.is_end_stream())
+        {
+            self.finish();
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 

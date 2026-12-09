@@ -4,6 +4,7 @@ mod proxy;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -71,6 +72,8 @@ pub struct Router {
     activator: Arc<dyn Activator>,
     table: Arc<Mutex<Table>>,
     edge_peers: Arc<BTreeSet<IpAddr>>,
+    connect_timeout: Duration,
+    response_header_timeout: Duration,
 }
 
 #[derive(Default)]
@@ -109,7 +112,21 @@ impl Router {
             activator,
             table: Arc::default(),
             edge_peers: Arc::default(),
+            connect_timeout: Duration::from_secs(10),
+            response_header_timeout: Duration::from_secs(300),
         }
+    }
+
+    /// Sets the deadline for connecting and preparing to send a request to an app.
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Sets how long to wait for response headers after an app request's upload completes.
+    pub fn with_response_header_timeout(mut self, timeout: Duration) -> Self {
+        self.response_header_timeout = timeout;
+        self
     }
 
     pub fn with_edge_peers(mut self, peers: BTreeSet<IpAddr>) -> Self {
@@ -172,10 +189,21 @@ impl Router {
         self.edge_peers.contains(&peer)
     }
 
-    pub async fn serve(&self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
+    pub async fn serve(&self, listener: tokio::net::TcpListener) -> io::Result<()> {
         use hyper_util::rt::{TokioIo, TokioTimer};
         loop {
-            let (stream, peer) = listener.accept().await?;
+            let (stream, peer) = match listener.accept().await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    if let Some(delay) = accept_retry_delay(&error) {
+                        eprintln!("arca-router: warning: accept failed, retrying: {error}");
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        tracing::debug!(%error, "connection failed during accept");
+                    }
+                    continue;
+                }
+            };
             let ip = peer.ip();
             let private = match ip {
                 IpAddr::V4(ip) => {
@@ -253,16 +281,23 @@ impl Router {
                     peer,
                     from_edge,
                     lease.abort.clone(),
+                    self.connect_timeout,
+                    self.response_header_timeout,
                 )
                 .await;
                 match answer {
                     Ok(answer) => answer,
-                    Err(ProxyError::Upstream) => {
+                    Err(ProxyError::DeadBackend) => {
                         if !*lease.abort.borrow() {
                             self.force_release(&route.entry.backend, true);
                         }
                         return unavailable();
                     }
+                    Err(ProxyError::ResponseTimeout) => {
+                        return response(StatusCode::GATEWAY_TIMEOUT);
+                    }
+                    Err(ProxyError::UpstreamError) => return response(StatusCode::BAD_GATEWAY),
+                    Err(ProxyError::ClientError) => return response(StatusCode::BAD_REQUEST),
                     Err(ProxyError::Draining) => return unavailable(),
                 }
             }
@@ -502,8 +537,20 @@ impl Drop for Lease {
     }
 }
 
+fn accept_retry_delay(error: &io::Error) -> Option<Duration> {
+    match error.kind() {
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset => None,
+        _ => Some(Duration::from_secs(1)),
+    }
+}
+
 enum ProxyError {
-    Upstream,
+    DeadBackend,
+    ResponseTimeout,
+    UpstreamError,
+    ClientError,
     Draining,
 }
 

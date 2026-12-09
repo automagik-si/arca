@@ -11,6 +11,7 @@ axum.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tracing = { version = "=0.1.44", default-features = false }
 
 [lints]
 workspace = true

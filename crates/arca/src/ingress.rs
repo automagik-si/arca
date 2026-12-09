@@ -1223,6 +1223,16 @@ mod tests {
                 .script_exec(ExecScript::new(ExecCommand::EdgeReload.argv(), 0, ""));
         }
 
+        fn caddyfile(&self) -> String {
+            self.fake
+                .service_files()
+                .values()
+                .filter_map(|bytes| std::str::from_utf8(bytes).ok())
+                .find(|text| text.starts_with("# Written by Arca from this node's routes"))
+                .unwrap()
+                .to_owned()
+        }
+
         fn seed_group(&self, group: &str, coordinator: &str, peer: &str) -> Value {
             let mut app: Value =
                 serde_json::from_str(include_str!("../../../templates/cloudflare-tunnel.json"))
@@ -1728,25 +1738,55 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn public_workload_route_writes_caddy_and_forwards_https_until_both_routes_are_removed() {
+    fn setup_workit_edge(rig: &Rig) -> (arca_router::Router, std::net::IpAddr) {
         use crate::workloads::Workloads;
         use arca_mvm_engine::{
             fake::FakeHelper,
             workload::{Pool, Settings},
         };
-        use axum::{
-            body::Body,
-            http::{HeaderMap, Request},
-        };
-        const HOST: &str = "workit.automagik.si";
-        let rig = rig();
         rig.call(
             "service_create",
             json!({"name":"edge","template":"arca-edge","start":false}),
         );
         let edge = edge_of(rig.kernel.lock().unwrap().entries()).unwrap().1;
         let peer = edge.ipv4.parse().unwrap();
+        let pool_settings: Settings = serde_json::from_value(json!({
+            "subnet":"10.218.0.0/28","uidRange":21,"dns":["192.0.2.53"],"egress":["192.0.2.53"],
+            "kernel":"vmlinux","supervisor":"workload.ext4","scratch":"empty.ext4","helper":["true"],"maxInstances":2
+        })).unwrap();
+        let pool = Arc::new(
+            Pool::new(
+                "apps".into(),
+                pool_settings,
+                Arc::new(FakeHelper::new(&rig.dir.0)),
+            )
+            .unwrap(),
+        );
+        let router = arca_router::Router::new(Arc::new(WorkitHttpFixture(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+        )))
+        .with_edge_peers([peer].into());
+        let node = Workloads::with_test_router(
+            &rig.kernel,
+            pool,
+            "192.0.2.1:8088".parse().unwrap(),
+            router.clone(),
+            rig.dir.0.clone(),
+        );
+        rig.kernel.lock().unwrap().workloads = Some(node);
+        rig.fake.set_instance_status(PROJECT, "edge", "Running");
+        (router, peer)
+    }
+
+    #[tokio::test]
+    async fn public_workload_route_writes_caddy_and_forwards_https_until_both_routes_are_removed() {
+        use axum::{
+            body::Body,
+            http::{HeaderMap, Request},
+        };
+        const HOST: &str = "workit.automagik.si";
+        let rig = rig();
+        let (router, peer) = setup_workit_edge(&rig);
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = backend.local_addr().unwrap();
         let http = tokio::spawn(async move {
@@ -1760,28 +1800,6 @@ mod tests {
             });
             axum::serve(backend, app).await.unwrap();
         });
-        let pool_settings: Settings = serde_json::from_value(json!({
-            "subnet":"10.218.0.0/28","uidRange":21,"dns":["192.0.2.53"],"egress":["192.0.2.53"],
-            "kernel":"vmlinux","supervisor":"workload.ext4","scratch":"empty.ext4","helper":["true"],"maxInstances":2
-        })).unwrap();
-        let pool = Arc::new(
-            Pool::new(
-                "apps".into(),
-                pool_settings,
-                Arc::new(FakeHelper::new(&rig.dir.0)),
-            )
-            .unwrap(),
-        );
-        let router = arca_router::Router::new(Arc::new(WorkitHttpFixture(local.ip())))
-            .with_edge_peers([peer].into());
-        let node = Workloads::with_test_router(
-            &rig.kernel,
-            pool,
-            "192.0.2.1:8088".parse().unwrap(),
-            router.clone(),
-            rig.dir.0.clone(),
-        );
-        rig.kernel.lock().unwrap().workloads = Some(node);
         let template = seed_workit(&rig, "workit", "1", local.port());
         seed_workit(&rig, "other-workload", "2", local.port());
         for key in &template.secrets {
@@ -1796,22 +1814,12 @@ mod tests {
             assert_eq!(fs::read_to_string(path).unwrap(), value);
         }
 
-        rig.fake.set_instance_status(PROJECT, "edge", "Running");
         let route = json!({"hostname":HOST,"instance":"workit","port":local.port(),"reach":"public","pathPrefix":"/mcp"});
         rig.reload();
         let added = rig.call("route_add", route.clone());
         assert_eq!(added["url"], format!("https://{HOST}/mcp"));
         assert_eq!(added["reloaded"], true, "{added}");
-        let caddyfile = || {
-            rig.fake
-                .service_files()
-                .values()
-                .filter_map(|bytes| std::str::from_utf8(bytes).ok())
-                .find(|text| text.starts_with("# Written by Arca from this node's routes"))
-                .unwrap()
-                .to_owned()
-        };
-        let rendered = caddyfile();
+        let rendered = rig.caddyfile();
         assert!(rendered.contains(&format!("{HOST} {{")));
         assert!(rendered.contains("reverse_proxy 192.0.2.1:8088 {"));
         assert!(rendered.contains("header_up Host {hostport}"));
@@ -1876,7 +1884,7 @@ mod tests {
         let removed = rig.call("route_remove", json!({"hostname":HOST}));
         assert_eq!(removed["removed"], true);
         assert_eq!(removed["reloaded"], true, "{removed}");
-        assert!(!caddyfile().contains(HOST));
+        assert!(!rig.caddyfile().contains(HOST));
         assert!(
             rig.call("route_list", json!({}))["routes"]
                 .as_array()
@@ -1885,6 +1893,115 @@ mod tests {
         );
         assert_eq!(router.handle(request(), peer).await.status(), 404);
         http.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_remove_clears_a_public_firecracker_route_from_caddy_acl_and_router() {
+        use crate::action_proposal::ActionKind;
+        use arca_incus::{IncusRead, UnixIncus};
+        use axum::{body::Body, http::Request};
+
+        const HOST: &str = "workit.example.com";
+        let rig = rig();
+        let (router, peer) = setup_workit_edge(&rig);
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let http = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async { "running" });
+            axum::serve(backend, app).await.unwrap();
+        });
+        seed_workit(&rig, "workit", "1", port);
+        rig.reload();
+        let added = rig.call(
+            "route_add",
+            json!({"hostname":HOST,"instance":"workit","port":port,"reach":"public"}),
+        );
+        assert_eq!(added["reloaded"], true, "{added}");
+        let request = || {
+            Request::builder()
+                .header("host", HOST)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(router.handle(request(), peer).await.status(), 200);
+        assert!(rig.caddyfile().contains(HOST));
+
+        let incus = UnixIncus::new(rig.fake.socket().to_path_buf());
+        let acl_name = service::acl_name(PROJECT, "edge");
+        let egress = || {
+            incus
+                .get(&format!("/1.0/network-acls/{acl_name}?project=default"))
+                .unwrap()["egress"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let opens_router = |rule: &Value| {
+            rule["action"] == "allow"
+                && rule["destination"] == "192.0.2.1/32"
+                && rule["protocol"] == "tcp"
+                && rule["destination_port"] == "8088"
+        };
+        assert!(egress().iter().any(opens_router));
+
+        let mut args = json!({"name":"workit"});
+        let approved = {
+            let mut kernel = rig.kernel.lock().unwrap();
+            let proposal = kernel
+                .propose_action(ActionKind::ServiceRemove, args.clone(), NOW, None)
+                .unwrap();
+            kernel
+                .approve_action_in_terminal(&proposal.id, "test-admin", proposal.created_ms, NOW)
+                .unwrap()
+        };
+        args["approval"] = json!(approved.grant);
+        rig.reload();
+        let removed = tokio::task::block_in_place(|| rig.call("service_remove", args));
+        assert_eq!(removed["removed"], true);
+        assert!(!rig.caddyfile().contains(HOST));
+        let rules = egress();
+        assert!(!rules.iter().any(opens_router));
+        assert!(rules.iter().any(|rule| {
+            rule["action"] == "reject"
+                && rule["destination"]
+                    .as_str()
+                    .unwrap()
+                    .split(',')
+                    .any(|address| address == "192.0.2.1/32")
+        }));
+        assert_eq!(router.handle(request(), peer).await.status(), 404);
+        http.abort();
+    }
+
+    #[tokio::test]
+    async fn firecracker_route_cannot_take_a_hostname_already_routed_to_incus() {
+        const HOST: &str = "shared.example.com";
+        let rig = rig();
+        let (_router, _) = setup_workit_edge(&rig);
+        seed_workit(&rig, "workit", "1", 8080);
+        rig.reload();
+        let incus = rig.call("route_add", public_route(HOST));
+        assert_eq!(incus["reloaded"], true, "{incus}");
+        assert!(rig.caddyfile().contains("reverse_proxy 203.0.113.18:8080"));
+
+        let caller = Caller {
+            token_id: "doctor".into(),
+            scope: Scope::Doctor,
+            tools: None,
+            limits: Default::default(),
+        };
+        let collision = rig.handlers["route_add"].call(
+            json!({"hostname":HOST,"instance":"workit","port":8080,"reach":"public"}),
+            &caller,
+        );
+        assert!(matches!(
+            collision,
+            Err(CallError::Refused { message, .. }) if message.contains("hostname is already routed")
+        ));
+        assert_eq!(
+            rig.call("route_list", json!({}))["routes"][0]["instance"],
+            "backend"
+        );
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ use super::*;
 struct Fake {
     activations: AtomicUsize,
     releases: AtomicUsize,
+    failed_releases: AtomicUsize,
     fail: AtomicBool,
     panic_next: AtomicBool,
     started: Notify,
@@ -42,10 +43,13 @@ impl Activator for Fake {
         &'a self,
         _: &'a RouteEntry,
         _: &'a Instance,
-        _: bool,
+        failed: bool,
     ) -> Operation<'a, ()> {
         Box::pin(async move {
             self.releases.fetch_add(1, Ordering::SeqCst);
+            if failed {
+                self.failed_releases.fetch_add(1, Ordering::SeqCst);
+            }
             Ok(())
         })
     }
@@ -70,9 +74,15 @@ async fn setup_with_backend() -> (Router, RouteEntry, Arc<Fake>, tokio::task::Jo
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let backend = serve_backend(listener);
+    let (router, route, fake) = setup_for(address);
+    (router, route, fake, backend)
+}
+
+fn setup_for(address: SocketAddr) -> (Router, RouteEntry, Arc<Fake>) {
     let fake = Arc::new(Fake {
         activations: AtomicUsize::new(0),
         releases: AtomicUsize::new(0),
+        failed_releases: AtomicUsize::new(0),
         fail: AtomicBool::new(false),
         panic_next: AtomicBool::new(false),
         started: Notify::new(),
@@ -92,7 +102,7 @@ async fn setup_with_backend() -> (Router, RouteEntry, Arc<Fake>, tokio::task::Jo
         max_queue_depth: 1,
         max_concurrent: 2,
     };
-    (Router::new(fake.clone()), route, fake, backend)
+    (Router::new(fake.clone()), route, fake)
 }
 
 fn serve_backend(listener: TcpListener) -> tokio::task::JoinHandle<()> {
@@ -325,6 +335,7 @@ async fn dead_backend_gets_retry_after_then_is_released_and_reactivated() {
     retry(send(router.clone(), "/", Body::empty()).await);
     router.reap().await;
     assert_eq!(fake.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.failed_releases.load(Ordering::SeqCst), 1);
     let _replacement = serve_backend(TcpListener::bind(target).await.unwrap());
     fake.unblock.notify_one();
     assert_eq!(
@@ -332,6 +343,155 @@ async fn dead_backend_gets_retry_after_then_is_released_and_reactivated() {
         StatusCode::OK
     );
     assert_eq!(fake.activations.load(Ordering::SeqCst), 2);
+}
+
+async fn next_chunk(body: &mut Body) -> Bytes {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap()
+    .into_data()
+    .unwrap()
+}
+
+async fn header_timeout_fixture() -> (Router, Arc<Fake>, tokio::sync::mpsc::Sender<Bytes>, Body) {
+    use axum::routing::{get, post};
+
+    async fn disconnect(body: Bytes) -> StatusCode {
+        assert_eq!(body, "tool call");
+        panic!("fixture drops the upstream connection");
+    }
+
+    let (events, rx) = tokio::sync::mpsc::channel(1);
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let app = axum::Router::new()
+        .route(
+            "/stream",
+            get(move || {
+                let rx = lock(&rx).take().unwrap();
+                async { Body::new(Chunks(rx)) }
+            }),
+        )
+        .route(
+            "/slow",
+            post(|_: Bytes| async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                "late"
+            }),
+        )
+        .route("/upload", post(|body: Bytes| async { body }))
+        .route("/disconnect", post(disconnect));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (router, entry, fake) = setup_for(listener.local_addr().unwrap());
+    let router = router.with_response_header_timeout(Duration::from_millis(100));
+    router.register(entry).unwrap();
+    fake.unblock.notify_one();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    events.send(Bytes::from_static(b"event-1")).await.unwrap();
+    let mut sibling = request("/stream", Body::empty());
+    *sibling.method_mut() = Method::GET;
+    let reply = router.handle(sibling, "192.0.2.3".parse().unwrap()).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let mut body = reply.into_body();
+    assert_eq!(next_chunk(&mut body).await, "event-1");
+    (router, fake, events, body)
+}
+
+async fn assert_sibling_healthy(
+    router: &Router,
+    fake: &Fake,
+    events: tokio::sync::mpsc::Sender<Bytes>,
+    mut sibling: Body,
+) {
+    router.reap().await;
+    events.send(Bytes::from_static(b"event-2")).await.unwrap();
+    assert_eq!(next_chunk(&mut sibling).await, "event-2");
+    assert_eq!(fake.activations.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.releases.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn response_header_timeout_leaves_a_sibling_stream_open() {
+    let (router, fake, events, sibling) = header_timeout_fixture().await;
+    for body in [Body::empty(), Body::from("tool call")] {
+        let response =
+            tokio::time::timeout(Duration::from_secs(2), send(router.clone(), "/slow", body))
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    }
+    assert_sibling_healthy(&router, &fake, events, sibling).await;
+}
+
+#[tokio::test]
+async fn response_header_timeout_excludes_a_slow_chunked_upload() {
+    let (router, fake, events, sibling) = header_timeout_fixture().await;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.send(Bytes::from_static(b"one")).await.unwrap();
+    let upload = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tx.send(Bytes::from_static(b"two")).await.unwrap();
+        drop(tx);
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            send(router.clone(), "/upload", Body::new(Chunks(rx))),
+            upload
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 100)
+            .await
+            .unwrap(),
+        "onetwo"
+    );
+    assert_sibling_healthy(&router, &fake, events, sibling).await;
+}
+
+#[tokio::test]
+async fn upstream_disconnect_after_a_request_leaves_a_sibling_stream_open() {
+    let (router, fake, events, sibling) = header_timeout_fixture().await;
+    let response = send(router.clone(), "/disconnect", Body::from("tool call")).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    assert_sibling_healthy(&router, &fake, events, sibling).await;
+}
+
+#[tokio::test]
+async fn failed_client_upload_leaves_a_sibling_stream_open_and_keeps_the_app_ready() {
+    let (router, fake, events, sibling) = header_timeout_fixture().await;
+    let upload = Body::new(BrokenBody(Some(Bytes::from_static(b"partial"))));
+    let response = send(router.clone(), "/upload", upload).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    assert_sibling_healthy(&router, &fake, events, sibling).await;
+    assert_eq!(
+        send(router, "/upload", Body::from("next")).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(fake.activations.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn accept_connection_errors_retry_immediately_and_resource_errors_back_off() {
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionRefused,
+    ] {
+        assert_eq!(accept_retry_delay(&io::Error::from(kind)), None);
+    }
+    let emfile = io::Error::from_raw_os_error(24);
+    assert_eq!(accept_retry_delay(&emfile), Some(Duration::from_secs(1)));
 }
 
 #[tokio::test]
@@ -348,17 +508,20 @@ async fn activator_panic_does_not_leave_a_stale_activation() {
     assert_eq!(fake.activations.load(Ordering::SeqCst), 2);
 }
 
-struct BrokenBody;
+struct BrokenBody(Option<Bytes>);
 
 impl HttpBody for BrokenBody {
     type Data = Bytes;
     type Error = std::io::Error;
 
     fn poll_frame(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         _: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
-        std::task::Poll::Ready(Some(Err(std::io::Error::other("upload interrupted"))))
+        std::task::Poll::Ready(Some(match self.0.take() {
+            Some(bytes) => Ok(hyper::body::Frame::data(bytes)),
+            None => Err(std::io::Error::other("upload interrupted")),
+        }))
     }
 }
 
@@ -375,7 +538,7 @@ async fn rejects_oversize_and_broken_function_payloads_before_activation() {
     let oversize = send(router.clone(), "/", Body::new(Chunks(rx))).await;
     assert_eq!(oversize.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
-        send(router.clone(), "/", Body::new(BrokenBody))
+        send(router.clone(), "/", Body::new(BrokenBody(None)))
             .await
             .status(),
         StatusCode::BAD_REQUEST

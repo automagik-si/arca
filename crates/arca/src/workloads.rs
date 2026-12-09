@@ -861,6 +861,11 @@ fn app_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arca_mvm_engine::{
+        fake::FakeHelper,
+        helper::Command,
+        image::{BuiltImage, ImageFormat},
+    };
     use serde_json::{Value, json};
 
     fn pool_settings(subnet: &str) -> Settings {
@@ -1057,16 +1062,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn stop_app_releases_the_vm_and_interrupts_a_stream_after_grace() {
-        use arca_mvm_engine::fake::FakeHelper;
-        use arca_mvm_engine::helper::Command;
-        use arca_mvm_engine::image::{BuiltImage, ImageFormat};
-        use axum::body::HttpBody;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let state = std::env::temp_dir().join(format!("arca-stop-app-{}", std::process::id()));
-        let helper = Arc::new(FakeHelper::new(&state));
+    async fn running_app_fixture(state: &Path) -> (Arc<Pool>, Arc<FakeHelper>, Instance) {
+        let helper = Arc::new(FakeHelper::new(state));
         let pool = Arc::new(
             Pool::new(
                 "apps".into(),
@@ -1096,6 +1093,16 @@ mod tests {
             .unwrap()
         };
         assert_eq!(helper.jails().len(), 1);
+        (pool, helper, instance)
+    }
+
+    #[tokio::test]
+    async fn stop_app_releases_the_vm_and_interrupts_a_stream_after_grace() {
+        use axum::body::HttpBody;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = std::env::temp_dir().join(format!("arca-stop-app-{}", std::process::id()));
+        let (pool, helper, instance) = running_app_fixture(&state).await;
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = backend.local_addr().unwrap();
         let stream = tokio::spawn(async move {
@@ -1182,6 +1189,125 @@ mod tests {
                 .contains("workload was drained")
         );
         stream.await.unwrap();
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_backend_release_retires_an_app_pinned_by_instance_start() {
+        use crate::{
+            action_proposal::ActionKind,
+            desired_store::EntryChange,
+            handlers::{NoIncusProvider, service_entry},
+            lifecycle::LifecycleHandler,
+        };
+        use arca_api::Scope;
+        use arca_approval::{
+            ApprovalRefusal, ApprovalVerifier, FileNonces, OwnerKeys, PasskeyVerifier,
+            SshSigVerifier,
+        };
+        use arca_kernel::identity::NodeKey;
+        use arca_mcp::{Caller, ToolHandler};
+        use arca_reconcile::PluginSet;
+
+        let state =
+            std::env::temp_dir().join(format!("arca-dead-pinned-app-{}", std::process::id()));
+        let (pool, helper, instance) = running_app_fixture(&state).await;
+        let mut plugins = PluginSet::new();
+        plugins.add::<service::Service>().unwrap();
+        let kernel = Arc::new(Mutex::new(
+            Kernel::open(
+                &state,
+                NodeKey::load_or_create(&state.join("key")).unwrap(),
+                plugins,
+                ApprovalVerifier::new(
+                    "node".into(),
+                    OwnerKeys::new(
+                        SshSigVerifier::new(vec![]),
+                        PasskeyVerifier::refusing(ApprovalRefusal::NoVerifier),
+                    ),
+                    FileNonces::open(&state.join("nonces")).unwrap(),
+                ),
+                "node".into(),
+                None,
+                |_| Ok(Box::new(NoIncusProvider)),
+                0,
+            )
+            .unwrap(),
+        ));
+        let address = instance.address();
+        let node = Arc::new_cyclic(|weak| Workloads {
+            kernel: Arc::downgrade(&kernel),
+            handle: Handle::current(),
+            app: Some(pool),
+            function: None,
+            state: state.clone(),
+            live: Mutex::default(),
+            registered: Mutex::default(),
+            listen: "127.0.0.1:8088".parse().unwrap(),
+            router: Router::new(Arc::new(Activate(weak.clone()))),
+        });
+        let content = service::load_template_content(&templates(), "workit").unwrap();
+        let mut config = template_record(&content);
+        config.project = arca_netproject::PROJECT.into();
+        let id = config.entry_id();
+        {
+            let mut kernel = kernel.lock().unwrap();
+            let entry = service_entry(&id, "arca.service", serde_json::to_value(&config).unwrap());
+            kernel.propose(vec![EntryChange::Put(entry)], 0).unwrap();
+            kernel.workloads = Some(node.clone());
+        }
+        // Supply a running guest so instance_start can pin it without pulling an image.
+        node.live(&id).lock().await.app = Some(instance);
+        let caller = Caller {
+            token_id: "doctor".into(),
+            scope: Scope::Doctor,
+            tools: None,
+            limits: Default::default(),
+        };
+        let handler = LifecycleHandler {
+            action: ActionKind::InstanceStart,
+            kernel,
+            clock: Arc::new(|| 0),
+            lifecycle: None,
+        };
+        let started = tokio::task::block_in_place(|| {
+            handler.call(
+                json!({"project":config.project,"instance":config.instance}),
+                &caller,
+            )
+        })
+        .unwrap();
+        assert_eq!(started["status"], "running");
+        assert!(node.live(&id).lock().await.pinned);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // An ordinary route lease leaves the pinned app running after release.
+        assert_eq!(
+            node.wake_app(config.clone(), deadline, false)
+                .await
+                .unwrap(),
+            IpAddr::V4(address)
+        );
+        node.release_app(&id, true, false).await.unwrap();
+        assert_eq!(node.app_address(&id), Some(address));
+
+        node.wake_app(config.clone(), deadline, false)
+            .await
+            .unwrap();
+        node.release_app(&id, true, true).await.unwrap();
+        assert!(node.app_address(&id).is_none());
+        assert!(helper.jails().is_empty());
+        assert!(matches!(
+            helper.commands().last(),
+            Some(Command::End { .. })
+        ));
+
+        // A subsequent activation must start from the image settings instead of returning the stale IP.
+        config.workload_app = None;
+        assert_eq!(
+            node.wake_app(config, deadline, false).await.unwrap_err(),
+            "the app has no approved workload settings"
+        );
         std::fs::remove_dir_all(state).unwrap();
     }
 
