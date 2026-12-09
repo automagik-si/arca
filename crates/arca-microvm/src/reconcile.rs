@@ -1,1 +1,2 @@
-//! Reconcile: finishes or undoes a create, remove or stop that a crash left half done, and ends a stale generation.
+//! Startup and periodic lifecycle recovery.
+pub use arca_mvm_engine::reconcile::*;

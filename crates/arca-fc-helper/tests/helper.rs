@@ -412,6 +412,51 @@ fn key_answers_the_key_and_whether_the_store_has_it() {
 }
 
 #[test]
+fn class_key_tracks_image_contents_not_mtime() {
+    use std::fs::FileTimes;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let image = lab.dir.join("images/root.ext4");
+    let write_at = |bytes, seconds| {
+        fs::write(&image, bytes).unwrap();
+        let mtime = UNIX_EPOCH + Duration::from_secs(seconds);
+        fs::File::open(&image)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(mtime))
+            .unwrap();
+    };
+    let key = || {
+        let inputs =
+            arca_fc_helper::key_inputs(&settings, "vmlinux", "root.ext4", 2, 4096, BOOT).unwrap();
+        key_of(&inputs)
+    };
+    fs::write(lab.dir.join("images/vmlinux"), b"kernel").unwrap();
+    write_at(b"image-a", 1_000);
+    let original = key();
+    let original_metadata = fs::metadata(&image).unwrap();
+    write_at(b"image-b", 1_000);
+    let changed_metadata = fs::metadata(&image).unwrap();
+    assert_eq!(original_metadata.len(), changed_metadata.len());
+    assert_eq!(
+        original_metadata.modified().unwrap(),
+        changed_metadata.modified().unwrap()
+    );
+    let changed = key();
+    assert_ne!(
+        original, changed,
+        "a one-byte image edit must change the snapshot key"
+    );
+    write_at(b"image-b", 2_000);
+    assert_eq!(
+        changed,
+        key(),
+        "mtime alone must leave the snapshot key unchanged"
+    );
+}
+
+#[test]
 fn folders_another_user_may_write_are_refused() {
     let lab = Lab::user();
     assert!(lab.helper(&["list", "acme"]).status.success());
@@ -1775,6 +1820,50 @@ fn a_start_that_fails_while_making_its_jail_removes_the_folder_it_made() {
 }
 
 #[test]
+fn list_recovers_a_jail_interrupted_before_its_pool_mark() {
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let name = "acme-2-4";
+    lab.jail("acme-2-5", "acme", &[]);
+    let interrupted = std::panic::catch_unwind(|| {
+        let _ = new_jail_then(&settings, "acme", name, || {
+            panic!("interrupted during mkdir")
+        });
+    });
+    assert!(interrupted.is_err());
+    assert!(settings.jail(name).is_dir());
+    assert!(!settings.jail(name).join("arca-pool").exists());
+    assert_eq!(list_jails(&settings, "acme").unwrap(), r#"["acme-2-5"]"#);
+    assert!(!settings.jail(name).exists());
+    new_jail(&settings, "acme", name).expect("the recovered name can be started again");
+}
+
+#[test]
+fn list_keeps_a_workspace_jail_named_by_a_stale_pool_marker() {
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let marker = lab.dir.join("jails/arca-fc-starting-jail");
+    fs::write(&marker, "ws-x").unwrap();
+    let jail = lab.jail("ws-x", "workspace/", &["rootfs.ext4"]);
+
+    assert_eq!(list_jails(&settings, "ws").unwrap(), "[]");
+    assert!(jail.join("root/rootfs.ext4").is_file());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn list_recovers_a_partial_start_marker_write() {
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let temp = lab.dir.join("jails/arca-fc-starting-jail.tmp");
+    fs::write(&temp, "partial").unwrap();
+
+    assert_eq!(list_jails(&settings, "acme").unwrap(), "[]");
+    assert!(!temp.exists());
+    new_jail(&settings, "acme", "acme-2-6").expect("start after recovery");
+}
+
+#[test]
 fn a_slot_mark_that_cannot_be_written_is_not_left_empty() {
     let lab = Lab::new();
     let jail = lab.jail("acme-2-3", "acme", &[]);
@@ -1800,6 +1889,18 @@ fn a_slot_mark_that_cannot_be_written_is_not_left_empty() {
     )
     .expect("the next end ends the jail");
     assert!(!jail.exists());
+}
+
+#[test]
+fn slot_mark_refuses_an_existing_temp_file() {
+    let lab = Lab::new();
+    let jail = lab.jail("acme-2-3", "acme", &[]);
+    let temp = jail.join("arca-slot.tmp");
+    fs::write(&temp, "existing").unwrap();
+
+    assert!(mark_slot(&jail, 3).is_err());
+    assert_eq!(fs::read_to_string(temp).unwrap(), "existing");
+    assert!(!jail.join("arca-slot").exists());
 }
 
 #[test]

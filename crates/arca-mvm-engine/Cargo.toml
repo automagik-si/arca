@@ -11,6 +11,7 @@ arca-fc-agent.workspace = true
 arca-fc-helper.workspace = true
 getrandom.workspace = true
 rustix = { workspace = true, features = ["net"] }
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 

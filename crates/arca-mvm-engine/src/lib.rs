@@ -18,8 +18,13 @@
 //! Everything that needs root goes through [`helper::Helper`]; `docs/RUNNERS.md` lists its commands.
 
 pub mod api;
+pub mod class;
+pub mod drain;
 pub mod fake;
 pub mod helper;
+pub mod journal;
+pub mod pool;
+pub mod reconcile;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +35,7 @@ use std::time::{Duration, Instant};
 use arca_fc_agent::{Identity, Request, Start};
 use serde_json::{Value, json};
 
+use class::{ClassState, assert_secret_free};
 use helper::{
     API_SOCKET, Command, FIRECRACKER_LOG, GUEST_MAC, Helper, KERNEL, ROOT_DISK, SNAPSHOT_MEMORY,
     SNAPSHOT_STATE, Subnet, VSOCK_SOCKET, tap_name,
@@ -101,6 +107,7 @@ pub fn boot_digest(cpu: u32, mib: u64) -> String {
         "mac": GUEST_MAC,
         "cid": GUEST_CID,
         "machine": machine_config(cpu, mib),
+        "role": "runner",
         "agent": arca_fc_agent::VERSION,
     });
     hex(&sha2::Sha256::digest(settings.to_string().as_bytes())[..8])
@@ -124,7 +131,7 @@ struct Job {
 #[derive(Debug, Clone)]
 struct Class {
     key: String,
-    ready: bool,
+    state: ClassState,
 }
 
 /// What the launcher and its snapshot maker share.
@@ -298,9 +305,12 @@ impl Engine {
         let mut keys = Vec::new();
         let mut missing = Vec::new();
         for &(cpu, mib) in classes {
+            if locked(&launcher.shared.classes).contains_key(&(cpu, mib)) {
+                continue;
+            }
             let class = launcher.shared.class_key(cpu, mib)?;
             keys.push(class.key.clone());
-            if !class.ready {
+            if class.state != ClassState::Ready {
                 missing.push((cpu, mib, class.key.clone()));
             }
             locked(&launcher.shared.classes).insert((cpu, mib), class);
@@ -326,7 +336,10 @@ impl Engine {
         let until = Instant::now() + timeout;
         let mut classes = locked(&self.shared.classes);
         loop {
-            if classes.values().all(|class| class.ready) {
+            if classes
+                .values()
+                .all(|class| class.state == ClassState::Ready)
+            {
                 return true;
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -417,14 +430,18 @@ impl Shared {
             .to_string();
         Ok(Class {
             key,
-            ready: value.get("present").and_then(Value::as_bool) == Some(true),
+            state: if value.get("present").and_then(Value::as_bool) == Some(true) {
+                ClassState::Ready
+            } else {
+                ClassState::Absent
+            },
         })
     }
 
     /// The key of a class whose snapshot is made, or why there is none to restore.
     fn ready_key(&self, cpu: u32, mib: u64) -> Result<String, LaunchError> {
         match locked(&self.classes).get(&(cpu, mib)) {
-            Some(class) if class.ready => Ok(class.key.clone()),
+            Some(class) if class.state == ClassState::Ready => Ok(class.key.clone()),
             Some(_) => Err(LaunchError(format!(
                 "the snapshot of class {cpu} vCPUs, {mib} MiB is not made yet"
             ))),
@@ -445,11 +462,8 @@ impl Shared {
                     return true;
                 }
                 let started = Instant::now();
-                match self.make_snapshot(*cpu, *mib, key) {
+                match self.build_class(*cpu, *mib, key) {
                     Ok(()) => {
-                        if let Some(class) = locked(&self.classes).get_mut(&(*cpu, *mib)) {
-                            class.ready = true;
-                        }
                         self.made.notify_all();
                         self.say(&format!(
                             "the snapshot of class {cpu} vCPUs, {mib} MiB is made ({:.0} s)",
@@ -478,6 +492,25 @@ impl Shared {
             }
             pause = (pause * 2).min(self.waits.retry_max);
         }
+    }
+
+    fn build_class(&self, cpu: u32, mib: u64, key: &str) -> Result<(), LaunchError> {
+        let size = (cpu, mib);
+        let set_state = |state| {
+            locked(&self.classes)
+                .get_mut(&size)
+                .ok_or_else(|| LaunchError("snapshot class disappeared".into()))?
+                .state
+                .transition(state)
+        };
+        set_state(ClassState::Building)?;
+        let result = self.make_snapshot(cpu, mib, key);
+        set_state(if result.is_ok() {
+            ClassState::Ready
+        } else {
+            ClassState::Absent
+        })?;
+        result
     }
 
     /// `name`, claimed until the answer is dropped; none when another party has it.
@@ -729,7 +762,9 @@ impl Shared {
             let vsock = root.join(VSOCK_SOCKET);
             let until = Instant::now() + self.waits.boot;
             loop {
-                if let Ok((answer, _)) = api::agent(&vsock, &Request::Hello, Duration::from_secs(5))
+                let request = Request::Hello;
+                assert_secret_free(&request)?;
+                if let Ok((answer, _)) = api::agent(&vsock, &request, Duration::from_secs(5))
                     && answer.ready == Some(true)
                 {
                     break;
@@ -814,7 +849,7 @@ impl Engine {
     pub fn class_ready(&self, cpu: u32, memory_mib: u64) -> bool {
         locked(&self.shared.classes)
             .get(&(cpu, memory_mib))
-            .is_some_and(|class| class.ready)
+            .is_some_and(|class| class.state == ClassState::Ready)
     }
 
     /// Restores one machine from its class snapshot.
@@ -1076,6 +1111,31 @@ mod tests {
     fn reached(gate: &mpsc::Receiver<Command>) -> Command {
         gate.recv_timeout(Duration::from_secs(10))
             .expect("the gated command")
+    }
+
+    #[test]
+    fn class_snapshot_jail_receives_no_identity_or_runner_start() {
+        let bench = Bench::new();
+        let helper = &bench.helper;
+        let launcher = bench.launcher(&[(2, 4096)]);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        assert_eq!(helper.snapshots().len(), 1);
+        let snapshot_jails: Vec<_> = helper
+            .commands()
+            .into_iter()
+            .filter_map(|command| {
+                if let Command::JailBoot { name, .. } = command {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(snapshot_jails.len(), 1);
+        let jail = &snapshot_jails[0];
+        assert!(jail.starts_with("acme-s-"));
+        assert!(helper.identities().iter().all(|(name, _)| name != jail));
+        assert!(helper.starts().iter().all(|(name, _)| name != jail));
     }
 
     #[test]

@@ -1,1 +1,2 @@
-//! The host drain: every running workspace ends gracefully before the host stops, and starts again after it boots.
+//! Instance and host drain for the shared lifecycle.
+pub use arca_mvm_engine::drain::*;

@@ -1,1 +1,2 @@
-//! The generation journal: which start of a workspace owns its volume and its jail.
+//! The shared lifecycle journal and generation fence.
+pub use arca_mvm_engine::journal::*;
