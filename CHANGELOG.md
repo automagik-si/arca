@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.117.0 (2026-12-09)
+
+- feat(router): activate Firecracker apps and functions (#522)
+
 ## 0.116.0 (2026-12-09)
 
 - feat(mvm-engine): build OCI images and add app and function guests (#521)
