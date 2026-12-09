@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.110.0 (2026-12-09)
+
+- feat(tailscale): native OAuth key minting and device cleanup (#512)
+
 ## 0.109.0 (2026-12-08)
 
 - fix(workspace): recover Firecracker workspaces after host crashes (#513)
