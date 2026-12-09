@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "arca-mvm-engine"
-version = "0.109.0"
+version = "0.110.0"
 dependencies = [
  "arca-fc-agent",
  "arca-fc-helper",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "arca-uffd"
-version = "0.109.0"
+version = "0.110.0"
 dependencies = [
  "libc",
  "rustix",
