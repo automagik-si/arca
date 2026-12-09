@@ -555,7 +555,13 @@ mod tests {
             );
         }
         tar::finish(&mut layer).unwrap();
-        assert_invalid(&[layer], "metadata exceeds byte limit");
+        let Err(error) = merge(&[layer], Limits::default()) else {
+            panic!("expanded global xattrs must exceed the byte limit");
+        };
+        assert!(
+            error.to_string().contains("metadata exceeds byte limit"),
+            "{error}"
+        );
     }
 
     #[test]
