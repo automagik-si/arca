@@ -55,6 +55,7 @@ pub(crate) enum BindingCommitFailure {
 /// The kernel of one node: its desired-state store, its reconciler, the approval verifier for delete plans, and the inert
 /// action proposals an owner may approve with a passkey.
 pub struct Kernel {
+    pub(crate) workloads: Option<Arc<crate::workloads::Workloads>>,
     state_dir: PathBuf,
     store: DesiredStore,
     applied_seq: AppliedSeq,
@@ -231,6 +232,7 @@ impl Kernel {
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
         Ok(Kernel {
+            workloads: None,
             state_dir: state_dir.to_path_buf(),
             store,
             applied_seq,

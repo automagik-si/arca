@@ -282,6 +282,7 @@ pub enum Command {
         subnet: Subnet,
         users: u32,
         egress: Vec<Ipv4Addr>,
+        dns_only: bool,
     },
     /// Deletes the pool's table.
     NetDown {
@@ -321,6 +322,14 @@ pub enum Command {
         subnet: Subnet,
         slot: u32,
         users: u32,
+    },
+    /// Copies one unprivileged OCI build from stdin into the protected image store.
+    PublishWorkloadImage(WorkloadImage),
+    /// Provisions an ext4 volume under the protected pool directory.
+    WorkloadVolume {
+        pool: String,
+        name: String,
+        bytes: u64,
     },
     /// Stages the OCI image and data disk before boot or snapshot load.
     JailImage {
@@ -444,17 +453,22 @@ impl Command {
                 subnet: Subnet::parse(subnet)?,
                 users: users_ok(users)?,
             },
-            ["cx-net-up", pool, subnet, users, egress @ ..] if egress.len() <= 64 => {
-                Self::CxNetUp {
-                    pool: pool_ok(pool)?,
-                    subnet: Subnet::parse(subnet)?,
-                    users: users_ok(users)?,
-                    egress: egress
-                        .iter()
-                        .map(|ip| ip.parse().map_err(|_| "invalid CX IPv4 destination"))
-                        .collect::<Result<_, _>>()?,
-                }
-            }
+            [
+                mode @ ("cx-net-up" | "function-net-up"),
+                pool,
+                subnet,
+                users,
+                egress @ ..,
+            ] if egress.len() <= 64 => Self::CxNetUp {
+                pool: pool_ok(pool)?,
+                subnet: Subnet::parse(subnet)?,
+                users: users_ok(users)?,
+                dns_only: *mode == "function-net-up",
+                egress: egress
+                    .iter()
+                    .map(|ip| ip.parse().map_err(|_| "invalid CX IPv4 destination"))
+                    .collect::<Result<_, _>>()?,
+            },
             ["net-down", pool] => Self::NetDown {
                 pool: pool_ok(pool)?,
             },
@@ -514,6 +528,24 @@ impl Command {
                     slot: slot_ok(slot, &subnet)?,
                     users: users_ok(users)?,
                     subnet,
+                }
+            }
+            ["publish-workload-image", image] => {
+                Self::PublishWorkloadImage(WorkloadImage::parse(image)?)
+            }
+            ["workload-volume", pool, name, bytes] => {
+                let bytes = number::<u64>(bytes, "volume size")?;
+                if !(16 << 20..=1 << 40).contains(&bytes) || bytes % 4096 != 0 {
+                    return Err("invalid workload volume size".into());
+                }
+                let name = file_ok(name)?;
+                if !name.ends_with(".ext4") {
+                    return Err("invalid workload volume name".into());
+                }
+                Self::WorkloadVolume {
+                    pool: pool_ok(pool)?,
+                    name,
+                    bytes,
                 }
             }
             ["jail-image", pool, name, image, data_kind, data_name] => Self::JailImage {
@@ -577,9 +609,15 @@ impl Command {
                 subnet,
                 users,
                 egress,
+                dns_only,
             } => {
+                let mode = if *dns_only {
+                    "function-net-up"
+                } else {
+                    "cx-net-up"
+                };
                 let mut words = vec![
-                    "cx-net-up".into(),
+                    mode.into(),
                     pool.clone(),
                     subnet.to_string(),
                     users.to_string(),
@@ -645,6 +683,15 @@ impl Command {
                 slot.to_string(),
                 users.to_string(),
             ],
+            Self::PublishWorkloadImage(image) => {
+                vec!["publish-workload-image".into(), image.name().into()]
+            }
+            Self::WorkloadVolume { pool, name, bytes } => vec![
+                "workload-volume".into(),
+                pool.clone(),
+                name.clone(),
+                bytes.to_string(),
+            ],
             Self::JailImage {
                 pool,
                 name,
@@ -679,10 +726,15 @@ impl Command {
 /// The nftables rules of a pool: the job machines' egress-only rules (`docs/RUNNERS.md`). A packet from a tap whose
 /// source MAC or address is not the one its machine was given, or any IPv6, is dropped before anything else sees it.
 pub fn nft_rules(pool: &str, subnet: &Subnet) -> String {
-    pool_rules(pool, subnet, None)
+    pool_rules(pool, subnet, None, false)
 }
 
-fn pool_rules(pool: &str, subnet: &Subnet, cx_egress: Option<&[Ipv4Addr]>) -> String {
+fn pool_rules(
+    pool: &str,
+    subnet: &Subnet,
+    cx_egress: Option<&[Ipv4Addr]>,
+    dns_only: bool,
+) -> String {
     let table = table_name(pool);
     let taps = format!("fc{}*", pool_tag(pool));
     let given = (0..subnet.slots())
@@ -704,8 +756,13 @@ fn pool_rules(pool: &str, subnet: &Subnet, cx_egress: Option<&[Ipv4Addr]>) -> St
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
+                let ports = if dns_only {
+                    " meta l4proto { udp, tcp } th dport 53"
+                } else {
+                    ""
+                };
                 rules.push_str(&format!(
-                    "  iifname \"{taps}\" ip daddr {{ {ips} }} accept\n"
+                    "  iifname \"{taps}\" ip daddr {{ {ips} }}{ports} accept\n"
                 ));
             }
             rules.push_str(&format!("  iifname \"{taps}\" drop\n"));
@@ -1920,12 +1977,17 @@ fn net_up(
     subnet: &Subnet,
     users: u32,
     cx_egress: Option<&[Ipv4Addr]>,
+    dns_only: bool,
 ) -> Result<String, String> {
     let _lock = start_lock(settings)?;
     reserve_pool(settings, pool, users)?;
     fs::write("/proc/sys/net/ipv4/ip_forward", "1")
         .map_err(|error| format!("IPv4 forwarding: {error}"))?;
-    with_input("nft", &["-f", "-"], &pool_rules(pool, subnet, cx_egress))?;
+    with_input(
+        "nft",
+        &["-f", "-"],
+        &pool_rules(pool, subnet, cx_egress, dns_only),
+    )?;
     let blockers = capture("nft", &["-j", "list", "chains"])
         .map(|chains| forward_blockers(&chains, &table_name(pool)))
         .unwrap_or_default();
@@ -1947,13 +2009,14 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             pool,
             subnet,
             users,
-        } => net_up(settings, pool, subnet, *users, None),
+        } => net_up(settings, pool, subnet, *users, None, false),
         Command::CxNetUp {
             pool,
             subnet,
             users,
             egress,
-        } => net_up(settings, pool, subnet, *users, Some(egress)),
+            dns_only,
+        } => net_up(settings, pool, subnet, *users, Some(egress), *dns_only),
         Command::NetDown { pool } => {
             net_down(pool)?;
             Ok(String::new())
@@ -2056,6 +2119,10 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 uid,
             )?;
             Ok(json!({ "root": root, "reflink": reflink }).to_string())
+        }
+        Command::PublishWorkloadImage(image) => workload::publish(settings, image),
+        Command::WorkloadVolume { pool, name, bytes } => {
+            workload::provision(settings, pool, name, *bytes)
         }
         Command::JailImage {
             pool,
@@ -2195,7 +2262,7 @@ mod pool_tests {
     fn runner_pool_rules_keep_their_existing_ruleset() {
         let subnet = Subnet::parse("172.16.0.0/28").unwrap();
         assert_eq!(
-            pool_rules("pool-fixture", &subnet, None),
+            pool_rules("pool-fixture", &subnet, None, false),
             r#"table inet arca_fc_f01f564 {}
 delete table inet arca_fc_f01f564
 table inet arca_fc_f01f564 {
@@ -2227,7 +2294,7 @@ table inet arca_fc_f01f564 {
         let subnet = Subnet::parse("172.16.0.0/28").unwrap();
         let egress = [Ipv4Addr::new(192, 0, 2, 53), Ipv4Addr::new(203, 0, 113, 7)];
         assert_eq!(
-            pool_rules("pool-fixture", &subnet, Some(&egress)),
+            pool_rules("pool-fixture", &subnet, Some(&egress), false),
             r#"table inet arca_fc_f01f564 {}
 delete table inet arca_fc_f01f564
 table inet arca_fc_f01f564 {
@@ -2256,6 +2323,32 @@ table inet arca_fc_f01f564 {
     }
 
     #[test]
+    fn function_pool_only_allows_tcp_and_udp_to_dns_port_53() {
+        let subnet = Subnet::parse("172.16.0.0/28").unwrap();
+        let dns = ["192.0.2.53".parse().unwrap()];
+        let command = Command::CxNetUp {
+            pool: "pool-fixture".into(),
+            subnet,
+            users: 1,
+            egress: dns.to_vec(),
+            dns_only: true,
+        };
+        assert_eq!(command.args()[0], "function-net-up");
+        assert_eq!(Command::parse(&command.args()).unwrap(), command);
+        let rules = pool_rules("pool-fixture", &subnet, Some(&dns), true);
+        let dns_rules = rules
+            .lines()
+            .filter(|line| line.contains("192.0.2.53"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            dns_rules,
+            [
+                r#"  iifname "fcf01f564*" ip daddr { 192.0.2.53 } meta l4proto { udp, tcp } th dport 53 accept"#
+            ]
+        );
+    }
+
+    #[test]
     fn cx_net_up_round_trips_its_egress_destinations() {
         for egress in [
             vec![],
@@ -2266,6 +2359,7 @@ table inet arca_fc_f01f564 {
                 subnet: Subnet::parse("172.16.0.0/28").unwrap(),
                 users: 17,
                 egress,
+                dns_only: false,
             };
             assert_eq!(Command::parse(&command.args()).unwrap(), command);
         }

@@ -540,6 +540,31 @@ mod tests {
     }
 
     #[test]
+    fn charges_inherited_global_xattrs_to_every_member() {
+        // Leave room for the key and PAX framing inside the 1 MiB extension.
+        let value = vec![b'x'; (1 << 20) - 128];
+        let mut layer = Vec::new();
+        pax(&mut layer, b'g', &[(b"SCHILY.xattr.user.test", &value)]);
+        for index in 0..100 {
+            member(
+                &mut layer,
+                b'0',
+                format!("file-{index}").as_bytes(),
+                b"",
+                b"",
+            );
+        }
+        tar::finish(&mut layer).unwrap();
+        let Err(error) = merge(&[layer], Limits::default()) else {
+            panic!("expanded global xattrs must exceed the byte limit");
+        };
+        assert!(
+            error.to_string().contains("metadata exceeds byte limit"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn checks_input_entry_metadata_and_canonical_tar_budgets() {
         let layer = archive(&[(b'0', b"parents/child", b"payload")]);
         for (limits, message) in [

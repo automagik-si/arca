@@ -155,7 +155,7 @@ pub(crate) fn open(cfg: &NodeConfig, key: NodeKey) -> Result<Option<Arc<Manager>
     .map_err(|error| error.0)
 }
 
-fn read_secret(path: &Path) -> Result<String, LaunchError> {
+pub(crate) fn read_secret(path: &Path) -> Result<String, LaunchError> {
     use rustix::fs::{Mode, OFlags, open};
     use std::os::unix::fs::MetadataExt as _;
     const LIMIT: u64 = 64 * 1024;

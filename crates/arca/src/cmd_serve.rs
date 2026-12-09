@@ -294,6 +294,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     }
     let applied_seq = kernel.applied_seq_reader();
     let kernel = Arc::new(Mutex::new(kernel));
+    if kernel_mode && cfg.workloads.is_some() {
+        crate::runners::remove_gone_pools(&cfg).map_err(Failure::Runtime)?;
+    }
+    let workloads = crate::workloads::Workloads::open(&cfg, &kernel, runtime.handle().clone())
+        .map_err(Failure::Runtime)?;
+    kernel.lock().expect("kernel mutex at startup").workloads = workloads.clone();
 
     // The store opens before anything listens, so a store that refuses its pragmas stops the start with exit 1. The sampler
     // thread is its only writer; the handlers read it on their own read-only connection.
@@ -667,7 +673,11 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             );
         }
     }
-    let functions = if incus_writer.is_some() && cfg.kernel.service_cidr.is_some() {
+    let functions = if (incus_writer.is_some() && cfg.kernel.service_cidr.is_some())
+        || workloads
+            .as_ref()
+            .is_some_and(|workloads| workloads.supports(true))
+    {
         let source = Arc::clone(&metrics_source);
         match crate::function_run::FunctionRunner::new(
             Arc::clone(&kernel),
@@ -1212,6 +1222,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 None => std::future::pending().await,
             }
         };
+        let workload_listener = async {
+            match &workloads {
+                Some(workloads) => workloads.serve().await,
+                None => std::future::pending().await,
+            }
+        };
         let resume = Arc::clone(&local);
         let resume_link = tokio::spawn(async move { resume.resume_link().await });
         let result = tokio::select! {
@@ -1240,6 +1256,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             result = tailnet => result,
             result = proxy => result,
             result = services => result,
+            result = workload_listener => result,
             () = stop => Ok(()),
         };
         resume_link.abort();

@@ -3,10 +3,12 @@
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arca_mvm_engine::LaunchError;
-use arca_mvm_engine::image::{BuiltImage, FilesystemBuilder, ImageBuilder, LayerSource, Platform};
+use arca_mvm_engine::image::{
+    BuiltImage, FilesystemBuilder, ImageBuilder, ImageConfig, LayerSource, Platform, image_config,
+};
 use reqwest::{Client, Response, StatusCode, Url, header};
 use serde::Deserialize;
 use tokio::runtime::Handle;
@@ -24,8 +26,45 @@ pub async fn build_registry_image(
     images_dir: PathBuf,
     builder: FilesystemBuilder,
 ) -> Result<BuiltImage, LaunchError> {
+    build_registry(reference, platform, images_dir, builder, None)
+        .await
+        .map(|(image, _)| image)
+}
+
+pub(crate) async fn build_registry_workload(
+    reference: &str,
+    platform: Platform<'_>,
+    images_dir: PathBuf,
+    deadline: Instant,
+) -> Result<(BuiltImage, ImageConfig), LaunchError> {
+    let build = build_registry(
+        reference,
+        platform,
+        images_dir,
+        FilesystemBuilder::default(),
+        Some(deadline),
+    );
+    let (image, config) = tokio::time::timeout_at(deadline.into(), build)
+        .await
+        .map_err(|_| registry_error("activation deadline expired"))??;
+    Ok((image, config.expect("requested OCI config")))
+}
+
+async fn build_registry(
+    reference: &str,
+    platform: Platform<'_>,
+    images_dir: PathBuf,
+    builder: FilesystemBuilder,
+    deadline: Option<Instant>,
+) -> Result<(BuiltImage, Option<ImageConfig>), LaunchError> {
     let (location, digest) = reference.split_once('@').ok_or_else(invalid_reference)?;
     let (registry, repository) = location.split_once('/').ok_or_else(invalid_reference)?;
+    // OCI references use docker.io as the canonical name for Docker Hub.
+    let registry = if registry == "docker.io" {
+        "registry-1.docker.io"
+    } else {
+        registry
+    };
     let mut base =
         Url::parse(&format!("https://{registry}/v2/")).map_err(|_| invalid_reference())?;
     if !base.username().is_empty()
@@ -48,6 +87,7 @@ pub async fn build_registry_image(
         base,
         scope: format!("repository:{repository}:pull"),
         token: Mutex::new(None),
+        deadline,
     };
     let digest = digest.to_owned();
     let (os, architecture, variant) = (
@@ -56,16 +96,17 @@ pub async fn build_registry_image(
         platform.variant.map(str::to_owned),
     );
     tokio::task::spawn_blocking(move || {
-        builder.build(
-            &source,
-            &digest,
-            &Platform {
-                os: &os,
-                architecture: &architecture,
-                variant: variant.as_deref(),
-            },
-            &images_dir,
-        )
+        let platform = Platform {
+            os: &os,
+            architecture: &architecture,
+            variant: variant.as_deref(),
+        };
+        let config = deadline
+            .is_some()
+            .then(|| image_config(&source, &digest, &platform))
+            .transpose()?;
+        let image = builder.build(&source, &digest, &platform, &images_dir)?;
+        Ok((image, config))
     })
     .await
     .map_err(registry_error)?
@@ -113,31 +154,38 @@ struct Registry {
     base: Url,
     scope: String,
     token: Mutex<Option<String>>,
+    deadline: Option<Instant>,
 }
 
 impl Registry {
+    fn timeout(&self, maximum: Duration) -> Result<Duration, LaunchError> {
+        self.deadline.map_or(Ok(maximum), |deadline| {
+            arca_mvm_engine::workload::remaining(deadline).map(|remaining| remaining.min(maximum))
+        })
+    }
+
     async fn get(&self, kind: &str, digest: &str, accept: &str) -> Result<Response, LaunchError> {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|()| invalid_reference())?
             .extend([kind, digest]);
-        let request = |token: Option<&str>| {
+        let request = |token: Option<&str>| -> Result<_, LaunchError> {
             let request = self
                 .client
                 .get(url.clone())
                 .header(header::ACCEPT, accept)
-                .timeout(Duration::from_secs(600));
-            match token {
+                .timeout(self.timeout(Duration::from_secs(600))?);
+            Ok(match token {
                 Some(token) => request.bearer_auth(token),
                 None => request,
-            }
+            })
         };
         let token = self
             .token
             .lock()
             .map_err(|_| registry_error("token lock"))?
             .clone();
-        let response = request(token.as_deref())
+        let response = request(token.as_deref())?
             .send()
             .await
             .map_err(|error| registry_error(error.without_url()))?;
@@ -148,7 +196,7 @@ impl Registry {
                 .and_then(|value| value.to_str().ok())
                 .ok_or_else(|| registry_error("expected a bearer challenge"))?;
             let token = self.bearer(challenge).await?;
-            let response = request(Some(&token))
+            let response = request(Some(&token))?
                 .send()
                 .await
                 .map_err(|error| registry_error(error.without_url()))?;
@@ -199,7 +247,7 @@ impl Registry {
         let response = self
             .client
             .get(realm)
-            .timeout(Duration::from_secs(30))
+            .timeout(self.timeout(Duration::from_secs(30))?)
             .send()
             .await
             .map_err(|error| registry_error(error.without_url()))?;

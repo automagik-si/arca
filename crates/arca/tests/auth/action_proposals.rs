@@ -281,7 +281,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
     fn sample(action: ActionKind) -> Value {
         match action {
             ActionKind::ServiceCreate => json!({
-                "name": "nats", "template": "nats", "bridge": "br0", "mac": "02:aa:bb:00:00:01",
+                "name": "nats", "template": "nats", "runtime": "incus", "bridge": "br0", "mac": "02:aa:bb:00:00:01",
                 "digest": format!("sha256:{}", "3".repeat(64)),
                 "tenant": "abcdefgh", "deploy": "d1", "start": false,
                 "settings": { "url": "https://git.example/example-org" },
@@ -394,7 +394,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 json!({ "project": "arcak-svc", "instance": "web" })
             }
             ActionKind::FunctionCreate => json!({
-                "name": "relay", "kind": "container", "concurrency": 1,
+                "name": "relay", "kind": "container", "runtime": "incus", "concurrency": 1,
                 "image": "registry.example/acme/relay",
                 "digest": format!("sha256:{}", "a".repeat(64)),
                 "command": ["/relay", "--once"],
@@ -411,7 +411,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             ActionKind::HostNetworkRestore => json!({}),
             ActionKind::RouteAdd => json!({
                 "hostname": "app.example.com", "instance": "web", "project": "default",
-                "port": 8080, "reach": "private",
+                "port": 8080, "reach": "private", "pathPrefix": "/api",
             }),
             ActionKind::RouteRemove => json!({ "hostname": "app.example.com" }),
             ActionKind::IngressSetup => json!({
@@ -648,6 +648,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 let (label, holds) = match field.as_str() {
                     "name" => ("Function", "relay"),
                     "kind" => ("Kind", "container"),
+                    "runtime" => ("Runtime", "incus"),
                     "image" => ("Program", "registry.example/acme/relay@sha256:"),
                     "digest" => ("Program", "@sha256:aaaaaaaa"),
                     "command" => ("Command", "/relay"),
@@ -810,6 +811,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 assert_eq!(shown[4].0, "Reach");
                 assert!(shown[4].1.contains("tailnet") && shown[4].1.contains("403"));
                 assert_eq!(shown[5].0, "Edge");
+                assert!(shown.contains(&("Path prefix", "/api")));
                 for field in action.params_schema()["properties"]
                     .as_object()
                     .expect("properties")
@@ -822,7 +824,8 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                             "project",
                             "port",
                             "reach",
-                            "adopt_unmanaged_dns"
+                            "adopt_unmanaged_dns",
+                            "pathPrefix"
                         ]
                         .contains(&field.as_str()),
                         "route_add field {field} is not on the card"
@@ -973,6 +976,24 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 ]
             );
             assert!(shown[9].1.contains("restarts it once"));
+            let digest = "c".repeat(64);
+            let switch = action
+                .prepare(
+                    &json!({"name":"nats","runtime":"firecracker","runtimeTemplateDigest":digest}),
+                    None,
+                )
+                .unwrap();
+            let details = action.details(&switch);
+            assert!(
+                details
+                    .iter()
+                    .any(|row| row.label == "Runtime" && row.value == "firecracker")
+            );
+            assert!(
+                details
+                    .iter()
+                    .any(|row| row.label == "Template content" && row.value == digest)
+            );
             continue;
         }
         // With no plan read from the move journal, a move's card names the plan, the target and each instance.
@@ -1087,6 +1108,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 (ActionKind::PostgresCreate, "name") => "Database",
                 (_, "name") => "Name",
                 (_, "template") => "Template",
+                (_, "runtime") => "Runtime",
                 (_, "reach") => "Reach",
                 (_, "from") => "Service",
                 (_, "to") => "To",

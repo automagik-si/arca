@@ -118,8 +118,14 @@ fn the_edge_template_and_script_are_replaced_from_each_previous_version() {
     };
     let json = shipped("arca-edge.json");
     let prior_description = r#"  "description": "This node's edge: Caddy 2.11.9 with the Cloudflare DNS module (caddybuilds/caddy-cloudflare by digest). It serves the node's routes (route_add): https names passed to instances of this node, certificates by Cloudflare DNS challenge. Arca writes its whole Caddyfile and reloads it. Listens on 443 of one address in kernel.serviceListenAddresses; the port device sends the PROXY header. Set CLOUDFLARE_API_TOKEN (Zone DNS Edit) with service_secret_set. Its create runs only from an approved proposal.","#;
-    let cloudflare_json = json
-        .replace(json.lines().nth(2).unwrap(), prior_description)
+    let before_workloads = json
+        .replace(" Firecracker v0 lacks the Incus Caddyfile API.", "")
+        .replace(
+            "  \"firecracker\": { \"role\": \"app\", \"uid\": 0, \"gid\": 0 },\n",
+            "",
+        );
+    let cloudflare_json = before_workloads
+        .replace(before_workloads.lines().nth(2).unwrap(), prior_description)
         .replace("ghcr.io/automagik-si/arca-edge", "docker.io/caddybuilds/caddy-cloudflare")
         .replace(
             "ffc1b7a09cdfc429993b46e20a4aab53cf280b2ed2e60b2eb09314bf510627bd",
@@ -193,5 +199,18 @@ fn the_edge_template_and_script_are_replaced_from_each_previous_version() {
             assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), shipped(name));
         }
     }
+    let before_workloads_hash = "7e351760a688bb61d5ec4f0f9514c3d3418f906453ea5e88c9cc6050f60e0886";
+    assert_eq!(
+        arca_kernel::canon::Digest::of(before_workloads.as_bytes()).to_hex(),
+        before_workloads_hash
+    );
+    assert!(arca::cmd_templates::EARLIER.contains(&("arca-edge.json", before_workloads_hash)));
+    fs::write(dir.join("arca-edge.json"), before_workloads).unwrap();
+    let report = arca::cmd_templates::install_into(&dir, false).unwrap();
+    assert_eq!(report["replaced"], serde_json::json!(["arca-edge.json"]));
+    assert_eq!(
+        fs::read_to_string(dir.join("arca-edge.json")).unwrap(),
+        json
+    );
     fs::remove_dir_all(dir).unwrap();
 }

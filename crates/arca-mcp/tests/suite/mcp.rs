@@ -627,14 +627,15 @@ fn owner_approval_listing_is_available_to_viewers_and_the_other_request_verbs_re
 }
 
 #[test]
-fn an_operator_tools_list_excludes_workspace_import() {
+fn an_operator_tools_list_excludes_admin_operations() {
     let fx = Fixture::start("list-operator");
     let reply = fx.call(&fx.operator, "tools/list", json!({}));
     let names = names_of(&reply);
-    assert_eq!(names.len(), table().len() - 1);
+    assert_eq!(names.len(), table().len() - 2);
     assert!(names.contains(&"token_list".to_string()));
     assert!(names.contains(&"alerts_list".to_string()));
     assert!(!names.contains(&"workspace_import".to_string()));
+    assert!(!names.contains(&"service_app_control".to_string()));
 }
 
 #[test]

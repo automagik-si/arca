@@ -138,14 +138,42 @@ impl ImageBuilder for FilesystemBuilder {
     ) -> Result<BuiltImage, LaunchError> {
         pull::sha256_hex(digest)?;
         fs::create_dir_all(images_dir).map_err(io_error)?;
-        let staging = Staging::new(images_dir)?;
-        let (manifest, layers) = pull::layers(source, digest, platform, &staging.0)?;
+        let (manifest, descriptors) = pull::descriptors(source, digest, platform)?;
         let hex = pull::sha256_hex(&manifest)?;
+        let name = |format: ImageFormat| {
+            images_dir.join(format!("{hex}.{CACHE_VERSION}.{}", format.extension()))
+        };
+        let formats: &[ImageFormat] = if self.prefer_erofs {
+            &[ImageFormat::Erofs, ImageFormat::Squashfs]
+        } else {
+            &[ImageFormat::Squashfs]
+        };
+        for &format in formats {
+            let path = name(format);
+            match fs::symlink_metadata(&path) {
+                Ok(meta)
+                    if meta.is_file()
+                        && meta.len() > 0
+                        && meta.permissions().mode() & 0o7777 == 0o444 =>
+                {
+                    return Ok(BuiltImage { path, format });
+                }
+                Ok(_) => {
+                    return Err(io_error(
+                        "the existing OCI image is not an immutable regular file",
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(io_error(err)),
+            }
+        }
+        let staging = Staging::new(images_dir)?;
+        let layers = pull::layers(source, &descriptors, &staging.0)?;
         let tar = staging.0.join("root.tar");
         let output = staging.0.join("image");
         let archive = Archive::read(&layers).map_err(io_error)?;
         let format = self.mkfs(&archive, &tar, &output)?;
-        let path = images_dir.join(format!("{hex}.{CACHE_VERSION}.{}", format.extension()));
+        let path = name(format);
         let metadata = fs::symlink_metadata(&output).map_err(io_error)?;
         if !metadata.is_file() || metadata.len() == 0 {
             return Err(io_error(

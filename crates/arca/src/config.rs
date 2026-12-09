@@ -89,6 +89,8 @@ pub struct NodeConfig<L = LauncherKind> {
     pub runners: Option<RunnersConfig<L>>,
     #[serde(default)]
     pub cx: Option<crate::cx::Config>,
+    #[serde(default)]
+    pub workloads: Option<crate::workloads::Config>,
     /// The machine's own console (Arca OS's screen): the file `serve` writes the console's token to. Absent, no such token
     /// is made.
     #[serde(default)]
@@ -129,6 +131,7 @@ impl<'de> Deserialize<'de> for NodeConfig {
                     .collect(),
             }),
             cx: raw.cx,
+            workloads: raw.workloads,
             console: raw.console,
             update: raw.update,
         })
@@ -761,6 +764,7 @@ pub enum ConfigError {
     /// A runner pool breaks a rule; the rule is named.
     Runners(String),
     Cx(String),
+    Workloads(String),
     /// `console.tokenFile` is not an absolute path that names a file in a directory.
     ConsoleTokenFile,
     /// The approval origin is not an https origin with a host name and at most a non-443 port, nor the localhost origin.
@@ -860,6 +864,7 @@ impl fmt::Display for ConfigError {
             ),
             Self::Runners(rule) => write!(f, "runners is refused: {rule}"),
             Self::Cx(rule) => write!(f, "cx is refused: {rule}"),
+            Self::Workloads(rule) => write!(f, "workloads are refused: {rule}"),
             Self::Update(rule) => write!(f, "update is refused: {rule}"),
             Self::HostNetworkPath => write!(
                 f,
@@ -949,6 +954,9 @@ fn check_update(update: &UpdateConfig) -> Result<(), ConfigError> {
 
 /// The rules a parsed config must meet.
 pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
+    if let Some(workloads) = &config.workloads {
+        workloads.check(config).map_err(ConfigError::Workloads)?;
+    }
     if let Some(link) = &config.link {
         link.check().map_err(|e| ConfigError::Link(e.to_string()))?;
     }

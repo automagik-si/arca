@@ -15,7 +15,7 @@ use arca_kernel::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
 /// The most addresses a tenant's block holds: a /28. The lowest /28 of the service subnet is never a tenant's.
@@ -462,6 +462,7 @@ pub fn job_egress_rules(gateway: Ipv4Addr, closed: &[String], hosts: &Value) -> 
         Inside::Nothing(closed),
         &[],
         true,
+        BTreeSet::new(),
     ))
 }
 
@@ -486,7 +487,31 @@ fn egress_rules_for(
     internet: bool,
 ) -> Vec<PolicyRule> {
     let inside = tenant_block.map_or(Inside::Neighbours, Inside::Block);
-    egress_rules_inside(gateway, hosts, inside, destinations, internet)
+    egress_rules_inside(
+        gateway,
+        hosts,
+        inside,
+        destinations,
+        internet,
+        BTreeSet::new(),
+    )
+}
+
+/// Egress for the node edge, which proxies workload routes to the router on its own gateway.
+pub fn edge_egress_policy(
+    gateway: Ipv4Addr,
+    hosts: &Value,
+    destinations: &[Destination],
+    router_ports: BTreeSet<u16>,
+) -> Vec<PolicyRule> {
+    egress_rules_inside(
+        gateway,
+        hosts,
+        Inside::Neighbours,
+        destinations,
+        true,
+        router_ports,
+    )
 }
 
 fn egress_rules_inside(
@@ -495,6 +520,7 @@ fn egress_rules_inside(
     inside: Inside<'_>,
     destinations: &[Destination],
     internet: bool,
+    router_ports: BTreeSet<u16>,
 ) -> Vec<PolicyRule> {
     let own = u32::from(gateway) & 0xffffff00;
     let mut host4 = std::collections::BTreeSet::from([gateway]);
@@ -505,13 +531,17 @@ fn egress_rules_inside(
             .flatten()
             .filter_map(|host| host.as_str()?.split('/').next()?.parse::<Ipv4Addr>().ok()),
     );
-    let open = if !matches!(inside, Inside::Neighbours) {
+    let mut open = if !matches!(inside, Inside::Neighbours) {
         BTreeMap::new()
     } else {
         let mut closed = destination::node_own(hosts);
         closed.insert(gateway);
         destination::by_address(destinations, gateway, &closed)
     };
+    if !router_ports.is_empty() {
+        host4.remove(&gateway);
+        open.insert(gateway, router_ports);
+    }
     let mut ranges = Vec::new();
     for (base, prefix) in [
         (0x0a000000u32, 8u32),
@@ -604,6 +634,7 @@ fn egress_rules_inside(
             "host addresses, the bridge gateway among them",
         ),
     ]);
+    rules.retain(|rule| rule.purpose != Purpose::Host || !rule.destination.is_empty());
     for (address, ports) in &open {
         let to = || vec![format!("{address}/32")];
         let private = |allow, description: String| {

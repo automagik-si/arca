@@ -27,13 +27,14 @@ pub struct Platform<'a> {
 #[serde(rename_all = "camelCase")]
 struct Document {
     schema_version: u32,
+    config: Option<Descriptor>,
     layers: Option<Vec<Descriptor>>,
     manifests: Option<Vec<Descriptor>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Descriptor {
+pub(super) struct Descriptor {
     digest: String,
     size: u64,
     media_type: String,
@@ -102,17 +103,17 @@ fn document(
     Ok(document)
 }
 
-fn descriptors(
+fn resolve(
     source: &dyn LayerSource,
     digest: &str,
     platform: &Platform<'_>,
-) -> Result<(String, Vec<Descriptor>), LaunchError> {
+) -> Result<(String, Document), LaunchError> {
     let index = match document(source, digest, None)? {
-        Document {
-            layers: Some(layers),
+        leaf @ Document {
+            layers: Some(_),
             manifests: None,
             ..
-        } => return Ok((digest.to_owned(), layers)),
+        } => return Ok((digest.to_owned(), leaf)),
         Document {
             layers: None,
             manifests: Some(index),
@@ -140,15 +141,68 @@ fn descriptors(
         ));
     }
     match document(source, &entry.digest, Some(entry.size))? {
-        Document {
-            layers: Some(layers),
+        leaf @ Document {
+            layers: Some(_),
             manifests: None,
             ..
-        } => Ok((entry.digest.clone(), layers)),
+        } => Ok((entry.digest.clone(), leaf)),
         _ => Err(LaunchError(
             "OCI index entry is not an image manifest".into(),
         )),
     }
+}
+
+pub(super) fn descriptors(
+    source: &dyn LayerSource,
+    digest: &str,
+    platform: &Platform<'_>,
+) -> Result<(String, Vec<Descriptor>), LaunchError> {
+    let (manifest, document) = resolve(source, digest, platform)?;
+    Ok((manifest, document.layers.expect("resolved image manifest")))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct ImageConfig {
+    pub entrypoint: Option<Vec<String>>,
+    pub cmd: Option<Vec<String>>,
+    pub env: Option<Vec<String>>,
+    pub working_dir: String,
+    pub user: String,
+}
+
+pub fn image_config(
+    source: &dyn LayerSource,
+    digest: &str,
+    platform: &Platform<'_>,
+) -> Result<ImageConfig, LaunchError> {
+    #[derive(Deserialize)]
+    struct ConfigBlob {
+        config: ImageConfig,
+    }
+    let (_, manifest) = resolve(source, digest, platform)?;
+    let config = manifest
+        .config
+        .ok_or_else(|| LaunchError("OCI image has no config".into()))?;
+    sha256_hex(&config.digest)?;
+    if config.size > MAX_MANIFEST {
+        return Err(LaunchError(
+            "OCI image config exceeds its size limit".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    source
+        .blob(&config.digest)?
+        .take(config.size + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() as u64 != config.size {
+        return Err(LaunchError("OCI image config size mismatch".into()));
+    }
+    verify(&config.digest, Sha256::digest(&bytes))?;
+    let blob: ConfigBlob = serde_json::from_slice(&bytes)
+        .map_err(|_| LaunchError("invalid OCI image config".into()))?;
+    Ok(blob.config)
 }
 
 fn fetch(source: &dyn LayerSource, layer: &Descriptor, path: &Path) -> Result<(), LaunchError> {
@@ -244,11 +298,9 @@ fn decode_zstd(
 
 pub(super) fn layers(
     source: &dyn LayerSource,
-    digest: &str,
-    platform: &Platform<'_>,
+    layers: &[Descriptor],
     staging: &Path,
-) -> Result<(String, Vec<PathBuf>), LaunchError> {
-    let (manifest, layers) = descriptors(source, digest, platform)?;
+) -> Result<Vec<PathBuf>, LaunchError> {
     let mut paths = Vec::with_capacity(layers.len());
     let mut remaining = MAX_TAR_BYTES;
     for (index, layer) in layers.iter().enumerate() {
@@ -283,5 +335,5 @@ pub(super) fn layers(
         remaining -= size;
         paths.push(tar);
     }
-    Ok((manifest, paths))
+    Ok(paths)
 }

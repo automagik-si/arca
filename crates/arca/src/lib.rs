@@ -87,6 +87,7 @@ mod tailscale_api;
 mod tailscale_handlers;
 mod ui_embed;
 pub mod vm_import;
+pub mod workloads;
 mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet};

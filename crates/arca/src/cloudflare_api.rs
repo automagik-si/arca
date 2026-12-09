@@ -742,6 +742,7 @@ pub(crate) mod tests {
             instance: "app".into(),
             project: "default".into(),
             workspace_id: None,
+            workload_id: None,
             group: None,
             peer_upstreams: Vec::new(),
             address: Ipv4Addr::new(198, 51, 100, 21),

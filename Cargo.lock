@@ -112,6 +112,7 @@ dependencies = [
  "arca-postgres",
  "arca-providers",
  "arca-reconcile",
+ "arca-router",
  "arca-runners",
  "arca-store",
  "arca-vmimport",
@@ -395,6 +396,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "arca-router"
+version = "0.116.0"
+dependencies = [
+ "axum",
+ "hyper",
+ "hyper-util",
+ "tokio",
 ]
 
 [[package]]

@@ -771,6 +771,7 @@ impl FakeHelper {
                 Ok(String::new())
             }
             Command::List { .. } => Ok(json!(self.jails()).to_string()),
+            Command::PublishWorkloadImage(_) | Command::WorkloadVolume { .. } => Ok(String::new()),
         }
     }
 }

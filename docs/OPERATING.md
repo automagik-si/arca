@@ -9187,6 +9187,89 @@ by Incus itself (`boot.autostart` is `false`), so a host that comes back up star
 - A kernel that stops between a program's exit and the writing of its line loses that run from the run log.
 - A run of a program that never exits is ended only by its time limit.
 
+## Firecracker apps and functions
+
+A node can serve OCI apps and functions with or without Incus. Set `workloads.listen`
+to the router's HTTP socket address and configure `workloads.app`,
+`workloads.function`, or both. These pools use the same helper as runner pools
+and each has a separate name, UID range and private subnet. For example:
+
+```json
+{
+  "workloads": {
+    "listen": "127.0.0.1:8088",
+    "app": {
+      "name": "apps",
+      "settings": {
+        "subnet": "10.218.0.0/24",
+        "uidRange": 21,
+        "dns": ["1.1.1.1"],
+        "egress": ["1.1.1.1"],
+        "kernel": "vmlinux",
+        "supervisor": "workload.ext4",
+        "scratch": "empty.ext4",
+        "helper": ["sudo", "-n", "arca-fc-helper"],
+        "maxInstances": 8
+      }
+    }
+  }
+}
+```
+
+Place the kernel, supervisor ext4 and blank ext4 scratch template in the
+helper's images directory. Build the supervisor with
+`ARCA_WORKLOAD_ROOTFS=1 images/firecracker/rootfs.sh SOURCE workload.ext4 AGENT`
+and systemd 254 or newer. The node builds unprivileged OCI filesystems under
+`stateDir/workload-images`. The helper publishes the read-only backing file
+and attaches each app's ext4 volume to at most one jail. Add the app's allowed
+egress IPv4 destinations to the app pool. The function pool can reach its
+configured DNS servers on TCP and UDP port 53.
+
+Workit selects Firecracker in its template. Use `service_secret_set` to
+provide `WK_MCP_MASTER_KEY` as a 32-byte key encoded in hex or base64. Workit
+stores its SQLite tokens at `/data/mcp_tokens.db` on its persistent volume.
+Use `runtime: "firecracker"` on the `service_create` approval card to select
+the Firecracker variant of `tailscale` or `cloudflare-tunnel`. Set the
+connector target by secret or in its remote configuration.
+
+Use the Incus `arca-edge` template for managed ingress. Arca writes Caddy's
+configuration through the Incus file API. Use the Incus `omni-api` template
+for `DATABASE_URL` and `NATS_URL` supplied through service links. Firecracker
+v0 has no support for these mechanisms.
+
+The same `runtime: "firecracker"` field on a `function_create` card
+selects Firecracker for that function.
+Firecracker functions can run on the existing timer or receive the HTTP
+request body on stdin through a router registration. The router accepts at
+most 64 KiB for a function call.
+
+Use `route_add` with the workload's name as `instance`, a hostname, and
+the declared app or function route port. For a function the port is route
+metadata since invocation uses vsock. `pathPrefix` defaults to `/`.
+A `private` route uses the router's HTTP listener. For `public` or `tailnet`
+HTTPS, bind `workloads.listen` to the managed service bridge gateway and add
+the Incus edge's service IPv4 address to `workloads.edgePeers`. For example,
+with gateway `192.0.2.1` and an edge at `192.0.2.20`, use
+`"listen": "192.0.2.1:8088"` and `"edgePeers": ["192.0.2.20"]`.
+For tailnet reach, configure the edge's embedded listener first with
+`edge_tailnet_configure`.
+
+Arca registers the hostname in Caddy and the router together. Caddy passes
+the original Host and HTTPS scheme. The router accepts these routes from a
+configured edge peer only. Use `route_remove` to remove both registrations.
+Apps wake on traffic and drain after 30 seconds of inactivity.
+Use `instance_start` to keep an app running, including a connector with no
+HTTP route. An approved stop, restart, or removal gives active streams
+15 seconds to finish before closing them.
+`service_app_control` lets an admin send a fixed signal or select a command
+from the approved template's `firecracker.exec` table.
+
+To switch an existing service, stop its Incus instance, disconnect its links
+and routes, and approve `service_reconfigure` with `runtime: "firecracker"`.
+Approve the same action with `runtime: "incus"` to return to the retained
+Incus instance while it is available. Each runtime keeps its own volume.
+A newly created Firecracker app has no previous Incus instance.
+
 ## A registry that asks for a credential
 
 A service's or a function's image may be on a registry that gives nothing without a login. Arca reads no vault:

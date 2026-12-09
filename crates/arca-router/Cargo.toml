@@ -1,0 +1,16 @@
+[package]
+name = "arca-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-node HTTP activator and reverse proxy for Arca workloads"
+
+[dependencies]
+axum.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

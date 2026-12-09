@@ -414,6 +414,12 @@ const SETTINGS_MAX: usize = 16 * 1024;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceConfig {
+    #[serde(default, skip_serializing_if = "Runtime::is_incus")]
+    pub runtime: Runtime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_app: Option<WorkloadApp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workload_routes: BTreeMap<String, crate::route::WorkloadRoute>,
     /// Issued once at create. Older records derive their identity until their next normal write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -537,6 +543,47 @@ pub struct ServiceConfig {
     /// instance: such a replica's `kv_cache_usage_pct` stays missing until a reconfigure records it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Runtime {
+    #[default]
+    Incus,
+    Firecracker,
+}
+
+impl Runtime {
+    pub fn is_incus(&self) -> bool {
+        *self == Self::Incus
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppEngine {
+    pub role: AppRole,
+    pub uid: u32,
+    pub gid: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exec: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppRole {
+    App,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkloadApp {
+    pub image: String,
+    pub command: Vec<String>,
+    pub engine: AppEngine,
+    pub env: BTreeMap<String, String>,
+    pub secrets: Vec<String>,
+    pub optional_secrets: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1237,6 +1284,22 @@ fn egress_policy(cfg: &ServiceConfig, hosts: &Value) -> Vec<PolicyRule> {
         );
         open.sort();
         open.dedup();
+        if block.is_none() {
+            let router_ports = edge
+                .routes
+                .iter()
+                .filter(|route| {
+                    route.workload_id.is_some() && route.address == gateway && route.ok()
+                })
+                .map(|route| route.port)
+                .collect();
+            return arca_netproject::tenant::edge_egress_policy(
+                gateway,
+                hosts,
+                &open,
+                router_ports,
+            );
+        }
         return arca_netproject::tenant::egress_policy(gateway, hosts, block, &open);
     }
     arca_netproject::tenant::egress_policy(gateway, hosts, block, &cfg.destinations)
@@ -1427,6 +1490,22 @@ impl Plugin for Service {
     }
 
     fn apply(ctx: &mut Ctx<'_>, cfg: &ServiceConfig) -> Result<(), PluginError> {
+        if cfg.runtime == Runtime::Firecracker {
+            return if cfg.backend.is_none()
+                && cfg.tenant.is_none()
+                && !cfg.adopted
+                && cfg.vm.is_none()
+                && cfg.entry_id() == ctx.entry().0
+                && service_name_ok(&cfg.name)
+                && (cfg.function.is_some() ^ cfg.workload_app.is_some())
+            {
+                Ok(())
+            } else {
+                Err(PluginError::Config(
+                    "invalid Firecracker workload record".into(),
+                ))
+            };
+        }
         // An adopted instance is owned through its adopt entry. The service record never writes it.
         if cfg.adopted || cfg.backend.is_some() {
             return Ok(());
@@ -1837,6 +1916,10 @@ impl Plugin for Service {
 pub struct Template {
     pub name: String,
     pub kind: String,
+    #[serde(default)]
+    pub runtime: Runtime,
+    #[serde(default)]
+    pub firecracker: Option<AppEngine>,
     pub image: String,
     #[serde(default)]
     pub digest: Option<String>,
@@ -2210,6 +2293,37 @@ impl TemplateContent {
         entrypoint_with(&self.template, &mut |file| self.script(file))
     }
 
+    pub fn workload_app(&self, template: &Template) -> Result<WorkloadApp, TemplateError> {
+        let engine = template
+            .firecracker
+            .clone()
+            .ok_or_else(|| TemplateError::refused("the template has no Firecracker variant"))?;
+        let command = template
+            .entrypoint
+            .iter()
+            .flatten()
+            .map(|part| {
+                if let Some(text) = part.as_str() {
+                    Ok(text.to_owned())
+                } else {
+                    let file = part["file"]
+                        .as_str()
+                        .ok_or_else(|| TemplateError::refused("invalid entrypoint file"))?;
+                    self.script(file)
+                        .map_err(|error| script_unreadable(&template.name, file, &error))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(WorkloadApp {
+            image: template_image(template),
+            command,
+            engine,
+            env: template.env.clone(),
+            secrets: template.secrets.clone(),
+            optional_secrets: template.optional_secrets.clone(),
+        })
+    }
+
     /// The first-boot script, from the scripts read with the template ([`first_boot`]).
     pub fn first_boot(&self) -> Result<Option<String>, TemplateError> {
         first_boot_with(&self.template, &mut |file| self.script(file))
@@ -2322,6 +2436,29 @@ pub const IMAGE_RUNNING: &str = " running ";
 
 fn validate_template(template: &Template, dir: &Path) -> Result<(), TemplateError> {
     let name = &template.name;
+    if (template.runtime == Runtime::Firecracker && template.firecracker.is_none())
+        || template.firecracker.as_ref().is_some_and(|engine| {
+            template.kind != "oci"
+                || [engine.uid, engine.gid]
+                    .into_iter()
+                    .any(|id| matches!(id, 65535 | u32::MAX))
+                || template.data.as_ref().is_some_and(|data| {
+                    data.uid != Some(engine.uid) || data.gid != Some(engine.gid)
+                })
+                || engine.exec.iter().any(|(id, argv)| {
+                    id.is_empty()
+                        || id.len() > 64
+                        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        || !argv.first().is_some_and(|program| program.starts_with('/'))
+                        || argv.iter().any(|arg| arg.contains('\0'))
+                })
+        })
+    {
+        return Err(TemplateError::refused(format!(
+            "template {name}: invalid Firecracker app engine"
+        )));
+    }
+
     if let Some(health) = &template.health
         && (template.is_vm()
             || health.port == 0
