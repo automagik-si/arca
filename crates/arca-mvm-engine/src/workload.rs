@@ -26,6 +26,8 @@ pub struct Settings {
     pub uid_range: u32,
     pub dns: Vec<Ipv4Addr>,
     pub egress: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub public_egress: bool,
     pub kernel: String,
     pub supervisor: String,
     pub scratch: String,
@@ -77,10 +79,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn public_dns(address: &Ipv4Addr) -> bool {
+    // NetUp's destination drops plus IPv4 space reserved for special use.
+    !matches!(
+        address.octets(),
+        [0 | 10 | 127 | 224..=255, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 168, ..]
+            | [192, 0, 0, 0..=8 | 11..=255]
+            | [192, 0, 2, _]
+            | [192, 88, 99, _]
+            | [198, 18 | 19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+    )
+}
+
 impl Pool {
     pub fn new(
         name: String,
         settings: Settings,
+        role: WorkloadRole,
         helper: Arc<dyn Helper>,
     ) -> Result<Self, LaunchError> {
         let subnet = Subnet::parse(&settings.subnet).map_err(LaunchError)?;
@@ -95,15 +116,29 @@ impl Pool {
         if pool.settings.max_instances == 0
             || pool.settings.max_instances >= subnet.slots().min(POOL_USERS)
             || pool.settings.dns.is_empty()
-            || pool
-                .settings
-                .dns
-                .iter()
-                .any(|ip| !pool.settings.egress.contains(ip))
+            || (!pool.settings.public_egress
+                && pool
+                    .settings
+                    .dns
+                    .iter()
+                    .any(|ip| !pool.settings.egress.contains(ip)))
         {
             return Err(LaunchError(
                 "invalid workload pool budget or DNS allowlist".into(),
             ));
+        }
+        if pool.settings.public_egress {
+            if matches!(role, WorkloadRole::Function) {
+                return Err(LaunchError(
+                    "publicEgress is only available for workload apps".into(),
+                ));
+            }
+            if !pool.settings.egress.is_empty() || !pool.settings.dns.iter().all(public_dns) {
+                return Err(LaunchError(
+                    "publicEgress requires an empty egress allowlist and public IPv4 DNS servers"
+                        .into(),
+                ));
+            }
         }
         Command::parse(&pool.network(false).args()).map_err(LaunchError)?;
         Command::parse(
@@ -120,6 +155,13 @@ impl Pool {
     }
 
     fn network(&self, dns_only: bool) -> Command {
+        if self.settings.public_egress && !dns_only {
+            return Command::NetUp {
+                pool: self.name.clone(),
+                subnet: self.subnet,
+                users: self.settings.uid_range,
+            };
+        }
         Command::CxNetUp {
             pool: self.name.clone(),
             subnet: self.subnet,
@@ -398,4 +440,100 @@ pub fn remaining(deadline: Instant) -> Result<Duration, LaunchError> {
         ));
     }
     Ok(duration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helper::ExecHelper;
+    use serde_json::{Value, json};
+
+    fn settings() -> Value {
+        json!({
+            "subnet": "10.218.0.0/28", "uidRange": 21, "dns": ["1.1.1.1"], "egress": [],
+            "kernel": "vmlinux", "supervisor": "workload.ext4", "scratch": "empty.ext4",
+            "helper": ["true"], "maxInstances": 2, "publicEgress": true
+        })
+    }
+
+    fn open(settings: Value, role: WorkloadRole) -> Result<Pool, LaunchError> {
+        let settings: Settings = serde_json::from_value(settings).unwrap();
+        let helper = Arc::new(ExecHelper::new(settings.helper.clone()).unwrap());
+        Pool::new("apps".into(), settings, role, helper)
+    }
+
+    #[test]
+    fn public_egress_uses_net_up_for_apps() {
+        let pool = open(settings(), WorkloadRole::App).unwrap();
+        let network = pool.network(false);
+        assert_eq!(
+            network,
+            Command::NetUp {
+                pool: "apps".into(),
+                subnet: Subnet::parse("10.218.0.0/28").unwrap(),
+                users: 21,
+            }
+        );
+        assert_eq!(Command::parse(&network.args()).unwrap(), network);
+        assert!(matches!(
+            pool.network(true),
+            Command::CxNetUp { dns_only: true, .. }
+        ));
+    }
+
+    #[test]
+    fn public_egress_requires_an_app_with_only_public_dns() {
+        assert!(open(settings(), WorkloadRole::Function).is_err());
+
+        let mut mixed = settings();
+        mixed["egress"] = json!(["1.1.1.1"]);
+        assert!(open(mixed, WorkloadRole::App).is_err());
+
+        let mut missing_dns = settings();
+        missing_dns["dns"] = json!([]);
+        assert!(open(missing_dns, WorkloadRole::App).is_err());
+
+        for dns in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "192.0.2.53",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+        ] {
+            let mut config = settings();
+            config["dns"] = json!(["1.1.1.1", dns]);
+            assert!(open(config, WorkloadRole::App).is_err(), "accepted {dns}");
+        }
+    }
+
+    #[test]
+    fn omitted_and_disabled_public_egress_keep_the_static_commands() {
+        let mut config = settings();
+        config["dns"] = json!(["192.0.2.53"]);
+        config["egress"] = config["dns"].clone();
+        config.as_object_mut().unwrap().remove("publicEgress");
+        let omitted = open(config.clone(), WorkloadRole::App).unwrap();
+        config["publicEgress"] = json!(false);
+        let disabled = open(config.clone(), WorkloadRole::Function).unwrap();
+        for dns_only in [false, true] {
+            let expected = Command::CxNetUp {
+                pool: "apps".into(),
+                subnet: Subnet::parse("10.218.0.0/28").unwrap(),
+                users: 21,
+                egress: vec!["192.0.2.53".parse().unwrap()],
+                dns_only,
+            };
+            assert_eq!(omitted.network(dns_only), expected);
+            assert_eq!(disabled.network(dns_only), expected);
+            assert_eq!(Command::parse(&expected.args()).unwrap(), expected);
+        }
+        config["egress"] = json!([]);
+        assert!(open(config, WorkloadRole::App).is_err());
+    }
 }

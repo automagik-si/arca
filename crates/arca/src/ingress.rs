@@ -1741,6 +1741,7 @@ mod tests {
     fn setup_workit_edge(rig: &Rig) -> (arca_router::Router, std::net::IpAddr) {
         use crate::workloads::Workloads;
         use arca_mvm_engine::{
+            api::WorkloadRole,
             fake::FakeHelper,
             workload::{Pool, Settings},
         };
@@ -1758,6 +1759,7 @@ mod tests {
             Pool::new(
                 "apps".into(),
                 pool_settings,
+                WorkloadRole::App,
                 Arc::new(FakeHelper::new(&rig.dir.0)),
             )
             .unwrap(),

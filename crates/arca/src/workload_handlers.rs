@@ -173,11 +173,26 @@ fn caller_allowed(verb: &str, args: &Value, caller: &Caller) -> Result<(), CallE
     {
         return Err(CallError::Forbidden { verb: verb.into() });
     }
-    arca_api::conforms(
-        &(arca_api::verb(verb).expect("registered verb").params)(),
-        args,
-    )
-    .map_err(CallError::Invalid)
+    let schema = (arca_api::verb(verb).expect("registered verb").params)();
+    if verb == "service_create"
+        && let Some(approval) = args.get("approval")
+    {
+        if !approval
+            .as_str()
+            .is_some_and(|grant| !grant.is_empty() && grant.chars().take(16_385).count() <= 16_384)
+        {
+            return Err(CallError::Invalid(
+                "approval must be a string of 1 to 16384 characters".into(),
+            ));
+        }
+        // The executor adds this grant after proposal validation. Keep it for the gate.
+        let mut bare = args.clone();
+        bare.as_object_mut()
+            .expect("args has approval")
+            .remove("approval");
+        return arca_api::conforms(&schema, &bare).map_err(CallError::Invalid);
+    }
+    arca_api::conforms(&schema, args).map_err(CallError::Invalid)
 }
 
 fn runtime_result(cfg: &ServiceConfig, runtime: Runtime, changed: bool) -> Value {
@@ -402,6 +417,9 @@ impl ServiceHandler {
                 }
                 let content = app.expect("selected Firecracker template");
                 let bound = bind_app(args, &content)?;
+                if args.get("approval").is_none() {
+                    return Err(import_not_approved());
+                }
                 if bound != *args {
                     return Err(template_not_bound(&content.template.name));
                 }
@@ -955,4 +973,167 @@ pub(super) fn workload_route_rows(
         .collect();
     rows.sort_by(|a, b| a["hostname"].as_str().cmp(&b["hostname"].as_str()));
     rows
+}
+
+#[cfg(test)]
+#[path = "../../arca-approval/tests/common/webauthn.rs"]
+mod test_passkey;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arca_approval::{
+        ARCA_NAMESPACE, ApprovalVerifier, FileNonces, FileSignCounts, OwnerKeys, PasskeyVerifier,
+        SshSigVerifier, parse_passkeys,
+    };
+    use arca_kernel::identity::NodeKey;
+    use arca_reconcile::PluginSet;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn firecracker_service_create_requires_and_spends_a_passkey_approved_grant() {
+        const NOW: u64 = 1_793_361_600_000;
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("arca-app-approval-{}", fresh_nonce().unwrap())),
+        );
+        let dir = &scratch.0;
+        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        let templates = dir.join("templates");
+        fs::create_dir(&templates).unwrap();
+        fs::write(
+            templates.join("workit.json"),
+            include_str!("../../../templates/workit.json"),
+        )
+        .unwrap();
+        fs::set_permissions(&templates, fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = Arc::new(serde_json::from_value::<NodeConfig>(json!({
+            "stateDir": dir, "kernel": {"projects": [], "droiddProjects": []},
+            "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
+            "workloads": {"listen": "127.0.0.1:8088", "app": {"name": "apps", "settings": {
+                "subnet": "10.218.0.0/28", "uidRange": 21, "dns": ["1.1.1.1"], "egress": ["1.1.1.1"],
+                "kernel": "vmlinux", "supervisor": "workload.ext4", "scratch": "empty.ext4",
+                "helper": ["sh", "-c", "case $1 in cx-net-up) ;; list) echo '[]';; *) exit 1;; esac", "helper"],
+                "maxInstances": 2
+            }}}
+        })).unwrap());
+        let key = test_passkey::SoftPasskey::from_seed(1);
+        let lines = parse_passkeys(key.line(ARCA_NAMESPACE).as_bytes()).unwrap();
+        let counts = FileSignCounts::open(&dir.join("passkey-counts")).unwrap();
+        let verifier = ApprovalVerifier::new(
+            "node".into(),
+            OwnerKeys::new(
+                SshSigVerifier::new(vec![]),
+                PasskeyVerifier::new(lines, counts),
+            ),
+            FileNonces::open(&dir.join("nonces")).unwrap(),
+        );
+        let mut plugins = PluginSet::new();
+        plugins.add::<service::Service>().unwrap();
+        let kernel = Arc::new(Mutex::new(
+            Kernel::open(
+                dir,
+                NodeKey::load_or_create(&dir.join("node.key")).unwrap(),
+                plugins,
+                verifier,
+                "node".into(),
+                None,
+                |_| Ok(Box::new(NoIncusProvider)),
+                NOW,
+            )
+            .unwrap(),
+        ));
+        let workloads = Workloads::open(&cfg, &kernel, tokio::runtime::Handle::current()).unwrap();
+        kernel.lock().unwrap().workloads = workloads;
+        let handlers = service_handlers(kernel.clone(), Arc::new(|| NOW), cfg.clone());
+        let (_, create) = handlers
+            .iter()
+            .find(|(verb, _)| *verb == "service_create")
+            .unwrap();
+        let caller = Caller {
+            token_id: "operator".into(),
+            scope: Scope::Operator,
+            tools: None,
+            limits: Default::default(),
+        };
+        let args =
+            json!({"name":"workit", "template":"workit", "runtime":"firecracker", "start":false});
+        assert!(matches!(
+            create.call(args.clone(), &caller).unwrap_err(),
+            CallError::Refused { code, .. } if code == "NotApproved"
+        ));
+        let mut unknown = args.clone();
+        unknown["bogus"] = json!(true);
+        unknown["approval"] = json!("grant");
+        assert!(
+            matches!(create.call(unknown, &caller), Err(CallError::Invalid(message)) if message.contains("bogus"))
+        );
+        for approval in [
+            json!(null),
+            json!(true),
+            json!(""),
+            json!("é".repeat(16_385)),
+        ] {
+            let mut invalid = args.clone();
+            invalid["approval"] = approval;
+            assert!(
+                matches!(create.call(invalid, &caller), Err(CallError::Invalid(message)) if message.contains("approval"))
+            );
+        }
+        let approved = {
+            let mut kernel = kernel.lock().unwrap();
+            assert!(service_entries(kernel.entries()).is_empty());
+            let bound = bind_app_create(&cfg, kernel.entries(), &args)
+                .unwrap()
+                .unwrap();
+            let proposal = kernel
+                .propose_action(ActionKind::ServiceCreate, bound, NOW, None)
+                .unwrap();
+            let statement = action_statement(
+                "node",
+                &proposal.id,
+                "service_create",
+                &proposal.args_digest,
+                NOW,
+                &fresh_nonce().unwrap(),
+            )
+            .unwrap();
+            let assertion = key.assert(&test_passkey::Assert::over(
+                ARCA_NAMESPACE,
+                statement.as_bytes(),
+            ));
+            let approval = test_passkey::passkey_approval(&statement, &assertion);
+            approve_action(
+                &mut kernel,
+                &json!({"plan": proposal.id, "approval": approval}),
+                NOW,
+            )
+            .unwrap()
+        };
+        let executor = ActionExecutor::new(handlers);
+        let service = executor
+            .run_as(
+                &approved.action,
+                &approved.args,
+                &approved.grant,
+                APPROVED_CALLER,
+            )
+            .unwrap();
+        assert_eq!(service["runtime"], "firecracker");
+        assert_eq!(service["state"], "stopped");
+        let kernel = kernel.lock().unwrap();
+        assert!(kernel.action_grant_id(&approved.grant).is_none());
+        let entries = service_entries(kernel.entries());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1.name, "workit");
+        assert!(!entries[0].1.start);
+    }
 }
