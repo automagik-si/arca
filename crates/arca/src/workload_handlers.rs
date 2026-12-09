@@ -976,12 +976,9 @@ pub(super) fn workload_route_rows(
 }
 
 #[cfg(test)]
-#[path = "../../arca-approval/tests/common/webauthn.rs"]
-mod test_passkey;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_passkey;
     use arca_approval::{
         ARCA_NAMESPACE, ApprovalVerifier, FileNonces, FileSignCounts, OwnerKeys, PasskeyVerifier,
         SshSigVerifier, parse_passkeys,

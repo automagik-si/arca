@@ -2602,8 +2602,7 @@ fn restore_state(dir: &Path, previous: Option<&[u8]>) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../../arca-approval/tests/common/webauthn.rs"]
-mod test_passkey;
+use crate::test_passkey;
 
 #[cfg(test)]
 mod tests {

@@ -86,6 +86,9 @@ pub mod storage;
 pub mod support_reports;
 mod tailscale_api;
 mod tailscale_handlers;
+#[cfg(test)]
+#[path = "../../arca-approval/tests/common/webauthn.rs"]
+mod test_passkey;
 mod ui_embed;
 pub mod vm_import;
 pub mod workloads;
