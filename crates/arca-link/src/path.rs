@@ -1,19 +1,19 @@
 //! Hints addresses win while they work; the path a peer is reached on is reported.
 //!
-//! iroh 1.4.1 has no per-peer "prefer this address" setting. The one lever is its `PathSelector` trait, which picks
-//! the path that carries data among the open ones (iroh-1.4.1 `src/socket/remote_map/remote_state.rs`, `trait
-//! PathSelector`), installed with `endpoint::Builder::path_selector` (`src/endpoint.rs`). Both sit behind the
-//! `unstable-custom-transports` feature, which the workspace pins at `iroh = "=1.4.1"`. The built-in selector
-//! (`src/socket/biased_rtt_path_selector.rs`) is crate-private, so its rule is written again here: lowest round trip
-//! wins inside a tier with a 5 ms switching margin, IPv6 gets the same 3 ms advantage, the relay is a backup tier. The
-//! one difference is the first tier, a named address, and that a custom transport ranks with the relay.
+//! iroh 1.6.0 exposes `PathSelector` through `Builder::path_selector` behind `unstable-custom-transports`
+//! (`src/endpoint.rs:857-882`). Arca follows the built-in selector's 5 ms switching margin within a tier,
+//! 3 ms IPv6 RTT advantage, and relay backup tier (`src/socket/biased_rtt_path_selector.rs:18-29,94-102,170-182`).
+//! Arca puts named IP addresses in the first tier and custom transports in the relay tier.
 //!
-//! Re-check when iroh is updated (the exact pin hides all three; each fails silently, not at compile time):
-//! - when `select` is called: `remote_state.rs` calls it on a connection added and a path established or abandoned;
-//! - the report below uses only `Connection::paths()` and `Path::is_selected`, never `TransportAddrUsage::Active`,
-//!   which stays set after a connection closes;
-//! - only the QUIC client opens and closes paths (`open_path_on_conn`, `apply_selected_path`), so a node's `peers`
-//!   governs the connections it opens.
+//! Re-check these iroh 1.6.0 invariants on each upgrade. Each can change without a compile error:
+//! - `src/socket/remote_map/remote_state.rs:449-451,590-630,648-657` invokes `select` on connection addition,
+//!   path establishment and path abandonment.
+//! - `Connection::paths()` snapshots open paths (`src/endpoint/connection.rs:1173-1186`). `Path::is_selected`
+//!   matches the snapshot's selected path ID (`src/socket/remote_map/remote_state/path_watcher.rs:374-379,407-413,469-472`).
+//!   `TransportAddrUsage::Active` reflects the remote address cache (`src/socket/remote_map/remote_state/path_state.rs:65-80`),
+//!   which the connection close handler leaves intact (`src/socket/remote_map/remote_state.rs:475-492`).
+//! - iroh opens additional paths and closes redundant direct paths only on the QUIC client
+//!   (`src/socket/remote_map/remote_state.rs:698-718,1051-1071`), so a node's `peers` governs the connections it opens.
 use crate::{Config, Peer, now_ms};
 use iroh::{
     EndpointAddr, EndpointId, TransportAddr,
