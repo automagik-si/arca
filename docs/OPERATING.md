@@ -549,6 +549,30 @@ camelCase keys and refuses unknown keys:
   `[2001:db8::2]:7000`). An address needs a port and must be a unicast address; a bad one stops the config at load.
   See "Preferring a private network".
 
+### Advisory fleet telemetry
+
+Set `fleet.enabled` to `true` with the same `fleet.clusterId` on each paired node. With fleet enabled, `arca serve`
+owns the Link endpoint using the existing Link key and pairings. Stop any separate `arca link serve` process before
+starting `arca serve` with this setting. The default is `false`.
+
+Use `fleet.tags` for up to eight short placement labels. Set `fleet.jailPath` to the Firecracker helper's jail
+directory if the node should advertise measured free jail disk. This slice reads local host signals and ready CX
+snapshots and budgets. It makes no admission, service, or cluster changes based on those readings.
+
+`GET /v1/canvas/fleet/stream` serves event streams to the same whole-node tokens as the Canvas aggregate. The
+route allows up to eight concurrent streams, with at most two per token, and returns HTTP 429 when either limit
+is reached. Streams close after 300 seconds. Canvas reconnects with `Last-Event-ID`, which carries an epoch and
+sequence number. A missing, invalid, or expired cursor, a server restart, or an interrupted snapshot starts a
+fresh `fleet.snapshot`.
+
+Each snapshot frame is at most 16,384 bytes. Canvas buffers pages that share a `snapshotId`, using the one-based
+`page` and total `pages`, and applies the complete snapshot atomically when `last` is `true`. Fleet node IDs are
+Link public keys. Heartbeats and snapshots include infrastructure metadata such as node names, kernel and VMM
+versions, tags, GPU models, pool names, and class identifiers. Lifecycle events use opaque instance identifiers.
+
+A node is suspect after six seconds without a heartbeat and silent once more than 20 seconds have elapsed.
+Revoking a peer emits `node.state` with `to: "removed"` so Canvas can drop it from the live view.
+
 ### Dual WireGuard fabric
 
 Set `fabric.storage` and `fabric.mesh` in the node JSON to describe two kernel WireGuard interfaces on separate underlays.

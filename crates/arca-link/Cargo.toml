@@ -27,5 +27,9 @@ sha2 = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["io-util", "net", "rt", "sync", "time", "macros"] }
 
+[dev-dependencies]
+n0-watcher = "=1.0.1"
+noq-udp = "=1.6.0"
+
 [lints]
 workspace = true

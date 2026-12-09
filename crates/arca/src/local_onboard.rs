@@ -48,7 +48,8 @@ pub(crate) struct LocalOnboard {
     provider_home: Option<PathBuf>,
     deepseek: DeepSeek,
     link_config: arca_link::Config,
-    managed_link: Mutex<Option<Link>>,
+    managed_link: Mutex<Option<(Link, Option<crate::fleet::Running>)>>,
+    fleet: Option<Arc<crate::fleet::Fleet>>,
 }
 
 impl LocalOnboard {
@@ -77,7 +78,13 @@ impl LocalOnboard {
             deepseek: DeepSeek::new("https://api.deepseek.com"),
             link_config,
             managed_link: Mutex::new(None),
+            fleet: None,
         }
+    }
+
+    pub(crate) fn with_fleet(mut self, fleet: Option<Arc<crate::fleet::Fleet>>) -> Self {
+        self.fleet = fleet;
+        self
     }
 
     pub(crate) fn router(self: Arc<Self>) -> Router {
@@ -138,9 +145,17 @@ impl LocalOnboard {
             .map_err(|_| ApiError::internal("Cluster state is unavailable."))
     }
 
-    async fn ensure_link(&self, state: &LinkState) -> arca_link::Result<()> {
+    async fn ensure_link(&self, state: &LinkState, remember: bool) -> arca_link::Result<()> {
         let mut managed = self.managed_link.lock().await;
         if state.status().is_ok() {
+            if self.fleet.is_some() && managed.is_none() {
+                return Err(arca_link::Error::Runtime(
+                    "fleet requires the link managed by arca serve",
+                ));
+            }
+            if remember && self.fleet.is_some() {
+                self.remember_link()?;
+            }
             return Ok(());
         }
         let network = if self.link_config.local_only {
@@ -148,32 +163,51 @@ impl LocalOnboard {
         } else {
             Network::N0
         };
-        let result = Link::start(state.clone(), self.link_config.clone(), network).await;
+        let result = match &self.fleet {
+            Some(fleet) => fleet
+                .start(
+                    state.clone(),
+                    self.link_config.clone(),
+                    network,
+                    &self.state_dir,
+                )
+                .await
+                .map(|(link, running)| (link, Some(running))),
+            None => Link::start(state.clone(), self.link_config.clone(), network)
+                .await
+                .map(|link| (link, None)),
+        };
         match result {
             Ok(link) => {
-                atomic_private(&self.state_dir, MANAGED_LINK, b"").map_err(|_| {
-                    arca_link::Error::Runtime("could not save the local link setting")
-                })?;
+                if remember {
+                    self.remember_link()?;
+                }
                 *managed = Some(link);
                 Ok(())
             }
-            // A simultaneous caller (including the separate CLI) may have started the endpoint.
-            Err(_) if state.status().is_ok() => Ok(()),
+            // A simultaneous caller may have started a separate endpoint.
+            Err(_) if self.fleet.is_none() && state.status().is_ok() => Ok(()),
             Err(error) => Err(error),
         }
     }
 
+    fn remember_link(&self) -> arca_link::Result<()> {
+        atomic_private(&self.state_dir, MANAGED_LINK, b"")
+            .map_err(|_| arca_link::Error::Runtime("could not save the local link setting"))
+    }
+
     pub(crate) async fn resume_link(&self) {
-        if self.state_dir.join(MANAGED_LINK).is_file()
+        if (self.fleet.is_some() || self.state_dir.join(MANAGED_LINK).is_file())
             && let Ok(state) = self.link_state()
-            && self.ensure_link(&state).await.is_err()
+            && self.ensure_link(&state, false).await.is_err()
         {
             eprintln!("arca: the local cluster link could not restart");
         }
     }
 
     pub(crate) async fn shutdown_link(&self) {
-        if let Some(link) = self.managed_link.lock().await.take() {
+        if let Some((link, fleet)) = self.managed_link.lock().await.take() {
+            drop(fleet);
             link.shutdown().await;
         }
     }
@@ -494,7 +528,7 @@ async fn join(
     PairLink::parse(&link).map_err(|_| ApiError::bad("Invalid pairing link."))?;
     let state = local.link_state()?;
     let operation = async {
-        local.ensure_link(&state).await?;
+        local.ensure_link(&state, true).await?;
         arca_link::join_running(&state, &link).await
     };
     let peer = tokio::time::timeout(JOIN_BUDGET, operation)
@@ -520,7 +554,7 @@ async fn pair(
     let minutes = input(body)?.minutes.unwrap_or(15).clamp(1, 60);
     let state = local.link_state()?;
     let operation = async {
-        local.ensure_link(&state).await?;
+        local.ensure_link(&state, true).await?;
         state.pair(minutes)
     };
     let output = tokio::time::timeout(JOIN_BUDGET, operation)

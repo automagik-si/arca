@@ -10,7 +10,10 @@ use crate::{
 };
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode,
-    endpoint::{BindOpts, Connection, Incoming, RecvStream, SendStream, presets},
+    endpoint::{
+        AfterHandshakeOutcome, BeforeConnectOutcome, BindOpts, Connection, EndpointHooks, Incoming,
+        RecvStream, SendStream, WeakConnectionHandle, presets,
+    },
 };
 use iroh_tickets::endpoint::EndpointTicket;
 use std::{
@@ -19,7 +22,10 @@ use std::{
     future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -31,19 +37,35 @@ use tokio::{
 };
 
 /// Production uses N0 discovery and relays; tests can bind only a local direct socket.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub enum Network {
     #[default]
     N0,
     Direct(SocketAddr),
+    /// A caller-provided transport configuration. Link still owns identity, ALPNs and admission.
+    Configured(Box<iroh::endpoint::Builder>),
 }
 impl Network {
     pub fn local() -> Self {
         Self::Direct((Ipv4Addr::LOCALHOST, 0).into())
     }
+
+    pub fn configured(builder: iroh::endpoint::Builder) -> Self {
+        Self::Configured(Box::new(builder))
+    }
 }
 
-type Connections = Arc<Mutex<BTreeMap<usize, Connection>>>;
+type Connections = Arc<ConnectionState>;
+type PairedPeers = BTreeMap<EndpointId, Peer>;
+
+#[derive(Default)]
+struct ConnectionState {
+    live: Mutex<BTreeMap<usize, WeakConnectionHandle>>,
+    peers: watch::Sender<Arc<PairedPeers>>,
+    membership_readable: AtomicBool,
+    seen: Mutex<BTreeMap<String, u64>>,
+    refresh: Mutex<()>,
+}
 
 /// Handles one stream after Link admission, with the authenticated peer identity.
 pub type StreamHandler = Arc<
@@ -51,7 +73,66 @@ pub type StreamHandler = Arc<
         + Send
         + Sync,
 >;
-type Protocol = Option<(&'static [u8], StreamHandler)>;
+pub type ConnectionHandler =
+    Arc<dyn Fn(Connection) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
+
+#[derive(Clone)]
+pub enum Handler {
+    Stream(StreamHandler),
+    Connection(ConnectionHandler),
+}
+
+type Protocols = Arc<BTreeMap<&'static [u8], Handler>>;
+
+struct Admission {
+    connections: Connections,
+    named: Hints,
+}
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admission").finish_non_exhaustive()
+    }
+}
+
+impl Admission {
+    fn paired(&self, id: EndpointId) -> bool {
+        self.connections.membership_readable.load(Ordering::Acquire)
+            && self.connections.peers.borrow().contains_key(&id)
+    }
+}
+
+impl EndpointHooks for Admission {
+    async fn before_connect(&self, addr: &EndpointAddr, alpn: &[u8]) -> BeforeConnectOutcome {
+        if alpn == PAIR_ALPN || self.paired(addr.id) {
+            BeforeConnectOutcome::Accept
+        } else {
+            BeforeConnectOutcome::Reject
+        }
+    }
+
+    async fn after_handshake(&self, connection: &Connection) -> AfterHandshakeOutcome {
+        // iroh 1.6.0 hooks.rs:93-95: hole punching may disclose direct addresses before
+        // authentication. Admission gates protocol sessions.
+        if connection.alpn() != PAIR_ALPN {
+            let mut live = self.connections.live.lock().expect("connections lock");
+            if !self.paired(connection.remote_id()) {
+                return AfterHandshakeOutcome::Reject {
+                    error_code: 1u32.into(),
+                    reason: b"not paired".to_vec(),
+                };
+            }
+            live.insert(connection.stable_id(), connection.weak_handle());
+            self.connections
+                .seen
+                .lock()
+                .expect("seen lock")
+                .insert(connection.remote_id().to_string(), crate::now_ms());
+            self.named.track(connection);
+        }
+        AfterHandshakeOutcome::Accept
+    }
+}
 
 pub struct Link {
     endpoint: Endpoint,
@@ -60,6 +141,7 @@ pub struct Link {
     named: Hints,
     stop: watch::Sender<bool>,
     refresh: Arc<Notify>,
+    connections: Connections,
     task: Option<JoinHandle<()>>,
 }
 
@@ -72,17 +154,38 @@ impl Link {
         state: State,
         config: Config,
         network: Network,
-        protocol: Protocol,
+        protocol: Option<(&'static [u8], StreamHandler)>,
+    ) -> Result<Self> {
+        Self::start_with_protocols(
+            state,
+            config,
+            network,
+            protocol
+                .into_iter()
+                .map(|(alpn, handler)| (alpn, Handler::Stream(handler))),
+        )
+        .await
+    }
+
+    pub async fn start_with_protocols(
+        state: State,
+        config: Config,
+        network: Network,
+        protocols: impl IntoIterator<Item = (&'static [u8], Handler)>,
     ) -> Result<Self> {
         config.check()?;
-        if let Some((alpn, _)) = &protocol
-            && (alpn.is_empty()
+        let mut handlers = BTreeMap::new();
+        for (alpn, handler) in protocols {
+            if alpn.is_empty()
                 || alpn.len() > 255
-                || [PAIR_ALPN, PEERS_ALPN].contains(alpn)
-                || config.forward.keys().any(|key| key.as_bytes() == *alpn))
-        {
-            return Err(Error::Config("invalid or duplicate in-process ALPN"));
+                || [PAIR_ALPN, PEERS_ALPN].contains(&alpn)
+                || config.forward.keys().any(|key| key.as_bytes() == alpn)
+                || handlers.insert(alpn, handler).is_some()
+            {
+                return Err(Error::Config("invalid or duplicate in-process ALPN"));
+            }
         }
+        let protocols = Arc::new(handlers);
         let lock = state.hold_serve()?;
         let cleanup = Cleanup {
             state: state.clone(),
@@ -92,7 +195,7 @@ impl Link {
         let key = state.secret()?;
         let mut alpns = vec![PAIR_ALPN.to_vec(), PEERS_ALPN.to_vec()];
         alpns.extend(config.forward.keys().map(|a| a.as_bytes().to_vec()));
-        alpns.extend(protocol.iter().map(|(alpn, _)| alpn.to_vec()));
+        alpns.extend(protocols.keys().map(|alpn| alpn.to_vec()));
         let named = Hints::new(&config);
         let mut builder = match (network, config.port) {
             (Network::N0, None) => Endpoint::builder(presets::N0),
@@ -114,7 +217,22 @@ impl Link {
                     .clear_ip_transports()
                     .bind_addr(SocketAddr::new(addr.ip(), port.unwrap_or(addr.port()))),
             )?,
+            (Network::Configured(builder), None) => *builder,
+            (Network::Configured(_), Some(_)) => {
+                return Err(Error::Config("custom link network owns its listen port"));
+            }
         };
+        let connections = Connections::default();
+        let admission = protocols
+            .values()
+            .any(|handler| matches!(handler, Handler::Connection(_)));
+        if admission {
+            sweep(&state, &connections);
+            builder = builder.hooks(Admission {
+                connections: connections.clone(),
+                named: named.clone(),
+            });
+        }
         if !named.is_empty() {
             builder = builder.path_selector(Arc::new(Prefer(named.all())));
         }
@@ -153,7 +271,9 @@ impl Link {
             receiver,
             refresh.clone(),
             cleanup,
-            protocol,
+            protocols,
+            connections.clone(),
+            admission,
         ));
         Ok(Self {
             endpoint,
@@ -162,6 +282,7 @@ impl Link {
             named,
             stop,
             refresh,
+            connections,
             task: Some(task),
         })
     }
@@ -185,9 +306,13 @@ impl Link {
     pub fn addr(&self) -> EndpointAddr {
         self.endpoint.addr()
     }
+    /// A cached snapshot of paired identities and their address hints.
+    pub fn paired_peers(&self) -> watch::Receiver<Arc<PairedPeers>> {
+        self.connections.peers.subscribe()
+    }
     pub async fn join(&self, link: &PairLink) -> Result<Peer> {
         let peer = pairing::join(&self.endpoint, &self.state, &self.name, link).await?;
-        self.refresh.notify_one();
+        self.refresh_peers();
         Ok(peer)
     }
     /// Exchange full membership snapshots; unreachable members never fail a sync.
@@ -197,11 +322,12 @@ impl Link {
     /// Like [`Self::sync_peers`], bounding each per-peer exchange by `peer_timeout`.
     pub async fn sync_peers_within(&self, peer_timeout: Duration) -> Result<()> {
         mesh::sync_within(&self.endpoint, &self.state, &self.named, peer_timeout).await?;
-        self.refresh.notify_one();
+        self.refresh_peers();
         Ok(())
     }
-    /// Wake the removal sweep immediately, including in-process removals.
+    /// Reload membership and revoke removed connections immediately.
     pub fn refresh_peers(&self) {
+        sweep(&self.state, &self.connections);
         self.refresh.notify_one();
     }
     pub async fn stopped(&mut self) {
@@ -269,10 +395,11 @@ async fn run(
     mut stop: watch::Receiver<bool>,
     refresh: Arc<Notify>,
     _cleanup: Cleanup,
-    protocol: Protocol,
+    protocols: Protocols,
+    connections: Connections,
+    admission: bool,
 ) {
     let guard = Guard::default();
-    let connections: Connections = Arc::default();
     let mut tasks = JoinSet::new();
     let mut poll = tokio::time::interval(Duration::from_secs(2));
     let mut periodic = tokio::time::interval_at(
@@ -313,7 +440,7 @@ async fn run(
                 if !incoming.remote_addr_validated() { let _ = incoming.retry(); continue; }
                 let Some(slot) = guard.take(incoming.remote_addr()) else { incoming.refuse(); continue; };
                 let deadline = Instant::now() + Duration::from_secs(10);
-                tasks.spawn(handle(incoming, slot, state.clone(), endpoint.id().to_string(), config.clone(), named.clone(), connections.clone(), refresh.clone(), deadline, protocol.clone()));
+                tasks.spawn(handle(incoming, slot, state.clone(), endpoint.id().to_string(), config.clone(), named.clone(), connections.clone(), refresh.clone(), deadline, protocols.clone(), admission));
             },
             client = listener.accept() => {
                 if let Ok((client, _)) = client {
@@ -333,17 +460,53 @@ async fn run(
 }
 
 fn sweep(state: &State, connections: &Connections) {
-    let Ok(peers) = state.peers() else {
-        return;
-    };
-    for connection in connections.lock().expect("connections lock").values() {
-        if !peers
-            .iter()
-            .any(|p| p.id == connection.remote_id().to_string())
-        {
-            connection.close(1u32.into(), b"not paired");
+    // Serialize refreshes, but leave the connection lock free during disk I/O.
+    let _refresh = connections.refresh.lock().expect("peer refresh lock");
+    let seen = std::mem::take(&mut *connections.seen.lock().expect("seen lock"));
+    if state.record_seen(&seen).is_err() {
+        let mut queued = connections.seen.lock().expect("seen lock");
+        for (id, at) in seen {
+            queued.entry(id).or_insert(at);
         }
     }
+    let peers = state.peers().ok().map(|peers| {
+        peers
+            .into_iter()
+            .filter_map(|peer| Some((peer.id.parse().ok()?, peer)))
+            .collect::<PairedPeers>()
+    });
+    let mut live = connections.live.lock().expect("connections lock");
+    if let Some(peers) = &peers {
+        connections.peers.send_if_modified(|current| {
+            if current.as_ref() == peers {
+                return false;
+            }
+            *current = Arc::new(peers.clone());
+            true
+        });
+    }
+    connections
+        .membership_readable
+        .store(peers.is_some(), Ordering::Release);
+    live.retain(|_, weak| {
+        let Some(connection) = weak.upgrade().filter(|c| c.close_reason().is_none()) else {
+            return false;
+        };
+        if peers
+            .as_ref()
+            .is_some_and(|peers| !peers.contains_key(&connection.remote_id()))
+        {
+            connection.close(1u32.into(), b"not paired");
+            return false;
+        }
+        true
+    });
+}
+
+enum Session {
+    Reply,
+    Forward(std::path::PathBuf, SendStream, RecvStream),
+    Protocol(ConnectionHandler),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -357,7 +520,8 @@ async fn handle(
     connections: Connections,
     refresh: Arc<Notify>,
     deadline: Instant,
-    protocol: Protocol,
+    protocols: Protocols,
+    admission: bool,
 ) {
     let remote_addr = incoming.remote_addr();
     let Ok(accepting) = incoming.accept() else {
@@ -369,18 +533,23 @@ async fn handle(
     let prepare = async {
         let connection = runtime(early.handshake_completed().await)?;
         let is_pair = connection.alpn() == PAIR_ALPN;
-        if !is_pair {
+        if !is_pair && !admission {
             if !state.admit(&connection.remote_id().to_string())? {
                 connection.close(1u32.into(), b"not paired");
                 return Err(Error::Runtime("not paired"));
             }
             let id = connection.stable_id();
             connections
+                .live
                 .lock()
                 .expect("connections lock")
-                .insert(id, connection.clone());
+                .insert(id, connection.weak_handle());
             named.track(&connection);
             registered = Some(id);
+        }
+        if let Some(Handler::Connection(handler)) = protocols.get(connection.alpn()) {
+            slot.trust();
+            return Ok((connection, Session::Protocol(handler.clone())));
         }
         let (mut send, mut recv) = runtime(connection.accept_bi().await)?;
         if !is_pair {
@@ -406,26 +575,28 @@ async fn handle(
                 slot.trust();
                 let id = connection.stable_id();
                 connections
+                    .live
                     .lock()
                     .expect("connections lock")
-                    .insert(id, connection.clone());
+                    .insert(id, connection.weak_handle());
                 registered = Some(id);
+                sweep(&state, &connections);
             }
             write_line(&mut send, &response).await?;
             runtime(send.finish())?;
             if response.ok {
                 refresh.notify_one();
             }
-            Ok((connection, None))
+            Ok((connection, Session::Reply))
         } else if connection.alpn() == PEERS_ALPN {
             if mesh::receive(&state, &own_id, &mut send, &mut recv).await? {
                 sweep(&state, &connections);
                 refresh.notify_one();
             }
-            Ok((connection, None))
-        } else if let Some((_, handler)) = protocol.filter(|(alpn, _)| *alpn == connection.alpn()) {
+            Ok((connection, Session::Reply))
+        } else if let Some(Handler::Stream(handler)) = protocols.get(connection.alpn()) {
             handler(connection.remote_id(), send, recv).await?;
-            Ok((connection, None))
+            Ok((connection, Session::Reply))
         } else {
             let alpn = std::str::from_utf8(connection.alpn())
                 .map_err(|_| Error::Runtime("invalid ALPN"))?;
@@ -434,18 +605,25 @@ async fn handle(
                 .get(alpn)
                 .cloned()
                 .ok_or(Error::Runtime("unknown ALPN"))?;
-            Ok((connection, Some((path, send, recv))))
+            Ok((connection, Session::Forward(path, send, recv)))
         }
     };
     match timeout_at(deadline, prepare).await {
         Err(_) => early.close(1u32.into(), b"too slow"),
         Ok(Err(_)) => early.close(1u32.into(), b"link refused"),
-        Ok(Ok((connection, None))) => {
+        Ok(Ok((connection, Session::Reply))) => {
             // Keep the reply alive until acknowledged or the requester closes.
             let _ = timeout(Duration::from_secs(10), connection.closed()).await;
             connection.close(0u32.into(), b"done");
         }
-        Ok(Ok((connection, Some((path, send, recv))))) => {
+        Ok(Ok((connection, Session::Protocol(handler)))) => {
+            if handler(connection.clone()).await.is_ok() {
+                connection.closed().await;
+            } else {
+                connection.close(1u32.into(), b"protocol refused");
+            }
+        }
+        Ok(Ok((connection, Session::Forward(path, send, recv)))) => {
             let mut streams = JoinSet::new();
             streams.spawn(forward(path.clone(), send, recv));
             loop {
@@ -463,7 +641,11 @@ async fn handle(
         }
     }
     if let Some(id) = registered {
-        connections.lock().expect("connections lock").remove(&id);
+        connections
+            .live
+            .lock()
+            .expect("connections lock")
+            .remove(&id);
     }
 }
 
@@ -570,6 +752,7 @@ async fn control(
             };
             result
                 .map(|p| {
+                    sweep(&state, &connections);
                     refresh.notify_one();
                     serde_json::json!({"id": p.id, "name": p.name})
                 })
@@ -667,9 +850,10 @@ mod tests {
             .unwrap();
         let connections: Connections = Arc::default();
         connections
+            .live
             .lock()
             .unwrap()
-            .insert(connection.stable_id(), connection.clone());
+            .insert(connection.stable_id(), connection.weak_handle());
         std::fs::write(dir.join("peers.json"), b"{").unwrap();
         sweep(&state, &connections);
         assert!(

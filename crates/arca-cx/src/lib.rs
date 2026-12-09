@@ -191,6 +191,20 @@ pub struct PoolStatus {
     pub memory_mib: u64,
 }
 
+/// Read-only capacity for the fleet publisher.
+pub struct FleetPool {
+    pub status: PoolStatus,
+    pub classes: Vec<FleetClass>,
+}
+
+pub struct FleetClass {
+    pub key: arca_mvm_engine::class::ClassKey,
+    pub image: String,
+    pub cpus: u32,
+    pub ram_mib: u32,
+    pub running: u64,
+}
+
 impl Budget {
     pub fn valid(self) -> bool {
         (self.max_instances == 0 || (self.max_cpu > 0 && self.max_memory_mib > 0))
@@ -384,6 +398,30 @@ impl Manager {
     pub fn status(&self, tenant: Option<&str>, name: &str) -> Result<PoolStatus, Error> {
         let pool = self.pool_for(tenant, name)?;
         Ok(pool.status(&lock(&pool.state)))
+    }
+
+    /// Read the available pool journals and snapshot caches without waiting on a guest operation.
+    pub fn fleet_pools(&self) -> Vec<FleetPool> {
+        self.pools
+            .values()
+            .filter_map(|pool| {
+                let state = pool.state.try_lock().ok()?;
+                let mut classes = pool.backend.fleet_classes();
+                for row in &mut classes {
+                    row.running = state
+                        .journal
+                        .active_records()
+                        .filter(|entry| {
+                            entry.class_key == row.key && entry.state == InstanceState::Running
+                        })
+                        .count() as u64;
+                }
+                Some(FleetPool {
+                    status: pool.status(&state),
+                    classes,
+                })
+            })
+            .collect()
     }
 
     fn pool_for(&self, tenant: Option<&str>, name: &str) -> Result<&Arc<Pool>, Error> {

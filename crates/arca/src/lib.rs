@@ -39,6 +39,7 @@ pub mod cx;
 pub mod desired_store;
 pub mod external;
 pub mod fabric;
+pub mod fleet;
 pub mod function;
 pub mod function_run;
 pub mod garage_ha;

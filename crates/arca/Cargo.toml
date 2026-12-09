@@ -48,13 +48,23 @@ axum.workspace = true
 base64.workspace = true
 getrandom.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 serde_urlencoded.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 
+iroh.workspace = true
+blake3.workspace = true
+hex.workspace = true
+iroh-gossip.workspace = true
+futures-util.workspace = true
+
 [dev-dependencies]
+iroh-base.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+n0-watcher = "=1.0.1"
+noq-udp = "=1.6.0"
 iroh-tickets.workspace = true
 # The tests that need a port nothing listens on hold one bound and never listening, which std cannot do.
 rustix = { workspace = true, features = ["net"] }

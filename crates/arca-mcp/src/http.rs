@@ -43,7 +43,7 @@ use std::time::Duration;
 use arca_api::{Scope, Verb, may_call};
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
@@ -58,8 +58,9 @@ use hyper_util::service::TowerToHyperService;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::auth::{Caller, IssuedTokens, TokenStore};
 use crate::elicit::TerminalApprover;
@@ -95,6 +96,33 @@ const PROXY_BIND: Backoff = Backoff {
     max: Duration::from_secs(16),
 };
 
+pub const FLEET_STREAM_PATH: &str = "/v1/canvas/fleet/stream";
+/// How long an authenticated fleet stream can hold a reservation.
+pub const FLEET_STREAM_LIFETIME: Duration = Duration::from_secs(300);
+
+type CanvasStream = Arc<dyn Fn(&HeaderMap) -> Response + Send + Sync>;
+
+/// The aggregate and fleet stream expose whole-node observations.
+pub fn canvas_scope(verbs: &[Verb], caller: &Caller) -> Result<(), &'static str> {
+    if caller.limits.tenant.is_some() || caller.limits.services.is_some() {
+        return Err("arca_status");
+    }
+    [
+        "arca_status",
+        "node_metrics",
+        "service_list",
+        "service_status",
+    ]
+    .into_iter()
+    .find(|name| {
+        !verbs
+            .iter()
+            .find(|verb| verb.name == *name)
+            .is_some_and(|verb| caller.admits(verb))
+    })
+    .map_or(Ok(()), Err)
+}
+
 /// The server: the verb table, the token store, one handler per verb and the GET routes.
 pub struct Server {
     pub(crate) verbs: &'static [Verb],
@@ -104,6 +132,7 @@ pub struct Server {
     gets: Vec<(&'static str, &'static str, Arc<dyn GetHandler>)>,
     /// Each POST route other than `/mcp`: its path pattern, the verb that admits a caller to it, and its handler.
     posts: Vec<(&'static str, &'static str, Arc<dyn PostHandler>)>,
+    fleet_stream: Option<CanvasStream>,
     /// Whether the node only looks: it reads and answers, and changes nothing. Every answer of such a node says so.
     pub(crate) only_looks: bool,
     /// Where the line for an answer of "internal" goes: the process's standard error, unless a test collects it.
@@ -163,6 +192,7 @@ impl Server {
             handlers: HashMap::new(),
             gets: Vec::new(),
             posts: Vec::new(),
+            fleet_stream: None,
             only_looks: false,
             log: Arc::new(|line| eprintln!("{line}")),
             approver: None,
@@ -382,6 +412,15 @@ impl Server {
         self
     }
 
+    /// Adds the optional authenticated fleet event stream.
+    pub fn canvas_fleet_stream(
+        mut self,
+        stream: impl Fn(&HeaderMap) -> Response + Send + Sync + 'static,
+    ) -> Self {
+        self.fleet_stream = Some(Arc::new(stream));
+        self
+    }
+
     /// The router: `POST /mcp`, with the body limit, and the GET routes. Any request with an `Origin` is refused before the
     /// body is read.
     pub fn router(mut self) -> Router {
@@ -411,6 +450,27 @@ impl Server {
                 ),
             );
         }
+        if let Some(stream) = self.fleet_stream.take() {
+            let slots = Arc::new(logs::StreamSlots::default());
+            router = router.route(
+                FLEET_STREAM_PATH,
+                get(
+                    move |State(server): State<Arc<Server>>, headers: HeaderMap| async move {
+                        let Some(caller) = server.authenticate(&headers) else {
+                            return server.unauthorized(&headers);
+                        };
+                        if let Err(tool) = canvas_scope(server.verbs, &caller) {
+                            return server.forbidden(&caller, tool, false);
+                        }
+                        let Some(permit) = slots.try_acquire(&caller.token_id, None) else {
+                            return StatusCode::TOO_MANY_REQUESTS.into_response();
+                        };
+                        let deadline = tokio::time::Instant::now() + FLEET_STREAM_LIFETIME;
+                        bounded_fleet_stream(stream(&headers), permit, deadline)
+                    },
+                ),
+            );
+        }
         if self.handlers.contains_key("service_logs") {
             let slots = Arc::new(logs::StreamSlots::default());
             router = router.route(
@@ -426,6 +486,37 @@ impl Server {
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(Arc::new(self))
     }
+}
+
+fn bounded_fleet_stream(
+    response: Response,
+    permit: logs::StreamPermit,
+    deadline: tokio::time::Instant,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    let mut frames = body.into_data_stream();
+    let (tx, rx) = mpsc::channel(1);
+    // The producer releases the slot even when the client's body stops being polled.
+    tokio::spawn(async move {
+        let forward = async {
+            while let Ok(slot) = tx.reserve().await {
+                let Some(frame) = frames.next().await else {
+                    break;
+                };
+                let failed = frame.is_err();
+                slot.send(frame);
+                if failed {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            _ = tx.closed() => {},
+            _ = tokio::time::timeout_at(deadline, forward) => {},
+        }
+        drop(permit);
+    });
+    Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)))
 }
 
 /// Refuses a request that carries an `Origin` header, whatever its method or path, before any of its body is read.
@@ -1350,6 +1441,31 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{Backoff, bind_when_assigned, owner_admitted};
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_stream_releases_its_slot_at_300_seconds_even_when_the_body_is_unread() {
+        use super::{
+            Body, Bytes, FLEET_STREAM_LIFETIME, Response, bounded_fleet_stream, logs::StreamSlots,
+        };
+        use std::sync::Arc;
+
+        let slots = Arc::new(StreamSlots::default());
+        let _other = slots.try_acquire("caller", None).unwrap();
+        let permit = slots.try_acquire("caller", None).unwrap();
+        let frames = tokio_stream::iter(std::iter::repeat_with(|| {
+            Ok::<_, io::Error>(Bytes::from_static(b"frame"))
+        }));
+        let deadline = tokio::time::Instant::now() + FLEET_STREAM_LIFETIME;
+        let stalled =
+            bounded_fleet_stream(Response::new(Body::from_stream(frames)), permit, deadline);
+
+        tokio::time::sleep(Duration::from_secs(299)).await;
+        assert!(slots.try_acquire("caller", None).is_none());
+        tokio::time::sleep(Duration::from_millis(1001)).await;
+        assert!(slots.try_acquire("caller", None).is_some());
+        let buffered = axum::body::to_bytes(stalled.into_body(), 5).await.unwrap();
+        assert_eq!(buffered.as_ref(), b"frame");
+    }
 
     /// A backoff short enough for a test: 10 ms, doubling up to 40 ms, for 300 ms.
     const QUICK: Backoff = Backoff {

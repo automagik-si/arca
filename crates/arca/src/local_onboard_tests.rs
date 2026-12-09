@@ -60,6 +60,7 @@ impl Fixture {
                 ..Default::default()
             },
             managed_link: Mutex::new(None),
+            fleet: None,
         });
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -769,6 +770,7 @@ fn acp_discovery_falls_back_to_user_local_bin_dirs_when_path_omits_them() {
         deepseek: DeepSeek::new("http://localhost:1"),
         link_config: arca_link::Config::default(),
         managed_link: Mutex::new(None),
+        fleet: None,
     };
     assert_eq!(local.executable("claude"), Some(claude));
     assert_eq!(local.executable("codex"), Some(codex));
