@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.115.0 (2026-12-09)
+
+- feat(cx): add journaled Fractal-CX pools and signed sessions (#520)
+
 ## 0.114.0 (2026-12-09)
 
 - feat(metrics): add native sysupdate and smartctl host readers (#519)
