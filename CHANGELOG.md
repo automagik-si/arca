@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.112.0 (2026-12-09)
+
+- fix(fc-agent): use RNDADDENTROPY and RNDRESEEDCRNG when seeding guest RNG (#515)
+
 ## 0.111.0 (2026-12-09)
 
 - fix(deps): sync workspace crate versions in Cargo.lock to 0.110.0 (#516)
