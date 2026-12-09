@@ -412,6 +412,51 @@ fn key_answers_the_key_and_whether_the_store_has_it() {
 }
 
 #[test]
+fn class_key_tracks_image_contents_not_mtime() {
+    use std::fs::FileTimes;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let image = lab.dir.join("images/root.ext4");
+    let write_at = |bytes, seconds| {
+        fs::write(&image, bytes).unwrap();
+        let mtime = UNIX_EPOCH + Duration::from_secs(seconds);
+        fs::File::open(&image)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(mtime))
+            .unwrap();
+    };
+    let key = || {
+        let inputs =
+            arca_fc_helper::key_inputs(&settings, "vmlinux", "root.ext4", 2, 4096, BOOT).unwrap();
+        key_of(&inputs)
+    };
+    fs::write(lab.dir.join("images/vmlinux"), b"kernel").unwrap();
+    write_at(b"image-a", 1_000);
+    let original = key();
+    let original_metadata = fs::metadata(&image).unwrap();
+    write_at(b"image-b", 1_000);
+    let changed_metadata = fs::metadata(&image).unwrap();
+    assert_eq!(original_metadata.len(), changed_metadata.len());
+    assert_eq!(
+        original_metadata.modified().unwrap(),
+        changed_metadata.modified().unwrap()
+    );
+    let changed = key();
+    assert_ne!(
+        original, changed,
+        "a one-byte image edit must change the snapshot key"
+    );
+    write_at(b"image-b", 2_000);
+    assert_eq!(
+        changed,
+        key(),
+        "mtime alone must leave the snapshot key unchanged"
+    );
+}
+
+#[test]
 fn folders_another_user_may_write_are_refused() {
     let lab = Lab::user();
     assert!(lab.helper(&["list", "acme"]).status.success());
@@ -1772,6 +1817,25 @@ fn a_start_that_fails_while_making_its_jail_removes_the_folder_it_made() {
         );
         new_jail(&settings, "acme", name).expect("the name can be started again");
     }
+}
+
+#[test]
+fn list_recovers_a_jail_interrupted_before_its_pool_mark() {
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let name = "acme-2-4";
+    lab.jail("acme-2-5", "acme", &[]);
+    let interrupted = std::panic::catch_unwind(|| {
+        let _ = new_jail_then(&settings, "acme", name, || {
+            panic!("interrupted during mkdir")
+        });
+    });
+    assert!(interrupted.is_err());
+    assert!(settings.jail(name).is_dir());
+    assert!(!settings.jail(name).join("arca-pool").exists());
+    assert_eq!(list_jails(&settings, "acme").unwrap(), r#"["acme-2-5"]"#);
+    assert!(!settings.jail(name).exists());
+    new_jail(&settings, "acme", name).expect("the recovered name can be started again");
 }
 
 #[test]

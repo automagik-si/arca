@@ -12,12 +12,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Read as _, Write as _};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub mod workspace;
 pub use workspace::{
@@ -709,19 +710,29 @@ fn with_input(program: &str, args: &[&str], input: &str) -> Result<(), String> {
 }
 
 fn stamp(path: &Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |time| time.as_nanos());
-    Ok(format!("{}:{}:{modified}", path.display(), meta.len()))
+    let error_at = |error: io::Error| format!("{}: {error}", path.display());
+    let mut file = fs::File::open(path).map_err(error_at)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => hash.update(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error_at(error)),
+        }
+    }
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 /// What a class's snapshot is made from and restored on: a change to any of it makes a new snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyInputs {
-    /// The Firecracker binary, the kernel file and the root file: each by path, size and modification time.
+    /// The SHA-256 digests of the Firecracker binary, the kernel file and the root file.
     pub firecracker: String,
     pub kernel: String,
     pub rootfs: String,
@@ -735,22 +746,30 @@ pub struct KeyInputs {
     pub boot: String,
 }
 
-/// The key of a class's snapshot: 16 hex digits of its inputs hashed.
-pub fn key_of(inputs: &KeyInputs) -> String {
+/// The full content digest of the inputs to a Firecracker snapshot.
+pub fn key_digest(inputs: &KeyInputs) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"arca-fc-snapshot/1\n");
-    for line in [&inputs.firecracker, &inputs.kernel, &inputs.rootfs] {
-        hash.update(line.as_bytes());
-        hash.update(b"\n");
-    }
+    hash.update(b"arca-fc-snapshot/2\n");
     hash.update(format!("{} {}\n", inputs.cpus, inputs.mib).as_bytes());
-    for line in [&inputs.host_kernel, &inputs.cpu, &inputs.boot] {
+    for line in [
+        &inputs.firecracker,
+        &inputs.kernel,
+        &inputs.rootfs,
+        &inputs.host_kernel,
+        &inputs.cpu,
+        &inputs.boot,
+    ] {
         hash.update(line.len().to_string().as_bytes());
         hash.update(b":");
         hash.update(line.as_bytes());
         hash.update(b"\n");
     }
-    hash.finalize()
+    hash.finalize().into()
+}
+
+/// The key of a class's snapshot in the helper's existing 16-hex-digit protocol.
+pub fn key_of(inputs: &KeyInputs) -> String {
+    key_digest(inputs)
         .iter()
         .take(8)
         .map(|byte| format!("{byte:02x}"))
@@ -1184,6 +1203,47 @@ fn start_lock(settings: &Settings) -> Result<rustix::fd::OwnedFd, String> {
     .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+// Pool starts hold START_LOCK. This intent is cleared before a process or tap can
+// be created, so even a folder with an incomplete ownership mark can be removed.
+const STARTING_JAIL: &str = "arca-fc-starting-jail";
+
+fn clear_starting_jail(settings: &Settings) -> Result<(), String> {
+    let path = settings.jails.join(STARTING_JAIL);
+    fs::remove_file(&path)
+        .and_then(|()| fs::File::open(&settings.jails)?.sync_all())
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn recover_interrupted_jail(settings: &Settings) -> Result<(), String> {
+    let path = settings.jails.join(STARTING_JAIL);
+    let name = match fs::read_to_string(&path) {
+        Ok(name) => name,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    if !plain(&name, 63) {
+        return Err(format!("{}: invalid jail name", path.display()));
+    }
+    let jail = settings.jail(&name);
+    if let Some(_lock) = lock_jail(&jail)? {
+        remove_jail(&jail)?;
+    }
+    let parent = jail.parent().ok_or("a jail has a parent folder")?;
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| format!("{}: {error}", parent.display()))?;
+    clear_starting_jail(settings)
+}
+
+fn write_durable_mark(path: &Path, contents: &str) -> io::Result<()> {
+    let temp = path.with_extension("tmp");
+    let mut file = fs::File::create(&temp)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(temp, path)?;
+    fs::File::open(path.parent().expect("mark has a directory"))?.sync_all()
+}
+
 /// [`new_jail`], which calls `between` once the jail's folder is made and before its lock is held: for a test of what
 /// an end and another start of the same name may do meanwhile.
 pub fn new_jail_then(
@@ -1214,10 +1274,21 @@ fn make_jail(
     // checks the pool's reservation until it marks the jail under its own lock, so retirement always sees a jail
     // whose start has used the reservation.
     let making = start_lock(settings)?;
+    let pool_jail = pool != workspace::MARK;
+    if pool_jail {
+        recover_interrupted_jail(settings)?;
+    }
     check()?;
     folder(parent, FOLDER_MODE)?;
-    if fs::symlink_metadata(&jail).is_ok() {
-        return Err(format!("the jail {name} exists already"));
+    match fs::symlink_metadata(&jail) {
+        Ok(_) => return Err(format!("the jail {name} exists already")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", jail.display())),
+    }
+    if pool_jail {
+        let starting = settings.jails.join(STARTING_JAIL);
+        write_durable_mark(&starting, name)
+            .map_err(|error| format!("{}: {error}", starting.display()))?;
     }
     let root_user = rustix::process::geteuid().is_root();
     let new_folder = |folder: &Path| {
@@ -1256,11 +1327,20 @@ fn make_jail(
         .map_err(|error| format!("{}: {error}", log.display()))?;
         fs::set_permissions(&log, fs::Permissions::from_mode(0o640))
             .map_err(|error| format!("{}: {error}", log.display()))?;
-        fs::write(&mark, pool).map_err(|error| format!("{}: {error}", mark.display()))
+        if !pool_jail {
+            return fs::write(&mark, pool).map_err(|error| format!("{}: {error}", mark.display()));
+        }
+        write_durable_mark(&mark, pool).map_err(|error| format!("{}: {error}", mark.display()))?;
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| format!("{}: {error}", parent.display()))?;
+        clear_starting_jail(settings)
     });
-    drop(making);
     match made {
-        Ok(()) => Ok((root, lock)),
+        Ok(()) => {
+            drop(making);
+            Ok((root, lock))
+        }
         Err(why) => Err(unmade(&jail, why)),
     }
 }
@@ -1277,7 +1357,13 @@ fn unmade(made: &Path, why: String) -> String {
 /// to delete it. A write that fails removes the mark, so an end reads none (no tap was made) rather than an empty one.
 pub fn mark_slot(jail: &Path, slot: u32) -> Result<(), String> {
     let mark = jail.join("arca-slot");
-    fs::write(&mark, slot.to_string()).map_err(|error| {
+    let write = || {
+        if fs::symlink_metadata(&mark).is_ok_and(|metadata| metadata.is_symlink()) {
+            return Err(io::Error::other("the slot mark is a link"));
+        }
+        write_durable_mark(&mark, &slot.to_string())
+    };
+    write().map_err(|error| {
         let why = format!("{}: {error}", mark.display());
         match fs::remove_file(&mark) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -1644,6 +1730,7 @@ fn reconcile_pools(
     net_down: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), String> {
     let _lock = start_lock(settings)?;
+    recover_interrupted_jail(settings)?;
     let mut ranges = pool_ranges(settings)?;
     let mut jails = pool_jails(settings)?;
     for pool in ranges.keys() {
@@ -1909,6 +1996,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
 /// its start, and its sweep ends those it does not know.
 pub fn list_jails(settings: &Settings, pool: &str) -> Result<String, String> {
     let _lock = start_lock(settings)?;
+    recover_interrupted_jail(settings)?;
     let names = pool_jails(settings)?.remove(pool).unwrap_or_default();
     Ok(json!(names).to_string())
 }
