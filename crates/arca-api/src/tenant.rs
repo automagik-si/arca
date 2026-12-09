@@ -155,6 +155,20 @@ mod tests {
     }
 
     #[test]
+    fn cx_open_rejects_another_tenant_and_injects_the_bound_tenant() {
+        let cx_open = verb("cx_open").unwrap();
+        let mut foreign = json!({"tenant_id":"ijklmnop"});
+        assert_eq!(
+            resolve(cx_open, "abcdefgh", &mut foreign).unwrap_err(),
+            "the call names another tenant"
+        );
+        let mut implicit = json!({});
+        resolve(cx_open, "abcdefgh", &mut implicit).unwrap();
+        assert_eq!(implicit["tenant_id"], "abcdefgh");
+        resolve(cx_open, "abcdefgh", &mut implicit).unwrap();
+    }
+
+    #[test]
     fn tenant_labels_are_short_single_lines_without_outer_whitespace() {
         use crate::limits::tenant_label_ok;
 

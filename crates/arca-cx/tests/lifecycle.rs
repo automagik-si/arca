@@ -8,17 +8,33 @@ use arca_kernel::identity::NodeKey;
 use arca_mvm_engine::LaunchError;
 use arca_mvm_engine::drain::DrainRouter;
 use arca_mvm_engine::fake::FakeHelper;
-use arca_mvm_engine::helper::Command;
+use arca_mvm_engine::helper::{Command, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE, Subnet};
 use arca_mvm_engine::journal::JournalRecord;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
 const POOL: &str = "cx-test";
-const TENANT: &str = "abcdefgh";
+const TENANT: &str = "tenant-a";
+const OTHER_POOL: &str = "cx-other";
+const OTHER_TENANT: &str = "tenant-b";
+// The production subnet parser accepts only RFC 1918 pool networks.
+const SUBNET: &str = "192.168.77.0/28";
+const OTHER_SUBNET: &str = "192.168.78.0/28";
 const SECRET: &str = "unique-tenant-fixture";
 const ROOTFS: &str = "cx-fixture";
+const TENANT_TOKEN: &str = "Bearer fixture-tenant";
+const OTHER_TOKEN: &str = "Bearer other-tenant";
+const OWNER_TOKEN: &str = "Bearer fixture-owner";
+const DEFAULT_BUDGET: Budget = Budget {
+    max_instances: 2,
+    max_cpu: 2,
+    max_memory_mib: 256,
+    idle_ttl_seconds: 4,
+    max_lifetime_seconds: 10,
+};
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -39,13 +55,42 @@ impl Drop for Scratch {
 struct Rig {
     manager: Arc<Manager>,
     helper: FakeHelper,
+    other_helper: Option<FakeHelper>,
     foreign: NodeKey,
-    _scratch: Scratch,
+    scratch: Scratch,
 }
 impl Rig {
     fn new(router: Option<Arc<dyn DrainRouter + Send + Sync>>) -> Self {
+        Self::open(router, false)
+    }
+
+    fn open(router: Option<Arc<dyn DrainRouter + Send + Sync>>, two_pools: bool) -> Self {
         let scratch = Scratch::new();
         let helper = FakeHelper::new(&scratch.0);
+        // The fake List reports its entire inventory. Give each pool its own.
+        let other_helper = two_pools.then(|| FakeHelper::new(&scratch.0.join("b")));
+        let foreign = NodeKey::generate();
+        let manager = Self::manager(&scratch, &helper, other_helper.as_ref(), &foreign);
+        let manager = if let Some(router) = router {
+            manager.with_drain_router(router)
+        } else {
+            manager
+        };
+        Self {
+            manager: Arc::new(manager),
+            helper,
+            other_helper,
+            foreign,
+            scratch,
+        }
+    }
+
+    fn manager(
+        scratch: &Scratch,
+        helper: &FakeHelper,
+        other_helper: Option<&FakeHelper>,
+        foreign: &NodeKey,
+    ) -> Manager {
         let cid = |generation: &str, image: &str| CatalogClass {
             rootfs_ref: image.into(),
             gen_id: generation.into(),
@@ -55,41 +100,45 @@ impl Rig {
             ram_mib: 128,
             max_scratch_mib: 32,
         };
-        let backend = Firecracker::new(
-            POOL.into(),
-            PoolConfig {
-                tenant: TENANT.into(),
-                subnet: "192.168.77.0/28".into(),
-                uid_range: 17,
-                dns: vec!["192.0.2.53".parse().unwrap()],
-                kernel: "vmlinux".into(),
-                helper: vec!["fake".into()],
-                egress: vec![],
-                classes: vec![cid("gen-0001", ROOTFS), cid("gen-0002", "cx-next")],
-            },
-            Arc::new(helper.clone()),
-        )
-        .unwrap()
-        .with_health_probe(Arc::new(|_| true));
-        let foreign = NodeKey::generate();
+        let backend = |pool: &str, tenant: &str, subnet: &str, uid_range, helper: &FakeHelper| {
+            Firecracker::new(
+                pool.into(),
+                PoolConfig {
+                    tenant: tenant.into(),
+                    subnet: subnet.into(),
+                    uid_range,
+                    dns: vec!["192.0.2.53".parse().unwrap()],
+                    kernel: "vmlinux".into(),
+                    helper: vec!["fake".into()],
+                    egress: vec![],
+                    classes: vec![cid("gen-0001", ROOTFS), cid("gen-0002", "cx-next")],
+                },
+                Arc::new(helper.clone()),
+            )
+            .unwrap()
+            .with_health_probe(Arc::new(|_| true))
+        };
+        let mut backends = vec![(backend(POOL, TENANT, SUBNET, 17, helper), DEFAULT_BUDGET)];
+        if let Some(other_helper) = other_helper {
+            backends.push((
+                backend(OTHER_POOL, OTHER_TENANT, OTHER_SUBNET, 18, other_helper),
+                DEFAULT_BUDGET,
+            ));
+        }
         let observed = helper.clone();
-        let manager = Manager::open(
+        let observed_other = other_helper.cloned();
+        Manager::open(
             &scratch.0.join("test"),
             "test-cluster".into(),
             NodeKey::generate(),
             vec![foreign.public()],
-            vec![(
-                backend,
-                Budget {
-                    max_instances: 2,
-                    max_cpu: 2,
-                    max_memory_mib: 256,
-                    idle_ttl_seconds: 4,
-                    max_lifetime_seconds: 10,
-                },
-            )],
+            backends,
             Arc::new(move |tenant, names| {
-                assert_eq!(tenant, TENANT);
+                let observed = match tenant {
+                    TENANT => &observed,
+                    OTHER_TENANT => observed_other.as_ref().unwrap(),
+                    _ => panic!("unexpected tenant"),
+                };
                 assert!(
                     observed
                         .cx_calls()
@@ -102,17 +151,25 @@ impl Rig {
                     .collect())
             }),
         )
-        .unwrap();
-        let manager = if let Some(router) = router {
-            manager.with_drain_router(router)
-        } else {
-            manager
-        };
+        .unwrap()
+    }
+
+    fn restart(self) -> Self {
+        let Self {
+            manager,
+            helper,
+            other_helper,
+            foreign,
+            scratch,
+        } = self;
+        drop(manager);
+        let manager = Self::manager(&scratch, &helper, other_helper.as_ref(), &foreign);
         Self {
             manager: Arc::new(manager),
             helper,
+            other_helper,
             foreign,
-            _scratch: scratch,
+            scratch,
         }
     }
     fn assert_empty(&self) {
@@ -127,19 +184,23 @@ impl Rig {
             (0, 0, 0, 0)
         );
         assert!(self.helper.jails().is_empty());
+        if let Some(helper) = &self.other_helper {
+            assert!(helper.jails().is_empty());
+        }
     }
     fn app(&self) -> axum::Router {
         http::router(
             self.manager.clone(),
             Arc::new(|headers| {
                 let tenant = match headers.get("authorization")?.to_str().ok()? {
-                    "Bearer fixture-tenant" => TENANT,
-                    "Bearer other-tenant" => "hijklmnq",
+                    TENANT_TOKEN => Some(TENANT),
+                    OTHER_TOKEN => Some(OTHER_TENANT),
+                    OWNER_TOKEN => None,
                     _ => return None,
                 };
                 Some(http::Access {
-                    tenant: Some(tenant.into()),
-                    owner: false,
+                    tenant: tenant.map(str::to_owned),
+                    owner: tenant.is_none(),
                     spawn: true,
                     touch: true,
                     close: true,
@@ -157,7 +218,7 @@ fn request(key: &str) -> SpawnRequest {
         "tenant_id": TENANT,
         "role": "cx",
         "person_key_hmac": format!("hmac:{}", "c".repeat(64)),
-        "session_id": "cx-fixture-session",
+        "session_id": format!("cx-fixture-session-{key}"),
         "idempotency_key": key,
         "rootfs_ref": ROOTFS,
         "gen_id": "gen-0001",
@@ -200,7 +261,7 @@ async fn wire_admits_secret_free_classes_and_pins_follow_up_requests() {
     rig.manager.maintain();
     rig.assert_empty();
     let app = rig.app();
-    let token = "Bearer fixture-tenant";
+    let token = TENANT_TOKEN;
     let spawn = |key| serde_json::to_value(request(key)).unwrap();
     let response = http_call(
         &app,
@@ -215,12 +276,8 @@ async fn wire_admits_secret_free_classes_and_pins_follow_up_requests() {
     let first = response_json(response).await;
     assert_eq!(first["state"], "ready");
     assert_eq!(first["handle"], first["session_handle"]);
-    assert!(
-        first["endpoint"]
-            .as_str()
-            .unwrap()
-            .starts_with("http://192.168.77.")
-    );
+    let guest = Subnet::parse(SUBNET).unwrap().guest(0);
+    assert_eq!(first["endpoint"], format!("http://{guest}:7700"));
     assert!(first["expires_at"].as_str().unwrap().ends_with('Z'));
     let id = first["vm_id"].as_str().unwrap();
     let signed = first["session_handle"].as_str().unwrap();
@@ -295,16 +352,9 @@ async fn wire_admits_secret_free_classes_and_pins_follow_up_requests() {
         403
     );
     assert_eq!(
-        http_call(
-            &app,
-            "POST",
-            &touch,
-            "Bearer other-tenant",
-            Some(signed),
-            ttl.clone()
-        )
-        .await
-        .status(),
+        http_call(&app, "POST", &touch, OTHER_TOKEN, Some(signed), ttl.clone())
+            .await
+            .status(),
         403
     );
     assert_eq!(
@@ -351,7 +401,6 @@ async fn wire_admits_secret_free_classes_and_pins_follow_up_requests() {
     assert_eq!(sse.status(), StatusCode::OK);
     assert_eq!(sse.headers()["content-type"], "text/event-stream");
     let mut body = sse.into_body().into_data_stream();
-    use futures_util::StreamExt as _;
     let event = tokio::time::timeout(Duration::from_secs(2), body.next())
         .await
         .unwrap()
@@ -391,6 +440,164 @@ async fn wire_admits_secret_free_classes_and_pins_follow_up_requests() {
     ] {
         assert!(!event.contains(private));
     }
+}
+
+fn other_request(key: &str) -> SpawnRequest {
+    SpawnRequest {
+        pool: Some(OTHER_POOL.into()),
+        tenant_id: OTHER_TENANT.into(),
+        ..request(key)
+    }
+}
+
+#[tokio::test]
+async fn tenant_cannot_spawn_in_another_tenants_pool() {
+    let rig = Rig::open(None, true);
+    let before = rig.helper.commands().len();
+    let other = rig.other_helper.as_ref().unwrap();
+    let other_before = other.commands().len();
+    let response = http_call(
+        &rig.app(),
+        "POST",
+        "/v1/microvms/spawn",
+        TENANT_TOKEN,
+        None,
+        serde_json::to_value(other_request("other")).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+    assert_eq!(rig.helper.commands().len(), before);
+    assert_eq!(other.commands().len(), other_before);
+    rig.assert_empty();
+    assert_eq!(rig.manager.status(None, OTHER_POOL).unwrap().instances, 0);
+}
+
+#[tokio::test]
+async fn touch_and_delete_require_the_handle_for_that_instance() {
+    let rig = Rig::new(None);
+    let first = rig.manager.spawn(request("first")).await.unwrap();
+    let second = rig.manager.spawn(request("second")).await.unwrap();
+    assert_ne!(first.vm_id, second.vm_id);
+    let app = rig.app();
+    let path = format!("/v1/microvms/{}", first.vm_id);
+    let before = rig.helper.commands().len();
+    let touched = http_call(
+        &app,
+        "POST",
+        &format!("{path}/touch"),
+        TENANT_TOKEN,
+        Some(&second.handle),
+        json!({"idle_ttl_s": 1}),
+    )
+    .await;
+    let closed = http_call(
+        &app,
+        "DELETE",
+        &path,
+        TENANT_TOKEN,
+        Some(&second.handle),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(touched.status(), 403);
+    assert_eq!(closed.status(), 403);
+    assert_eq!(rig.helper.commands().len(), before);
+    let replay = rig.manager.spawn(request("first")).await.unwrap();
+    assert_eq!(replay.vm_id, first.vm_id);
+    assert_eq!(replay.expires_at_ms, first.expires_at_ms);
+    rig.manager.close(&first.vm_id, None, None, true).unwrap();
+    rig.manager.close(&second.vm_id, None, None, true).unwrap();
+    rig.assert_empty();
+}
+
+#[tokio::test]
+async fn only_an_owner_can_delete_without_a_handle() {
+    let rig = Rig::new(None);
+    let session = rig.manager.spawn(request("first")).await.unwrap();
+    let app = rig.app();
+    let path = format!("/v1/microvms/{}", session.vm_id);
+    let before = rig.helper.commands().len();
+    assert_eq!(
+        http_call(&app, "DELETE", &path, TENANT_TOKEN, None, Value::Null)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(rig.helper.commands().len(), before);
+    assert_eq!(rig.manager.status(None, POOL).unwrap().instances, 1);
+    assert_eq!(
+        http_call(&app, "DELETE", &path, OWNER_TOKEN, None, Value::Null)
+            .await
+            .status(),
+        204
+    );
+    rig.assert_empty();
+}
+
+#[tokio::test]
+async fn tenant_sse_receives_only_events_for_its_pool() {
+    async fn next_lifecycle(body: &mut axum::body::BodyDataStream) -> Value {
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let data = std::str::from_utf8(&frame)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        serde_json::from_str(data).unwrap()
+    }
+
+    let rig = Rig::open(None, true);
+    let app = rig.app();
+    let path = "/v1/microvms/events";
+    let tenant = http_call(&app, "GET", path, TENANT_TOKEN, None, Value::Null).await;
+    let owner = http_call(&app, "GET", path, OWNER_TOKEN, None, Value::Null).await;
+    assert_eq!(tenant.status(), 200);
+    assert_eq!(owner.status(), 200);
+    let mut tenant = tenant.into_body().into_data_stream();
+    let mut owner = owner.into_body().into_data_stream();
+    rig.manager.maintain();
+
+    // Confirm the other pool's event is in the feed before publishing the marker.
+    let other = rig.manager.spawn(other_request("other")).await.unwrap();
+    let event = next_lifecycle(&mut owner).await;
+    assert_eq!(event["pool"], OTHER_POOL);
+    assert_eq!(event["instanceId"], other.vm_id);
+    let own = rig.manager.spawn(request("own")).await.unwrap();
+    let event = next_lifecycle(&mut tenant).await;
+    assert_eq!(event["pool"], POOL);
+    assert_eq!(event["instanceId"], own.vm_id);
+    rig.manager.close(&own.vm_id, None, None, true).unwrap();
+    rig.manager.close(&other.vm_id, None, None, true).unwrap();
+    rig.assert_empty();
+}
+
+#[tokio::test]
+async fn sse_releases_a_stream_slot_when_the_body_drops() {
+    let rig = Rig::new(None);
+    let app = rig.app();
+    let subscribe = || {
+        http_call(
+            &app,
+            "GET",
+            "/v1/microvms/events",
+            TENANT_TOKEN,
+            None,
+            Value::Null,
+        )
+    };
+    let mut streams = Vec::new();
+    for _ in 0..64 {
+        let stream = subscribe().await;
+        assert_eq!(stream.status(), 200);
+        streams.push(stream);
+    }
+    assert_eq!(subscribe().await.status(), 429);
+    drop(streams.pop());
+    assert_eq!(subscribe().await.status(), 200);
 }
 
 #[tokio::test]
@@ -452,6 +659,84 @@ async fn idle_reap_returns_cpu_memory_and_jails_to_zero() {
             .touch(&session.vm_id, &session.handle, Some(TENANT), 1),
         Err(Error::SessionLost)
     ));
+    rig.assert_empty();
+}
+
+#[test]
+fn distinct_sessions_reuse_a_ready_class_and_recover_a_missing_snapshot() {
+    let rig = Rig::new(None);
+    let seed = rig.manager.spawn_blocking(request("seed")).unwrap();
+    rig.manager.close(&seed.vm_id, None, None, true).unwrap();
+    // Reopening clears the in-memory cache while preserving the ready snapshot.
+    let rig = rig.restart();
+    let before = rig.helper.commands().len();
+    let first = rig.manager.spawn_blocking(request("first")).unwrap();
+    let between = rig.helper.commands().len();
+    let second = rig.manager.spawn_blocking(request("second")).unwrap();
+    assert_ne!(first.vm_id, second.vm_id);
+    let commands = rig.helper.commands();
+    let class_calls = |calls: &[Command]| {
+        let keys = calls
+            .iter()
+            .filter(|call| matches!(call, Command::Key { .. }));
+        let ends = calls
+            .iter()
+            .filter(|call| matches!(call, Command::End { name, .. } if name.contains("-cxb-")));
+        (keys.count(), ends.count())
+    };
+    assert_eq!(class_calls(&commands[before..between]), (1, 1));
+    assert_eq!(class_calls(&commands[between..]), (0, 0));
+    rig.manager.close(&first.vm_id, None, None, true).unwrap();
+    rig.manager.close(&second.vm_id, None, None, true).unwrap();
+
+    let key = commands[before..]
+        .iter()
+        .find_map(|command| match command {
+            Command::JailRestore { key, .. } => Some(key),
+            _ => None,
+        })
+        .unwrap();
+    for file in [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY] {
+        std::fs::remove_file(rig.helper.store().join(POOL).join(key).join(file)).unwrap();
+        let before = rig.helper.commands().len();
+        assert!(matches!(
+            rig.manager.spawn_blocking(request("missing")),
+            Err(Error::Unavailable)
+        ));
+        rig.assert_empty();
+        let between = rig.helper.commands().len();
+        let recovered = rig.manager.spawn_blocking(request("recovered")).unwrap();
+        let commands = rig.helper.commands();
+        assert_eq!(class_calls(&commands[before..between]), (0, 0));
+        assert_eq!(class_calls(&commands[between..]), (1, 2));
+        rig.manager
+            .close(&recovered.vm_id, None, None, true)
+            .unwrap();
+        rig.assert_empty();
+    }
+}
+
+#[test]
+fn pool_set_budget_survives_manager_restart() {
+    let rig = Rig::new(None);
+    let changed = Budget {
+        max_instances: 1,
+        max_cpu: 1,
+        max_memory_mib: 128,
+        idle_ttl_seconds: 3,
+        max_lifetime_seconds: 9,
+    };
+    rig.manager
+        .set_budget(&rig.scratch.0.join("test"), POOL, changed)
+        .unwrap();
+    let rig = rig.restart();
+    assert_eq!(rig.manager.status(None, POOL).unwrap().budget, changed);
+    let first = rig.manager.spawn_blocking(request("first")).unwrap();
+    assert!(matches!(
+        rig.manager.spawn_blocking(request("second")),
+        Err(Error::Capacity)
+    ));
+    rig.manager.close(&first.vm_id, None, None, true).unwrap();
     rig.assert_empty();
 }
 

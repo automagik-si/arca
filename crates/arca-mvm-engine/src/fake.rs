@@ -24,7 +24,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::helper::{
     API_SOCKET, Command, FIRECRACKER_LOG, Helper, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE,
-    VSOCK_SOCKET, WorkspaceCommand,
+    VSOCK_SOCKET, WorkspaceCommand, class_snapshot_present,
 };
 use crate::LaunchError;
 
@@ -682,12 +682,7 @@ impl FakeHelper {
             Command::Key { pool, .. } => {
                 let digest = fake_digest(command);
                 let key = &digest[..16];
-                let present = self
-                    .store()
-                    .join(pool)
-                    .join(key)
-                    .join(SNAPSHOT_MEMORY)
-                    .exists();
+                let present = class_snapshot_present(&self.store().join(pool).join(key));
                 Ok(json!({ "key": key, "digest": digest, "present": present }).to_string())
             }
             Command::JailBoot { name, slot, .. } => {
@@ -712,7 +707,7 @@ impl FakeHelper {
                 ..
             } => {
                 let class = self.store().join(pool).join(key);
-                if !class.join(SNAPSHOT_MEMORY).exists() {
+                if !class_snapshot_present(&class) {
                     return Err(refused(format!("pool {pool} has no snapshot {key}")));
                 }
                 let root = self.jail_root(name);

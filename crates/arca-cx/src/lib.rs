@@ -6,6 +6,7 @@ pub mod http;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -264,6 +265,7 @@ struct Pool {
     backend: Firecracker,
     state: Mutex<PoolState>,
     events: Arc<Events>,
+    reaping: Arc<AtomicBool>,
 }
 
 pub struct Manager {
@@ -330,6 +332,7 @@ impl Manager {
                 Arc::new(Pool {
                     backend,
                     events: events.clone(),
+                    reaping: Arc::new(AtomicBool::new(false)),
                     state: Mutex::new(PoolState {
                         journal,
                         admission,
@@ -447,7 +450,7 @@ impl Manager {
         let class = pool
             .backend
             .class(index, &cancelled)
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|error| launch_failed("prepare class", error))?;
         if cancelled() {
             return Err(Error::Unavailable);
         }
@@ -497,21 +500,21 @@ impl Manager {
             let created = pool.step(generation, InstanceState::Creating, &cancelled)?;
             let root = pool
                 .backend
-                .create(&created.jail, &class, slot)
-                .map_err(|_| Error::Unavailable)?;
+                .create(&created.jail, index, &class, slot)
+                .map_err(|error| launch_failed("create restore jail", error))?;
             pool.step(generation, InstanceState::Restoring, &cancelled)?;
             pool.backend
                 .restore(&root, slot)
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|error| launch_failed("load snapshot", error))?;
             pool.step(generation, InstanceState::Identifying, &cancelled)?;
             pool.backend
                 .identify(&root, &id, slot)
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|error| launch_failed("identify guest", error))?;
             if cancelled() {
                 return Err(Error::Unavailable);
             }
             let mut secrets = (self.secrets)(&request.tenant_id, &request.secret_names)
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|error| launch_failed("resolve secrets", error))?;
             if secrets.len() != request.secret_names.len()
                 || !request
                     .secret_names
@@ -531,7 +534,7 @@ impl Manager {
             });
             pool.backend
                 .agent(&root, &start)
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|error| launch_failed("start guest", error))?;
             if !pool.backend.ready(&root, slot, &cancelled) {
                 return Err(Error::Unavailable);
             }
@@ -739,11 +742,34 @@ impl Manager {
                     if Instant::now() >= next_reap {
                         next_reap = Instant::now() + Duration::from_secs(1);
                         let router = router.clone();
-                        tokio::task::spawn_blocking(move || pool.reap(router));
+                        let reaping = pool.reaping.clone();
+                        drop(schedule_reap(&reaping, move || pool.reap(router)));
                     }
                 }
             });
         }
+    }
+}
+
+fn schedule_reap(
+    reaping: &Arc<AtomicBool>,
+    reap: impl FnOnce() + Send + 'static,
+) -> Option<tokio::task::JoinHandle<()>> {
+    reaping
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    let guard = ReapGuard(reaping.clone());
+    Some(tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        reap();
+    }))
+}
+
+struct ReapGuard(Arc<AtomicBool>);
+
+impl Drop for ReapGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -882,7 +908,7 @@ impl Pool {
         }
     }
 
-    fn reap(self: Arc<Self>, router: Option<Arc<dyn DrainRouter + Send + Sync>>) {
+    fn reap(&self, router: Option<Arc<dyn DrainRouter + Send + Sync>>) {
         self.reconcile();
         let (expired, failed) = {
             let state = lock(&self.state);
@@ -912,12 +938,9 @@ impl Pool {
         for (generation, id) in failed {
             let _ = self.destroy(generation, &id);
         }
+        // Keep the tick in flight through all helper calls, including expired drains.
         for generation in expired {
-            let pool = self.clone();
-            let router = router.clone();
-            tokio::task::spawn_blocking(move || {
-                let _ = pool.drain(generation, router.as_deref());
-            });
+            let _ = self.drain(generation, router.as_deref());
         }
     }
 }
@@ -992,6 +1015,7 @@ struct Pending {
     id: String,
     armed: bool,
 }
+
 impl Pending {
     fn destroy(mut self) {
         self.armed = false;
@@ -1019,6 +1043,27 @@ fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn launch_failed(stage: &str, error: LaunchError) -> Error {
+    // Helper stderr and guest responses can contain paths or request data.
+    let cause = match error.0.as_str() {
+        "CX spawn cancelled" => return Error::Unavailable,
+        "CX class snapshot missing" => "class snapshot missing",
+        "invalid class key reply" | "invalid class digest reply" => "invalid class key reply",
+        "restored CX supervisor did not become ready" => "guest supervisor timed out",
+        "CX guest exchange failed" => "guest exchange failed",
+        "CX secret is not configured" => "secret is not configured",
+        "could not open CX secret" => "secret file could not be opened",
+        "could not read CX secret"
+        | "CX secret must be a private regular file"
+        | "CX secret exceeds its size limit" => "secret file failed validation or read",
+        message if message.starts_with("the root helper") => "root helper failed",
+        message if message.starts_with("Firecracker") => "Firecracker API failed",
+        _ => "backend error",
+    };
+    eprintln!("arca-cx: {stage}: {cause}");
+    Error::Unavailable
 }
 
 fn random<const N: usize>() -> Result<[u8; N], Error> {
@@ -1063,4 +1108,58 @@ fn write_budget(dir: &Path, budget: Budget) -> std::io::Result<()> {
     file.sync_all()?;
     std::fs::rename(part, dir.join("budget.json"))?;
     std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    #[tokio::test]
+    async fn a_blocked_reap_skips_the_next_tick_and_releases_its_guard() {
+        let reaping = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered, in_helper) = tokio::sync::oneshot::channel();
+        let (release, blocked) = mpsc::channel();
+        let observed = calls.clone();
+        let first = schedule_reap(&reaping, move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), in_helper)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let observed = calls.clone();
+        assert!(
+            schedule_reap(&reaping, move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+            })
+            .is_none()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        release.send(()).unwrap();
+        first.await.unwrap();
+
+        let observed = calls.clone();
+        schedule_reap(&reaping, move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap()
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_reap_releases_its_guard() {
+        let reaping = Arc::new(AtomicBool::new(false));
+        let failed = schedule_reap(&reaping, || panic!("fixture reap failure")).unwrap();
+        assert!(failed.await.unwrap_err().is_panic());
+        schedule_reap(&reaping, || {}).unwrap().await.unwrap();
+    }
 }

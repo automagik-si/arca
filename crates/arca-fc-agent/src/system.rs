@@ -729,6 +729,47 @@ mod tests {
     }
 
     #[test]
+    fn cx_start_materializes_private_secrets_before_starting_once() {
+        let machine = Record::default();
+        let cx = guest(Role::Cx, &machine);
+        let mut start = CxStart {
+            policy: crate::CxPolicy {
+                network: crate::CxNetwork::Airgapped,
+                scratch_mib: 24,
+            },
+            secrets: Default::default(),
+        };
+        for name in ["/", "..", "bad\0name", ""] {
+            start.secrets.insert(name.into(), "fixture".into());
+            assert!(cx.cx_start(&start).is_err(), "accepted {name:?}");
+            assert!(machine.steps().is_empty());
+            start.secrets.clear();
+        }
+
+        start.secrets = [
+            ("FIRST".into(), "first-value".into()),
+            ("SECOND".into(), "second-value".into()),
+        ]
+        .into();
+        cx.cx_start(&start).unwrap();
+        let steps = machine.steps();
+        assert_eq!(
+            steps,
+            [
+                "mkdir /run/arca-cx 700",
+                "mkdir /run/arca-secrets 700",
+                "run mount -t tmpfs -o nosuid,nodev,noexec,mode=0700,size=24M tmpfs /data",
+                r#"write /run/arca-cx/policy.json 600 "{\"network\":\"airgapped\",\"scratchMib\":24}""#,
+                r#"write /run/arca-secrets/FIRST 600 "first-value""#,
+                r#"write /run/arca-secrets/SECOND 600 "second-value""#,
+                "run systemctl start arca-cx.service",
+            ]
+        );
+        assert!(cx.cx_start(&start).is_err());
+        assert_eq!(machine.steps(), steps);
+    }
+
+    #[test]
     fn workspace_release_reads_the_follow_record() {
         use std::io::{BufRead as _, BufReader};
 

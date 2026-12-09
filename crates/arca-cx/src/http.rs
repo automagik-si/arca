@@ -13,13 +13,14 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::{Error, Manager, SpawnRequest, lock, now_ms};
 
 pub const HANDLE_HEADER: &str = "x-arca-session-handle";
 const EVENT_SPACING: Duration = Duration::from_millis(50);
 const HISTORY_LIMIT: usize = 4096;
+const MAX_SSE_STREAMS: usize = 64;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,6 +58,7 @@ struct Feed {
 pub(crate) struct Events {
     feed: Mutex<Feed>,
     changed: watch::Sender<u64>,
+    streams: Arc<Semaphore>,
 }
 
 impl Events {
@@ -64,6 +66,7 @@ impl Events {
         Self {
             feed: Mutex::new(Feed::default()),
             changed: watch::channel(0).0,
+            streams: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
         }
     }
 
@@ -101,14 +104,23 @@ impl Events {
             }
             feed.history.push_back((seq, event));
         }
-        self.changed.send_replace(feed.seq);
+        let seq = feed.seq;
+        drop(feed);
+        self.changed.send_if_modified(|published| {
+            if *published >= seq {
+                return false;
+            }
+            *published = seq;
+            true
+        });
     }
 
     fn next(&self, after: u64, pools: &BTreeSet<String>) -> Option<(u64, Lifecycle)> {
         let feed = lock(&self.feed);
+        let start = feed.history.partition_point(|(seq, _)| *seq <= after);
         feed.history
-            .iter()
-            .find(|(seq, event)| *seq > after && pools.contains(&event.pool))
+            .range(start..)
+            .find(|(_, event)| pools.contains(&event.pool))
             .cloned()
     }
 }
@@ -277,6 +289,12 @@ async fn events(
     Query(since): Query<Since>,
 ) -> Result<impl IntoResponse, HttpError> {
     let access = http.access(&headers, |access| access.events)?;
+    let feed = http.manager.events.clone();
+    let permit = feed
+        .streams
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::Capacity)?;
     let names: BTreeSet<String> = http
         .manager
         .pools
@@ -288,7 +306,6 @@ async fn events(
         })
         .cloned()
         .collect();
-    let feed = http.manager.events.clone();
     let updates = feed.changed.subscribe();
     let cursor = headers
         .get("last-event-id")
@@ -297,8 +314,8 @@ async fn events(
         .or(since.since_seq)
         .unwrap_or(0);
     let stream = futures_util::stream::unfold(
-        (feed, updates, names, cursor),
-        |(feed, mut updates, names, mut cursor)| async move {
+        (feed, updates, names, cursor, permit),
+        |(feed, mut updates, names, mut cursor, permit)| async move {
             loop {
                 if let Some((seq, event)) = feed.next(cursor, &names) {
                     cursor = seq;
@@ -306,7 +323,7 @@ async fn events(
                         .id(seq.to_string())
                         .event("instance.lifecycle")
                         .json_data(event);
-                    return Some((message, (feed, updates, names, cursor)));
+                    return Some((message, (feed, updates, names, cursor, permit)));
                 }
                 updates.changed().await.ok()?;
             }

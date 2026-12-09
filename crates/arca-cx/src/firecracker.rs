@@ -68,6 +68,7 @@ pub struct Firecracker {
     pub(crate) live_slots: u32,
     pub(crate) helper: Arc<dyn Helper>,
     pub(crate) building: Mutex<()>,
+    classes: Mutex<Vec<Option<Arc<Class>>>>,
     probe: Arc<HealthProbe>,
 }
 
@@ -124,6 +125,7 @@ impl Firecracker {
             };
             Command::parse(&key.args()).map_err(LaunchError)?;
         }
+        let classes = Mutex::new(vec![None; config.classes.len()]);
         Ok(Self {
             pool,
             config,
@@ -131,6 +133,7 @@ impl Firecracker {
             live_slots: slot_count - class_count,
             helper,
             building: Mutex::new(()),
+            classes,
             probe: Arc::new(alex_healthy),
         })
     }
@@ -173,8 +176,24 @@ impl Firecracker {
         &self,
         index: usize,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Class, LaunchError> {
+    ) -> Result<Arc<Class>, LaunchError> {
+        if let Some(class) = lock(&self.classes)[index].clone() {
+            return Ok(class);
+        }
         let _building = lock(&self.building);
+        if let Some(class) = lock(&self.classes)[index].clone() {
+            return Ok(class);
+        }
+        let class = Arc::new(self.prepare_class(index, cancelled)?);
+        lock(&self.classes)[index] = Some(class.clone());
+        Ok(class)
+    }
+
+    fn prepare_class(
+        &self,
+        index: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Class, LaunchError> {
         if cancelled() {
             return Err(LaunchError("CX spawn cancelled".into()));
         }
@@ -253,17 +272,34 @@ impl Firecracker {
     pub(crate) fn create(
         &self,
         name: &str,
-        class: &Class,
+        index: usize,
+        class: &Arc<Class>,
         slot: u32,
     ) -> Result<PathBuf, LaunchError> {
-        root_of(&self.helper.run(&Command::JailRestore {
+        let reply = self.helper.run(&Command::JailRestore {
             pool: self.pool.clone(),
             name: name.into(),
             key: class.restore_key.clone(),
             subnet: self.subnet,
             slot,
             users: self.config.uid_range,
-        })?)
+        });
+        if let Err(error) = &reply {
+            // Both the root helper and fake end their diagnostic with this text.
+            let missing = format!("pool {} has no snapshot {}", self.pool, class.restore_key);
+            if error.0.ends_with(&missing) {
+                let mut classes = lock(&self.classes);
+                // An older restore can finish after a replacement with the same key.
+                if classes[index]
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, class))
+                {
+                    classes[index] = None;
+                }
+                return Err(LaunchError("CX class snapshot missing".into()));
+            }
+        }
+        root_of(&reply?)
     }
 
     pub(crate) fn restore(&self, root: &Path, slot: u32) -> Result<(), LaunchError> {

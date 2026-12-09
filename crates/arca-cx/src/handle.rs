@@ -4,6 +4,8 @@ use arca_kernel::identity::{NodeId, NodeKey, verify};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
+const SIGNING_DOMAIN: &[u8] = b"arca.cx-handle.v1\0";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Payload {
@@ -28,7 +30,7 @@ pub fn issue(payload: &Payload, key: &NodeKey) -> Result<String, HandleError> {
         return Err(HandleError::Signer);
     }
     let json = serde_json::to_vec(payload).map_err(|_| HandleError::Malformed)?;
-    let signature = key.sign(&json);
+    let signature = key.sign(&[SIGNING_DOMAIN, &json].concat());
     Ok(format!(
         "cx1.{}.{}",
         URL_SAFE_NO_PAD.encode(json),
@@ -60,7 +62,7 @@ pub fn validate(
     let key = trusted_key(payload.node_id)
         .filter(|key| NodeId::of_public(key) == payload.node_id)
         .ok_or(HandleError::Signer)?;
-    if !verify(&key, &msg, &sig) {
+    if !verify(&key, &[SIGNING_DOMAIN, &msg].concat(), &sig) {
         return Err(HandleError::Signature);
     }
     if payload.exp_ms <= now_ms {
@@ -100,7 +102,7 @@ mod tests {
         let forged = format!(
             "cx1.{}.{}",
             URL_SAFE_NO_PAD.encode(&msg),
-            URL_SAFE_NO_PAD.encode(other.sign(&msg))
+            URL_SAFE_NO_PAD.encode(other.sign(&[SIGNING_DOMAIN, &msg].concat()))
         );
         assert_eq!(validate(&forged, 19, trusted), Err(HandleError::Signature));
         let changed = Payload {
@@ -124,6 +126,21 @@ mod tests {
         for invalid in ["cx2.a.b", "cx1.?.b", "cx1.e30.=", "cx1.e30.A.A", &extra] {
             assert_eq!(validate(invalid, 19, trusted), Err(HandleError::Malformed));
         }
+    }
+
+    #[test]
+    fn a_raw_json_signature_cannot_authorize_a_handle() {
+        let key = NodeKey::generate();
+        let msg = serde_json::to_vec(&fixture(&key)).unwrap();
+        let raw = format!(
+            "cx1.{}.{}",
+            URL_SAFE_NO_PAD.encode(&msg),
+            URL_SAFE_NO_PAD.encode(key.sign(&msg))
+        );
+        assert_eq!(
+            validate(&raw, 19, |_| Some(key.public())),
+            Err(HandleError::Signature)
+        );
     }
 
     #[test]

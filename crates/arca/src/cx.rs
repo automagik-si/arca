@@ -364,7 +364,212 @@ fn to_error(error: Error) -> CallError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arca_api::limits::ServiceLimit;
+    use arca_approval::{ApprovalVerifier, FileNonces, OwnerKeys, PasskeyVerifier, SshSigVerifier};
+    use arca_mcp::Limits;
+    use arca_providers::incus::{Family, IncusProvider};
+    use arca_reconcile::PluginSet;
+    use arca_runners::firecracker::fake::FakeHelper;
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use crate::action_proposal::{ActionKind, action_args_digest};
+
+    const POOL: &str = "cx-test";
+    const TENANT: &str = "abcdefgh";
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Rig {
+        handlers: BTreeMap<&'static str, Arc<dyn ToolHandler>>,
+        helper: FakeHelper,
+        dir: Scratch,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            // Keep the full fake jail socket path within the Unix socket limit.
+            let path = std::env::temp_dir().join(format!(
+                "cx-{:x}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            let dir = Scratch(path);
+            let path = &dir.0;
+            let cfg: NodeConfig = serde_json::from_value(json!({
+                "stateDir": path,
+                "listen": {"unix": path.join("arca.sock")},
+                "tokens": {"hashDir": path.join("tokens")},
+                "kernel": {"droiddProjects": []},
+                "cx": {
+                    "clusterId": "fixture",
+                    "pools": {
+                        (POOL): {
+                            "backend": {
+                                "tenant": TENANT,
+                                "subnet": format!("{}/28", Ipv4Addr::new(172, 16, 0, 0)),
+                                "uidRange": 17,
+                                "dns": ["192.0.2.53"],
+                                "kernel": "vmlinux",
+                                "helper": ["fake"],
+                                "classes": [{
+                                    "rootfsRef": "cx-fixture",
+                                    "genId": "gen-0001",
+                                    "genSha256": format!("sha256:{}", "a".repeat(64)),
+                                    "rootfs": "rootfs.ext4",
+                                    "vcpus": 1,
+                                    "ramMib": 128,
+                                    "maxScratchMib": 32,
+                                }],
+                            },
+                            "budget": {
+                                "maxInstances": 1, "maxCpu": 1, "maxMemoryMib": 128,
+                                "idleTtlSeconds": 30, "maxLifetimeSeconds": 60,
+                            },
+                        },
+                    },
+                },
+            }))
+            .unwrap();
+            let pool = &cfg.cx.as_ref().unwrap().pools[POOL];
+            let helper = FakeHelper::new(path);
+            let backend =
+                Firecracker::new(POOL.into(), pool.backend.clone(), Arc::new(helper.clone()))
+                    .unwrap()
+                    .with_health_probe(Arc::new(|_| true));
+            let key_path = path.join("node.key");
+            let manager = Manager::open(
+                &path.join("cx"),
+                "fixture".into(),
+                NodeKey::load_or_create(&key_path).unwrap(),
+                vec![],
+                vec![(backend, pool.budget)],
+                Arc::new(|_, _| Ok(BTreeMap::new())),
+            )
+            .unwrap();
+            let verifier = ApprovalVerifier::new(
+                "fixture".into(),
+                OwnerKeys::new(
+                    SshSigVerifier::new(vec![]),
+                    PasskeyVerifier::refusing(arca_approval::ApprovalRefusal::NoVerifier),
+                ),
+                FileNonces::open(&path.join("nonces")).unwrap(),
+            );
+            let kernel = Kernel::open(
+                path,
+                NodeKey::load_or_create(&key_path).unwrap(),
+                PluginSet::new(),
+                verifier,
+                "fixture".into(),
+                None,
+                |retained| {
+                    Ok(Box::new(
+                        IncusProvider::new(
+                            path.join("unused-incus.sock"),
+                            Family {
+                                projects: vec![arca_netproject::PROJECT.into()],
+                                ..Family::default()
+                            },
+                            path.join("secrets"),
+                            retained,
+                        )
+                        .unwrap(),
+                    ))
+                },
+                0,
+            )
+            .unwrap();
+            Self {
+                handlers: handlers(Some(Arc::new(manager)), &cfg, Arc::new(Mutex::new(kernel)))
+                    .collect(),
+                helper,
+                dir,
+            }
+        }
+    }
+
+    fn operator(tenant: Option<&str>, services: Option<ServiceLimit>) -> Caller {
+        Caller {
+            token_id: "fixture".into(),
+            scope: Scope::Operator,
+            tools: None,
+            limits: Limits {
+                tenant: tenant.map(str::to_owned),
+                services,
+                ..Limits::default()
+            },
+        }
+    }
+
+    #[test]
+    fn cx_tools_enforce_tenant_scope_and_require_a_handle_to_close() {
+        let rig = Rig::new();
+        let args = json!({
+            "pool": POOL, "tenant_id": TENANT, "session_id": "fixture-session",
+            "person_key_hmac": format!("hmac:{}", "c".repeat(64)),
+            "idempotency_key": "fixture", "rootfs_ref": "cx-fixture", "gen_id": "gen-0001",
+            "gen_sha256": format!("sha256:{}", "a".repeat(64)),
+            "resources": {"vcpus": 1, "mem_mib": 128, "scratch_mib": 16, "idle_ttl_s": 30, "max_ttl_s": 60},
+            "network_policy": "airgapped",
+        });
+
+        let commands = rig.helper.commands();
+        let foreign = operator(Some("ijklmnop"), None);
+        assert_eq!(
+            rig.handlers["cx_open"].call(args.clone(), &foreign),
+            Err(forbidden("cx_open"))
+        );
+        assert_eq!(rig.helper.commands(), commands);
+
+        let tenant = operator(Some(TENANT), None);
+        let session = rig.handlers["cx_open"].call(args, &tenant).unwrap();
+        let vm_id = session["vm_id"].as_str().unwrap();
+        let commands = rig.helper.commands();
+        assert!(matches!(
+            rig.handlers["cx_close"].call(json!({"vm_id": vm_id}), &tenant),
+            Err(CallError::Refused { code, .. }) if code == "forbidden"
+        ));
+        assert_eq!(rig.helper.commands(), commands);
+        assert_eq!(rig.helper.jails().len(), 1);
+        rig.handlers["cx_close"]
+            .call(
+                json!({"vm_id": vm_id, "handle": session["handle"]}),
+                &tenant,
+            )
+            .unwrap();
+        assert!(rig.helper.jails().is_empty());
+    }
+
+    #[test]
+    fn pool_set_requires_approval_and_refuses_limited_operators() {
+        let rig = Rig::new();
+        let args = json!({
+            "pool": POOL, "maxInstances": 2, "maxCpu": 2, "maxMemoryMib": 256,
+            "idleTtlSeconds": 45, "maxLifetimeSeconds": 90,
+        });
+        assert!(matches!(
+            rig.handlers["pool_set"].call(args.clone(), &operator(None, None)),
+            Err(CallError::Refused { code, .. }) if code == "ApprovalRequired"
+        ));
+        for limited in [
+            operator(Some(TENANT), None),
+            operator(None, Some(ServiceLimit::parse("fixture").unwrap())),
+        ] {
+            assert_eq!(
+                rig.handlers["pool_set"].call(args.clone(), &limited),
+                Err(forbidden("pool_set"))
+            );
+        }
+        assert!(!rig.dir.0.join("cx").join(POOL).join("budget.json").exists());
+    }
 
     #[test]
     fn the_pool_card_shows_and_binds_every_budget_field() {

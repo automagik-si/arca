@@ -49,6 +49,7 @@ pub const ROOT_DISK: &str = "rootfs.ext4";
 pub const KERNEL: &str = "vmlinux";
 pub const SNAPSHOT_STATE: &str = "snap.state";
 pub const SNAPSHOT_MEMORY: &str = "snap.mem";
+
 /// Inside a jail: Firecracker's log, a FIFO whose pipe holds at most 64 KiB and drops what does not fit (Firecracker
 /// writes it without blocking), so a guest that makes Firecracker log without end fills nothing.
 pub const FIRECRACKER_LOG: &str = "fc.log";
@@ -1900,6 +1901,13 @@ fn net_up(
     Ok(json!({ "forward": blockers }).to_string())
 }
 
+/// A class can be restored only when all of its snapshot files exist.
+pub fn class_snapshot_present(class: &Path) -> bool {
+    [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
+        .iter()
+        .all(|file| class.join(file).is_file())
+}
+
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.
 pub fn execute(settings: &Settings, command: &Command) -> Result<String, String> {
     match command {
@@ -1951,9 +1959,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 .map(|byte| format!("{byte:02x}"))
                 .concat();
             let class = settings.store.join(pool).join(&key);
-            let present = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
-                .iter()
-                .all(|file| class.join(file).is_file());
+            let present = class_snapshot_present(&class);
             Ok(json!({ "key": key, "digest": digest, "present": present }).to_string())
         }
         Command::JailBoot {
@@ -1995,7 +2001,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             users,
         } => {
             let class = settings.store.join(pool).join(key);
-            if !class.join(SNAPSHOT_MEMORY).is_file() {
+            if !class_snapshot_present(&class) {
                 return Err(format!("pool {pool} has no snapshot {key}"));
             }
             // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
@@ -2144,6 +2150,86 @@ pub fn settings_file_is_roots(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[test]
+    fn runner_pool_rules_keep_their_existing_ruleset() {
+        let subnet = Subnet::parse("172.16.0.0/28").unwrap();
+        assert_eq!(
+            pool_rules("pool-fixture", &subnet, None),
+            r#"table inet arca_fc_f01f564 {}
+delete table inet arca_fc_f01f564
+table inet arca_fc_f01f564 {
+  chain guard { type filter hook prerouting priority -300; policy accept;
+    iifname "fcf01f564*" meta nfproto ipv6 drop
+    iifname "fcf01f564*" ether saddr != 06:00:0a:d9:00:02 drop
+    iifname "fcf01f564*" iifname . ip saddr != { "fcf01f5640000" . 172.16.0.2, "fcf01f5640001" . 172.16.0.6, "fcf01f5640002" . 172.16.0.10, "fcf01f5640003" . 172.16.0.14 } drop
+  }
+  chain input { type filter hook input priority -10; policy accept;
+    iifname "fcf01f564*" drop
+  }
+  chain forward { type filter hook forward priority -10; policy accept;
+    iifname "fcf01f564*" meta nfproto ipv6 drop
+    iifname "fcf01f564*" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } drop
+    iifname "fcf01f564*" accept
+    oifname "fcf01f564*" ct state established,related accept
+    oifname "fcf01f564*" drop
+  }
+  chain postrouting { type nat hook postrouting priority 100; policy accept;
+    ip saddr 172.16.0.0/28 oifname != "fcf01f564*" masquerade
+  }
+}
+"#
+        );
+    }
+
+    #[test]
+    fn cx_pool_rules_allow_only_configured_guest_egress_and_host_replies() {
+        let subnet = Subnet::parse("172.16.0.0/28").unwrap();
+        let egress = [Ipv4Addr::new(192, 0, 2, 53), Ipv4Addr::new(203, 0, 113, 7)];
+        assert_eq!(
+            pool_rules("pool-fixture", &subnet, Some(&egress)),
+            r#"table inet arca_fc_f01f564 {}
+delete table inet arca_fc_f01f564
+table inet arca_fc_f01f564 {
+  chain guard { type filter hook prerouting priority -300; policy accept;
+    iifname "fcf01f564*" meta nfproto ipv6 drop
+    iifname "fcf01f564*" ether saddr != 06:00:0a:d9:00:02 drop
+    iifname "fcf01f564*" iifname . ip saddr != { "fcf01f5640000" . 172.16.0.2, "fcf01f5640001" . 172.16.0.6, "fcf01f5640002" . 172.16.0.10, "fcf01f5640003" . 172.16.0.14 } drop
+  }
+  chain input { type filter hook input priority -10; policy accept;
+  iifname "fcf01f564*" ct state established,related accept
+    iifname "fcf01f564*" drop
+  }
+  chain forward { type filter hook forward priority -10; policy accept;
+    iifname "fcf01f564*" meta nfproto ipv6 drop
+  iifname "fcf01f564*" ip daddr { 192.0.2.53, 203.0.113.7 } accept
+  iifname "fcf01f564*" drop
+    oifname "fcf01f564*" ct state established,related accept
+    oifname "fcf01f564*" drop
+  }
+  chain postrouting { type nat hook postrouting priority 100; policy accept;
+    ip saddr 172.16.0.0/28 oifname != "fcf01f564*" masquerade
+  }
+}
+"#
+        );
+    }
+
+    #[test]
+    fn cx_net_up_round_trips_its_egress_destinations() {
+        for egress in [
+            vec![],
+            vec![Ipv4Addr::new(192, 0, 2, 53), Ipv4Addr::new(203, 0, 113, 7)],
+        ] {
+            let command = Command::CxNetUp {
+                pool: "pool-fixture".into(),
+                subnet: Subnet::parse("172.16.0.0/28").unwrap(),
+                users: 17,
+                egress,
+            };
+            assert_eq!(Command::parse(&command.args()).unwrap(), command);
+        }
+    }
 
     #[test]
     fn a_leftover_legacy_jail_blocks_both_pools_from_reserving_a_range() {
