@@ -8,6 +8,7 @@ pub mod cgroup;
 pub mod gpu;
 mod incus;
 mod mode;
+mod native_command;
 mod osd;
 pub mod power;
 pub use osd::rfc3339_ms;
@@ -15,7 +16,8 @@ pub mod probe;
 mod procfs;
 pub use procfs::{CpuReading, CpuTotals, read_cpu, read_load, read_memory, read_uptime_ms};
 mod sample;
-mod smart;
+pub mod smart;
+pub mod sysupdate;
 pub mod usage;
 
 pub use cgroup::{CgroupReplicaReading, CpuStat, MissingReason, Signal, read_replica_with};
@@ -34,7 +36,7 @@ pub use mode::{
     HostMode, HostModeChoice, MODE_PROBE_TIMEOUT, ModeRetry, choose_host_mode,
     choose_host_mode_within,
 };
-pub use osd::{OsUpdate, OsdReading, UpdateTrust};
+pub use osd::{OsUpdate, OsdReading, UpdateMemory, UpdateTrust};
 pub use power::{
     ChipPower, ChipSensor, CpuPower, GpuCardPower, GpuPower, NO_CPU_COUNTER, NO_GPU_COUNTER,
     NOT_INCLUDED, PackagePower, Power,

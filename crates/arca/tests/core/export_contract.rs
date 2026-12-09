@@ -262,6 +262,7 @@ fn sample_at(at: u64, pool_used: u64) -> (HostSample, Readings) {
             last_check_ms: Some(at - 60_000),
             last_success_ms: Some(at - 60_000),
         }),
+        osd_security: Default::default(),
         gpus_gone: Vec::new(),
         drives: Some(DrivesReading {
             at,

@@ -4,6 +4,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.114.0 (2026-12-09)
+
+- feat(metrics): add native sysupdate and smartctl host readers (#519)
+- feat(mvm-engine): add journaled lifecycle and pool admission (#518)
+
 ## 0.113.0 (2026-12-09)
 
 - feat(node): make Incus configuration optional (#517)
