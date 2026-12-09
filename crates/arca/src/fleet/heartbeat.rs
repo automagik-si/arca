@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub const HEARTBEAT_LIMIT: usize = 2048;
 pub const MAX_CLASSES: usize = 4096;
 pub const MAX_CHUNKS: u16 = 256;
+pub(super) const MAX_INVENTORY: usize = 4096;
 
 macro_rules! wire_enum {
     ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -143,6 +144,10 @@ pub struct Classes {
     pub seq: u64,
     pub at_ms: u64,
     pub classes: Vec<Class>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<Pool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<Gpu>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,19 +202,7 @@ pub(crate) fn digest(value: &[u8]) -> String {
 impl Heartbeat {
     /// Select the busiest entries before signing. Ties use the inventory key.
     pub fn bound_inventory(&mut self) {
-        self.gpus.sort_by_key(|gpu| {
-            (
-                std::cmp::Reverse((gpu.holders, gpu.vram_mib.saturating_sub(gpu.vram_free_mib))),
-                gpu.id.clone(),
-            )
-        });
-        self.pools.sort_by_key(|pool| {
-            (
-                std::cmp::Reverse(pool.queue),
-                pool.free_instances,
-                pool.pool.clone(),
-            )
-        });
+        sort_inventory(&mut self.pools, &mut self.gpus);
         if self.gpus.len() > 8 {
             self.gpu_count = Some(self.gpus.len().try_into().unwrap_or(u32::MAX));
             self.gpus.truncate(8);
@@ -269,6 +262,22 @@ impl Heartbeat {
     }
 }
 
+fn sort_inventory(pools: &mut [Pool], gpus: &mut [Gpu]) {
+    gpus.sort_by_key(|gpu| {
+        (
+            std::cmp::Reverse((gpu.holders, gpu.vram_mib.saturating_sub(gpu.vram_free_mib))),
+            gpu.id.clone(),
+        )
+    });
+    pools.sort_by_key(|pool| {
+        (
+            std::cmp::Reverse(pool.queue),
+            pool.free_instances,
+            pool.pool.clone(),
+        )
+    });
+}
+
 impl Class {
     fn valid(&self) -> bool {
         lower_hex(&self.key, 16)
@@ -280,6 +289,45 @@ impl Class {
 }
 
 impl Classes {
+    pub(super) fn prepare(
+        hb: &mut Heartbeat,
+        rows: Vec<Class>,
+        key: &SecretKey,
+    ) -> Result<(Vec<u8>, Self), Rejection> {
+        let mut pools = hb.pools.clone();
+        let mut gpus = hb.gpus.clone();
+        // fit can remove any rows beyond the busiest ones, including within the inline cap.
+        sort_inventory(&mut pools, &mut gpus);
+        let wire = hb.fit(key)?;
+        let directory = Self {
+            v: 1,
+            node_id: hb.node_id.clone(),
+            seq: hb.seq,
+            at_ms: hb.at_ms,
+            classes: rows,
+            pools: pools.split_off(hb.pools.len()),
+            gpus: gpus.split_off(hb.gpus.len()),
+        };
+        let digest = directory.digest();
+        let wire = if hb.classes_digest == digest {
+            wire
+        } else {
+            hb.classes_digest = digest;
+            hb.signed(key)?
+        };
+        Ok((wire, directory))
+    }
+
+    pub(super) fn digest(&self) -> String {
+        if self.pools.is_empty() && self.gpus.is_empty() {
+            return class_digest(&self.classes);
+        }
+        digest(
+            &serde_json::to_vec(&(&self.classes, &self.pools, &self.gpus))
+                .expect("directory wire fields serialize"),
+        )
+    }
+
     /// Chunks are independently authenticated and committed as one version by the receiver.
     pub fn signed_chunks(
         &self,
@@ -288,7 +336,7 @@ impl Classes {
         boot: &str,
         limit: usize,
     ) -> Result<Vec<Vec<u8>>, Rejection> {
-        if self.classes.len() > MAX_CLASSES || self.classes.iter().any(|row| !row.valid()) {
+        if !self.valid() {
             return Err(Rejection::Schema);
         }
         let mut chunk = ClassChunk {
@@ -298,6 +346,8 @@ impl Classes {
             count: MAX_CHUNKS,
             body: Self {
                 classes: Vec::new(),
+                pools: Vec::new(),
+                gpus: Vec::new(),
                 ..self.clone()
             },
         };
@@ -308,22 +358,38 @@ impl Classes {
             message: Message::Classes(chunk.clone()),
         })?
         .len();
-        let mut parts = vec![Vec::new()];
+        let mut parts = vec![chunk.body.clone()];
         let mut used = overhead;
-        for row in &self.classes {
-            let size = encode(row)?.len();
-            if overhead + size > limit {
-                return Err(Rejection::Size);
-            }
-            let mut part = parts.last_mut().expect("at least one chunk");
-            if used + size + usize::from(!part.is_empty()) > limit {
-                parts.push(Vec::new());
-                part = parts.last_mut().expect("new chunk");
-                used = overhead;
-            }
-            used += size + usize::from(!part.is_empty());
-            part.push(row.clone());
+        macro_rules! pack {
+            ($field:ident, $first_overhead:expr) => {
+                for row in &self.$field {
+                    let size = encode(row)?.len();
+                    if overhead + size + $first_overhead > limit {
+                        return Err(Rejection::Size);
+                    }
+                    let extra = if parts.last().expect("initial chunk").$field.is_empty() {
+                        $first_overhead
+                    } else {
+                        1
+                    };
+                    if used + size + extra > limit {
+                        parts.push(chunk.body.clone());
+                        used = overhead + $first_overhead;
+                    } else {
+                        used += extra;
+                    }
+                    parts
+                        .last_mut()
+                        .expect("initial chunk")
+                        .$field
+                        .push(row.clone());
+                    used += size;
+                }
+            };
         }
+        pack!(classes, 0);
+        pack!(pools, b",\"pools\":[]".len());
+        pack!(gpus, b",\"gpus\":[]".len());
         chunk.count = u16::try_from(parts.len()).map_err(|_| Rejection::Size)?;
         if chunk.count > MAX_CHUNKS {
             return Err(Rejection::Size);
@@ -331,13 +397,30 @@ impl Classes {
         parts
             .into_iter()
             .enumerate()
-            .map(|(index, rows)| {
+            .map(|(index, body)| {
                 chunk.index = index as u16;
-                chunk.body.classes = rows;
+                chunk.body = body;
                 sign(Message::Classes(chunk.clone()), key, limit)
             })
             .collect()
     }
+
+    fn valid(&self) -> bool {
+        self.v == 1
+            && self.seq != 0
+            && self.classes.len() <= MAX_CLASSES
+            && self.pools.len() <= MAX_INVENTORY
+            && self.gpus.len() <= MAX_INVENTORY
+            && self.classes.iter().all(Class::valid)
+            && self
+                .gpus
+                .iter()
+                .all(|gpu| gpu.vram_free_mib <= gpu.vram_mib)
+    }
+}
+
+pub(super) fn class_digest(classes: &[Class]) -> String {
+    digest(&serde_json::to_vec(classes).expect("class wire fields serialize"))
 }
 
 impl Message {
@@ -352,13 +435,10 @@ impl Message {
         match self {
             Self::Heartbeat(hb) => hb.valid(),
             Self::Classes(chunk) => {
-                chunk.body.v == 1
-                    && chunk.body.seq != 0
+                chunk.body.valid()
                     && lower_hex(&chunk.boot_id, 16)
                     && chunk.count <= MAX_CHUNKS
                     && chunk.index < chunk.count
-                    && chunk.body.classes.len() <= MAX_CLASSES
-                    && chunk.body.classes.iter().all(Class::valid)
             }
         }
     }
@@ -440,4 +520,102 @@ pub(crate) fn verify(
         )
         .map_err(|_| Rejection::Signature)?;
     Ok((signer, envelope.message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::{
+        tests::heartbeat,
+        view::{Directory, Thresholds},
+    };
+    use std::time::Instant;
+
+    #[test]
+    fn valid_signature_cannot_claim_another_paired_identity() {
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let other = SecretKey::from_bytes(&[8; 32]).public();
+        let mut hb = heartbeat(&key);
+        hb.node_id = other.to_string();
+        let message = Message::Heartbeat(Box::new(hb));
+        let signature = key.sign(&message.signing_bytes().unwrap());
+        key.public()
+            .verify(&message.signing_bytes().unwrap(), &signature)
+            .unwrap();
+        let wire = encode(&Envelope {
+            signer: key.public().to_string(),
+            message,
+            signature: hex::encode(signature.to_bytes()),
+        })
+        .unwrap();
+        let paired = BTreeSet::from([key.public(), other]);
+        assert_eq!(
+            verify(&wire, "lab", &paired, key.public(), true, 4096),
+            Err(Rejection::Identity)
+        );
+    }
+
+    fn chunk(key: &SecretKey) -> ClassChunk {
+        ClassChunk {
+            cluster_id: "lab".into(),
+            boot_id: "0000000000000001".into(),
+            index: 0,
+            count: 2,
+            body: Classes {
+                v: 1,
+                node_id: key.public().to_string(),
+                seq: 5,
+                at_ms: 42,
+                classes: Vec::new(),
+                pools: Vec::new(),
+                gpus: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn heartbeat_and_classes_have_distinct_signature_domains() {
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let hb = Message::Heartbeat(Box::new(heartbeat(&key)));
+        let classes = Message::Classes(chunk(&key));
+        assert!(
+            hb.signing_bytes()
+                .unwrap()
+                .starts_with(b"arca-fleet-hb-v1\0")
+        );
+        assert!(
+            classes
+                .signing_bytes()
+                .unwrap()
+                .starts_with(b"arca-fleet-classes-v1\0")
+        );
+    }
+
+    #[test]
+    fn signed_chunks_cannot_exceed_the_total_class_row_cap() {
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let mut chunk = chunk(&key);
+        let row = Class {
+            key: "0123456789abcdef".into(),
+            image: "sha256:012345678abc".into(),
+            role: "cx".into(),
+            runtime: Cap::Firecracker,
+            cpu_milli: 1,
+            mib: 1,
+            warm: Warm::Ready,
+            running: 0,
+        };
+        chunk.body.classes = vec![row.clone(); MAX_CLASSES];
+        let limit = 1_000_000;
+        let first = sign(Message::Classes(chunk.clone()), &key, limit).unwrap();
+        chunk.index = 1;
+        chunk.body.classes = vec![row];
+        let last = sign(Message::Classes(chunk), &key, limit).unwrap();
+        let mut directory = Directory::new("lab".into(), Thresholds::default());
+        let paired = BTreeSet::from([key.public()]);
+        let now = Instant::now();
+        let mut receive = |wire| directory.receive(wire, &paired, key.public(), true, limit, now);
+        assert_eq!(receive(&first), Ok(()));
+        assert_eq!(receive(&last), Err(Rejection::Size));
+    }
 }

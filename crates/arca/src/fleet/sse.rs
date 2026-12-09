@@ -1,8 +1,9 @@
 //! Canvas wire projection and replay. The encoder accepts only fleet telemetry DTOs.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     convert::Infallible,
+    fmt,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -16,13 +17,14 @@ use serde::Serialize;
 use tokio::sync::watch;
 
 use super::{
-    heartbeat::{Cap, CapacityState, Class, Cpu, Engine, GpuMode, Mem, Vendor, Warm},
+    heartbeat::{Cap, CapacityState, Class, Cpu, Engine, Gpu, Mem, Os, Pool, Vmm, Warm, lower_hex},
     place::Terms,
     view::{Liveness, Observed},
 };
 
 const LIMIT: usize = 16_384;
 const REPLAY: usize = 4096;
+const LIFETIME: Duration = Duration::from_secs(300);
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const WINDOW: Duration = Duration::from_secs(1);
 
@@ -58,6 +60,13 @@ impl Serialize for NodeId {
 pub enum State {
     Live(Liveness),
     Capacity(CapacityState),
+    Removed(Removal),
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Removal {
+    Removed,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -123,7 +132,7 @@ pub struct Node {
     v: u8,
     cluster_id: Id,
     node_id: NodeId,
-    name: Id,
+    name: String,
     boot_id: Id,
     seq: u64,
     at_ms: u64,
@@ -133,7 +142,7 @@ pub struct Node {
     os: Os,
     vmm: Vmm,
     caps: Vec<Cap>,
-    tags: BTreeMap<Id, Id>,
+    tags: BTreeMap<String, String>,
     cpu: Cpu,
     mem: Mem,
     engine: Engine,
@@ -142,35 +151,6 @@ pub struct Node {
     pools: Vec<Pool>,
     pool_count: Option<u32>,
     classes_digest: Id,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Os {
-    line: Id,
-    version: Id,
-    host_kernel: Id,
-    cpu_sig: Id,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Vmm {
-    firecracker: Option<Id>,
-    cloud_hypervisor: Option<Id>,
-    youki: Option<Id>,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Gpu {
-    id: Id,
-    vendor: Vendor,
-    model: Id,
-    mode: GpuMode,
-    vram_mib: u64,
-    vram_free_mib: u64,
-    holders: u32,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -183,20 +163,11 @@ pub struct Room {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Pool {
-    pool: Id,
-    #[serde(flatten)]
-    free: Room,
-    queue: u32,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ClassRow {
     node_id: NodeId,
-    key: Id,
-    image: Id,
-    role: Id,
+    key: String,
+    image: String,
+    role: String,
     runtime: Cap,
     cpu_milli: u64,
     mib: u64,
@@ -208,9 +179,9 @@ impl ClassRow {
     fn from_class(node_id: NodeId, class: &Class) -> Self {
         Self {
             node_id,
-            key: Id::of(&class.key),
-            image: Id::of(&class.image),
-            role: Id::of(&class.role),
+            key: class.key.clone(),
+            image: class.image.clone(),
+            role: class.role.clone(),
             runtime: class.runtime,
             cpu_milli: class.cpu_milli,
             mib: class.mib,
@@ -227,60 +198,23 @@ impl From<Observed<'_>> for Node {
             v: hb.v,
             cluster_id: Id::of(&hb.cluster_id),
             node_id: NodeId(hb.node_id.parse().expect("verified node identity")),
-            name: Id::of(&hb.name),
+            name: hb.name.clone(),
             boot_id: Id::of(&hb.boot_id),
             seq: hb.seq,
             at_ms: hb.at_ms,
             age_ms: view.age.as_millis().try_into().unwrap_or(u64::MAX),
             liveness: view.liveness,
             state: hb.state,
-            os: Os {
-                line: Id::of(&hb.os.line),
-                version: Id::of(&hb.os.version),
-                host_kernel: Id::of(&hb.os.host_kernel),
-                cpu_sig: Id::of(&hb.os.cpu_sig),
-            },
-            vmm: Vmm {
-                firecracker: hb.vmm.firecracker.as_deref().map(Id::of),
-                cloud_hypervisor: hb.vmm.cloud_hypervisor.as_deref().map(Id::of),
-                youki: hb.vmm.youki.as_deref().map(Id::of),
-            },
+            os: hb.os.clone(),
+            vmm: hb.vmm.clone(),
             caps: hb.caps.iter().copied().collect(),
-            tags: hb
-                .tags
-                .iter()
-                .map(|(key, value)| (Id::of(key), Id::of(value)))
-                .collect(),
+            tags: hb.tags.clone(),
             cpu: hb.cpu.clone(),
             mem: hb.mem.clone(),
             engine: hb.engine.clone(),
-            gpus: hb
-                .gpus
-                .iter()
-                .map(|gpu| Gpu {
-                    id: Id::of(&gpu.id),
-                    vendor: gpu.vendor,
-                    model: Id::of(&gpu.model),
-                    mode: gpu.mode,
-                    vram_mib: gpu.vram_mib,
-                    vram_free_mib: gpu.vram_free_mib,
-                    holders: gpu.holders,
-                })
-                .collect(),
+            gpus: hb.gpus.clone(),
             gpu_count: hb.gpu_count,
-            pools: hb
-                .pools
-                .iter()
-                .map(|pool| Pool {
-                    pool: Id::of(&pool.pool),
-                    free: Room {
-                        cpu_milli: pool.free_cpu_milli,
-                        mem_mib: pool.free_mem_mib,
-                        instances: pool.free_instances,
-                    },
-                    queue: pool.queue,
-                })
-                .collect(),
+            pools: hb.pools.clone(),
             pool_count: hb.pool_count,
             classes_digest: Id::of(&hb.classes_digest),
         }
@@ -292,6 +226,10 @@ impl From<Observed<'_>> for Node {
 pub enum Event {
     #[serde(rename = "fleet.snapshot")]
     Snapshot {
+        snapshot_id: EventId,
+        page: usize,
+        pages: usize,
+        last: bool,
         at_ms: u64,
         nodes: Vec<Node>,
         classes: Vec<ClassRow>,
@@ -308,9 +246,9 @@ pub enum Event {
     #[serde(rename = "class.warm")]
     ClassWarm {
         node_id: NodeId,
-        key: Id,
-        image: Id,
-        role: Id,
+        key: String,
+        image: String,
+        role: String,
         from: Warm,
         to: Warm,
         at_ms: u64,
@@ -318,7 +256,7 @@ pub enum Event {
     #[serde(rename = "pool.usage")]
     PoolUsage {
         node_id: NodeId,
-        pool: Id,
+        pool: String,
         held: Option<Room>,
         free: Room,
         queue: u32,
@@ -404,7 +342,49 @@ impl From<Terms> for DecisionTerms {
     }
 }
 
-fn encode(id: u64, event: &Event) -> Option<Bytes> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventId {
+    epoch: u64,
+    seq: u64,
+}
+
+impl fmt::Display for EventId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:016x}-{}", self.epoch, self.seq)
+    }
+}
+
+impl Serialize for EventId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl EventId {
+    fn parse(value: &str) -> Option<Self> {
+        let (epoch, seq) = value.split_once('-')?;
+        if !lower_hex(epoch, 16) || seq.starts_with('0') || !seq.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self {
+            epoch: u64::from_str_radix(epoch, 16).ok()?,
+            seq: seq.parse().ok()?,
+        })
+    }
+}
+
+struct Epoch(u64);
+
+impl Default for Epoch {
+    fn default() -> Self {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).expect("fleet stream epoch entropy");
+        Self(u64::from_ne_bytes(bytes))
+    }
+}
+
+fn encode(id: EventId, event: &Event) -> Option<Bytes> {
     #[derive(serde::Deserialize)]
     struct Tagged<'a> {
         event: &'a str,
@@ -427,6 +407,7 @@ enum Rate {
 
 #[derive(Default)]
 struct Feed {
+    epoch: Epoch,
     id: u64,
     dropped: u64,
     ring: VecDeque<(u64, Bytes)>,
@@ -435,8 +416,8 @@ struct Feed {
     totals: BTreeMap<(NodeId, Id), (u64, u64)>,
     nodes: BTreeMap<NodeId, Node>,
     heartbeat_versions: BTreeMap<NodeId, (Id, u64)>,
-    pool_versions: BTreeMap<(NodeId, Id), (Id, u64)>,
-    classes: BTreeMap<(NodeId, Id), ClassRow>,
+    pool_samples: BTreeMap<(NodeId, Id), ((Id, u64), Pool)>,
+    classes: BTreeMap<(NodeId, String), ClassRow>,
 }
 
 impl Feed {
@@ -450,12 +431,9 @@ impl Feed {
                 destroyed,
                 ..
             } => {
-                (*created, *destroyed) = self
-                    .totals
-                    .get(&(*node_id, *pool))
-                    .copied()
-                    .unwrap_or_default();
-                Some((Rate::Usage(*node_id, *pool), 1))
+                let key = (*node_id, Id::of(pool));
+                (*created, *destroyed) = self.totals.get(&key).copied().unwrap_or_default();
+                Some((Rate::Usage(key.0, key.1), 1))
             }
             Event::InstanceLifecycle {
                 node_id,
@@ -480,7 +458,7 @@ impl Feed {
             _ => None,
         };
         let id = self.id.checked_add(1).expect("SSE sequence exhausted");
-        let Some(frame) = encode(id, &event) else {
+        let Some(frame) = encode(self.event_id(id), &event) else {
             return false;
         };
         if let Some((key, cap)) = rate {
@@ -497,18 +475,9 @@ impl Feed {
                 self.totals.remove(&(node, pool));
             }
         }
-        match &event {
-            Event::Heartbeat(node) => {
-                self.heartbeat_versions
-                    .insert(node.node_id, (node.boot_id, node.seq));
-            }
-            Event::PoolUsage { node_id, pool, .. } => {
-                if let Some(node) = self.nodes.get(node_id) {
-                    self.pool_versions
-                        .insert((*node_id, *pool), (node.boot_id, node.seq));
-                }
-            }
-            _ => {}
+        if let Event::Heartbeat(node) = &event {
+            self.heartbeat_versions
+                .insert(node.node_id, (node.boot_id, node.seq));
         }
         self.id = id;
         self.ring.push_back((id, frame));
@@ -520,12 +489,34 @@ impl Feed {
         true
     }
 
+    fn event_id(&self, seq: u64) -> EventId {
+        EventId {
+            epoch: self.epoch.0,
+            seq,
+        }
+    }
+
     fn snapshot(&mut self, now: u64) -> Vec<Bytes> {
         // Each page gets its own ID. A reconnect from an incomplete snapshot starts a new snapshot.
         // Live replay retains only published events, independently of private snapshot pages.
         let mut pages = Vec::new();
         let mut rows = SnapshotPage::default();
-        let mut size = 256;
+        let largest_id = self.event_id(u64::MAX);
+        let overhead = encode(
+            largest_id,
+            &Event::Snapshot {
+                snapshot_id: largest_id,
+                page: usize::MAX,
+                pages: usize::MAX,
+                last: false,
+                at_ms: now,
+                nodes: Vec::new(),
+                classes: Vec::new(),
+            },
+        )
+        .expect("snapshot header fits")
+        .len();
+        let mut size = overhead;
         for (node, class) in self
             .nodes
             .values()
@@ -541,15 +532,20 @@ impl Feed {
             } + 1;
             if size + row_size > LIMIT && (!rows.nodes.is_empty() || !rows.classes.is_empty()) {
                 pages.push(std::mem::take(&mut rows));
-                size = 256;
+                size = overhead;
             }
             rows.nodes.extend(node.cloned());
             rows.classes.extend(class.cloned());
             size += row_size;
         }
         pages.push(rows);
-        let first = self.id + 1;
-        self.id += pages.len() as u64;
+        let total = pages.len();
+        let first = self.id.checked_add(1).expect("SSE sequence exhausted");
+        self.id = self
+            .id
+            .checked_add(total as u64)
+            .expect("SSE sequence exhausted");
+        let snapshot_id = self.event_id(first);
         if first < self.id {
             self.partial_snapshots.push_back(first..self.id);
             if self.partial_snapshots.len() > REPLAY {
@@ -562,38 +558,44 @@ impl Feed {
         }
         pages
             .into_iter()
-            .zip(first..=self.id)
-            .map(|(rows, id)| {
+            .enumerate()
+            .map(|(index, rows)| {
+                let page = index + 1;
                 let event = Event::Snapshot {
+                    snapshot_id,
+                    page,
+                    pages: total,
+                    last: page == total,
                     at_ms: now,
                     nodes: rows.nodes,
                     classes: rows.classes,
                 };
-                encode(id, &event).expect("bounded snapshot projection")
+                encode(self.event_id(first + index as u64), &event)
+                    .expect("bounded snapshot projection")
             })
             .collect()
     }
 
-    fn resume(&mut self, after: Option<u64>) -> (u64, Vec<Bytes>) {
+    fn resume(&mut self, after: Option<EventId>) -> (EventId, Vec<Bytes>) {
         let frames = match after {
             Some(after)
-                if self.dropped <= after
-                    && after != 0
-                    && after <= self.id
+                if after.epoch == self.epoch.0
+                    && self.dropped < after.seq
+                    && after.seq <= self.id
                     && !self
                         .partial_snapshots
                         .iter()
-                        .any(|range| range.contains(&after)) =>
+                        .any(|range| range.contains(&after.seq)) =>
             {
                 self.ring
                     .iter()
-                    .filter(|(id, _)| *id > after)
+                    .filter(|(id, _)| *id > after.seq)
                     .map(|(_, frame)| frame.clone())
                     .collect()
             }
             _ => self.snapshot(crate::handlers::now_ms()),
         };
-        (self.id, frames)
+        (self.event_id(self.id), frames)
     }
 }
 
@@ -637,6 +639,8 @@ impl Hub {
         let mut nodes = BTreeMap::new();
         let mut classes = BTreeMap::new();
         let mut events = Vec::new();
+        let mut pool_events = Vec::new();
+        let mut pools = BTreeSet::new();
         for observed in view {
             let node = Node::from(observed);
             let node_id = node.node_id;
@@ -663,33 +667,47 @@ impl Hub {
             if feed.heartbeat_versions.get(&node_id) != Some(&version) {
                 events.push(Event::Heartbeat(Box::new(node.clone())));
             }
-            for pool in &node.pools {
-                let key = (node_id, pool.pool);
-                if feed.pool_versions.get(&key) != Some(&version) || feed.totals.contains_key(&key)
+            for pool in observed.pools() {
+                let key = (node_id, Id::of(&pool.pool));
+                pools.insert(key);
+                if feed
+                    .pool_samples
+                    .get(&key)
+                    .is_none_or(|(sent_version, sent)| *sent_version != version || sent != pool)
+                    || feed.totals.contains_key(&key)
                 {
-                    events.push(Event::PoolUsage {
-                        node_id,
-                        pool: pool.pool,
-                        held: None,
-                        free: pool.free,
-                        queue: pool.queue,
-                        restores_per_sec: node.engine.restores_per_sec,
-                        restore_p50_ms: node.engine.restore_p50_ms,
-                        created: 0,
-                        destroyed: 0,
-                    });
+                    pool_events.push((
+                        key,
+                        version,
+                        pool,
+                        Event::PoolUsage {
+                            node_id,
+                            pool: pool.pool.clone(),
+                            held: None,
+                            free: Room {
+                                cpu_milli: pool.free_cpu_milli,
+                                mem_mib: pool.free_mem_mib,
+                                instances: pool.free_instances,
+                            },
+                            queue: pool.queue,
+                            restores_per_sec: node.engine.restores_per_sec,
+                            restore_p50_ms: node.engine.restore_p50_ms,
+                            created: 0,
+                            destroyed: 0,
+                        },
+                    ));
                 }
             }
             for class in observed.classes {
                 let row = ClassRow::from_class(node_id, class);
-                let key = (node_id, row.key);
+                let key = (node_id, row.key.clone());
                 let from = feed.classes.get(&key).map_or(Warm::Absent, |old| old.warm);
                 if from != row.warm {
                     events.push(Event::ClassWarm {
                         node_id,
-                        key: row.key,
-                        image: row.image,
-                        role: row.role,
+                        key: row.key.clone(),
+                        image: row.image.clone(),
+                        role: row.role.clone(),
                         from,
                         to: row.warm,
                         at_ms,
@@ -703,27 +721,39 @@ impl Hub {
             if !classes.contains_key(key) && row.warm != Warm::Absent {
                 events.push(Event::ClassWarm {
                     node_id: row.node_id,
-                    key: row.key,
-                    image: row.image,
-                    role: row.role,
+                    key: row.key.clone(),
+                    image: row.image.clone(),
+                    role: row.role.clone(),
                     from: row.warm,
                     to: Warm::Absent,
                     at_ms,
                 });
             }
         }
+        for (id, old) in &feed.nodes {
+            if !nodes.contains_key(id) {
+                events.push(Event::NodeState {
+                    node_id: *id,
+                    from: State::Live(old.liveness),
+                    to: State::Removed(Removal::Removed),
+                    at_ms,
+                });
+            }
+        }
         feed.heartbeat_versions
             .retain(|id, _| nodes.contains_key(id));
-        feed.pool_versions.retain(|(id, pool), _| {
-            nodes
-                .get(id)
-                .is_some_and(|node| node.pools.iter().any(|row| row.pool == *pool))
-        });
+        feed.pool_samples.retain(|key, _| pools.contains(key));
         feed.nodes = nodes;
         feed.classes = classes;
         let mut updated = false;
         for event in events {
             updated |= feed.emit(event, now);
+        }
+        for (key, version, pool, event) in pool_events {
+            if feed.emit(event, now) {
+                feed.pool_samples.insert(key, (version, pool.clone()));
+                updated = true;
+            }
         }
         if updated {
             self.change.send_replace(());
@@ -734,18 +764,25 @@ impl Hub {
         let after = headers
             .get("last-event-id")
             .and_then(|header| header.to_str().ok())
-            .and_then(|value| value.parse().ok());
+            .and_then(EventId::parse);
+        let deadline = tokio::time::Instant::now() + LIFETIME;
         let change = self.change.subscribe();
         let feed = self.feed.clone();
         let (cursor, pending) = feed.lock().expect("fleet feed").resume(after);
         let events = futures_util::stream::unfold(
             (cursor, VecDeque::from(pending), feed, change),
-            |(mut cursor, mut pending, feed, mut change)| async move {
+            move |(mut cursor, mut pending, feed, mut change)| async move {
                 let frame = loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
                     if let Some(frame) = pending.pop_front() {
                         break frame;
                     }
-                    match tokio::time::timeout(KEEPALIVE, change.changed()).await {
+                    match tokio::time::timeout_at((now + KEEPALIVE).min(deadline), change.changed())
+                        .await
+                    {
                         Ok(Ok(())) => {
                             let (id, frames) =
                                 feed.lock().expect("fleet feed").resume(Some(cursor));
@@ -753,6 +790,7 @@ impl Hub {
                             pending = frames.into();
                         }
                         Ok(Err(_)) => return None,
+                        Err(_) if tokio::time::Instant::now() >= deadline => return None,
                         Err(_) => break Bytes::from_static(b": keepalive\n\n"),
                     }
                 };
@@ -779,16 +817,10 @@ mod tests {
     use iroh::SecretKey;
     use serde_json::Value;
 
-    fn read(frame: &[u8]) -> (u64, String, Value) {
+    fn read(frame: &[u8]) -> (EventId, String, Value) {
         let text = std::str::from_utf8(frame).unwrap();
         let mut lines = text.lines();
-        let id = lines
-            .next()
-            .unwrap()
-            .strip_prefix("id: ")
-            .unwrap()
-            .parse()
-            .unwrap();
+        let id = EventId::parse(lines.next().unwrap().strip_prefix("id: ").unwrap()).unwrap();
         let name = lines
             .next()
             .unwrap()
@@ -806,6 +838,7 @@ mod tests {
             liveness: Liveness::Fresh,
             age: Duration::ZERO,
             classes: &[],
+            overflow: None,
         }
     }
 
@@ -834,15 +867,21 @@ mod tests {
             assert!(hub.emit(event(), Instant::now()));
         }
         let mut headers = HeaderMap::new();
-        headers.insert("last-event-id", HeaderValue::from(cursor));
+        headers.insert(
+            "last-event-id",
+            HeaderValue::from_str(&cursor.to_string()).unwrap(),
+        );
         let mut replay = hub.response(&headers).into_body().into_data_stream();
         let first = read(&replay.next().await.unwrap().unwrap());
-        assert_eq!((first.0, first.1.as_str()), (cursor + 1, "os.update"));
+        assert_eq!(
+            (first.0.seq, first.1.as_str()),
+            (cursor.seq + 1, "os.update")
+        );
         assert!(hub.emit(event(), Instant::now()));
         let mut gap = hub.response(&headers).into_body().into_data_stream();
         let snapshot = read(&gap.next().await.unwrap().unwrap());
         assert_eq!(snapshot.1, "fleet.snapshot");
-        assert!(snapshot.0 > first.0);
+        assert!(snapshot.0.seq > first.0.seq);
         let start = tokio::time::Instant::now();
         assert_eq!(
             gap.next().await.unwrap().unwrap().as_ref(),
@@ -851,7 +890,157 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(15));
         assert!(hub.emit(event(), Instant::now()));
         let live = read(&gap.next().await.unwrap().unwrap());
-        assert_eq!((live.0, live.1.as_str()), (snapshot.0 + 1, "os.update"));
+        assert_eq!(
+            (live.0.seq, live.1.as_str()),
+            (snapshot.0.seq + 1, "os.update")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streams_close_at_the_deadline_and_resume_from_the_last_id() {
+        let hub = Hub::default();
+        let mut stream = hub
+            .response(&HeaderMap::new())
+            .into_body()
+            .into_data_stream();
+        let (last, _, _) = read(&stream.next().await.unwrap().unwrap());
+        tokio::time::advance(LIFETIME - Duration::from_secs(1)).await;
+        assert!(hub.emit(event(), Instant::now()));
+        let before_deadline = read(&stream.next().await.unwrap().unwrap());
+        assert_eq!(before_deadline.0.seq, last.seq + 1);
+        assert!(stream.next().await.is_none());
+
+        assert!(hub.emit(event(), Instant::now()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "last-event-id",
+            HeaderValue::from_str(&before_deadline.0.to_string()).unwrap(),
+        );
+        let mut stream = hub.response(&headers).into_body().into_data_stream();
+        let (id, event, _) = read(&stream.next().await.unwrap().unwrap());
+        assert_eq!((id.seq, event.as_str()), (last.seq + 2, "os.update"));
+    }
+
+    #[tokio::test]
+    async fn restart_epoch_and_malformed_ids_always_get_a_fresh_snapshot() {
+        let previous = Hub::default();
+        for _ in 0..3 {
+            assert!(previous.emit(event(), Instant::now()));
+        }
+        let old_id = previous.feed.lock().unwrap().event_id(3);
+        let current = Hub::default();
+        for _ in 0..10 {
+            assert!(current.emit(event(), Instant::now()));
+        }
+        for (index, last) in [old_id.to_string(), "3".into(), "0000000000000001-+3".into()]
+            .iter()
+            .enumerate()
+        {
+            let mut headers = HeaderMap::new();
+            headers.insert("last-event-id", HeaderValue::from_str(last).unwrap());
+            let mut stream = current.response(&headers).into_body().into_data_stream();
+            let (id, event, data) = read(&stream.next().await.unwrap().unwrap());
+            assert_ne!(id.epoch, old_id.epoch);
+            assert_eq!(id.seq, 11 + index as u64);
+            assert_eq!(event, "fleet.snapshot");
+            assert_eq!(data["snapshotId"], id.to_string());
+        }
+    }
+
+    #[test]
+    fn a_same_boot_directory_update_preserves_warm_placement_and_emits_only_changed_rows() {
+        use crate::fleet::{
+            heartbeat::Classes,
+            place::{Distance, Node, Request, rank},
+            tests::{class, heartbeat},
+            view::{Directory, Thresholds},
+        };
+        let key = SecretKey::from_bytes(&[4; 32]);
+        let paired = BTreeSet::from([key.public()]);
+        let mut hb = heartbeat(&key);
+        let mut directory = Directory::new(hb.cluster_id.clone(), Thresholds::default());
+        let hub = Hub::default();
+        let now = Instant::now();
+        let limit = 1024;
+        let mut ingest = |wire: &[u8], at| {
+            directory
+                .receive(wire, &paired, key.public(), true, 2048, at)
+                .unwrap();
+            hub.update(directory.observe(at), at, 0);
+            directory
+                .observe(at)
+                .next()
+                .unwrap()
+                .classes
+                .iter()
+                .map(|class| {
+                    let request = Request {
+                        class: class.key.clone(),
+                        pool: "pool".into(),
+                        ..Request::default()
+                    };
+                    rank(
+                        &request,
+                        &[Node {
+                            observed: directory.observe(at).next().unwrap(),
+                            distance: Distance::Local,
+                        }],
+                    )[0]
+                    .terms
+                    .w
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut rows: Vec<_> = (0..10).map(|index| class(index, Warm::Ready)).collect();
+        let (wire, classes) = Classes::prepare(&mut hb, rows.clone(), &key).unwrap();
+        assert!(ingest(&wire, now).is_empty());
+        for chunk in classes
+            .signed_chunks(&key, &hb.cluster_id, &hb.boot_id, limit)
+            .unwrap()
+        {
+            ingest(&chunk, now);
+        }
+        let cursor = hub.feed.lock().unwrap().id;
+        rows.push(class(10, Warm::Ready));
+        let later = now + Duration::from_secs(2);
+        hb.seq += 1;
+        let (wire, classes) = Classes::prepare(&mut hb, rows, &key).unwrap();
+        assert_eq!(ingest(&wire, later), [2; 10]);
+        let chunks = classes
+            .signed_chunks(&key, &hb.cluster_id, &hb.boot_id, limit)
+            .unwrap();
+        assert!(chunks.len() > 1);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert_eq!(ingest(chunk, later), [2; 10]);
+        }
+        assert_eq!(ingest(chunks.last().unwrap(), later), [2; 11]);
+        let feed = hub.feed.lock().unwrap();
+        let changes: Vec<_> = feed
+            .ring
+            .iter()
+            .filter(|(id, _)| *id > cursor)
+            .map(|(_, wire)| read(wire))
+            .filter(|(_, name, _)| name == "class.warm")
+            .collect();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].2["key"], class(10, Warm::Ready).key);
+        assert_eq!(changes[0].2["from"], "absent");
+        assert_eq!(changes[0].2["to"], "ready");
+    }
+
+    #[test]
+    fn revocation_emits_a_removed_node_state() {
+        let hub = Hub::default();
+        let hb = super::super::tests::heartbeat(&SecretKey::from_bytes(&[4; 32]));
+        let now = Instant::now();
+        hub.update(std::iter::once(observation(&hb)), now, 0);
+        hub.update(std::iter::empty(), now, 1);
+        let feed = hub.feed.lock().unwrap();
+        let (_, name, data) = read(&feed.ring.back().unwrap().1);
+        assert_eq!(name, "node.state");
+        assert_eq!(data["nodeId"], hb.node_id);
+        assert_eq!(data["from"], "fresh");
+        assert_eq!(data["to"], "removed");
     }
 
     #[test]
@@ -865,22 +1054,30 @@ mod tests {
         for key in 0..900_u32 {
             let row = ClassRow {
                 node_id,
-                key: Id::of(&key.to_string()),
-                image: Id::of("image"),
-                role: Id::of("role"),
+                key: key.to_string(),
+                image: "image".into(),
+                role: "role".into(),
                 runtime: Cap::Firecracker,
                 cpu_milli: 1234,
                 mib: 5678,
                 warm: Warm::Ready,
                 running: 2345,
             };
-            feed.classes.insert((node_id, row.key), row);
+            feed.classes.insert((node_id, row.key.clone()), row);
         }
         let (cursor, frames) = feed.resume(None);
         assert!(frames.len() > 1);
         assert!(frames.iter().all(|frame| frame.len() <= LIMIT));
         let pages: Vec<_> = frames.iter().map(|frame| read(frame)).collect();
-        assert!(pages.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1));
+        let snapshot_id = pages[0].0.to_string();
+        for (index, (id, name, data)) in pages.iter().enumerate() {
+            assert_eq!(*id, feed.event_id(index as u64 + 1));
+            assert_eq!(name, "fleet.snapshot");
+            assert_eq!(data["snapshotId"], snapshot_id);
+            assert_eq!(data["page"], index + 1);
+            assert_eq!(data["pages"], pages.len());
+            assert_eq!(data["last"], index + 1 == pages.len());
+        }
         assert_eq!(
             pages
                 .iter()
@@ -919,15 +1116,19 @@ mod tests {
         let hb = super::super::tests::heartbeat(&key);
         let node = Node::from(observation(&hb));
         let node_id = node.node_id;
-        let pool = node.pools[0].pool;
-        let room = node.pools[0].free;
+        let pool = &node.pools[0].pool;
+        let room = Room {
+            cpu_milli: 1,
+            mem_mib: 1,
+            instances: 1,
+        };
         let heartbeat = || Event::Heartbeat(Box::new(node.clone()));
         assert!(feed.emit(heartbeat(), now));
         assert!(!feed.emit(heartbeat(), now + Duration::from_millis(999)));
         assert!(feed.emit(heartbeat(), now + Duration::from_secs(1)));
         let usage = || Event::PoolUsage {
             node_id,
-            pool,
+            pool: pool.clone(),
             held: Some(room),
             free: room,
             queue: 1,
@@ -946,7 +1147,7 @@ mod tests {
             };
             let event = Event::InstanceLifecycle {
                 node_id,
-                pool,
+                pool: Id::of(pool),
                 instance_id: Id::of(&index.to_string()),
                 state,
                 at_ms: 0,
@@ -1020,19 +1221,13 @@ mod tests {
             "HANDLE_signed_session",
             "192.0.2.200:8810",
         ];
-        hb.name = forbidden[0].into();
-        hb.os.line = forbidden[1].into();
-        hb.os.version = forbidden[2].into();
-        hb.os.host_kernel = forbidden[3].into();
-        hb.vmm.firecracker = Some(forbidden[4].into());
-        hb.gpus[0].id = forbidden[5].into();
-        hb.gpus[0].model = forbidden[6].into();
-        hb.pools[0].pool = forbidden[0].into();
-        hb.tags = BTreeMap::from([(forbidden[1].into(), forbidden[6].into())]);
+        hb.cluster_id = forbidden[0].into();
+        hb.boot_id = forbidden[1].into();
+        hb.classes_digest = forbidden[2].into();
         let class = Class {
-            key: forbidden[2].into(),
-            image: forbidden[3].into(),
-            role: forbidden[4].into(),
+            key: "0123456789abcdef".into(),
+            image: "sha256:012345678abc".into(),
+            role: "cx".into(),
             runtime: Cap::Firecracker,
             cpu_milli: 1,
             mib: 1,
@@ -1040,11 +1235,20 @@ mod tests {
             running: 0,
         };
         let node = Node::from(observation(&hb));
-        let id = Id::of(forbidden[0]);
+        let [tenant, secret, log, request, response, handle, address] = forbidden.map(Id::of);
         let node_id = node.node_id;
-        let room = node.pools[0].free;
+        let room = Room {
+            cpu_milli: 1,
+            mem_mib: 1,
+            instances: 1,
+        };
+        let event_id = EventId { epoch: 1, seq: 1 };
         let events = [
             Event::Snapshot {
+                snapshot_id: event_id,
+                page: 1,
+                pages: 1,
+                last: true,
                 at_ms: 0,
                 nodes: vec![node.clone()],
                 classes: vec![ClassRow::from_class(node_id, &class)],
@@ -1058,16 +1262,16 @@ mod tests {
             },
             Event::ClassWarm {
                 node_id,
-                key: id,
-                image: id,
-                role: id,
+                key: class.key.clone(),
+                image: class.image.clone(),
+                role: class.role.clone(),
                 from: Warm::Absent,
                 to: Warm::Ready,
                 at_ms: 0,
             },
             Event::PoolUsage {
                 node_id,
-                pool: id,
+                pool: "cx-default".into(),
                 held: None,
                 free: room,
                 queue: 0,
@@ -1078,8 +1282,8 @@ mod tests {
             },
             Event::InstanceLifecycle {
                 node_id,
-                pool: id,
-                instance_id: id,
+                pool: tenant,
+                instance_id: handle,
                 state: Lifecycle::Running,
                 at_ms: 0,
                 boot_ms: 0,
@@ -1103,20 +1307,20 @@ mod tests {
             Event::Spill {
                 from: node_id,
                 to: Some(node_id),
-                pool: id,
+                pool: tenant,
                 reason: SpillReason::Capacity,
                 outcome: Outcome::Refused,
             },
             Event::Lease {
-                resource_id: id,
+                resource_id: secret,
                 epoch: 0,
                 holder_node_id: node_id,
                 fence_target_node_id: Some(node_id),
                 outcome: Outcome::Conflict,
             },
             Event::ImportProgress {
-                wave: id,
-                vm: id,
+                wave: request,
+                vm: response,
                 lane: ImportLane::Live,
                 step: Step::Copy,
                 copied_mib: 1,
@@ -1125,8 +1329,8 @@ mod tests {
             },
             Event::OsUpdate {
                 node_id,
-                from: id,
-                to: id,
+                from: log,
+                to: address,
                 step: Step::Reboot,
                 classes_ready: 0,
                 classes_total: 1,
@@ -1146,10 +1350,31 @@ mod tests {
             "os.update",
         ];
         for (name, event) in names.into_iter().zip(events) {
-            let wire = encode(1, &event).unwrap();
-            assert_eq!(read(&wire).1, name);
+            let wire = encode(event_id, &event).unwrap();
+            let (_, event_name, data) = read(&wire);
+            assert_eq!(event_name, name);
             for canary in forbidden {
                 assert!(!std::str::from_utf8(&wire).unwrap().contains(canary));
+            }
+            if name == "node.heartbeat" {
+                assert_eq!(data["name"], hb.name);
+                assert_eq!(data["os"]["hostKernel"], hb.os.host_kernel);
+                assert_eq!(data["vmm"]["firecracker"], "1.18.0");
+                assert_eq!(data["tags"]["zone"], "dc1");
+                assert_eq!(data["gpus"][0]["id"], hb.gpus[0].id);
+                assert_eq!(data["gpus"][0]["model"], hb.gpus[0].model);
+                assert_eq!(data["pools"][0]["pool"], hb.pools[0].pool);
+            }
+            if name == "fleet.snapshot" {
+                assert_eq!(data["nodes"][0]["name"], hb.name);
+                assert_eq!(data["classes"][0]["key"], class.key);
+                assert_eq!(data["classes"][0]["image"], class.image);
+                assert_eq!(data["classes"][0]["role"], class.role);
+                assert_eq!(data["classes"][0]["runtime"], "mvm.fc");
+            }
+            if name == "instance.lifecycle" {
+                assert_eq!(data["instanceId"], serde_json::to_value(handle).unwrap());
+                assert_eq!(data.as_object().unwrap().len(), 7);
             }
         }
     }

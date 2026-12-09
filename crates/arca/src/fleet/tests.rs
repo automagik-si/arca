@@ -4,6 +4,7 @@ use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use view::{Liveness, Observed};
 
 #[path = "../../../arca-link/tests/support/loopback.rs"]
@@ -73,7 +74,7 @@ pub(super) fn heartbeat(key: &SecretKey) -> Heartbeat {
     }
 }
 
-fn class(index: u64, warm: Warm) -> Class {
+pub(super) fn class(index: u64, warm: Warm) -> Class {
     Class {
         key: format!("{index:016x}"),
         image: "sha256:012345678abc".into(),
@@ -236,6 +237,15 @@ fn replayed_sequences_and_boots_do_not_refresh() {
             .liveness,
         Liveness::Suspect
     );
+    for (age, expected) in [
+        (Duration::from_secs(20), Liveness::Suspect),
+        (Duration::from_millis(20_001), Liveness::Silent),
+    ] {
+        assert_eq!(
+            directory.observe(now + age).next().unwrap().liveness,
+            expected
+        );
+    }
     hb.boot_id = "0000000000000002".into();
     hb.seq = 1;
     assert!(
@@ -268,8 +278,11 @@ fn class_chunks_authenticate_and_commit_as_one_version() {
         seq: 10,
         at_ms: 43,
         classes: rows.clone(),
+        pools: Vec::new(),
+        gpus: Vec::new(),
     };
     hb.classes_digest = class_digest(&rows);
+    hb.pool_count = Some(8);
     let chunks = classes
         .signed_chunks(&key, CLUSTER, &hb.boot_id, 4000)
         .unwrap();
@@ -291,6 +304,142 @@ fn class_chunks_authenticate_and_commit_as_one_version() {
     assert!(receive(&mut directory, &chunks[0]).is_ok());
     assert_eq!(directory.observe(now).next().unwrap().classes, rows);
     assert_eq!(receive(&mut directory, &chunks[0]), Err(Rejection::Replay));
+}
+
+#[test]
+fn realistic_inventory_fits_heartbeat_and_places_on_eighth_pool() {
+    let (key, mut hb, mut paired) = fixture();
+    hb.gpus = (0..8)
+        .map(|index| Gpu {
+            id: format!("GPU-01234567-89ab-cdef-0123-456789abcd{index:02x}"),
+            vendor: Vendor::Nvidia,
+            model: "NVIDIA GeForce RTX 5090".into(),
+            mode: GpuMode::Oci,
+            vram_mib: 32_768,
+            vram_free_mib: if index == 0 { 32_768 } else { 30_000 },
+            holders: index,
+        })
+        .collect();
+    hb.pools = (0..8)
+        .map(|index| Pool {
+            pool: format!("cx-tenant-{index:02}"),
+            free_cpu_milli: 20_000,
+            free_mem_mib: 48_000,
+            free_instances: 10 + index,
+            queue: 0,
+        })
+        .collect();
+    hb.tags = (0..8)
+        .map(|index| {
+            (
+                format!("placement-label-{index}"),
+                format!("placement-value-{index}"),
+            )
+        })
+        .collect();
+    hb.caps.extend([
+        Cap::CloudHypervisor,
+        Cap::Nvidia,
+        Cap::Amd,
+        Cap::Qemu,
+        Cap::Vfio,
+        Cap::Rbd,
+        Cap::Drbd,
+        Cap::Incus,
+    ]);
+    assert_eq!(hb.caps.len(), 11);
+    assert_eq!(hb.signed(&key), Err(Rejection::Size));
+    let original_gpus = hb.gpus.clone();
+    let original_pools = hb.pools.clone();
+    let (wire, overflow) = Classes::prepare(&mut hb, Vec::new(), &key).unwrap();
+    assert!(wire.len() < 2048);
+    assert_eq!(hb.pool_count, Some(8));
+    assert_eq!(hb.gpu_count, Some(8));
+
+    let other = SecretKey::from_bytes(&[8; 32]);
+    paired.insert(other.public());
+    let mut contender = heartbeat(&other);
+    contender.pools.push(Pool {
+        free_instances: 2,
+        ..original_pools[7].clone()
+    });
+    let request = place::Request {
+        pool: original_pools[7].pool.clone(),
+        instances: 3,
+        gpu: Some(place::GpuRequest {
+            vendor: Vendor::Nvidia,
+            vram_mib: 32_768,
+            first_party: true,
+        }),
+        ..place::Request::default()
+    };
+    let now = Instant::now();
+    let mut directory = Directory::new(CLUSTER.into(), Thresholds::default());
+    directory
+        .receive(&wire, &paired, key.public(), true, 2048, now)
+        .unwrap();
+    directory
+        .receive(
+            &contender.signed(&other).unwrap(),
+            &paired,
+            other.public(),
+            true,
+            2048,
+            now,
+        )
+        .unwrap();
+    let local_view = |directory: &Directory| {
+        let view: Vec<_> = directory
+            .observe(now)
+            .map(|observed| place::Node {
+                observed,
+                distance: place::Distance::Local,
+            })
+            .collect();
+        place::explain(&request, &view)
+    };
+    assert_eq!(
+        local_view(&directory).excluded[&hb.node_id],
+        place::Filter::PoolUnknown
+    );
+    let chunks = overflow
+        .signed_chunks(&key, CLUSTER, &hb.boot_id, 1024)
+        .unwrap();
+    assert!(chunks.len() > 1);
+    for chunk in chunks.iter().rev() {
+        directory
+            .receive(chunk, &paired, key.public(), true, 1024, now)
+            .unwrap();
+    }
+    let report = directory
+        .observe(now)
+        .find(|row| row.heartbeat.node_id == hb.node_id)
+        .unwrap();
+    assert_eq!(report.pools().count(), 8);
+    assert_eq!(report.gpus().count(), 8);
+    assert!(
+        original_pools
+            .iter()
+            .all(|pool| report.pools().any(|row| row == pool))
+    );
+    assert!(
+        original_gpus
+            .iter()
+            .all(|gpu| report.gpus().any(|row| row == gpu))
+    );
+    let ranked = place::rank(
+        &request,
+        &[
+            place::Node {
+                observed: report,
+                distance: place::Distance::Local,
+            },
+            placement_node(&contender, &[], place::Distance::Local, Liveness::Fresh),
+        ],
+    );
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].node_id, hb.node_id);
+    assert_eq!(ranked[0].score, 40);
 }
 
 #[test]
@@ -403,6 +552,7 @@ fn placement_node<'a>(
             liveness,
             age: Duration::ZERO,
             classes,
+            overflow: None,
         },
         distance,
     }
@@ -498,6 +648,35 @@ struct TestNode {
     fleet: Arc<Fleet>,
 }
 
+#[derive(Default)]
+pub(super) struct GossipCounts {
+    up: AtomicUsize,
+    down: AtomicUsize,
+    broadcasts: AtomicUsize,
+}
+
+impl GossipCounts {
+    pub(super) fn up(&self) {
+        self.up.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn down(&self) {
+        self.down.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn broadcast(&self) {
+        self.broadcasts.fetch_add(1, Relaxed);
+    }
+
+    fn totals(&self) -> [usize; 3] {
+        [
+            self.up.load(Relaxed),
+            self.down.load(Relaxed),
+            self.broadcasts.load(Relaxed),
+        ]
+    }
+}
+
 impl TestNode {
     fn new(name: &str) -> Self {
         let dir = Temp::new();
@@ -584,6 +763,62 @@ async fn eventually(timeout: Duration, predicate: impl Fn() -> bool) {
 }
 
 #[tokio::test]
+async fn ten_live_gossip_nodes_settle_without_join_or_broadcast_storms() {
+    let nodes: Vec<_> = (0..10)
+        .map(|index| TestNode::new(&format!("node-{index}")))
+        .collect();
+    for node in &nodes {
+        node.pair(
+            &nodes
+                .iter()
+                .filter(|other| other.id != node.id)
+                .collect::<Vec<_>>(),
+        );
+    }
+    let running = futures_util::future::join_all(nodes.iter().map(TestNode::start)).await;
+    let converged = || {
+        nodes.iter().all(|node| {
+            node.fleet
+                .directory
+                .lock()
+                .unwrap()
+                .observe(Instant::now())
+                .filter(|row| row.liveness == Liveness::Fresh)
+                .count()
+                == nodes.len()
+        })
+    };
+    eventually(Duration::from_secs(15), converged).await;
+    // Let pending joins from the initial subscription and HyParView's first retry drain.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let totals = || {
+        nodes
+            .iter()
+            .map(|node| node.fleet.gossip_counts.totals())
+            .fold([0; 3], |a, b| std::array::from_fn(|i| a[i] + b[i]))
+    };
+    let start = totals();
+    assert!(converged());
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let end = totals();
+    let [up, down, broadcasts] = std::array::from_fn(|i| end[i] - start[i]);
+    assert!(converged());
+    assert!(
+        up <= 10 && down <= 10,
+        "steady-state churn: {up} up, {down} down"
+    );
+    assert!(
+        (40..=70).contains(&broadcasts),
+        "steady-state broadcasts: {broadcasts}"
+    );
+    futures_util::future::join_all(running.into_iter().map(|(link, task)| async move {
+        drop(task);
+        link.shutdown().await;
+    }))
+    .await;
+}
+
+#[tokio::test]
 async fn three_live_gossip_nodes_converge_partition_and_heal_without_writes() {
     let (a, b, c) = (TestNode::new("a"), TestNode::new("b"), TestNode::new("c"));
     a.pair(&[&b, &c]);
@@ -624,7 +859,17 @@ async fn three_live_gossip_nodes_converge_partition_and_heal_without_writes() {
                     {
                         return None;
                     }
-                    Some((name, fs::read(entry.path()).unwrap()))
+                    let contents = if name == "peers.json" {
+                        // Link records the last handshake even when no authority changes.
+                        let mut peers = node.state.peers().unwrap();
+                        for peer in &mut peers {
+                            peer.seen = 0;
+                        }
+                        serde_json::to_vec(&peers).unwrap()
+                    } else {
+                        fs::read(entry.path()).unwrap()
+                    };
+                    Some((name, contents))
                 })
                 .collect::<BTreeMap<_, _>>()
         })
@@ -654,6 +899,7 @@ async fn gossip_admission_refuses_unknown_endpoints_in_both_directions() {
         .clear_ip_transports()
         .relay_mode(RelayMode::Disabled)
         .add_custom_transport(wire.transport())
+        .alpns(vec![ALPN.to_vec()])
         .bind()
         .await
         .unwrap();
@@ -665,7 +911,16 @@ async fn gossip_admission_refuses_unknown_endpoints_in_both_directions() {
     )
     .await
     .expect("outbound hooks must reject before dialing");
-    assert!(dial.is_err());
+    assert!(
+        matches!(
+            dial,
+            Err(iroh::endpoint::ConnectError::Connect {
+                source: iroh::endpoint::ConnectWithOptsError::LocallyRejected { .. },
+                ..
+            })
+        ),
+        "{dial:?}"
+    );
     let deadline = Duration::from_secs(3);
     let result = tokio::time::timeout(deadline, outside.connect(target.addr(), ALPN))
         .await

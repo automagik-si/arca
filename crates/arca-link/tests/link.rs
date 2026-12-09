@@ -1187,6 +1187,16 @@ async fn path_now_reports_selected_named_path_with_two_open_paths() {
             fs::write(&peers, serde_json::to_vec(&[peer]).unwrap()).unwrap();
             fs::set_permissions(peers, fs::Permissions::from_mode(0o600)).unwrap();
         }
+        // Wait for the poll to load the fixtures without a mesh dial introducing the named IP.
+        host.paired_peers()
+            .wait_for(|peers| peers.contains_key(&guest.endpoint().id()))
+            .await
+            .unwrap();
+        guest
+            .paired_peers()
+            .wait_for(|peers| peers.contains_key(&host.endpoint().id()))
+            .await
+            .unwrap();
         let backup = EndpointAddr::from_parts(host.endpoint().id(), [host_wire.address()]);
         let conn = guest.endpoint().connect(backup, PROBE).await.unwrap();
         assert_eq!(
@@ -1236,4 +1246,92 @@ async fn path_now_reports_selected_named_path_with_two_open_paths() {
     })
     .await
     .expect("the named path must be selected while the backup remains first");
+}
+
+#[tokio::test]
+async fn gossip_dial_requires_cached_pairing_and_updates_seen() {
+    use arca_link::{ConnectionHandler, Handler};
+    use iroh::{
+        Endpoint, RelayMode,
+        endpoint::{ConnectError, ConnectWithOptsError, presets},
+    };
+    use std::sync::Arc;
+
+    const GOSSIP: &[u8] = b"/iroh-gossip/1";
+    timeout(Duration::from_secs(15), async {
+        let temp = Temp::new();
+        let state = temp.state();
+        let handler: ConnectionHandler = Arc::new(|_| Box::pin(async { Ok(()) }));
+        let link = Link::start_with_protocols(
+            state.clone(),
+            Config::default(),
+            Network::local(),
+            [(GOSSIP, Handler::Connection(handler))],
+        )
+        .await
+        .unwrap();
+        let outside = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .alpns(vec![GOSSIP.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let address = EndpointAddr::new(outside.id()).with_ip_addr(outside.bound_sockets()[0]);
+        let accepting = tokio::spawn({
+            let outside = outside.clone();
+            async move {
+                loop {
+                    // Refresh may also try the membership ALPN, which this endpoint lacks.
+                    if let Ok(connection) = outside.accept().await.unwrap().await {
+                        return connection;
+                    }
+                }
+            }
+        });
+        let rejected = link.endpoint().connect(address.clone(), GOSSIP).await;
+        assert!(
+            matches!(
+                rejected,
+                Err(ConnectError::Connect {
+                    source: ConnectWithOptsError::LocallyRejected { .. },
+                    ..
+                })
+            ),
+            "{rejected:?}"
+        );
+        assert!(!accepting.is_finished());
+
+        let peers = temp.0.join("peers.json");
+        let peer = arca_link::Peer {
+            id: outside.id().to_string(),
+            name: "outside".into(),
+            paired: 1,
+            seen: 1,
+            ticket: None,
+        };
+        fs::write(&peers, serde_json::to_vec(&[peer]).unwrap()).unwrap();
+        fs::set_permissions(peers, fs::Permissions::from_mode(0o600)).unwrap();
+        link.refresh_peers();
+        let outgoing = link.endpoint().connect(address, GOSSIP).await.unwrap();
+        let incoming = accepting.await.unwrap();
+        assert_eq!(incoming.alpn(), GOSSIP);
+        assert_eq!(outgoing.remote_id(), outside.id());
+        link.refresh_peers();
+        assert!(state.peers().unwrap()[0].seen > 1);
+
+        state.remove("outside").unwrap();
+        link.refresh_peers();
+        assert!(link.paired_peers().borrow().is_empty());
+        assert_eq!(
+            outgoing.closed().await,
+            iroh::endpoint::ConnectionError::LocallyClosed
+        );
+        link.shutdown().await;
+        outside.close().await;
+    })
+    .await
+    .unwrap();
 }

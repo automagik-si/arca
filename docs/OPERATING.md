@@ -559,9 +559,19 @@ Use `fleet.tags` for up to eight short placement labels. Set `fleet.jailPath` to
 directory if the node should advertise measured free jail disk. This slice reads local host signals and ready CX
 snapshots and budgets. It makes no admission, service, or cluster changes based on those readings.
 
-`GET /v1/canvas/fleet/stream` serves event streams to the same whole-node tokens as the Canvas aggregate. It
-accepts `Last-Event-ID` for reconnects. Fleet node IDs are Link public keys. The stream projects free-text
-metadata to opaque identifiers before writing events.
+`GET /v1/canvas/fleet/stream` serves event streams to the same whole-node tokens as the Canvas aggregate. The
+route allows up to eight concurrent streams, with at most two per token, and returns HTTP 429 when either limit
+is reached. Streams close after 300 seconds. Canvas reconnects with `Last-Event-ID`, which carries an epoch and
+sequence number. A missing, invalid, or expired cursor, a server restart, or an interrupted snapshot starts a
+fresh `fleet.snapshot`.
+
+Each snapshot frame is at most 16,384 bytes. Canvas buffers pages that share a `snapshotId`, using the one-based
+`page` and total `pages`, and applies the complete snapshot atomically when `last` is `true`. Fleet node IDs are
+Link public keys. Heartbeats and snapshots include infrastructure metadata such as node names, kernel and VMM
+versions, tags, GPU models, pool names, and class identifiers. Lifecycle events use opaque instance identifiers.
+
+A node is suspect after six seconds without a heartbeat and silent once more than 20 seconds have elapsed.
+Revoking a peer emits `node.state` with `to: "removed"` so Canvas can drop it from the live view.
 
 ### Dual WireGuard fabric
 

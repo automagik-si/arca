@@ -44,7 +44,11 @@ struct StreamCaller {
 }
 
 impl StreamSlots {
-    fn try_acquire(self: &Arc<Self>, token_id: &str, tenant: Option<&str>) -> Option<StreamPermit> {
+    pub(super) fn try_acquire(
+        self: &Arc<Self>,
+        token_id: &str,
+        tenant: Option<&str>,
+    ) -> Option<StreamPermit> {
         let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let index = slots.iter().position(Option::is_none)?;
         let active = slots.iter().flatten();
@@ -75,7 +79,7 @@ impl StreamSlots {
     }
 }
 
-struct StreamPermit {
+pub(super) struct StreamPermit {
     slots: Arc<StreamSlots>,
     index: usize,
 }

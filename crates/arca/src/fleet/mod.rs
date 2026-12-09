@@ -28,12 +28,16 @@ use tokio::{
 use crate::handlers::now_ms;
 use heartbeat::{
     Cap, CapacityState, Class, Classes, Cpu, Engine, Heartbeat, Mem, Os, Pool, Vmm, Warm,
+    class_digest,
 };
 use sse::Hub;
-use view::{Directory, Thresholds, class_digest};
+use view::{Directory, Thresholds};
 
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(2);
 const CLASSES_PERIOD: Duration = Duration::from_secs(30);
+const JOIN_MIN: Duration = Duration::from_secs(10);
+const JOIN_MAX: Duration = Duration::from_secs(60);
+const JOIN_PARTNERS: usize = 2;
 const BOOT_FILE: &str = "fleet-boot";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -88,6 +92,8 @@ pub(crate) struct Fleet {
     directory: Mutex<Directory>,
     hub: Hub,
     cx: Option<Arc<arca_cx::Manager>>,
+    #[cfg(test)]
+    gossip_counts: tests::GossipCounts,
 }
 
 pub(crate) struct Running {
@@ -116,6 +122,8 @@ impl Fleet {
             config,
             cx,
             hub: Hub::default(),
+            #[cfg(test)]
+            gossip_counts: tests::GossipCounts::default(),
         }
     }
 
@@ -150,7 +158,7 @@ impl Fleet {
             }
         });
         let link = Link::start_with_protocols(
-            state.clone(),
+            state,
             config.clone(),
             network,
             [(ALPN, Handler::Connection(handler))],
@@ -171,39 +179,15 @@ impl Fleet {
         );
         let gossip = Gossip::builder().spawn(link.endpoint().clone());
         ready.send_replace(Some(gossip.clone()));
-        let running = self
-            .start_topic(
-                link.endpoint(),
-                &gossip,
-                state,
-                config,
-                publisher.boot.clone(),
-                Box::new(publisher.into_sample()),
-            )
-            .await?;
-        Ok((link, running))
-    }
-
-    async fn start_topic(
-        self: &Arc<Self>,
-        endpoint: &iroh::Endpoint,
-        gossip: &Gossip,
-        state: State,
-        config: arca_link::Config,
-        boot: String,
-        sample: Sample,
-    ) -> arca_link::Result<Running> {
         let lookup = MemoryLookup::new();
-        endpoint
+        link.endpoint()
             .address_lookup()
             .map_err(|_| arca_link::Error::Runtime("link is closed"))?
             .add(lookup.clone());
-        let peers = Peers {
-            state,
-            config,
-            lookup,
-        };
-        let seeds = peers.read().into_iter().collect();
+        let peers = link.paired_peers();
+        let own = key.public();
+        let paired = update_peers(&lookup, &config, &peers.borrow(), &BTreeSet::new(), own);
+        let seeds = paired.iter().copied().filter(|id| *id != own).collect();
         let topic = gossip
             .subscribe(topic(&self.config.cluster_id), seeds)
             .await
@@ -211,23 +195,31 @@ impl Fleet {
         let (sender, receiver) = topic.split();
         let mut runner = Publisher {
             fleet: Arc::clone(self),
-            key: endpoint.secret_key().clone(),
-            boot,
+            key,
+            boot: publisher.boot.clone(),
             seq: 0,
             peers,
+            config,
+            lookup,
             sender,
             receiver,
-            sample,
+            sample: Box::new(publisher.into_sample()),
             last_class: None,
-            paired: BTreeSet::new(),
+            paired,
+            next_join: tokio::time::Instant::now() + JOIN_MIN,
+            join_delay: JOIN_MIN,
+            last_join_peer: None,
         };
         let task = tokio::spawn(async move {
             runner.run().await;
         });
-        Ok(Running {
-            task,
-            _gossip: gossip.clone(),
-        })
+        Ok((
+            link,
+            Running {
+                task,
+                _gossip: gossip,
+            },
+        ))
     }
 
     fn update(&self, directory: &Directory, now: Instant, at_ms: u64) {
@@ -242,29 +234,25 @@ fn topic(cluster: &str) -> TopicId {
     TopicId::from_bytes(*hasher.finalize().as_bytes())
 }
 
-struct Peers {
-    state: State,
-    config: arca_link::Config,
-    lookup: MemoryLookup,
-}
-
-impl Peers {
-    fn read(&self) -> BTreeSet<EndpointId> {
-        self.state
-            .peers()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|peer| {
-                let id: EndpointId = peer.id.parse().ok()?;
-                let mut addr = peer.addr().unwrap_or_else(|_| iroh::EndpointAddr::new(id));
-                for ip in self.config.peers.get(&peer.name).into_iter().flatten() {
-                    addr = addr.with_ip_addr(*ip);
-                }
-                self.lookup.set_endpoint_info(addr);
-                Some(id)
-            })
-            .collect()
+fn update_peers(
+    lookup: &MemoryLookup,
+    config: &arca_link::Config,
+    peers: &BTreeMap<EndpointId, arca_link::Peer>,
+    previous: &BTreeSet<EndpointId>,
+    own: EndpointId,
+) -> BTreeSet<EndpointId> {
+    let paired = peers.keys().copied().chain([own]).collect::<BTreeSet<_>>();
+    for id in previous.difference(&paired) {
+        lookup.remove_endpoint_info(*id);
     }
+    for (&id, peer) in peers {
+        let mut addr = peer.addr().unwrap_or_else(|_| iroh::EndpointAddr::new(id));
+        for ip in config.peers.get(&peer.name).into_iter().flatten() {
+            addr = addr.with_ip_addr(*ip);
+        }
+        lookup.set_endpoint_info(addr);
+    }
+    paired
 }
 
 struct Publisher {
@@ -272,12 +260,17 @@ struct Publisher {
     key: SecretKey,
     boot: String,
     seq: u64,
-    peers: Peers,
+    peers: watch::Receiver<Arc<BTreeMap<EndpointId, arca_link::Peer>>>,
+    config: arca_link::Config,
+    lookup: MemoryLookup,
     sender: GossipSender,
     receiver: GossipReceiver,
     sample: Sample,
     last_class: Option<(String, Instant)>,
     paired: BTreeSet<EndpointId>,
+    next_join: tokio::time::Instant,
+    join_delay: Duration,
+    last_join_peer: Option<EndpointId>,
 }
 
 impl Publisher {
@@ -286,75 +279,96 @@ impl Publisher {
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut expiry = interval(Duration::from_secs(1));
         expiry.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut receiving = true;
+        let mut watching_peers = true;
+        let mut tick_failed = false;
         loop {
-            let result = tokio::select! {
-                _ = tick.tick() => self.tick().await,
+            tokio::select! {
+                _ = tick.tick() => {
+                    match self.tick().await {
+                        Ok(()) => tick_failed = false,
+                        Err(error) => {
+                            if !tick_failed {
+                                eprintln!("arca: fleet gossip publish or rejoin failed: {error}");
+                            }
+                            tick_failed = true;
+                        }
+                    }
+                },
                 _ = expiry.tick() => {
                     let now = Instant::now();
                     self.fleet.update(&self.fleet.directory.lock().expect("fleet directory"), now, now_ms());
-                    Ok(())
                 },
-                event = self.receiver.next() => match event {
+                changed = self.peers.changed(), if watching_peers => {
+                    watching_peers = changed.is_ok();
+                    self.refresh_peers();
+                },
+                event = self.receiver.next(), if receiving => match event {
                     Some(Ok(Event::Received(message))) => {
                         // The delivering neighbor can differ from the author on a relayed broadcast.
                         self.receive(&message.content, message.delivered_from, message.scope.is_direct());
-                        Ok(())
                     }
-                    Some(Ok(Event::NeighborUp(_) | Event::Lagged)) => self.publish(true).await,
-                    Some(Ok(_)) => Ok(()),
-                    Some(Err(_)) | None => break,
+                    #[cfg(test)]
+                    Some(Ok(Event::NeighborUp(_))) => self.fleet.gossip_counts.up(),
+                    #[cfg(test)]
+                    Some(Ok(Event::NeighborDown(_))) => self.fleet.gossip_counts.down(),
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => eprintln!("arca: fleet gossip receive failed: {error}"),
+                    None => {
+                        eprintln!("arca: fleet gossip subscription closed");
+                        receiving = false;
+                    }
                 },
-            };
-            if result.is_err() {
-                break;
             }
         }
     }
 
+    fn refresh_peers(&mut self) {
+        self.paired = update_peers(
+            &self.lookup,
+            &self.config,
+            &self.peers.borrow(),
+            &self.paired,
+            self.key.public(),
+        );
+        let mut directory = self.fleet.directory.lock().expect("fleet directory");
+        directory.retain(&self.paired);
+        self.fleet.update(&directory, Instant::now(), now_ms());
+    }
+
     async fn tick(&mut self) -> Result<(), iroh_gossip::Error> {
-        let members = self.peers.read();
-        for id in self.paired.difference(&members) {
-            self.peers.lookup.remove_endpoint_info(*id);
+        let now = tokio::time::Instant::now();
+        if self
+            .receiver
+            .neighbors()
+            .any(|id| self.paired.contains(&id))
+        {
+            self.join_delay = JOIN_MIN;
+            self.next_join = now + JOIN_MIN;
+        } else if now >= self.next_join && self.paired.len() > 1 {
+            let own = self.key.public();
+            let peers = self.paired.iter().copied().filter(|id| *id != own);
+            let seeds: Vec<_> = peers
+                .clone()
+                .filter(|id| self.last_join_peer.is_none_or(|last| *id > last))
+                .chain(peers.take_while(|id| self.last_join_peer.is_some_and(|last| *id <= last)))
+                .take(JOIN_PARTNERS)
+                .collect();
+            self.last_join_peer = seeds.last().copied();
+            self.next_join = now + self.join_delay;
+            self.join_delay = (self.join_delay * 2).min(JOIN_MAX);
+            self.sender.join_peers(seeds).await?;
         }
-        self.paired = members;
-        let own = self.key.public();
-        self.paired.insert(own);
-        self.fleet
-            .directory
-            .lock()
-            .expect("fleet directory")
-            .retain(&self.paired);
-        let neighbors: BTreeSet<_> = self.receiver.neighbors().collect();
-        let missing: Vec<_> = self
-            .paired
-            .difference(&neighbors)
-            .copied()
-            .filter(|id| *id != own)
-            .collect();
-        if !missing.is_empty() {
-            self.sender.join_peers(missing).await?;
-        }
-        self.publish(false).await
+        self.publish().await
     }
 
     fn receive(&self, wire: &[u8], delivered: EndpointId, direct: bool) {
-        // Read current membership on delivery so a removal takes effect between refresh ticks.
-        let mut paired: BTreeSet<_> = self
-            .peers
-            .state
-            .peers()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|peer| peer.id.parse().ok())
-            .collect();
-        paired.insert(self.key.public());
         let now = Instant::now();
         let mut directory = self.fleet.directory.lock().expect("fleet directory");
-        directory.retain(&paired);
         if directory
             .receive(
                 wire,
-                &paired,
+                &self.paired,
                 delivered,
                 direct,
                 self.sender.max_content_size(),
@@ -366,41 +380,37 @@ impl Publisher {
         }
     }
 
-    async fn publish(&mut self, force_classes: bool) -> Result<(), iroh_gossip::Error> {
+    async fn publish(&mut self) -> Result<(), iroh_gossip::Error> {
         self.seq += 1;
         let at = now_ms();
         let (mut hb, rows) = (self.sample)(self.seq, at);
-        let Ok(wire) = hb.fit(&self.key) else {
+        let Ok((wire, classes)) = Classes::prepare(&mut hb, rows, &self.key) else {
             return Ok(());
         };
         self.receive(&wire, self.key.public(), true);
-        self.sender.broadcast(wire.into()).await?;
+        self.broadcast(wire).await?;
         let now = Instant::now();
-        if force_classes
-            || self.last_class.as_ref().is_none_or(|(digest, sent)| {
-                *digest != hb.classes_digest || now.duration_since(*sent) >= CLASSES_PERIOD
-            })
-        {
-            let classes = Classes {
-                v: 1,
-                node_id: hb.node_id,
-                seq: self.seq,
-                at_ms: at,
-                classes: rows,
-            };
-            if let Ok(chunks) = classes.signed_chunks(
-                &self.key,
-                &self.fleet.config.cluster_id,
-                &self.boot,
-                self.sender.max_content_size(),
-            ) {
-                for wire in chunks {
-                    self.receive(&wire, self.key.public(), true);
-                    self.sender.broadcast(wire.into()).await?;
-                }
-                self.last_class = Some((hb.classes_digest, now));
+        if self.last_class.as_ref().is_none_or(|(digest, sent)| {
+            *digest != hb.classes_digest || now.duration_since(*sent) >= CLASSES_PERIOD
+        }) && let Ok(chunks) = classes.signed_chunks(
+            &self.key,
+            &self.fleet.config.cluster_id,
+            &self.boot,
+            self.sender.max_content_size(),
+        ) {
+            for wire in chunks {
+                self.receive(&wire, self.key.public(), true);
+                self.broadcast(wire).await?;
             }
+            self.last_class = Some((hb.classes_digest, now));
         }
+        Ok(())
+    }
+
+    async fn broadcast(&mut self, wire: Vec<u8>) -> Result<(), iroh_gossip::Error> {
+        self.sender.broadcast(wire.into()).await?;
+        #[cfg(test)]
+        self.fleet.gossip_counts.broadcast();
         Ok(())
     }
 }
@@ -602,7 +612,6 @@ impl LocalSample {
                     .map_or(0, |stat| stat.f_bavail.saturating_mul(stat.f_frsize) >> 20);
             }
             let classes: Vec<_> = classes.into_values().take(heartbeat::MAX_CLASSES).collect();
-            hb.classes_digest = class_digest(&classes);
             (hb, classes)
         }
     }

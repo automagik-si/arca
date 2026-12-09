@@ -301,6 +301,29 @@ impl State {
         Ok(true)
     }
 
+    #[cfg(feature = "transport")]
+    pub(crate) fn record_seen(&self, seen: &BTreeMap<String, u64>) -> Result<()> {
+        if seen.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let mut peers = self.peers()?;
+        let mut changed = false;
+        for peer in &mut peers {
+            if let Some(&at) = seen.get(&peer.id)
+                && at > peer.seen
+                && at >= peer.paired
+            {
+                peer.seen = at;
+                changed = true;
+            }
+        }
+        if changed {
+            self.write("peers.json", &peers)?;
+        }
+        Ok(())
+    }
+
     pub fn remove(&self, name: &str) -> Result<usize> {
         let _lock = self.lock()?;
         let mut peers = self.peers()?;

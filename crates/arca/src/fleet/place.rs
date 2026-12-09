@@ -88,6 +88,7 @@ pub struct RankedNode {
 pub enum Filter {
     Unavailable,
     Requirements,
+    PoolUnknown,
     PoolRoom,
     HostRoom,
     Gpu,
@@ -114,9 +115,16 @@ fn filter(request: &Request, node: &Node<'_>) -> Option<Filter> {
     {
         return Some(Filter::Requirements);
     }
-    if !hb.pools.iter().any(|pool| {
-        pool.pool == request.pool
-            && pool.free_cpu_milli >= request.cpu_milli
+    let pool = node.observed.pools().find(|pool| pool.pool == request.pool);
+    if pool.is_none()
+        && hb
+            .pool_count
+            .is_some_and(|total| total as usize > node.observed.pools().count())
+    {
+        return Some(Filter::PoolUnknown);
+    }
+    if !pool.is_some_and(|pool| {
+        pool.free_cpu_milli >= request.cpu_milli
             && pool.free_mem_mib >= request.mib
             && pool.free_instances >= request.instances.max(1)
     }) {
@@ -133,7 +141,7 @@ fn filter(request: &Request, node: &Node<'_>) -> Option<Filter> {
         return Some(Filter::HostRoom);
     }
     if let Some(gpu) = request.gpu
-        && !hb.gpus.iter().any(|card| {
+        && !node.observed.gpus().any(|card| {
             card.vendor == gpu.vendor
                 && card.vram_free_mib >= gpu.vram_mib
                 && (card.mode != GpuMode::Oci || gpu.first_party)
@@ -231,5 +239,56 @@ pub fn explain(request: &Request, view: &[Node<'_>]) -> Explanation {
     Explanation {
         ranked: ranked.into_iter().map(|(_, node)| node).collect(),
         excluded,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+    use std::time::Duration;
+
+    #[test]
+    fn affinity_passes_to_the_rendezvous_owner_among_eligible_nodes() {
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let heartbeats = ["a", "b", "c"].map(|id| {
+            let mut hb = super::super::tests::heartbeat(&key);
+            hb.node_id = id.repeat(64);
+            hb
+        });
+        let mut view = heartbeats.each_ref().map(|heartbeat| Node {
+            observed: Observed {
+                heartbeat,
+                liveness: Liveness::Fresh,
+                age: Duration::ZERO,
+                classes: &[],
+                overflow: None,
+            },
+            distance: Distance::Local,
+        });
+        let request = Request {
+            affinity_key: Some("session".into()),
+            pool: "pool".into(),
+            ..Request::default()
+        };
+        assert_eq!(rank(&request, &view)[0].node_id, heartbeats[2].node_id);
+        view[2].observed.liveness = Liveness::Suspect;
+        let explanation = explain(&request, &view);
+        assert_eq!(
+            explanation.excluded[&heartbeats[2].node_id],
+            Filter::Unavailable
+        );
+        let affinity: Vec<_> = explanation
+            .ranked
+            .iter()
+            .map(|row| (row.node_id.as_str(), row.terms.a))
+            .collect();
+        assert_eq!(
+            affinity,
+            [
+                (heartbeats[0].node_id.as_str(), 1),
+                (heartbeats[1].node_id.as_str(), 0)
+            ]
+        );
     }
 }

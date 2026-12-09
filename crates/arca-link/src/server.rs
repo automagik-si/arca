@@ -22,7 +22,10 @@ use std::{
     future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -52,7 +55,17 @@ impl Network {
     }
 }
 
-type Connections = Arc<Mutex<BTreeMap<usize, WeakConnectionHandle>>>;
+type Connections = Arc<ConnectionState>;
+type PairedPeers = BTreeMap<EndpointId, Peer>;
+
+#[derive(Default)]
+struct ConnectionState {
+    live: Mutex<BTreeMap<usize, WeakConnectionHandle>>,
+    peers: watch::Sender<Arc<PairedPeers>>,
+    membership_readable: AtomicBool,
+    seen: Mutex<BTreeMap<String, u64>>,
+    refresh: Mutex<()>,
+}
 
 /// Handles one stream after Link admission, with the authenticated peer identity.
 pub type StreamHandler = Arc<
@@ -72,7 +85,6 @@ pub enum Handler {
 type Protocols = Arc<BTreeMap<&'static [u8], Handler>>;
 
 struct Admission {
-    state: State,
     connections: Connections,
     named: Hints,
 }
@@ -85,10 +97,8 @@ impl std::fmt::Debug for Admission {
 
 impl Admission {
     fn paired(&self, id: EndpointId) -> bool {
-        let id = id.to_string();
-        self.state
-            .peers()
-            .is_ok_and(|peers| peers.iter().any(|peer| peer.id == id))
+        self.connections.membership_readable.load(Ordering::Acquire)
+            && self.connections.peers.borrow().contains_key(&id)
     }
 }
 
@@ -105,7 +115,7 @@ impl EndpointHooks for Admission {
         // iroh 1.6.0 hooks.rs:93-95: hole punching may disclose direct addresses before
         // authentication. Admission gates protocol sessions.
         if connection.alpn() != PAIR_ALPN {
-            let mut live = self.connections.lock().expect("connections lock");
+            let mut live = self.connections.live.lock().expect("connections lock");
             if !self.paired(connection.remote_id()) {
                 return AfterHandshakeOutcome::Reject {
                     error_code: 1u32.into(),
@@ -113,6 +123,11 @@ impl EndpointHooks for Admission {
                 };
             }
             live.insert(connection.stable_id(), connection.weak_handle());
+            self.connections
+                .seen
+                .lock()
+                .expect("seen lock")
+                .insert(connection.remote_id().to_string(), crate::now_ms());
             self.named.track(connection);
         }
         AfterHandshakeOutcome::Accept
@@ -126,6 +141,7 @@ pub struct Link {
     named: Hints,
     stop: watch::Sender<bool>,
     refresh: Arc<Notify>,
+    connections: Connections,
     task: Option<JoinHandle<()>>,
 }
 
@@ -211,8 +227,8 @@ impl Link {
             .values()
             .any(|handler| matches!(handler, Handler::Connection(_)));
         if admission {
+            sweep(&state, &connections);
             builder = builder.hooks(Admission {
-                state: state.clone(),
                 connections: connections.clone(),
                 named: named.clone(),
             });
@@ -256,7 +272,7 @@ impl Link {
             refresh.clone(),
             cleanup,
             protocols,
-            connections,
+            connections.clone(),
             admission,
         ));
         Ok(Self {
@@ -266,6 +282,7 @@ impl Link {
             named,
             stop,
             refresh,
+            connections,
             task: Some(task),
         })
     }
@@ -289,9 +306,13 @@ impl Link {
     pub fn addr(&self) -> EndpointAddr {
         self.endpoint.addr()
     }
+    /// A cached snapshot of paired identities and their address hints.
+    pub fn paired_peers(&self) -> watch::Receiver<Arc<PairedPeers>> {
+        self.connections.peers.subscribe()
+    }
     pub async fn join(&self, link: &PairLink) -> Result<Peer> {
         let peer = pairing::join(&self.endpoint, &self.state, &self.name, link).await?;
-        self.refresh.notify_one();
+        self.refresh_peers();
         Ok(peer)
     }
     /// Exchange full membership snapshots; unreachable members never fail a sync.
@@ -301,11 +322,12 @@ impl Link {
     /// Like [`Self::sync_peers`], bounding each per-peer exchange by `peer_timeout`.
     pub async fn sync_peers_within(&self, peer_timeout: Duration) -> Result<()> {
         mesh::sync_within(&self.endpoint, &self.state, &self.named, peer_timeout).await?;
-        self.refresh.notify_one();
+        self.refresh_peers();
         Ok(())
     }
-    /// Wake the removal sweep immediately, including in-process removals.
+    /// Reload membership and revoke removed connections immediately.
     pub fn refresh_peers(&self) {
+        sweep(&self.state, &self.connections);
         self.refresh.notify_one();
     }
     pub async fn stopped(&mut self) {
@@ -438,17 +460,42 @@ async fn run(
 }
 
 fn sweep(state: &State, connections: &Connections) {
-    let mut live = connections.lock().expect("connections lock");
-    let peers = state.peers().ok();
+    // Serialize refreshes, but leave the connection lock free during disk I/O.
+    let _refresh = connections.refresh.lock().expect("peer refresh lock");
+    let seen = std::mem::take(&mut *connections.seen.lock().expect("seen lock"));
+    if state.record_seen(&seen).is_err() {
+        let mut queued = connections.seen.lock().expect("seen lock");
+        for (id, at) in seen {
+            queued.entry(id).or_insert(at);
+        }
+    }
+    let peers = state.peers().ok().map(|peers| {
+        peers
+            .into_iter()
+            .filter_map(|peer| Some((peer.id.parse().ok()?, peer)))
+            .collect::<PairedPeers>()
+    });
+    let mut live = connections.live.lock().expect("connections lock");
+    if let Some(peers) = &peers {
+        connections.peers.send_if_modified(|current| {
+            if current.as_ref() == peers {
+                return false;
+            }
+            *current = Arc::new(peers.clone());
+            true
+        });
+    }
+    connections
+        .membership_readable
+        .store(peers.is_some(), Ordering::Release);
     live.retain(|_, weak| {
         let Some(connection) = weak.upgrade().filter(|c| c.close_reason().is_none()) else {
             return false;
         };
-        if peers.as_ref().is_some_and(|peers| {
-            !peers
-                .iter()
-                .any(|peer| peer.id == connection.remote_id().to_string())
-        }) {
+        if peers
+            .as_ref()
+            .is_some_and(|peers| !peers.contains_key(&connection.remote_id()))
+        {
             connection.close(1u32.into(), b"not paired");
             return false;
         }
@@ -493,6 +540,7 @@ async fn handle(
             }
             let id = connection.stable_id();
             connections
+                .live
                 .lock()
                 .expect("connections lock")
                 .insert(id, connection.weak_handle());
@@ -527,10 +575,12 @@ async fn handle(
                 slot.trust();
                 let id = connection.stable_id();
                 connections
+                    .live
                     .lock()
                     .expect("connections lock")
                     .insert(id, connection.weak_handle());
                 registered = Some(id);
+                sweep(&state, &connections);
             }
             write_line(&mut send, &response).await?;
             runtime(send.finish())?;
@@ -591,7 +641,11 @@ async fn handle(
         }
     }
     if let Some(id) = registered {
-        connections.lock().expect("connections lock").remove(&id);
+        connections
+            .live
+            .lock()
+            .expect("connections lock")
+            .remove(&id);
     }
 }
 
@@ -698,6 +752,7 @@ async fn control(
             };
             result
                 .map(|p| {
+                    sweep(&state, &connections);
                     refresh.notify_one();
                     serde_json::json!({"id": p.id, "name": p.name})
                 })
@@ -795,6 +850,7 @@ mod tests {
             .unwrap();
         let connections: Connections = Arc::default();
         connections
+            .live
             .lock()
             .unwrap()
             .insert(connection.stable_id(), connection.weak_handle());

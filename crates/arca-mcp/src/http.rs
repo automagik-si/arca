@@ -448,6 +448,7 @@ impl Server {
             );
         }
         if let Some(stream) = self.fleet_stream.take() {
+            let slots = Arc::new(logs::StreamSlots::default());
             router = router.route(
                 FLEET_STREAM_PATH,
                 get(
@@ -458,7 +459,15 @@ impl Server {
                         if let Err(tool) = canvas_scope(server.verbs, &caller) {
                             return server.forbidden(&caller, tool, false);
                         }
-                        stream(&headers)
+                        let Some(permit) = slots.try_acquire(&caller.token_id, None) else {
+                            return StatusCode::TOO_MANY_REQUESTS.into_response();
+                        };
+                        let (parts, body) = stream(&headers).into_parts();
+                        let body = body.into_data_stream().map(move |frame| {
+                            let _permit = &permit;
+                            frame
+                        });
+                        Response::from_parts(parts, axum::body::Body::from_stream(body))
                     },
                 ),
             );

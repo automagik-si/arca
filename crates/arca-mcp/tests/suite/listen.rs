@@ -3,7 +3,7 @@
 //! a tailnet address.
 
 use std::fs::{self, Permissions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
@@ -31,6 +31,65 @@ fn addr(text: &str) -> SocketAddr {
 
 fn ip(text: &str) -> IpAddr {
     IpAddr::from_str(text).expect("an IP address literal")
+}
+
+#[test]
+fn fleet_stream_caps_leave_the_same_listener_available_for_mcp() {
+    use arca_mcp::FLEET_STREAM_PATH;
+    use axum::{body::Body, response::IntoResponse};
+
+    let scratch = Scratch::new("fleet-streams");
+    let tokens: Vec<_> = (0..5)
+        .map(|i| mint_into(scratch.path(), &format!("viewer-{i}"), Scope::Viewer))
+        .collect();
+    let router = Server::new(arca_api::verbs(), TokenStore::load(scratch.path()).unwrap())
+        .canvas_fleet_stream(|_| {
+            let events = tokio_stream::pending::<Result<&'static str, std::io::Error>>();
+            (
+                [("content-type", "text/event-stream")],
+                Body::from_stream(events),
+            )
+                .into_response()
+        })
+        .router();
+    let rt = Runtime::new().unwrap();
+    let path = scratch.at("fleet.sock");
+    let served = path.clone();
+    rt.spawn(async move { serve_unix(router, &served).await.unwrap() });
+    wait_for_socket(&path);
+
+    let open = |token: &str| {
+        let mut socket = connect_unix(&path);
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(socket, "GET {FLEET_STREAM_PATH} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut status = String::new();
+        stream.read_line(&mut status).unwrap();
+        (status, stream)
+    };
+    let mut held = Vec::new();
+    for token in &tokens[..4] {
+        for _ in 0..2 {
+            let (status, stream) = open(token);
+            assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+            held.push(stream);
+        }
+        assert!(open(token).0.starts_with("HTTP/1.1 429"));
+    }
+    assert!(open(&tokens[4]).0.starts_with("HTTP/1.1 429"));
+    assert_eq!(held.len(), 8);
+
+    let mut mcp = connect_unix(&path);
+    mcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let reply = post(
+        &mut mcp,
+        &[bearer(&tokens[4])],
+        &rpc(json!(1), "ping", json!({})),
+    );
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.json()["result"], json!({}));
 }
 
 /// A router over an empty token store: every call is refused 401, which is what these tests look for.

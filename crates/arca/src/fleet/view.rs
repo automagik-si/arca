@@ -9,7 +9,11 @@ use std::{
 use iroh::EndpointId;
 use serde::Serialize;
 
-use super::heartbeat::{self, Class, ClassChunk, Classes, Heartbeat, Message, Rejection};
+use super::heartbeat::{
+    self, Class, ClassChunk, Classes, Gpu, Heartbeat, Message, Pool, Rejection,
+};
+
+const SILENT_AFTER: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Thresholds {
@@ -21,7 +25,7 @@ impl Default for Thresholds {
     fn default() -> Self {
         Self {
             suspect: Duration::from_secs(6),
-            silent: Duration::from_secs(15),
+            silent: SILENT_AFTER,
         }
     }
 }
@@ -38,9 +42,15 @@ pub enum Liveness {
 struct Entry {
     heartbeat: Heartbeat,
     received: Instant,
-    classes: Option<Classes>,
+    classes: Option<Committed>,
     classes_seq: u64,
     admitted: bool,
+}
+
+#[derive(Debug)]
+struct Committed {
+    digest: String,
+    directory: Classes,
 }
 
 #[derive(Debug)]
@@ -49,8 +59,10 @@ struct Pending {
     seq: u64,
     at_ms: u64,
     count: u16,
-    chunks: BTreeMap<u16, Vec<Class>>,
+    chunks: BTreeMap<u16, Classes>,
     rows: usize,
+    pools: usize,
+    gpus: usize,
 }
 
 #[derive(Debug)]
@@ -67,6 +79,25 @@ pub struct Observed<'a> {
     pub liveness: Liveness,
     pub age: Duration,
     pub classes: &'a [Class],
+    pub overflow: Option<&'a Classes>,
+}
+
+impl<'a> Observed<'a> {
+    pub fn pools(self) -> impl Iterator<Item = &'a Pool> {
+        self.heartbeat.pools.iter().chain(
+            self.overflow
+                .into_iter()
+                .flat_map(|directory| &directory.pools),
+        )
+    }
+
+    pub fn gpus(self) -> impl Iterator<Item = &'a Gpu> {
+        self.heartbeat.gpus.iter().chain(
+            self.overflow
+                .into_iter()
+                .flat_map(|directory| &directory.gpus),
+        )
+    }
 }
 
 impl Directory {
@@ -85,7 +116,7 @@ impl Directory {
             .filter(|entry| entry.admitted)
             .map(move |entry| {
                 let age = now.saturating_duration_since(entry.received);
-                let liveness = if age >= self.thresholds.silent {
+                let liveness = if age > self.thresholds.silent {
                     Liveness::Silent
                 } else if age >= self.thresholds.suspect {
                     Liveness::Suspect
@@ -99,7 +130,11 @@ impl Directory {
                     classes: entry
                         .classes
                         .as_ref()
-                        .map_or(&[], |classes| &classes.classes),
+                        .map_or(&[], |classes| &classes.directory.classes),
+                    overflow: entry.classes.as_ref().and_then(|committed| {
+                        (committed.digest == entry.heartbeat.classes_digest)
+                            .then_some(&committed.directory)
+                    }),
                 }
             })
     }
@@ -150,9 +185,7 @@ impl Directory {
             }
             if heartbeat.boot_id == old.boot_id {
                 classes_seq = previous.classes_seq;
-                if heartbeat.classes_digest == old.classes_digest {
-                    classes = previous.classes.take();
-                }
+                classes = previous.classes.take();
             }
         }
         if self
@@ -199,11 +232,18 @@ impl Directory {
             return Err(Rejection::Replay);
         }
         let rows = pending.rows + chunk.body.classes.len();
-        if rows > heartbeat::MAX_CLASSES {
+        let pools = pending.pools + chunk.body.pools.len();
+        let gpus = pending.gpus + chunk.body.gpus.len();
+        if rows > heartbeat::MAX_CLASSES
+            || pools > heartbeat::MAX_INVENTORY
+            || gpus > heartbeat::MAX_INVENTORY
+        {
             return Err(Rejection::Size);
         }
         pending.rows = rows;
-        pending.chunks.insert(chunk.index, chunk.body.classes);
+        pending.pools = pools;
+        pending.gpus = gpus;
+        pending.chunks.insert(chunk.index, chunk.body);
         Ok(())
     }
 
@@ -214,25 +254,45 @@ impl Directory {
         let Some(pending) = self.pending.get(&signer) else {
             return;
         };
-        if pending.boot != entry.heartbeat.boot_id
+        if !entry.admitted
+            || pending.boot != entry.heartbeat.boot_id
             || pending.chunks.len() != usize::from(pending.count)
         {
             return;
         }
-        let classes: Vec<_> = pending.chunks.values().flatten().cloned().collect();
-        // The heartbeat and chunks may arrive out of order. Wait for the corresponding digest.
-        if class_digest(&classes) != entry.heartbeat.classes_digest {
+        let heartbeat = &entry.heartbeat;
+        // Older senders can report counts without supplying inventory in their directory.
+        if (pending.pools != 0
+            && heartbeat.pool_count.map(|n| n as usize)
+                != Some(heartbeat.pools.len() + pending.pools))
+            || (pending.gpus != 0
+                && heartbeat.gpu_count.map(|n| n as usize)
+                    != Some(heartbeat.gpus.len() + pending.gpus))
+        {
             return;
         }
-        let pending = self.pending.remove(&signer).expect("checked pending");
-        entry.classes_seq = pending.seq;
-        entry.classes = Some(Classes {
+        let mut directory = Classes {
             v: 1,
             node_id: signer.to_string(),
             seq: pending.seq,
             at_ms: pending.at_ms,
-            classes,
-        });
+            classes: Vec::with_capacity(pending.rows),
+            pools: Vec::with_capacity(pending.pools),
+            gpus: Vec::with_capacity(pending.gpus),
+        };
+        for chunk in pending.chunks.values() {
+            directory.classes.extend_from_slice(&chunk.classes);
+            directory.pools.extend_from_slice(&chunk.pools);
+            directory.gpus.extend_from_slice(&chunk.gpus);
+        }
+        // The heartbeat and chunks may arrive out of order. Wait for the corresponding digest.
+        let digest = directory.digest();
+        if digest != heartbeat.classes_digest {
+            return;
+        }
+        self.pending.remove(&signer);
+        entry.classes_seq = directory.seq;
+        entry.classes = Some(Committed { digest, directory });
     }
 }
 
@@ -245,10 +305,8 @@ impl Pending {
             count: chunk.count,
             chunks: BTreeMap::new(),
             rows: 0,
+            pools: 0,
+            gpus: 0,
         }
     }
-}
-
-pub(super) fn class_digest(classes: &[Class]) -> String {
-    heartbeat::digest(&serde_json::to_vec(classes).expect("class wire fields serialize"))
 }
