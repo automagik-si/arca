@@ -19,7 +19,7 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
-# The workspace forbids unsafe code; this crate denies it and allows it in one module, `vsock`, which makes the
-# AF_VSOCK listening socket (four libc calls) that neither std nor rustix wraps.
+# The workspace forbids unsafe code. This crate denies it and allows it only in `vsock` for the AF_VSOCK
+# listening socket and in the `rng` ioctl wrapper for the Linux random device.
 [lints.rust]
 unsafe_code = "deny"

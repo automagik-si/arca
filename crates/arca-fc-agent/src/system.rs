@@ -1,9 +1,9 @@
 //! The agent's actions on the machine it runs in.
 //!
 //! - `ready`: Docker's service is active. Once it is, the answer stays yes: a restored machine answers at once.
-//! - `identity`: the seed is written to `/dev/urandom` (mixed into the kernel's pool; the kernel has already reseeded
-//!   itself from VMGenID at the restore), the clock is set, then the hostname, `/etc/machine-id`, the address and
-//!   default route of the machine's one card, and `/etc/resolv.conf`.
+//! - `identity`: the host seed is credited to the kernel's entropy pool and the CRNG is reseeded, then the clock,
+//!   hostname, `/etc/machine-id`, the address and default route of the machine's one card, and `/etc/resolv.conf`
+//!   are set.
 //! - `start`: the script goes to `/usr/local/sbin/arca-job` (0755) and the configuration to `/run/arca-job-jit` (memory,
 //!   0600), and the script runs as root with the runner's folders in its environment.
 //! - `wait`, `logs`: the script's exit code, and `/var/log/arca-job/logs.tar.gz`, which it writes when the runner exits.
@@ -187,7 +187,7 @@ impl SystemGuest {
 
 /// The actions `ready` and `identity` take on the machine: the real one, or a test's record.
 pub trait Machine: Send + Sync {
-    /// Mixes bytes into the kernel's random pool.
+    /// Credits host entropy to the kernel's pool and reseeds the CRNG.
     fn seed(&self, bytes: &[u8]) -> Result<(), String>;
     fn run(&self, program: &str, args: &[&str]) -> Result<(), String>;
     /// A file's text; `None` when it cannot be read.
@@ -207,11 +207,7 @@ pub struct Host;
 
 impl Machine for Host {
     fn seed(&self, bytes: &[u8]) -> Result<(), String> {
-        fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/urandom")
-            .and_then(|mut random| random.write_all(bytes))
-            .map_err(|error| format!("/dev/urandom: {error}"))
+        crate::rng::seed(bytes)
     }
 
     fn run(&self, program: &str, args: &[&str]) -> Result<(), String> {

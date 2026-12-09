@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+mod rng;
 pub mod system;
 
 /// The vsock port the agent listens on.
