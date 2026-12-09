@@ -1,0 +1,315 @@
+//! Install OCI image backing files at the paths recorded by Firecracker.
+//! The same operation precedes both boot and snapshot load.
+
+use std::fs::{self, Metadata};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+
+use crate::{
+    JAIL_USERS, Settings, WORKSPACE_USERS, chown, clone_file, file_ok, jail_uid, lock_jail,
+    start_lock,
+};
+
+pub const WORKLOAD_DATA_DISK: &str = "workload-data.ext4";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkloadImageFormat {
+    Erofs,
+    Squashfs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadImage {
+    name: String,
+    format: WorkloadImageFormat,
+}
+
+impl WorkloadImage {
+    pub fn parse(name: &str) -> Result<Self, String> {
+        let (digest, suffix) = name.split_once('.').ok_or("invalid OCI image file name")?;
+        let extension = match suffix.split_once('.') {
+            Some((version, extension)) => {
+                let number = version
+                    .strip_prefix('v')
+                    .ok_or("invalid OCI image file version")?;
+                if number.is_empty()
+                    || number.starts_with('0')
+                    || !number.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err("invalid OCI image file version".into());
+                }
+                extension
+            }
+            None => suffix,
+        };
+        let format = match extension {
+            "erofs" => WorkloadImageFormat::Erofs,
+            "squashfs" => WorkloadImageFormat::Squashfs,
+            _ => return Err("invalid OCI image file extension".into()),
+        };
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("invalid OCI image file digest".into());
+        }
+        Ok(Self {
+            name: name.into(),
+            format,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn format(&self) -> WorkloadImageFormat {
+        self.format
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkloadData {
+    /// An ext4 template in the image directory. Each jail gets its own clone.
+    Scratch(String),
+    /// A provisioned ext4 file in <store>/.workload-data/<pool>.
+    Persistent(String),
+}
+
+impl WorkloadData {
+    pub(crate) fn parse(kind: &str, name: &str) -> Result<Self, String> {
+        let name = file_ok(name)?;
+        if !name.ends_with(".ext4") {
+            return Err("the workload data disk must have an .ext4 suffix".into());
+        }
+        match kind {
+            "scratch" => Ok(Self::Scratch(name)),
+            "persistent" => Ok(Self::Persistent(name)),
+            _ => Err("unknown workload data disk type".into()),
+        }
+    }
+
+    pub(crate) fn words(&self) -> (&str, &str) {
+        match self {
+            Self::Scratch(name) => ("scratch", name),
+            Self::Persistent(name) => ("persistent", name),
+        }
+    }
+}
+
+fn regular(path: &Path) -> Result<Metadata, String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!(
+            "{} must be a nonempty regular file",
+            path.display()
+        ));
+    }
+    Ok(meta)
+}
+
+fn read_only_image(settings: &Settings, source: &Path, dest: &Path) -> Result<(), String> {
+    let meta = regular(source)?;
+    let reserved = settings.uid_base..settings.uid_base + JAIL_USERS + 1 + WORKSPACE_USERS;
+    if meta.mode() & 0o666 != 0o444 || reserved.contains(&meta.uid()) {
+        return Err(format!(
+            "{} must be readable and immutable to jail users",
+            source.display()
+        ));
+    }
+    // Keep one backing inode for DAX over all jails. The image and jail
+    // directories must reside on the same filesystem.
+    fs::hard_link(source, dest).map_err(|error| format!("linking {}: {error}", source.display()))
+}
+
+fn protected(path: &Path) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(format!(
+            "{} is not a protected volume directory",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn data_disk(
+    settings: &Settings,
+    pool: &str,
+    data: &WorkloadData,
+    dest: &Path,
+) -> Result<(), String> {
+    match data {
+        WorkloadData::Scratch(name) => {
+            let source = settings.images.join(name);
+            regular(&source)?;
+            clone_file(&source, dest, 0o600).map(|_| ())
+        }
+        WorkloadData::Persistent(name) => {
+            let volumes = settings.store.join(".workload-data");
+            protected(&volumes)?;
+            let pool = volumes.join(pool);
+            protected(&pool)?;
+            let source = pool.join(name);
+            let meta = regular(&source)?;
+            if meta.nlink() != 1 || meta.mode() & 0o777 != 0o600 {
+                return Err(
+                    "the workload volume must be private and have no existing attachment".into(),
+                );
+            }
+            // start_lock serializes this check and link. The jail's link
+            // remains until the helper reaps the stopped jail.
+            fs::hard_link(source, dest)
+                .map_err(|error| format!("attaching workload volume: {error}"))
+        }
+    }
+}
+
+pub(crate) fn install(
+    settings: &Settings,
+    pool: &str,
+    jail_name: &str,
+    image: &WorkloadImage,
+    data: &WorkloadData,
+) -> Result<(), String> {
+    let _start = start_lock(settings)?;
+    let jail = settings.jail(jail_name);
+    let _jail = lock_jail(&jail)?.ok_or("the workload jail is missing")?;
+    if fs::read_to_string(jail.join("arca-pool")).ok().as_deref() != Some(pool) {
+        return Err("the workload jail belongs to another pool".into());
+    }
+    let users = crate::pool_ranges(settings)?
+        .get(pool)
+        .copied()
+        .flatten()
+        .ok_or("the workload jail's pool has no UID range")?;
+    let slot = fs::read_to_string(jail.join("arca-slot"))
+        .map_err(|error| format!("workload slot: {error}"))?;
+    let slot = crate::number::<u32>(&slot, "slot")?;
+    if slot >= crate::POOL_USERS {
+        return Err("workload slot is outside its pool's UID range".into());
+    }
+    let root = jail.join("root");
+    let image_path = root.join(image.name());
+    let data_path = root.join(WORKLOAD_DATA_DISK);
+    read_only_image(settings, &settings.images.join(image.name()), &image_path)?;
+    let (kind, name) = data.words();
+    let install = WorkloadData::parse(kind, name).and_then(|data| {
+        data_disk(settings, pool, &data, &data_path)?;
+        // For persistent volumes this changes the shared inode's owner.
+        // S7 tooling must expect the owner from the most recent attachment.
+        if let Err(error) = chown(&data_path, jail_uid(settings, users, slot), settings.gid) {
+            let _ = fs::remove_file(&data_path);
+            return Err(error);
+        }
+        Ok(())
+    });
+    if install.is_err() {
+        let _ = fs::remove_file(&image_path);
+    }
+    install
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn workload_device_arguments_only_accept_pinned_images_and_named_ext4_disks() {
+        let digest = "ab".repeat(32);
+        let image = format!("{digest}.erofs");
+        let parse = |image: &str, kind: &str, disk: &str| {
+            crate::Command::parse(
+                &["jail-image", "test", "test-job", image, kind, disk].map(str::to_owned),
+            )
+        };
+        for name in [
+            &image,
+            &format!("{digest}.v1.erofs"),
+            &format!("{digest}.v1.squashfs"),
+        ] {
+            let command = parse(name, "scratch", "empty.ext4").unwrap();
+            assert_eq!(command, crate::Command::parse(&command.args()).unwrap());
+        }
+        for suffix in [
+            "v.erofs",
+            "v0.erofs",
+            "v01.erofs",
+            "v1.extra.erofs",
+            "v1/erofs",
+            "v1.raw",
+        ] {
+            assert!(parse(&format!("{digest}.{suffix}"), "scratch", "empty.ext4").is_err());
+        }
+        assert!(parse("root.erofs", "scratch", "empty.ext4").is_err());
+        assert!(parse(&image, "persistent", "../data.ext4").is_err());
+        assert!(parse(&image, "persistent", "data").is_err());
+        assert!(parse(&image, "raw", "empty.ext4").is_err());
+    }
+
+    #[test]
+    fn jailed_images_share_the_inode_and_writable_volumes_have_one_attachment() {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let lab = std::env::temp_dir().join(format!(
+            "arca-fc-workload-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&lab).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(lab.clone());
+        let settings = Settings {
+            images: lab.join("images"),
+            store: lab.join("store"),
+            jails: lab.join("jails"),
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            uid_base: 200000,
+            gid: 200000,
+        };
+        let volumes = settings.store.join(".workload-data/test");
+        fs::create_dir_all(&volumes).unwrap();
+        for directory in [&volumes, &settings.store.join(".workload-data")] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::create_dir(&settings.images).unwrap();
+        let source = settings
+            .images
+            .join(format!("{}.v1.erofs", "ab".repeat(32)));
+        fs::write(&source, b"image").unwrap();
+        let backing = lab.join("backing.erofs");
+        assert!(read_only_image(&settings, &source, &backing).is_err());
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o444)).unwrap();
+        read_only_image(&settings, &source, &backing).unwrap();
+        let restored = lab.join("restored.erofs");
+        read_only_image(&settings, &source, &restored).unwrap();
+        let inode = fs::metadata(&source).unwrap().ino();
+        assert_eq!(fs::metadata(backing).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(restored).unwrap().ino(), inode);
+
+        let volume = volumes.join("data.ext4");
+        fs::write(&volume, b"persistent data").unwrap();
+        fs::set_permissions(&volume, fs::Permissions::from_mode(0o600)).unwrap();
+        let data = WorkloadData::Persistent("data.ext4".into());
+        let disk = lab.join("first.ext4");
+        let second = lab.join("second.ext4");
+        data_disk(&settings, "test", &data, &disk).unwrap();
+        assert!(data_disk(&settings, "test", &data, &second).is_err());
+        fs::remove_file(disk).unwrap();
+        data_disk(&settings, "test", &data, &second).unwrap();
+        assert_eq!(fs::read(second).unwrap(), b"persistent data");
+    }
+}

@@ -14,6 +14,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 mod rng;
+mod workload;
+pub use workload::{AllowedSignal, AppStart, MAX_INVOKE_PAYLOAD};
 pub mod system;
 
 /// The vsock port the agent listens on.
@@ -51,6 +53,18 @@ pub enum Request {
     CxStart(CxStart),
     CxHealth {},
     CxStop {},
+    AppStart(AppStart),
+    Health {},
+    Drain {},
+    Signal {
+        signal: AllowedSignal,
+    },
+    Exec {
+        id: String,
+    },
+    Invoke {
+        payload: Vec<u8>,
+    },
 }
 
 /// What makes one job machine unlike every other restore of the same snapshot.
@@ -144,8 +158,15 @@ impl Request {
     fn allowed(&self, role: Role) -> bool {
         match self {
             Self::Hello | Self::Identity(_) => true,
-            Self::Logs => matches!(role, Role::Runner | Role::Cx),
-            Self::Start(_) | Self::Wait { .. } | Self::Status => role == Role::Runner,
+            Self::Logs => matches!(role, Role::Runner | Role::Cx | Role::App | Role::Function),
+            Self::Wait { .. } => matches!(role, Role::Runner | Role::Function),
+            Self::Start(_) | Self::Status => role == Role::Runner,
+            Self::AppStart(_)
+            | Self::Health {}
+            | Self::Drain {}
+            | Self::Signal { .. }
+            | Self::Exec { .. } => role == Role::App,
+            Self::Invoke { .. } => role == Role::Function,
             Self::WorkspaceStart(_)
             | Self::WorkspaceReady
             | Self::WorkspaceRelease
@@ -303,6 +324,8 @@ pub enum Role {
     Runner,
     Workspace,
     Cx,
+    App,
+    Function,
 }
 
 impl Role {
@@ -319,6 +342,8 @@ impl Role {
         Ok(match last {
             Some("workspace") => Self::Workspace,
             Some("cx") => Self::Cx,
+            Some("app") => Self::App,
+            Some("function") => Self::Function,
             _ => Self::Runner,
         })
     }
@@ -371,6 +396,27 @@ pub trait Guest: Send + Sync {
     fn cx_stop(&self) -> Result<(), String> {
         Err("CX stop is unavailable".into())
     }
+    fn workload_identified(&self) -> bool {
+        false
+    }
+    fn app_start(&self, _: &AppStart) -> Result<(), String> {
+        Err("app start is unavailable".into())
+    }
+    fn app_health(&self) -> bool {
+        false
+    }
+    fn app_drain(&self) -> Result<(), String> {
+        Err("app drain is unavailable".into())
+    }
+    fn app_signal(&self, _: AllowedSignal) -> Result<(), String> {
+        Err("app signal is unavailable".into())
+    }
+    fn app_exec(&self, _: &str) -> Result<(), String> {
+        Err("app exec is unavailable".into())
+    }
+    fn invoke(&self, _: &[u8]) -> Result<(), String> {
+        Err("function invoke is unavailable".into())
+    }
 }
 
 /// Answers one connection: reads one request line, acts, writes one answer line (and the logs' bytes).
@@ -388,6 +434,8 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
                 Role::Runner => "a job machine takes no workspace request",
                 Role::Workspace => "a workspace machine runs no job runner",
                 Role::Cx => "a CX machine takes only CX requests",
+                Role::App => "an app machine takes only app requests",
+                Role::Function => "a function machine takes only function requests",
             }
             .to_string(),
         ),
@@ -473,6 +521,31 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
             Ok(()) => Response::done(),
             Err(_) => Response::failed("CX stop failed".into()),
         },
+        Ok(Request::AppStart(_)) if !guest.workload_identified() => {
+            Response::failed("app start requires identity".into())
+        }
+        Ok(Request::AppStart(start)) => {
+            // The command settings and any errors from the guest may contain secrets.
+            result(
+                guest
+                    .app_start(&start)
+                    .map_err(|_| "app start failed".into()),
+            )
+        }
+        Ok(Request::Health {}) => Response {
+            ready: Some(guest.app_health()),
+            ..Response::done()
+        },
+        Ok(Request::Drain {}) => result(guest.app_drain()),
+        Ok(Request::Signal { signal }) => result(guest.app_signal(signal)),
+        Ok(Request::Exec { id }) => result(guest.app_exec(&id)),
+        Ok(Request::Invoke { .. }) if !guest.workload_identified() => {
+            Response::failed("function invoke requires identity".into())
+        }
+        Ok(Request::Invoke { payload }) if payload.len() > MAX_INVOKE_PAYLOAD => {
+            Response::failed("function payload exceeds its size limit".into())
+        }
+        Ok(Request::Invoke { payload }) => result(guest.invoke(&payload)),
     };
     let mut text = serde_json::to_string(&answer).map_err(io::Error::other)?;
     text.push('\n');
@@ -485,6 +558,13 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
         guest.workspace_reboot().map_err(io::Error::other)?;
     }
     flushed
+}
+
+fn result(result: Result<(), String>) -> Response {
+    match result {
+        Ok(()) => Response::done(),
+        Err(error) => Response::failed(error),
+    }
 }
 
 /// The host's side of one request on a connected stream: the answer, and the bytes a `logs` answer carries. An answer to
@@ -587,7 +667,9 @@ pub fn check_identity(identity: &Identity, role: Role) -> Result<(), String> {
         .ok()
         .filter(|bits| (8..=30).contains(bits) || (role == Role::Workspace && prefix == "32"))
         .ok_or(match role {
-            Role::Runner | Role::Cx => "the address's prefix is not 8 to 30",
+            Role::Runner | Role::Cx | Role::App | Role::Function => {
+                "the address's prefix is not 8 to 30"
+            }
             Role::Workspace => "the address's prefix is not 8 to 30 or 32",
         })?;
     identity
@@ -833,6 +915,114 @@ mod tests {
         fn cx_stop(&self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    struct WorkloadGuest {
+        role: Role,
+        recorded: Recorded,
+    }
+
+    impl Guest for WorkloadGuest {
+        fn role(&self) -> Role {
+            self.role
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn identity(&self, identity: &Identity) -> Result<(), String> {
+            self.recorded.identity(identity)
+        }
+        fn start(&self, _: &Start) -> Result<(), String> {
+            panic!("workload accepted runner start")
+        }
+        fn wait(&self, wait: Duration) -> Result<Option<i64>, String> {
+            self.recorded.wait(wait)
+        }
+        fn logs(&self) -> Result<Option<Vec<u8>>, String> {
+            self.recorded.logs()
+        }
+        fn log_bytes(&self) -> u64 {
+            0
+        }
+        fn workload_identified(&self) -> bool {
+            self.recorded.identity.lock().unwrap().is_some()
+        }
+        fn app_start(&self, _: &AppStart) -> Result<(), String> {
+            Ok(())
+        }
+        fn invoke(&self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn app_and_function_require_successful_identity_and_refuse_cross_role_verbs() {
+        let app = WorkloadGuest {
+            role: Role::App,
+            recorded: Recorded::default(),
+        };
+        let function = WorkloadGuest {
+            role: Role::Function,
+            recorded: Recorded::default(),
+        };
+        let start = Request::AppStart(crate::workload::app_fixture());
+        let invoke = Request::Invoke { payload: vec![1] };
+        let failed_identity = Request::Identity(Identity {
+            seed: String::new(),
+            ..identity()
+        });
+
+        assert!(!round(&app, &failed_identity).0.ok);
+        assert_eq!(
+            round(&app, &start).0.error.as_deref(),
+            Some("app start requires identity")
+        );
+        assert_eq!(
+            round(&function, &invoke).0.error.as_deref(),
+            Some("function invoke requires identity")
+        );
+        for guest in [&app, &function] {
+            assert!(round(guest, &Request::Identity(identity())).0.ok);
+        }
+        assert!(round(&app, &start).0.ok);
+        assert!(round(&function, &invoke).0.ok);
+        assert!(!round(&function, &start).0.ok);
+        assert!(!round(&app, &invoke).0.ok);
+        assert!(!round(&app, &Request::Wait { ms: 0 }).0.ok);
+        assert!(!round(&function, &Request::Drain {}).0.ok);
+        assert!(round(&function, &Request::Wait { ms: 0 }).0.ok);
+        assert!(round(&function, &Request::Logs).1.is_some());
+        let oversized = Request::Invoke {
+            payload: vec![0; MAX_INVOKE_PAYLOAD + 1],
+        };
+        assert!(!round(&function, &oversized).0.ok);
+    }
+
+    #[test]
+    fn workload_wire_fields_signals_and_roles_are_closed() {
+        for json in [
+            r#"{"op":"signal","signal":9}"#,
+            r#"{"op":"signal","signal":"kill"}"#,
+            r#"{"op":"signal","signal":"term","pid":1}"#,
+            r#"{"op":"drain","deadline":0}"#,
+            r#"{"op":"health","command":"anything"}"#,
+            r#"{"op":"exec","id":"one","command":"anything"}"#,
+            r#"{"op":"invoke","payload":[],"handler":"anything"}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
+        }
+        let mut app =
+            serde_json::to_value(Request::AppStart(crate::workload::app_fixture())).unwrap();
+        app["command"] = "unexpected".into();
+        assert!(serde_json::from_value::<Request>(app).is_err());
+        assert_eq!(
+            Role::from_kernel(Ok(b"ro arca.role=app".to_vec())),
+            Ok(Role::App)
+        );
+        assert_eq!(
+            Role::from_kernel(Ok(b"ro arca.role=function".to_vec())),
+            Ok(Role::Function)
+        );
     }
 
     #[test]

@@ -15,7 +15,9 @@
 
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink,
+};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -24,9 +26,11 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::workload::{self, ImageDevice, Workload};
+
 use crate::{
-    CxStart, Guest, Identity, Release, Role, RunningRelease, Start, WorkspaceStart,
-    WorkspaceStartError, cx_secret_name, is_digest, unhex,
+    AllowedSignal, AppStart, CxStart, Guest, Identity, Release, Role, RunningRelease, Start,
+    WorkspaceStart, WorkspaceStartError, cx_secret_name, is_digest, unhex,
 };
 
 pub const SCRIPT_PATH: &str = "/usr/local/sbin/arca-job";
@@ -110,6 +114,8 @@ pub struct SystemGuest {
     resize_wait: Duration,
     identified: Mutex<bool>,
     cx_started: Mutex<bool>,
+    image: Option<ImageDevice>,
+    workload: Mutex<Workload>,
     child: Mutex<Option<Child>>,
 }
 
@@ -149,6 +155,8 @@ impl SystemGuest {
             resize_wait: Duration::from_secs(10),
             identified: Mutex::new(false),
             cx_started: Mutex::new(false),
+            image: None,
+            workload: Mutex::new(Workload::default()),
             child: Mutex::new(None),
         }
     }
@@ -164,6 +172,7 @@ impl SystemGuest {
             && machine_id.is_none()
             && args.any(|arg| arg == "arca.snapshot=template");
         guest.has_boot_machine_id = machine_id.is_some_and(|id| !id.is_empty());
+        guest.image = ImageDevice::from_cmdline(cmdline);
         guest
     }
 
@@ -204,8 +213,22 @@ pub trait Machine: Send + Sync {
     fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), String>;
     /// Makes a folder and its parents, and gives the folder `mode`.
     fn create_dir(&self, path: &str, mode: u32) -> Result<(), String>;
+    /// Publishes a named systemd userdb record and its numeric lookup alias.
+    fn install_userdb_record(&self, name: &str, alias: &str, data: &[u8]) -> Result<(), String>;
+    fn remove_userdb_record(&self, name: &str, alias: &str) -> Result<(), String>;
     /// The machine's one network card.
     fn card(&self) -> Result<String, String>;
+    fn workload_target(&self, _path: &str, _file: bool) -> Result<(), String> {
+        Err("workload mount is unavailable".into())
+    }
+    fn workload_output(
+        &self,
+        _program: &str,
+        _args: &[&str],
+        _limit: u64,
+    ) -> Result<Vec<u8>, String> {
+        Err("workload output is unavailable".into())
+    }
 }
 
 /// The machine the agent runs in.
@@ -238,8 +261,64 @@ impl Machine for Host {
             .map_err(|error| format!("{path}: {error}"))
     }
 
+    fn install_userdb_record(&self, name: &str, alias: &str, data: &[u8]) -> Result<(), String> {
+        trusted_directory(Path::new("/run"))?;
+        let directory = Path::new(USERDB);
+        match fs::DirBuilder::new().mode(0o755).create(directory) {
+            Ok(()) => fs::set_permissions(directory, fs::Permissions::from_mode(0o755))
+                .map_err(|error| format!("{USERDB}: {error}"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("{USERDB}: {error}")),
+        }
+        trusted_directory(directory)?;
+        install_userdb_record(directory, name, alias, data)
+    }
+
+    fn remove_userdb_record(&self, name: &str, alias: &str) -> Result<(), String> {
+        trusted_directory(Path::new("/run"))?;
+        let directory = Path::new(USERDB);
+        trusted_directory(directory)?;
+        remove_userdb_record(directory, name, alias)
+    }
+
     fn card(&self) -> Result<String, String> {
         card()
+    }
+
+    fn workload_target(&self, path: &str, file: bool) -> Result<(), String> {
+        workload::prepare_target(path, file)
+    }
+
+    fn workload_output(&self, program: &str, args: &[&str], limit: u64) -> Result<Vec<u8>, String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("{program}: {error}"))?;
+        let mut output = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .expect("piped stdout")
+            .take(limit + 1)
+            .read_to_end(&mut output);
+        if read.is_err() || output.len() as u64 > limit {
+            let _ = child.kill();
+        }
+        let status = child
+            .wait()
+            .map_err(|error| format!("{program}: {error}"))?;
+        read.map_err(|error| format!("{program}: {error}"))?;
+        if output.len() as u64 > limit {
+            return Err(format!("{program}: output exceeds its limit"));
+        }
+        if status.success() {
+            Ok(output)
+        } else {
+            Err(format!("{program} failed: {status}"))
+        }
     }
 }
 
@@ -284,9 +363,59 @@ fn write(path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
         .map_err(|error| format!("{part}: {error}"))?;
     file.write_all(bytes)
         .map_err(|error| format!("{part}: {error}"))?;
-    fs::set_permissions(&part, fs::Permissions::from_mode(mode))
+    file.set_permissions(fs::Permissions::from_mode(mode))
         .map_err(|error| format!("{part}: {error}"))?;
     fs::rename(&part, path).map_err(|error| format!("{path}: {error}"))
+}
+
+const USERDB: &str = "/run/userdb";
+
+fn trusted_directory(directory: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(directory)
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
+    if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{} is not a trusted userdb directory",
+            directory.display()
+        ));
+    }
+    Ok(())
+}
+
+fn install_userdb_record(
+    directory: &Path,
+    name: &str,
+    alias: &str,
+    data: &[u8],
+) -> Result<(), String> {
+    // The supervisor owns this directory and serializes launches. Reserve the
+    // arca-u*/arca-g* names and leave preexisting userdb records alone.
+    let path = directory.join(name);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+        Ok(_) => return Err(format!("{} already exists", path.display())),
+    }
+    let path_text = path.to_str().ok_or("invalid userdb record path")?;
+    if let Err(error) = write(path_text, data, 0o644) {
+        let _ = fs::remove_file(format!("{path_text}.part"));
+        return Err(error);
+    }
+    let alias = directory.join(alias);
+    if let Err(error) = symlink(name, &alias) {
+        let _ = fs::remove_file(path);
+        return Err(format!("{}: {error}", alias.display()));
+    }
+    Ok(())
+}
+
+fn remove_userdb_record(directory: &Path, name: &str, alias: &str) -> Result<(), String> {
+    let remove = |file| {
+        let path = directory.join(file);
+        fs::remove_file(&path).map_err(|error| format!("{}: {error}", path.display()))
+    };
+    let alias_result = remove(alias);
+    alias_result.and(remove(name))
 }
 
 /// The unit whose activity means the machine can take its work.
@@ -295,6 +424,7 @@ fn ready_unit(role: Role) -> &'static str {
         Role::Runner => "docker.service",
         Role::Workspace => "multi-user.target",
         Role::Cx => CX_SUPERVISOR,
+        Role::App | Role::Function => "multi-user.target",
     }
 }
 
@@ -304,6 +434,9 @@ impl Guest for SystemGuest {
     }
 
     fn ready(&self) -> bool {
+        if matches!(self.role, Role::App | Role::Function) {
+            return Workload::ready(self.machine.as_ref(), self.role, self.image);
+        }
         if self.role == Role::Runner && self.ready.load(Ordering::SeqCst) {
             return true;
         }
@@ -451,6 +584,62 @@ impl Guest for SystemGuest {
         self.machine.run("systemctl", &["stop", CX_WORKLOAD])
     }
 
+    fn workload_identified(&self) -> bool {
+        self.identified.lock().is_ok_and(|identified| *identified)
+    }
+
+    fn app_start(&self, start: &AppStart) -> Result<(), String> {
+        if self.role != Role::App || !self.workload_identified() {
+            return Err("app start requires app identity".into());
+        }
+        self.workload.lock().map_err(|_| "workload lock")?.start(
+            self.machine.as_ref(),
+            self.image.ok_or("OCI image device is unavailable")?,
+            start,
+        )
+    }
+
+    fn app_health(&self) -> bool {
+        let endpoint = self
+            .workload
+            .lock()
+            .ok()
+            .and_then(|workload| workload.health_endpoint());
+        endpoint.is_some_and(|(path, port)| workload::http_ok(&path, port))
+    }
+
+    fn app_drain(&self) -> Result<(), String> {
+        self.workload
+            .lock()
+            .map_err(|_| "workload lock")?
+            .drain(self.machine.as_ref())
+    }
+
+    fn app_signal(&self, signal: AllowedSignal) -> Result<(), String> {
+        self.workload
+            .lock()
+            .map_err(|_| "workload lock")?
+            .signal(self.machine.as_ref(), signal)
+    }
+
+    fn app_exec(&self, id: &str) -> Result<(), String> {
+        self.workload
+            .lock()
+            .map_err(|_| "workload lock")?
+            .exec(self.machine.as_ref(), id)
+    }
+
+    fn invoke(&self, payload: &[u8]) -> Result<(), String> {
+        if self.role != Role::Function || !self.workload_identified() {
+            return Err("invoke requires function identity".into());
+        }
+        self.workload.lock().map_err(|_| "workload lock")?.invoke(
+            self.machine.as_ref(),
+            self.image.ok_or("OCI image device is unavailable")?,
+            payload,
+        )
+    }
+
     fn identity(&self, identity: &Identity) -> Result<(), String> {
         let machine = self.machine.as_ref();
         if identity.machine_id.trim().is_empty() {
@@ -460,8 +649,8 @@ impl Guest for SystemGuest {
             .identified
             .lock()
             .map_err(|_| "workspace identity lock")?;
-        if self.role == Role::Cx && *identified {
-            return Err("CX already has an identity".into());
+        if matches!(self.role, Role::Cx | Role::App | Role::Function) && *identified {
+            return Err("guest already has an identity".into());
         }
         if self.role == Role::Workspace && !self.template && !self.has_boot_machine_id {
             return Err("the workspace booted without its systemd.machine_id=".into());
@@ -500,15 +689,17 @@ impl Guest for SystemGuest {
                 )?;
                 "/etc"
             }
-            Role::Workspace | Role::Cx => {
+            Role::Workspace | Role::Cx | Role::App | Role::Function => {
                 machine.create_dir(RUN_ETC, 0o755)?;
-                if (self.template || self.role == Role::Cx) && !*identified {
+                if (self.template || self.role != Role::Workspace) && !*identified {
                     let path = format!("{RUN_ETC}/machine-id");
                     let machine_id = format!("{}\n", identity.machine_id.to_ascii_lowercase());
                     machine.write(&path, machine_id.as_bytes(), 0o444)?;
                     // PID 1 uses a transient machine ID on this read-only root. A bind
                     // mount lets processes started for this tenant see its own ID.
-                    machine.run("mount", &["--bind", &path, "/etc/machine-id"])?;
+                    if matches!(self.role, Role::Workspace | Role::Cx) {
+                        machine.run("mount", &["--bind", &path, "/etc/machine-id"])?;
+                    }
                 }
                 machine.write(&format!("{RUN_ETC}/hostname"), hostname.as_bytes(), 0o644)?;
                 let hosts = format!(
@@ -575,6 +766,14 @@ impl Guest for SystemGuest {
     }
 
     fn wait(&self, wait: Duration) -> Result<Option<i64>, String> {
+        if self.role == Role::Function {
+            let invoked = self.workload.lock().map_err(|_| "workload lock")?.invoked();
+            return if invoked {
+                workload::wait(self.machine.as_ref(), wait)
+            } else {
+                Ok(None)
+            };
+        }
         let until = Instant::now() + wait;
         loop {
             {
@@ -608,6 +807,9 @@ impl Guest for SystemGuest {
     }
 
     fn logs(&self) -> Result<Option<Vec<u8>>, String> {
+        if matches!(self.role, Role::App | Role::Function) {
+            return workload::logs(self.machine.as_ref(), self.role);
+        }
         if self.role == Role::Cx {
             return Ok(self
                 .machine
@@ -709,6 +911,37 @@ mod tests {
             self.step(format!("mkdir {path} {mode:o}"));
             Ok(())
         }
+        fn install_userdb_record(
+            &self,
+            name: &str,
+            alias: &str,
+            bytes: &[u8],
+        ) -> Result<(), String> {
+            self.write(&format!("{USERDB}/{name}"), bytes, 0o644)?;
+            self.step(format!("symlink {USERDB}/{alias} {name}"));
+            Ok(())
+        }
+
+        fn remove_userdb_record(&self, name: &str, alias: &str) -> Result<(), String> {
+            self.step(format!("unlink {USERDB}/{alias}"));
+            self.step(format!("unlink {USERDB}/{name}"));
+            Ok(())
+        }
+
+        fn workload_target(&self, path: &str, file: bool) -> Result<(), String> {
+            self.step(format!("mount target {path} file={file}"));
+            Ok(())
+        }
+
+        fn workload_output(&self, program: &str, args: &[&str], _: u64) -> Result<Vec<u8>, String> {
+            self.step(format!("output {program} {}", args.join(" ")));
+            if program == "systemctl" {
+                Ok(b"ExecMainCode=1\nExecMainStatus=7\n".to_vec())
+            } else {
+                Ok(b"fixture output\n".to_vec())
+            }
+        }
+
         fn card(&self) -> Result<String, String> {
             self.step("card".to_string());
             Ok("eth0".to_string())
@@ -726,6 +959,243 @@ mod tests {
             scope.spawn(|| crate::serve(agent, guest).expect("serve"));
             crate::call(host, request).expect("call").0
         })
+    }
+
+    fn assert_userdb_launch(steps: &[String], uid: u32, gid: u32) -> usize {
+        let spawn = steps
+            .iter()
+            .position(|step| step.starts_with("run systemd-run "))
+            .unwrap();
+        assert!(steps[spawn].contains(&format!("User=arca-u{uid} ")));
+        assert!(steps[spawn].contains(&format!("Group=arca-g{gid} ")));
+        assert!(steps[spawn].contains("SupplementaryGroups= "));
+        for (name, alias, expected) in [
+            (
+                format!("arca-g{gid}.group"),
+                format!("{gid}.group"),
+                serde_json::json!({
+                    "groupName": format!("arca-g{gid}"), "gid": gid,
+                    "members": [], "disposition": "regular",
+                }),
+            ),
+            (
+                format!("arca-u{uid}.user"),
+                format!("{uid}.user"),
+                serde_json::json!({
+                    "userName": format!("arca-u{uid}"), "uid": uid, "gid": gid,
+                    "homeDirectory": "/", "shell": "/sbin/nologin", "disposition": "regular",
+                }),
+            ),
+        ] {
+            let prefix = format!("write {USERDB}/{name} 644 ");
+            let record = steps[..spawn]
+                .iter()
+                .find_map(|step| step.strip_prefix(&prefix))
+                .unwrap();
+            let data: String = serde_json::from_str(record).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&data).unwrap(),
+                expected
+            );
+            assert!(steps[..spawn].contains(&format!("symlink {USERDB}/{alias} {name}")));
+            assert!(steps[spawn + 1..].contains(&format!("unlink {USERDB}/{alias}")));
+            assert!(steps[spawn + 1..].contains(&format!("unlink {USERDB}/{name}")));
+        }
+        spawn
+    }
+
+    #[test]
+    fn userdb_record_is_atomic_and_preserves_existing_links() {
+        let directory =
+            std::env::temp_dir().join(format!("arca-userdb-test-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        struct Cleanup<'a>(&'a Path);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                fs::remove_dir_all(self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(&directory);
+        let name = "arca-u10001.user";
+        let alias = "10001.user";
+        let record = directory.join(name);
+        let numeric = directory.join(alias);
+        let unrelated = directory.join("unrelated");
+        fs::write(&unrelated, b"fixture").unwrap();
+
+        symlink(&unrelated, &record).unwrap();
+        assert!(install_userdb_record(&directory, name, alias, b"new").is_err());
+        assert_eq!(fs::read_link(&record).unwrap(), unrelated);
+        fs::remove_file(&record).unwrap();
+        symlink(&unrelated, &numeric).unwrap();
+        assert!(install_userdb_record(&directory, name, alias, b"new").is_err());
+        assert!(!record.exists());
+        assert_eq!(fs::read_link(&numeric).unwrap(), unrelated);
+        assert_eq!(fs::read(&unrelated).unwrap(), b"fixture");
+        fs::remove_file(&numeric).unwrap();
+
+        let part = directory.join(format!("{name}.part"));
+        symlink(&unrelated, &part).unwrap();
+        install_userdb_record(&directory, name, alias, b"record").unwrap();
+        assert_eq!(fs::read_link(&numeric).unwrap(), Path::new(name));
+        assert_eq!(fs::read(&numeric).unwrap(), b"record");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"fixture");
+        assert_eq!(fs::symlink_metadata(&record).unwrap().mode() & 0o777, 0o644);
+        assert!(fs::symlink_metadata(&part).is_err());
+        remove_userdb_record(&directory, name, alias).unwrap();
+        assert!(fs::symlink_metadata(&numeric).is_err());
+        assert!(fs::symlink_metadata(&record).is_err());
+    }
+
+    #[test]
+    fn app_start_transcript_seals_root_and_materializes_owned_secrets_before_spawn() {
+        let machine = Record::with_file(
+            "/etc/arca/workload.json",
+            r#"{"exec":{"rotate":["/bin/tool","rotate"]}}"#,
+        );
+        let app = SystemGuest::from_cmdline(
+            Role::App,
+            Box::new(machine.clone()),
+            "arca.role=app arca.image=erofs",
+        );
+        let mut start = workload::app_fixture();
+        assert!(!round(&app, &Request::AppStart(start.clone())).ok);
+        assert!(machine.steps().is_empty());
+        assert!(
+            round(
+                &app,
+                &Request::Identity(identity("192.0.2.2/30", "192.0.2.1"))
+            )
+            .ok
+        );
+        machine.steps.lock().unwrap().clear();
+
+        for invalid in ["/escape", "..", "bad/path", "", "a.b"] {
+            start.secrets.insert(invalid.into(), "fixture".into());
+            assert!(app.app_start(&start).is_err(), "accepted {invalid:?}");
+            start.secrets.remove(invalid);
+        }
+        for invalid in ["/health\r", "/health\n"] {
+            let mut malformed = start.clone();
+            malformed.health_path = invalid.into();
+            assert!(!round(&app, &Request::AppStart(malformed)).ok);
+            assert_eq!(round(&app, &Request::Health {}).ready, Some(false));
+        }
+        assert!(machine.steps().is_empty());
+        assert!(round(&app, &Request::AppStart(start.clone())).ok);
+        let steps = machine.steps();
+        let spawn_at = assert_userdb_launch(&steps, start.uid, start.gid);
+        let spawn = &steps[spawn_at];
+        assert!(spawn.ends_with("-- /bin/workit serve"));
+        assert!(!spawn.contains("fixture-secret"));
+        let root = "/run/arca-workload/root";
+        let expected = [
+            "run mount -t erofs -o ro,dax,nodev,nosuid /dev/pmem0 /run/arca-workload/lower"
+                .to_string(),
+            format!("run mount -t ext4 -o rw,nodev,nosuid /dev/vdb {root}/data"),
+            "mkdir /run/arca-secrets 700".into(),
+            "write /run/arca-secrets/API_KEY 400 \"fixture-secret\"".into(),
+            "run chown --no-dereference 1000:1001 /run/arca-secrets/API_KEY".into(),
+            "run chown --no-dereference 1000:1001 /run/arca-secrets".into(),
+            format!("run mount -o remount,bind,ro,nodev,nosuid {root}/run/arca-secrets"),
+            format!("run mount -o remount,bind,ro,nodev,nosuid {root}"),
+        ];
+        let mut remaining = &steps[..spawn_at];
+        for step in expected {
+            let index = remaining
+                .iter()
+                .position(|actual| actual == &step)
+                .unwrap_or_else(|| panic!("missing app start step: {step}\n{steps:#?}"));
+            remaining = &remaining[index + 1..];
+        }
+        assert!(!round(&app, &Request::AppStart(start.clone())).ok);
+        assert!(
+            !round(
+                &app,
+                &Request::Exec {
+                    id: "/bin/sh".into()
+                }
+            )
+            .ok
+        );
+        assert!(
+            round(
+                &app,
+                &Request::Exec {
+                    id: "rotate".into()
+                }
+            )
+            .ok
+        );
+        let exec = machine.steps();
+        let exec = &exec[steps.len()..];
+        let spawn = assert_userdb_launch(exec, start.uid, start.gid);
+        assert!(exec[spawn].ends_with("-- /bin/tool rotate"));
+        assert!(
+            round(
+                &app,
+                &Request::Signal {
+                    signal: AllowedSignal::Usr1
+                }
+            )
+            .ok
+        );
+        assert!(
+            machine
+                .steps()
+                .last()
+                .unwrap()
+                .ends_with("--signal USR1 arca-app.service")
+        );
+        assert!(round(&app, &Request::Drain {}).ok);
+        assert!(
+            !round(
+                &app,
+                &Request::Exec {
+                    id: "rotate".into()
+                }
+            )
+            .ok
+        );
+    }
+
+    #[test]
+    fn function_delivers_payload_on_stdin_once_and_reports_exit_status_and_output() {
+        let machine = Record::with_file(
+            "/etc/arca/workload.json",
+            r#"{
+            "function":{"entrypoint":"/bin/handler","args":[],"env":{},"workdir":"/","uid":10001,"gid":10001}
+        }"#,
+        );
+        let function = SystemGuest::from_cmdline(
+            Role::Function,
+            Box::new(machine.clone()),
+            "arca.role=function arca.image=squashfs",
+        );
+        assert!(function.ready());
+        assert!(
+            round(
+                &function,
+                &Request::Identity(identity("192.0.2.2/30", "192.0.2.1"))
+            )
+            .ok
+        );
+        let invoke = Request::Invoke {
+            payload: b"fixture".to_vec(),
+        };
+        assert!(round(&function, &invoke).ok);
+        assert!(!round(&function, &invoke).ok);
+        let steps = machine.steps();
+        assert!(steps.contains(&"write /run/arca-workload/payload 600 \"fixture\"".into()));
+        let spawn = assert_userdb_launch(&steps, 10001, 10001);
+        assert!(steps[spawn].contains("StandardInput=file:/run/arca-workload/payload"));
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.starts_with("run mount -t squashfs -o ro,nodev,nosuid /dev/vdb"))
+        );
+        assert_eq!(round(&function, &Request::Wait { ms: 0 }).exit, Some(7));
+        assert_eq!(function.logs().unwrap().unwrap(), b"fixture output\n");
     }
 
     #[test]

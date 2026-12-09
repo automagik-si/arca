@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+mod workload;
 pub mod workspace;
+pub use workload::{WORKLOAD_DATA_DISK, WorkloadData, WorkloadImage, WorkloadImageFormat};
 pub use workspace::{
     DATA_DISK, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork, WorkspaceRule,
     shutdown_timeout, workspace_tap,
@@ -320,6 +322,13 @@ pub enum Command {
         slot: u32,
         users: u32,
     },
+    /// Stages the OCI image and data disk before boot or snapshot load.
+    JailImage {
+        pool: String,
+        name: String,
+        image: WorkloadImage,
+        data: WorkloadData,
+    },
     /// Moves a snapshot jail's root file and snapshot files into the store as the class's snapshot.
     Keep {
         pool: String,
@@ -507,6 +516,12 @@ impl Command {
                     subnet,
                 }
             }
+            ["jail-image", pool, name, image, data_kind, data_name] => Self::JailImage {
+                pool: pool_ok(pool)?,
+                name: name_ok(pool, name)?,
+                image: WorkloadImage::parse(image)?,
+                data: WorkloadData::parse(data_kind, data_name)?,
+            },
             ["keep", pool, name, key] => Self::Keep {
                 pool: pool_ok(pool)?,
                 name: name_ok(pool, name)?,
@@ -630,6 +645,22 @@ impl Command {
                 slot.to_string(),
                 users.to_string(),
             ],
+            Self::JailImage {
+                pool,
+                name,
+                image,
+                data,
+            } => {
+                let (kind, disk) = data.words();
+                vec![
+                    "jail-image".into(),
+                    pool.clone(),
+                    name.clone(),
+                    image.name().into(),
+                    kind.into(),
+                    disk.into(),
+                ]
+            }
             Self::Keep { pool, name, key } => {
                 vec!["keep".into(), pool.clone(), name.clone(), key.clone()]
             }
@@ -2025,6 +2056,15 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 uid,
             )?;
             Ok(json!({ "root": root, "reflink": reflink }).to_string())
+        }
+        Command::JailImage {
+            pool,
+            name,
+            image,
+            data,
+        } => {
+            workload::install(settings, pool, name, image, data)?;
+            Ok(String::new())
         }
         Command::Keep { pool, name, key } => {
             let jail = settings.jail(name);

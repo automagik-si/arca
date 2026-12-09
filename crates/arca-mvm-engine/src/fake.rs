@@ -722,6 +722,13 @@ impl FakeHelper {
                 self.spawn(name, &root, *slot).map_err(refused)?;
                 Ok(json!({ "root": root, "reflink": true }).to_string())
             }
+            Command::JailImage { name, image, .. } => {
+                let root = self.jail_root(name);
+                for path in [image.name(), arca_fc_helper::WORKLOAD_DATA_DISK] {
+                    fs::write(root.join(path), "").map_err(|error| refused(error.to_string()))?;
+                }
+                Ok(String::new())
+            }
             Command::Keep { pool, name, key } => {
                 let root = self.jail_root(name);
                 let class = self.store().join(pool).join(key);

@@ -107,6 +107,7 @@ dependencies = [
  "arca-mcp",
  "arca-metrics",
  "arca-microvm",
+ "arca-mvm-engine",
  "arca-netproject",
  "arca-postgres",
  "arca-providers",

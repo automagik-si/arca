@@ -22,6 +22,7 @@ pub mod class;
 pub mod drain;
 pub mod fake;
 pub mod helper;
+pub mod image;
 pub mod journal;
 pub mod pool;
 pub mod reconcile;
@@ -679,22 +680,45 @@ pub fn cold_boot_with(
     data_disk: Option<&str>,
     mut put: impl FnMut(&str, Value) -> Result<(), LaunchError>,
 ) -> Result<(), LaunchError> {
+    boot_with(
+        cpu,
+        mib,
+        boot_args,
+        tap,
+        |put| {
+            put(
+                "/drives/rootfs",
+                json!({ "drive_id": "rootfs", "path_on_host": ROOT_DISK, "is_root_device": true, "is_read_only": data_disk.is_some() }),
+            )?;
+            if let Some(disk) = data_disk {
+                put(
+                    "/drives/data",
+                    json!({ "drive_id": "data", "path_on_host": disk,
+                "is_root_device": false, "is_read_only": false, "cache_type": "Writeback" }),
+                )?;
+            }
+            Ok(())
+        },
+        &mut put,
+    )
+}
+
+fn boot_with(
+    cpu: u32,
+    mib: u64,
+    boot_args: &str,
+    tap: &str,
+    devices: impl FnOnce(
+        &mut dyn FnMut(&str, Value) -> Result<(), LaunchError>,
+    ) -> Result<(), LaunchError>,
+    put: &mut dyn FnMut(&str, Value) -> Result<(), LaunchError>,
+) -> Result<(), LaunchError> {
     put("/machine-config", machine_config(cpu, mib))?;
     put(
         "/boot-source",
         json!({ "kernel_image_path": KERNEL, "boot_args": boot_args }),
     )?;
-    put(
-        "/drives/rootfs",
-        json!({ "drive_id": "rootfs", "path_on_host": ROOT_DISK, "is_root_device": true, "is_read_only": data_disk.is_some() }),
-    )?;
-    if let Some(disk) = data_disk {
-        put(
-            "/drives/data",
-            json!({ "drive_id": "data", "path_on_host": disk,
-            "is_root_device": false, "is_read_only": false, "cache_type": "Writeback" }),
-        )?;
-    }
+    devices(put)?;
     put(
         "/network-interfaces/eth0",
         json!({ "iface_id": "eth0", "host_dev_name": tap, "guest_mac": GUEST_MAC }),
