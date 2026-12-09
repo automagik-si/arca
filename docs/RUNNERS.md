@@ -395,10 +395,11 @@ class's boot: the launcher's drop ends it. The snapshot is a full copy of the cl
    snapshot with the job's tap in place of the class's (`network_overrides`) and the guest's clock advanced to now
    (`clock_realtime`), and resumes it.
 2. `ready`: the launcher reaches the agent over vsock and makes the machine unique before anything else runs in it:
-   it hands the guest 64 bytes from the host's random source, which the agent mixes into the kernel's pool (the kernel
-   has already reseeded itself from Firecracker's VMGenID, which changes on every restore, and has a virtio entropy
-   device), sets the clock to the host's time, the hostname to the runner's name, a fresh machine-id, and the job's
-   address, gateway and DNS servers. Only then is the machine ready.
+   it hands the guest 64 bytes from the host's random source. The agent credits those bytes to the kernel's entropy
+   pool with `RNDADDENTROPY` on `/dev/urandom`, then forces a CRNG reseed with `RNDRESEEDCRNG`. This makes the reseed
+   independent of when the guest handles Firecracker's VMGenID notification. If either ioctl fails, identity fails.
+   The agent then sets the clock, hostname, a fresh machine-id, and the job's address, gateway and DNS servers.
+   Only then is the machine ready.
 3. `start_runner`: the launcher sends the agent the runner configuration and the same `arca-job` script the Incus
    launcher uses; the agent writes them on `/run` (memory, 0600, root) and starts the script, which runs the runner
    once, as above.
