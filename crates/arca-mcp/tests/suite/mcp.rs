@@ -464,6 +464,7 @@ fn a_viewer_tools_list_omits_token_list_and_every_write_verb() {
             "owner_approval_pending",
             "storage_list",
             "snapshot_list",
+            "pool_status",
             "tenant_list",
             "tenant_status",
             "tenant_usage",
