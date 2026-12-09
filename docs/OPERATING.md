@@ -5803,8 +5803,10 @@ or a file that is not JSON stops `serve` with exit 2. The error names a key and 
 
 Set `"enabled": false` for a sensor the node lacks, such as a CPU without a temperature sensor, or a node with no SMART
 drive. A disabled rule is never evaluated or exported, and `alerts_list` lists it under `disabled`. If a rule that has a
-firing alert is disabled, that alert resolves at the next start with reason `rule-disabled`. On a node without incus-osd,
-also disable `update-failed` and `smart-warning`; see "incus-osd readings".
+firing alert is disabled, that alert resolves at the next start with reason `rule-disabled`. Disable `update-failed` or
+`smart-warning` only if the rule stays unknown because neither incus-osd nor the native reader can supply its input. For
+example, `systemd-sysupdate` may be missing, or `arca serve` may lack privileges to read drives with `smartctl`. See
+"OS update, security and SMART readings".
 
 ### The rules
 
@@ -5819,7 +5821,7 @@ default is `forS` 60 and `clearForS` 120, so a condition that lasts 59 seconds n
 | `cpu-hot` | the CPU temperature, in °C | 85 | 5 | warning |
 | `service-down` | each health component: `incus`, `arca`, `watch`, and `shim` when configured | 0 | 0 | critical |
 | `drift` | every drift entry of the newest watch sweep, of every kind | 0 | 0 | warning |
-| `update-failed` | the incus-osd update status: a failed check, no completed check for 14 days, or a node up 24 hours with no completed check and no usable check time | 0 | 0 | warning |
+| `update-failed` | the update status from incus-osd or the native reader: a failed check, no completed check for 14 days, or a node up 24 hours with no completed check and no usable check time | 0 | 0 | warning |
 | `crash-loop` | the starts of one instance in the last 600 seconds | 2 | 2 | critical |
 | `smart-warning` | a drive's SMART health check, failed when it reports false | 0 | 0 | critical |
 | `gpu-vram-high` | each card's used VRAM, in percent of its total, keyed by PCI address | 95 | 5 | warning |
@@ -5854,7 +5856,7 @@ critical, and counted as a failed write.)
 ### Unknown data
 
 A reading is unknown when its source gave none or it is too old. The maximum ages are: the host sample and the health
-components, 15 seconds; the watch sweep and the latency probes, 90 seconds; the incus-osd update status, 15 minutes; the SMART
+components, 15 seconds; the watch sweep and the latency probes, 90 seconds; the update status, 15 minutes; the SMART
 result, 2 hours.
 
 - Unknown data never starts an alert. A pending alert keeps its state. A firing alert stays firing and is marked
@@ -5875,44 +5877,49 @@ result, 2 hours.
 - When incus-osd hangs, one tick can take about 20 seconds. The HEALTH line then reads `alerts stale`, and it recovers at
   the next tick that finishes.
 
-### incus-osd readings
+### OS update, security and SMART readings
 
-Every 300 seconds, `serve` reads two incus-osd documents with GETs: the security state and the update status. Every 600
-seconds it reads the storage document for SMART. A node without incus-osd gives no reading for these, so their rules are
-unknown there, and the HEALTH line shows `· N unknown` for them. On such a node, disable both rules in `alerts.json` and
-restart `serve`, which reads that file only at start:
+Every 300 seconds, `serve` reads the incus-osd security and update documents. Every 600 seconds it reads the storage
+document for SMART. On a local node without Incus, `serve` reads the host directly. With local Incus, it falls back to
+the host for security and updates when both documents return 404, and for SMART when the storage document returns 404.
+Unavailable readings leave the corresponding alert inputs unknown.
 
-```json
-{
-  "rules": [
-    { "id": "update-failed", "enabled": false },
-    { "id": "smart-warning", "enabled": false }
-  ]
-}
-```
-
-- **Secure Boot.** `arca_secureboot_enabled` is 1 when Secure Boot is on.
-- **TPM.** `arca_tpm_present` is 1 only when incus-osd reports the TPM status `ok`, a physical TPM whose measured boot state
-  matches. It is 0 for these other statuses:
-  - `pcr mismatch`: PCR 7, the Secure Boot measurement, differs from the value incus-osd computes from its event log.
-    The mismatch does not by itself stop TPM unlock. incus-osd reports the encrypted volumes as `unlocked (TPM; PCR update
-    pending)` and assumes TPM unlock still works at the next reboot.
-  - `swtpm`: no physical TPM was found, so incus-osd runs on a software TPM. incus-osd reports this as a degraded security
-    state.
-  - Any other status is also 0.
-- **Update.** The update status is read by its text. A status that starts with `Failed` is a failed check. A status that ends
-  with ` update check completed`, or contains ` has been updated to version `, is a completed check. Any other status, such
-  as a check in progress, a skipped check outside the maintenance window, or an error text, keeps the previous result.
+- **Secure Boot.** `arca_secureboot_enabled` is 1 when Secure Boot is on. The native reader uses the EFI `SecureBoot` variable.
+- **TPM.** incus-osd reports 1 for `arca_tpm_present` when its status is `ok`, meaning a physical TPM with matching measured
+  boot state. It reports 0 for other statuses, including `swtpm` and `pcr mismatch`. A PCR 7 mismatch leaves encrypted
+  volumes reported as `unlocked (TPM; PCR update pending)`, and incus-osd assumes TPM unlock will work on the next reboot.
+  The native gauge checks for a hardware TPM 2.0 backed by a sysfs device. It rejects software and virtual TPMs. An
+  unavailable TPM version leaves the gauge absent. The native reader does not check PCR measurements.
+- **Update.** The native reader lists installed images with `systemd-sysupdate --offline --json=short list` and reads the
+  boot status with `systemd-bless-boot status`. It uses `IMAGE_VERSION` from `os-release` for the running image. A check
+  status beginning with `Failed` counts as failed. One ending with ` update check completed` or containing
+  ` has been updated to version ` counts as completed. The native reader also recognizes `failed` and `success` in
+  `last_result`. Other check statuses keep the previous result.
   `update-failed` is 1 after a failed check and until a later completed one, and it is 1 when no check has completed for 14
   days. A node with no usable check time and no known completed check also fires once its uptime reaches 24 hours.
   Uptime comes from `/proc/uptime`, so restarting arca does not restart this grace period. Missing or unparseable uptime
   leaves this condition unknown. A completed status with an unusable time does not count as never checked.
-  `arca_update_last_success_timestamp_seconds` is the start time of the last completed check, because incus-osd records
-  a check's time when the check starts. It is absent until one completes. `arca_update_failed` is absent while the rule
-  has no reading.
+  `arca_update_last_success_timestamp_seconds` uses the recorded time of the last completed check. incus-osd records that
+  time at the start of the check. The gauge is absent until a completed check supplies a usable time. `arca_update_failed`
+  is absent while the rule has no reading.
 - **Recovery keys.** The security document holds recovery keys. Each read takes only the Secure Boot and TPM fields, and it
   drops the body when the read returns. The keys are therefore held in memory, as a JSON value, for the length of each read.
   They are never stored, logged, put in an error or exported.
+
+The native update reader takes optional policy and check metadata from `<stateDir>/os-update-state.json`. The top-level
+fields are optional.
+
+| Field | Value |
+| --- | --- |
+| `channel` | Update channel string, such as `stable` |
+| `check_frequency` | Check interval string, such as `6h` |
+| `automatic` | Boolean for automatic updates |
+| `last_check` | RFC 3339 timestamp or positive integer in epoch milliseconds |
+| `last_result` | Check result string, such as `success` or `failed` |
+| `last_reason` | String describing the check result |
+| `last_error_kind` | One of `network`, `parse`, `signature`, `trust` or `other` |
+| `trust` | Object with optional `embedded_ca_fingerprint` and `presented_ca_fingerprint` strings in colon-separated hex, a nonnegative integer `failures` and a boolean `escalated` |
+| `good_version` | Last confirmed image version, used when the running image is not marked good |
 
 ### Latency probes
 
@@ -5936,27 +5943,29 @@ does not name (they are counted as `other`), so the sum of `arca_drift_entries` 
 ### SMART drive labels
 
 `arca_smart_passed` and the SMART alerts name a drive by its `device` label. The label is `drive-` and 12 hex digits. It is the
-low 48 bits of a 64-bit FNV-1a hash of the drive's incus-osd ID, which is its first `/dev/disk/by-id/` link. The model and
-serial are never in a label, a log, an error or a metric.
+low 48 bits of a 64-bit FNV-1a hash. With incus-osd the input is the drive's ID, which is its first `/dev/disk/by-id/` link.
+The native reader groups aliases by block device number and hashes the lexicographically smallest `/dev/disk/by-id/` path.
+It runs `smartctl -H -i -j` on the canonical device node for each fixed, whole hardware disk, skipping partitions, virtual
+block devices, removable media and optical drives. Drive serials stay out of command arguments, labels, logs and metrics.
 
-The label is a pseudonym, not protection. Anyone who has the ID can compute it, and it changes when the first by-id link that
-incus-osd records for the drive changes. To map a label to a physical drive:
+Anyone with the input path can compute the label. The label changes when the selected alias changes. To map a label to a
+physical drive, compute the hash from the path your reader uses.
 
-1. Read the storage document with one GET on the Incus socket, which is read-only:
-   `curl --unix-socket <incus.socket> http://localhost/os/1.0/system/storage`. Its output holds serial numbers, so keep it in
-   your terminal.
-2. For each entry in `state.drives`, compute its label from its `id`:
+1. For incus-osd, run `curl --unix-socket <incus.socket> http://localhost/os/1.0/system/storage` and use each `id` in
+   `state.drives`. The output holds serial numbers, so keep it in your terminal. For the native reader, group local
+   `/dev/disk/by-id/` links by resolved block device number and use the smallest full alias path for each eligible disk.
+2. Compute the label from each selected path with this command.
 
    ```sh
    python3 -I -c 'import sys
    h = 0xcbf29ce484222325
    for b in sys.argv[1].encode():
        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
-   print("drive-%012x" % (h & 0xFFFFFFFFFFFF))' "<the drive's id>"
+   print("drive-%012x" % (h & 0xFFFFFFFFFFFF))' "<the selected alias path>"
    ```
 
-3. The entry whose label matches the `device` label of the alert, or of `arca_smart_passed`, is the drive. Its `id` names it:
-   `readlink -f "<the drive's id>"` gives the device node.
+3. Match the output to the `device` label of the alert or `arca_smart_passed`. Run `readlink -f "<the selected alias path>"`
+   to find the device node.
 
 ### The HEALTH line
 
@@ -6037,8 +6046,8 @@ a scraper sets that label itself. The names, types and labels below are fixed.
 | `arca_instance_memory_used_bytes` | gauge | `project`, `incus_instance` | the memory an instance uses, read as the CPU time is |
 | `arca_latency_seconds` | gauge | `target` (`gateway`, `internet`, `relay`) | the TCP connect time to a probe target |
 | `arca_secureboot_enabled` | gauge | | 1 when Secure Boot is enabled |
-| `arca_tpm_present` | gauge | | 1 only when incus-osd reports the TPM status `ok`; see "incus-osd readings" |
-| `arca_update_last_success_timestamp_seconds` | gauge | | the start time of the last completed incus-osd update check, in epoch seconds |
+| `arca_tpm_present` | gauge | | 1 when incus-osd reports the TPM status `ok`, or, from the native reader, a hardware TPM 2.0 (no PCR check); see "OS update, security and SMART readings" |
+| `arca_update_last_success_timestamp_seconds` | gauge | | the recorded time of the last completed update check, in epoch seconds. For incus-osd, this is the check's recorded start time. The native reader uses `last_check` from `os-update-state.json` |
 | `arca_update_failed` | gauge | | 1 for a failed update, no completed check in 14 days, or a node up 24 hours with no completed check and no usable check time; 0 for a known recent success; absent when unknown |
 | `arca_smart_passed` | gauge | `device` | 1 when the drive's SMART check passed, 0 when it failed; see "SMART drive labels" |
 | `arca_alert_firing` | gauge | `rule`, `severity`, and the alert's own labels | 1 for each firing alert |
@@ -6051,7 +6060,7 @@ Notes on the names above:
 - **PSI is a ratio.** `arca_node_psi_avg10_ratio` is the kernel's percentage divided by 100. The `mem-psi-high` threshold in
   `alerts.json` is still in percent, so a threshold of 25 is `0.25` on `/metrics`. There is no `cpu` `full` series.
 - **Drift.** See "Drift" above. `arca_drift_entries` has two kinds only.
-- **TPM and update.** See "incus-osd readings" above.
+- **TPM and update.** See "OS update, security and SMART readings" above.
 - **Alerts.** A firing alert has one series, with its rule, its severity and its own labels. A pending, resolved or disabled
   alert has no series, so an absent series means the alert is not firing. The `store-write-failed` and `store-commit-slow`
   alerts appear here too.

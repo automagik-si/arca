@@ -3452,3 +3452,83 @@ mod state_reads {
         );
     }
 }
+
+#[test]
+fn native_readers_fall_back_only_for_a_local_absent_incus_osd() {
+    use std::sync::Arc;
+
+    use arca_incus::{IncusError, IncusRead};
+    use arca_metrics::sysupdate::SysupdateSource;
+
+    struct Native;
+    impl SysupdateSource for Native {
+        fn installed_versions(&self) -> Option<Value> {
+            Some(json!({"current":"2", "all":["2","1"]}))
+        }
+        fn boot_status(&self) -> Option<String> {
+            Some("good".into())
+        }
+        fn booted_version(&self) -> Option<String> {
+            Some("1".into())
+        }
+    }
+
+    struct Incus(u16);
+    impl IncusRead for Incus {
+        fn get_within(
+            &self,
+            path: &str,
+            _timeout: std::time::Duration,
+        ) -> Result<Value, IncusError> {
+            self.get(path)
+        }
+
+        fn get(&self, path: &str) -> Result<Value, IncusError> {
+            match (self.0, path) {
+                (200, OSD_UPDATE) => Ok(json!({"state": {
+                    "status": "OS update check completed", "health": {"current_version": "incus"}
+                }})),
+                (200, OSD_SECURITY) => Ok(json!({"state": {
+                    "secure_boot_enabled": false, "tpm_status": "ok"
+                }})),
+                // A malformed answer must remain unknown, including on a local host with native readers.
+                (200, OSD_STORAGE) => Ok(json!({})),
+                (code, _) => Err(IncusError::Status {
+                    code,
+                    message: String::new(),
+                }),
+            }
+        }
+    }
+
+    let scratch = Scratch::new("native-fallback");
+    let by_id = scratch.path().join("by-id");
+    fs::create_dir(&by_id).unwrap();
+    for (local, code, version, drive_list) in [
+        (true, 200, Some("incus"), false),
+        (true, 404, Some("1"), true),
+        (false, 404, None, false),
+        (true, 500, None, false),
+    ] {
+        let mut sampler = Sampler::new(
+            SamplerConfig {
+                proc_root: scratch.path().join("proc"),
+                sys_root: scratch.path().join("sys"),
+                pools: Vec::new(),
+                interval_ms: 5_000,
+                history_minutes: 1,
+                incus_local: local,
+                mode_retry: None,
+            },
+            Incus(code),
+        )
+        .with_native_readers(
+            Arc::new(Native),
+            scratch.path().join("state.json"),
+            by_id.clone(),
+        );
+        sampler.sample(10);
+        assert_eq!(sampler.os_update().unwrap().version.as_deref(), version);
+        assert_eq!(sampler.readings().drives.is_some(), drive_list);
+    }
+}

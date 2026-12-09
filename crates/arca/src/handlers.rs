@@ -194,7 +194,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// A sampler over the host's procfs and sysfs, reading the configured pools through the Incus socket, and the chosen mode
 /// with the reason it was chosen. The mode is resolved once, here, from the server the socket reaches: the explicit
 /// `incus.local` wins, then the Incus server name against the local host name, then the socket path rule.
-pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<MetricsIncus>, Arc<Mutex<HostModeChoice>>) {
+pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeChoice>>) {
     let (reader, choice, pools, retry) = if let Some(incus) = &cfg.incus {
         let reader = UnixIncus::new(incus.socket.clone());
         let probe = reader.clone().with_timeout(MODE_PROBE_TIMEOUT);
@@ -228,7 +228,7 @@ pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<MetricsIncus>, Arc<Mutex<HostMo
         )
     };
     let shared = Arc::new(Mutex::new(choice.clone()));
-    let sampler = Sampler::new(
+    let sampler = Sampler::with_optional_incus(
         SamplerConfig {
             proc_root: PathBuf::from(PROC_ROOT),
             sys_root: PathBuf::from(SYS_ROOT),
@@ -238,30 +238,15 @@ pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<MetricsIncus>, Arc<Mutex<HostMo
             incus_local: choice.is_local(),
             mode_retry: retry,
         },
-        MetricsIncus(reader),
+        reader,
     )
-    .with_mode_choice(Arc::clone(&shared));
+    .with_mode_choice(Arc::clone(&shared))
+    .with_native_readers(
+        Arc::new(arca_metrics::sysupdate::Systemd),
+        cfg.state_dir.join("os-update-state.json"),
+        PathBuf::from("/dev/disk/by-id"),
+    );
     (sampler, shared)
-}
-
-/// The sampler keeps collecting local host metrics when there is no Incus reader.
-pub struct MetricsIncus(Option<UnixIncus>);
-
-impl IncusRead for MetricsIncus {
-    fn get(&self, path: &str) -> Result<Value, arca_incus::IncusError> {
-        self.0.as_ref().ok_or_else(metrics_incus_absent)?.get(path)
-    }
-
-    fn get_within(&self, path: &str, timeout: Duration) -> Result<Value, arca_incus::IncusError> {
-        self.0
-            .as_ref()
-            .ok_or_else(metrics_incus_absent)?
-            .get_within(path, timeout)
-    }
-}
-
-fn metrics_incus_absent() -> arca_incus::IncusError {
-    arca_incus::IncusError::Refused("this node runs without Incus".into())
 }
 
 /// How many times a watch reads the project index around its listing. The listing is filtered to the projects read before it,
@@ -355,7 +340,7 @@ impl Published {
     }
 }
 
-/// The update state the sampler's newest incus-osd read gave, swapped in by each tick as [`Published`] swaps its samples, so
+/// The update state the sampler's newest OS read gave, swapped in by each tick as [`Published`] swaps its samples, so
 /// `os_update` answers from the ~5 min reading and never sends a GET of its own. `None` before the first read.
 #[derive(Clone, Default)]
 pub struct OsUpdatePublished(Arc<RwLock<Option<Arc<OsUpdate>>>>);
@@ -1027,7 +1012,7 @@ fn canvas_stats(
     })
 }
 
-/// `os_update`: the node's OS update state, from the sampler's newest incus-osd read (every ~5 min). `node_metrics` is the host
+/// `os_update`: the node's OS update state, from the sampler's newest OS read (every ~5 min). `node_metrics` is the host
 /// metrics domain, and its incus-osd reading is not part of the serialized sample; the update state changes on a slower cadence
 /// and has its own contract here. A node that is not Arca OS, a failed read, and the time before the first read are all
 /// `known: false`, never an error: the verb refuses nothing.
