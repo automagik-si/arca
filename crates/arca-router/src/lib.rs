@@ -198,8 +198,6 @@ impl Router {
                     if let Some(delay) = accept_retry_delay(&error) {
                         eprintln!("arca-router: warning: accept failed, retrying: {error}");
                         tokio::time::sleep(delay).await;
-                    } else {
-                        tracing::debug!(%error, "connection failed during accept");
                     }
                     continue;
                 }

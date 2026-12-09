@@ -387,6 +387,7 @@ async fn header_timeout_fixture() -> (Router, Arc<Fake>, tokio::sync::mpsc::Send
         .route("/disconnect", post(disconnect));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (router, entry, fake) = setup_for(listener.local_addr().unwrap());
+    assert_eq!(router.response_header_timeout, Duration::from_secs(300));
     let router = router.with_response_header_timeout(Duration::from_millis(100));
     router.register(entry).unwrap();
     fake.unblock.notify_one();
