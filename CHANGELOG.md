@@ -4,6 +4,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.111.0 (2026-12-09)
+
+- fix(deps): sync workspace crate versions in Cargo.lock to 0.110.0 (#516)
+- refactor(mvm-engine): extract the Firecracker engine and userfaultfd pager (#514)
+
 ## 0.110.0 (2026-12-09)
 
 - feat(tailscale): native OAuth key minting and device cleanup (#512)
