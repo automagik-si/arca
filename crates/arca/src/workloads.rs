@@ -297,6 +297,7 @@ impl Workloads {
             &spec.image,
             platform(),
             self.state.join("workload-images"),
+            deadline,
         )
         .await
         .map_err(|err| err.0)?;
@@ -440,6 +441,7 @@ impl Workloads {
         payload: Vec<u8>,
         deadline: Instant,
         cancelled: Arc<AtomicBool>,
+        started: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<FunctionOutput, String> {
         let function = config
             .function
@@ -462,6 +464,7 @@ impl Workloads {
             &reference,
             platform(),
             self.state.join("workload-images"),
+            deadline,
         )
         .await
         .map_err(|err| err.0)?;
@@ -488,12 +491,14 @@ impl Workloads {
             let vm = pool
                 .activate(&image, WorkloadRole::Function, resources, None, deadline)
                 .map_err(|err| err.0)?;
-            let result = execute_function(&vm, settings, payload, deadline, seconds, &cancelled)
-                .map(|(exit, logs)| FunctionOutput {
-                    exit,
-                    logs,
-                    secrets: secrets.into_values().collect(),
-                });
+            let result = execute_function(
+                &vm, settings, payload, deadline, seconds, &cancelled, started,
+            )
+            .map(|(exit, logs)| FunctionOutput {
+                exit,
+                logs,
+                secrets: secrets.into_values().collect(),
+            });
             let released = pool.discard(vm).map_err(|err| err.0);
             result.and_then(|result| released.map(|()| result))
         })
@@ -515,7 +520,11 @@ fn execute_function(
     deadline: Instant,
     seconds: u64,
     cancelled: &AtomicBool,
+    started: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(Option<i64>, Vec<u8>), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("function was cancelled before invocation".into());
+    }
     vm.call(
         &Request::Invoke {
             payload,
@@ -524,6 +533,11 @@ fn execute_function(
         deadline,
     )
     .map_err(|err| err.0)?;
+    if let Some(started) = started {
+        started
+            .send(())
+            .map_err(|_| "function activation deadline expired")?;
+    }
     let until = Instant::now() + Duration::from_secs(seconds);
     let exit = loop {
         if cancelled.load(Ordering::Acquire) || Instant::now() >= until {
@@ -596,17 +610,26 @@ impl Activator for Activate {
             let config = node.record(id)?;
             let cancelled = Arc::new(AtomicBool::new(false));
             let cancel = cancelled.clone();
+            let (started, activated) = tokio::sync::oneshot::channel();
             let running = tokio::spawn(async move {
-                node.run_function(config, payload.to_vec(), deadline.into_std(), cancel)
-                    .await
+                node.run_function(
+                    config,
+                    payload.to_vec(),
+                    deadline.into_std(),
+                    cancel,
+                    Some(started),
+                )
+                .await
             });
-            let output = match tokio::time::timeout_at(deadline, running).await {
-                Ok(result) => result.map_err(|err| err.to_string())??,
+            match tokio::time::timeout_at(deadline, activated).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err("function did not start".into()),
                 Err(_) => {
                     cancelled.store(true, Ordering::Release);
                     return Err("function activation deadline expired".into());
                 }
-            };
+            }
+            let output = running.await.map_err(|err| err.to_string())??;
             let clean = crate::function_run::workload_output(&output.logs, &output.secrets);
             let status = if output.exit == Some(0) { 200 } else { 502 };
             axum::http::Response::builder()

@@ -552,6 +552,7 @@ impl FunctionRunner {
                 Vec::new(),
                 started + crate::workloads::ACTIVATION,
                 ticket.cancel.clone(),
+                None,
             ));
             let output = match output {
                 Ok(output) => output,
