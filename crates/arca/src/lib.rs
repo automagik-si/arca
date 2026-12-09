@@ -35,6 +35,7 @@ pub mod cmd_watch;
 mod cmd_witness;
 pub mod config;
 pub mod console;
+pub mod cx;
 pub mod desired_store;
 pub mod external;
 pub mod fabric;

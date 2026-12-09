@@ -17,6 +17,7 @@ arca = { path = "crates/arca" }
 arca-alerts = { path = "crates/arca-alerts" }
 arca-api = { path = "crates/arca-api" }
 arca-approval = { path = "crates/arca-approval" }
+arca-cx = { path = "crates/arca-cx" }
 arca-fc-agent = { path = "crates/arca-fc-agent" }
 arca-fc-helper = { path = "crates/arca-fc-helper" }
 arca-fc-migrate = { path = "crates/arca-fc-migrate" }
@@ -45,6 +46,8 @@ arca-ws-keeper = { path = "crates/arca-ws-keeper" }
 axum = "=0.8.9"
 hyper-util = { version = "=0.1.21", default-features = false, features = ["server-auto", "service", "tokio", "http1"] }
 base64 = "=0.23.1"
+chrono = { version = "=0.4.45", default-features = false }
+futures-util = { version = "=0.3.34", default-features = false }
 ed25519-dalek = "=2.2.0"
 getrandom = "=0.4.3"
 # The Firecracker guest agent's vsock socket (AF_VSOCK has no safe wrapper in std or rustix). In the lock already.
@@ -90,6 +93,7 @@ subtle = "=2.6.1"
 ssh-key = { version = "=0.6.7", default-features = false, features = ["std", "ed25519"] }
 tokio = "=1.54.1"
 tokio-stream = "=0.1.19"
+tower = { version = "=0.5.3", default-features = false }
 wasmtime = { version = "=50.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "wat", "std"] }
 wit-component = "=0.261.0"
 wit-parser = "=0.261.0"

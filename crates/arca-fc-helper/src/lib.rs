@@ -49,6 +49,7 @@ pub const ROOT_DISK: &str = "rootfs.ext4";
 pub const KERNEL: &str = "vmlinux";
 pub const SNAPSHOT_STATE: &str = "snap.state";
 pub const SNAPSHOT_MEMORY: &str = "snap.mem";
+
 /// Inside a jail: Firecracker's log, a FIFO whose pipe holds at most 64 KiB and drops what does not fit (Firecracker
 /// writes it without blocking), so a guest that makes Firecracker log without end fills nothing.
 pub const FIRECRACKER_LOG: &str = "fc.log";
@@ -273,6 +274,13 @@ pub enum Command {
         subnet: Subnet,
         users: u32,
     },
+    /// A CX pool may forward to its configured IPv4 destinations only.
+    CxNetUp {
+        pool: String,
+        subnet: Subnet,
+        users: u32,
+        egress: Vec<Ipv4Addr>,
+    },
     /// Deletes the pool's table.
     NetDown {
         pool: String,
@@ -427,6 +435,17 @@ impl Command {
                 subnet: Subnet::parse(subnet)?,
                 users: users_ok(users)?,
             },
+            ["cx-net-up", pool, subnet, users, egress @ ..] if egress.len() <= 64 => {
+                Self::CxNetUp {
+                    pool: pool_ok(pool)?,
+                    subnet: Subnet::parse(subnet)?,
+                    users: users_ok(users)?,
+                    egress: egress
+                        .iter()
+                        .map(|ip| ip.parse().map_err(|_| "invalid CX IPv4 destination"))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
             ["net-down", pool] => Self::NetDown {
                 pool: pool_ok(pool)?,
             },
@@ -538,6 +557,21 @@ impl Command {
                 }
                 words
             }
+            Self::CxNetUp {
+                pool,
+                subnet,
+                users,
+                egress,
+            } => {
+                let mut words = vec![
+                    "cx-net-up".into(),
+                    pool.clone(),
+                    subnet.to_string(),
+                    users.to_string(),
+                ];
+                words.extend(egress.iter().map(ToString::to_string));
+                words
+            }
             Self::NetDown { pool } => vec!["net-down".into(), pool.clone()],
             Self::Reconcile { pools } => {
                 let mut words = vec!["reconcile".into()];
@@ -614,12 +648,44 @@ impl Command {
 /// The nftables rules of a pool: the job machines' egress-only rules (`docs/RUNNERS.md`). A packet from a tap whose
 /// source MAC or address is not the one its machine was given, or any IPv6, is dropped before anything else sees it.
 pub fn nft_rules(pool: &str, subnet: &Subnet) -> String {
+    pool_rules(pool, subnet, None)
+}
+
+fn pool_rules(pool: &str, subnet: &Subnet, cx_egress: Option<&[Ipv4Addr]>) -> String {
     let table = table_name(pool);
     let taps = format!("fc{}*", pool_tag(pool));
     let given = (0..subnet.slots())
         .map(|slot| format!("\"{}\" . {}", tap_name(pool, slot), subnet.guest(slot)))
         .collect::<Vec<_>>()
         .join(", ");
+    let forward = match cx_egress {
+        None => format!(
+            "\x20   iifname \"{taps}\" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, \
+         172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} drop\n\
+         \x20   iifname \"{taps}\" accept\n\
+"
+        ),
+        Some(egress) => {
+            let mut rules = String::new();
+            if !egress.is_empty() {
+                let ips = egress
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                rules.push_str(&format!(
+                    "  iifname \"{taps}\" ip daddr {{ {ips} }} accept\n"
+                ));
+            }
+            rules.push_str(&format!("  iifname \"{taps}\" drop\n"));
+            rules
+        }
+    };
+    let host_reply = if cx_egress.is_some() {
+        format!("  iifname \"{taps}\" ct state established,related accept\n")
+    } else {
+        String::new()
+    };
     format!(
         "table inet {table} {{}}\n\
          delete table inet {table}\n\
@@ -630,13 +696,12 @@ pub fn nft_rules(pool: &str, subnet: &Subnet) -> String {
          \x20   iifname \"{taps}\" iifname . ip saddr != {{ {given} }} drop\n\
          \x20 }}\n\
          \x20 chain input {{ type filter hook input priority -10; policy accept;\n\
+         {host_reply}\
          \x20   iifname \"{taps}\" drop\n\
          \x20 }}\n\
          \x20 chain forward {{ type filter hook forward priority -10; policy accept;\n\
          \x20   iifname \"{taps}\" meta nfproto ipv6 drop\n\
-         \x20   iifname \"{taps}\" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, \
-         172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} drop\n\
-         \x20   iifname \"{taps}\" accept\n\
+         {forward}\
          \x20   oifname \"{taps}\" ct state established,related accept\n\
          \x20   oifname \"{taps}\" drop\n\
          \x20 }}\n\
@@ -1818,6 +1883,31 @@ fn new_runner_jail(
     )
 }
 
+fn net_up(
+    settings: &Settings,
+    pool: &str,
+    subnet: &Subnet,
+    users: u32,
+    cx_egress: Option<&[Ipv4Addr]>,
+) -> Result<String, String> {
+    let _lock = start_lock(settings)?;
+    reserve_pool(settings, pool, users)?;
+    fs::write("/proc/sys/net/ipv4/ip_forward", "1")
+        .map_err(|error| format!("IPv4 forwarding: {error}"))?;
+    with_input("nft", &["-f", "-"], &pool_rules(pool, subnet, cx_egress))?;
+    let blockers = capture("nft", &["-j", "list", "chains"])
+        .map(|chains| forward_blockers(&chains, &table_name(pool)))
+        .unwrap_or_default();
+    Ok(json!({ "forward": blockers }).to_string())
+}
+
+/// A class can be restored only when all of its snapshot files exist.
+pub fn class_snapshot_present(class: &Path) -> bool {
+    [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
+        .iter()
+        .all(|file| class.join(file).is_file())
+}
+
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.
 pub fn execute(settings: &Settings, command: &Command) -> Result<String, String> {
     match command {
@@ -1826,17 +1916,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             pool,
             subnet,
             users,
-        } => {
-            let _lock = start_lock(settings)?;
-            reserve_pool(settings, pool, *users)?;
-            fs::write("/proc/sys/net/ipv4/ip_forward", "1")
-                .map_err(|error| format!("IPv4 forwarding: {error}"))?;
-            with_input("nft", &["-f", "-"], &nft_rules(pool, subnet))?;
-            let blockers = capture("nft", &["-j", "list", "chains"])
-                .map(|chains| forward_blockers(&chains, &table_name(pool)))
-                .unwrap_or_default();
-            Ok(json!({ "forward": blockers }).to_string())
-        }
+        } => net_up(settings, pool, subnet, *users, None),
+        Command::CxNetUp {
+            pool,
+            subnet,
+            users,
+            egress,
+        } => net_up(settings, pool, subnet, *users, Some(egress)),
         Command::NetDown { pool } => {
             net_down(pool)?;
             Ok(String::new())
@@ -1867,12 +1953,14 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             mib,
             boot,
         } => {
-            let key = key_of(&key_inputs(settings, kernel, rootfs, *cpus, *mib, boot)?);
+            let inputs = key_inputs(settings, kernel, rootfs, *cpus, *mib, boot)?;
+            let key = key_of(&inputs);
+            let digest = key_digest(&inputs)
+                .map(|byte| format!("{byte:02x}"))
+                .concat();
             let class = settings.store.join(pool).join(&key);
-            let present = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
-                .iter()
-                .all(|file| class.join(file).is_file());
-            Ok(json!({ "key": key, "present": present }).to_string())
+            let present = class_snapshot_present(&class);
+            Ok(json!({ "key": key, "digest": digest, "present": present }).to_string())
         }
         Command::JailBoot {
             pool,
@@ -1913,7 +2001,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             users,
         } => {
             let class = settings.store.join(pool).join(key);
-            if !class.join(SNAPSHOT_MEMORY).is_file() {
+            if !class_snapshot_present(&class) {
                 return Err(format!("pool {pool} has no snapshot {key}"));
             }
             // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
@@ -2062,6 +2150,86 @@ pub fn settings_file_is_roots(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[test]
+    fn runner_pool_rules_keep_their_existing_ruleset() {
+        let subnet = Subnet::parse("172.16.0.0/28").unwrap();
+        assert_eq!(
+            pool_rules("pool-fixture", &subnet, None),
+            r#"table inet arca_fc_f01f564 {}
+delete table inet arca_fc_f01f564
+table inet arca_fc_f01f564 {
+  chain guard { type filter hook prerouting priority -300; policy accept;
+    iifname "fcf01f564*" meta nfproto ipv6 drop
+    iifname "fcf01f564*" ether saddr != 06:00:0a:d9:00:02 drop
+    iifname "fcf01f564*" iifname . ip saddr != { "fcf01f5640000" . 172.16.0.2, "fcf01f5640001" . 172.16.0.6, "fcf01f5640002" . 172.16.0.10, "fcf01f5640003" . 172.16.0.14 } drop
+  }
+  chain input { type filter hook input priority -10; policy accept;
+    iifname "fcf01f564*" drop
+  }
+  chain forward { type filter hook forward priority -10; policy accept;
+    iifname "fcf01f564*" meta nfproto ipv6 drop
+    iifname "fcf01f564*" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } drop
+    iifname "fcf01f564*" accept
+    oifname "fcf01f564*" ct state established,related accept
+    oifname "fcf01f564*" drop
+  }
+  chain postrouting { type nat hook postrouting priority 100; policy accept;
+    ip saddr 172.16.0.0/28 oifname != "fcf01f564*" masquerade
+  }
+}
+"#
+        );
+    }
+
+    #[test]
+    fn cx_pool_rules_allow_only_configured_guest_egress_and_host_replies() {
+        let subnet = Subnet::parse("172.16.0.0/28").unwrap();
+        let egress = [Ipv4Addr::new(192, 0, 2, 53), Ipv4Addr::new(203, 0, 113, 7)];
+        assert_eq!(
+            pool_rules("pool-fixture", &subnet, Some(&egress)),
+            r#"table inet arca_fc_f01f564 {}
+delete table inet arca_fc_f01f564
+table inet arca_fc_f01f564 {
+  chain guard { type filter hook prerouting priority -300; policy accept;
+    iifname "fcf01f564*" meta nfproto ipv6 drop
+    iifname "fcf01f564*" ether saddr != 06:00:0a:d9:00:02 drop
+    iifname "fcf01f564*" iifname . ip saddr != { "fcf01f5640000" . 172.16.0.2, "fcf01f5640001" . 172.16.0.6, "fcf01f5640002" . 172.16.0.10, "fcf01f5640003" . 172.16.0.14 } drop
+  }
+  chain input { type filter hook input priority -10; policy accept;
+  iifname "fcf01f564*" ct state established,related accept
+    iifname "fcf01f564*" drop
+  }
+  chain forward { type filter hook forward priority -10; policy accept;
+    iifname "fcf01f564*" meta nfproto ipv6 drop
+  iifname "fcf01f564*" ip daddr { 192.0.2.53, 203.0.113.7 } accept
+  iifname "fcf01f564*" drop
+    oifname "fcf01f564*" ct state established,related accept
+    oifname "fcf01f564*" drop
+  }
+  chain postrouting { type nat hook postrouting priority 100; policy accept;
+    ip saddr 172.16.0.0/28 oifname != "fcf01f564*" masquerade
+  }
+}
+"#
+        );
+    }
+
+    #[test]
+    fn cx_net_up_round_trips_its_egress_destinations() {
+        for egress in [
+            vec![],
+            vec![Ipv4Addr::new(192, 0, 2, 53), Ipv4Addr::new(203, 0, 113, 7)],
+        ] {
+            let command = Command::CxNetUp {
+                pool: "pool-fixture".into(),
+                subnet: Subnet::parse("172.16.0.0/28").unwrap(),
+                users: 17,
+                egress,
+            };
+            assert_eq!(Command::parse(&command.args()).unwrap(), command);
+        }
+    }
 
     #[test]
     fn a_leftover_legacy_jail_blocks_both_pools_from_reserving_a_range() {

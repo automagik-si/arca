@@ -78,6 +78,7 @@ pub enum ActionKind {
     InstanceRestart,
     TenantCreate,
     TenantCapsSet,
+    PoolSet,
     TenantRemove,
     TenantImageImport,
     DeployRemove,
@@ -153,7 +154,7 @@ fn setting_words(value: &Value) -> String {
 
 impl ActionKind {
     /// Every allowed action, in the order the table documents them.
-    pub const ALL: [ActionKind; 40] = [
+    pub const ALL: [ActionKind; 41] = [
         Self::ServiceCreate,
         Self::ServiceRemove,
         Self::GroupCreate,
@@ -178,6 +179,7 @@ impl ActionKind {
         Self::InstanceRestart,
         Self::TenantCreate,
         Self::TenantCapsSet,
+        Self::PoolSet,
         Self::TenantRemove,
         Self::TenantImageImport,
         Self::DeployRemove,
@@ -243,6 +245,7 @@ impl ActionKind {
             Self::InstanceStop => "Ask your assistant to start it again.",
             Self::InstanceRestart => "There is nothing to undo: it runs again once it is back.",
             Self::TenantCreate => "Ask your assistant to remove the tenant.",
+            Self::PoolSet => "Propose another pool budget.",
             Self::TenantCapsSet => "Propose another change to the tenant’s caps.",
             Self::TenantImageImport => {
                 "There is no automatic rollback: completed steps stay in the tenant's store. A new approved card can complete the import. Removing the tenant removes its images."
@@ -377,6 +380,7 @@ impl ActionKind {
             Self::InstanceRestart => "instance_restart",
             Self::TenantCreate => "tenant_create",
             Self::TenantCapsSet => "tenant_caps_set",
+            Self::PoolSet => "pool_set",
             Self::TenantRemove => "tenant_remove",
             Self::TenantImageImport => "tenant_image_import",
             Self::DeployRemove => "deploy_remove",
@@ -1020,6 +1024,7 @@ impl ActionKind {
                 }
                 rows
             }
+            Self::PoolSet => arca_approval::pool_budget_rows(args).iter().map(|change| row(&change.label, &change.value)).collect(),
             Self::TenantCapsSet => {
                 let mut rows = vec![row("Tenant", text("id"))];
                 rows.extend(cap_change_rows(&args["changes"]));
@@ -1421,6 +1426,7 @@ impl ActionKind {
                     text("project")
                 )
             }
+            Self::PoolSet => format!("Set CX pool {} budget", text("pool")),
             Self::TenantCapsSet => format!(
                 "Change caps for tenant {}: {}",
                 text("id"),

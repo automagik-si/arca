@@ -790,6 +790,16 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     if incus_writer.is_some() {
         moves.recover();
     }
+    let cx = if kernel_mode && cfg.cx.is_some() {
+        // The helper's global pool sweep includes configured CX pools. Run it
+        // before restoring any guest, just as with the runner pools.
+        crate::runners::remove_gone_pools(&cfg).map_err(Failure::Runtime)?;
+        let signing_key = NodeKey::load_or_create(&cfg.state_dir.join(NODE_KEY_FILE))
+            .map_err(|error| Failure::Runtime(error.to_string()))?;
+        crate::cx::open(&cfg, signing_key).map_err(Failure::Runtime)?
+    } else {
+        None
+    };
     let action_handlers: Vec<(&'static str, Arc<dyn arca_mcp::ToolHandler>)> =
         plan_handlers_served(
             Arc::clone(&kernel),
@@ -809,6 +819,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             service_create,
         ))
         .chain(service_handlers)
+        .chain(crate::cx::handlers(cx.clone(), &cfg, Arc::clone(&kernel)))
         .chain(groups.handlers())
         // Each local replica's host-measured signals: a read of the node's records, cgroups and Incus. The host's cgroup
         // and process trees are read only while the metrics source is affirmatively this machine (explicit config or a
@@ -882,7 +893,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         }
     }
     // Retire resources of removed runner pools before starting the configured pools.
-    if kernel_mode {
+    if kernel_mode && cx.is_none() {
         crate::runners::remove_gone_pools(&cfg).map_err(Failure::Runtime)?;
     }
     let _runner_pools = match (&github_signer, runner_board) {
@@ -976,7 +987,10 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             hosts: linked_hosts.clone(),
         }));
     }
-    let router = server.router();
+    let mut router = server.router();
+    if let Some(cx) = &cx {
+        router = router.merge(crate::cx::router(cx.clone(), tokens.clone()));
+    }
     // The page host keeps its own passkey list in sync on each linked host that asks for it: now, every ten minutes, and
     // when the approval page asks.
     let peer_sync = (cfg.approval_origin.is_some() && !linked_hosts.is_empty())
@@ -1091,6 +1105,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // lapses while it can be asked; with none connected, nothing moves.
     let hold_kernel = oauth.as_ref().map(|_| Arc::clone(&kernel));
     let outcome: io::Result<()> = runtime.block_on(async {
+        if let Some(cx) = &cx {
+            cx.maintain();
+        }
         if let Some(writer) = repository_secrets {
             writer.spawn_repository_refresh()?;
         }

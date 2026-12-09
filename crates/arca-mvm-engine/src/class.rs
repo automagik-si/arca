@@ -69,6 +69,71 @@ pub fn assert_secret_free(request: &Request) -> Result<(), LaunchError> {
     }
 }
 
+/// Wait for a class supervisor, pause the VM, and write a full snapshot. The only
+/// guest exchange in this routine is the readiness probe.
+pub fn snapshot_when_ready(
+    root: &std::path::Path,
+    wait: std::time::Duration,
+    stopped: impl Fn() -> bool,
+) -> Result<(), LaunchError> {
+    use crate::{SNAPSHOT_WAIT, api, helper::*};
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    let socket = root.join(API_SOCKET);
+    let vsock = root.join(VSOCK_SOCKET);
+    let until = Instant::now() + wait;
+    loop {
+        let request = Request::Hello;
+        assert_secret_free(&request)?;
+        if let Ok((answer, _)) = api::agent(&vsock, &request, Duration::from_secs(5))
+            && answer.ready == Some(true)
+        {
+            break;
+        }
+        if stopped() || Instant::now() >= until || !api::alive(&socket) {
+            return Err(LaunchError(
+                "the class supervisor did not become ready".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    api::call(&socket, "PATCH", "/vm", Some(&json!({ "state": "Paused" })))?;
+    api::call_waiting(
+        &socket,
+        "PUT",
+        "/snapshot/create",
+        Some(&json!({
+            "snapshot_type": "Full",
+            "snapshot_path": SNAPSHOT_STATE,
+            "mem_file_path": SNAPSHOT_MEMORY,
+        })),
+        SNAPSHOT_WAIT,
+    )?;
+    Ok(())
+}
+
+pub fn restore(root: &std::path::Path, tap: &str) -> Result<(), LaunchError> {
+    use crate::{api, helper::*};
+    use serde_json::json;
+
+    let socket = root.join(API_SOCKET);
+    api::wait_socket(&socket, std::time::Duration::from_secs(10))?;
+    api::call(
+        &socket,
+        "PUT",
+        "/snapshot/load",
+        Some(&json!({
+            "snapshot_path": SNAPSHOT_STATE,
+            "mem_backend": { "backend_type": "File", "backend_path": SNAPSHOT_MEMORY },
+            "network_overrides": [{ "iface_id": "eth0", "host_dev_name": tap }],
+            "clock_realtime": true,
+            "resume_vm": true,
+        })),
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use arca_fc_agent::{Start, WorkspaceStart};

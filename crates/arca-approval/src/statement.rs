@@ -101,6 +101,26 @@ impl ApprovalCard {
     }
 }
 
+/// Fields displayed on the same card that binds the approved pool budget.
+pub fn pool_budget_rows(args: &Value) -> Vec<ApprovalChange> {
+    [
+        ("Pool", "pool"),
+        ("Maximum instances", "maxInstances"),
+        ("Maximum vCPUs", "maxCpu"),
+        ("Maximum memory (MiB)", "maxMemoryMib"),
+        ("Idle TTL (seconds)", "idleTtlSeconds"),
+        ("Maximum lifetime (seconds)", "maxLifetimeSeconds"),
+    ]
+    .into_iter()
+    .map(|(label, name)| ApprovalChange {
+        label: label.into(),
+        value: args[name]
+            .as_str()
+            .map_or_else(|| args[name].to_string(), str::to_owned),
+    })
+    .collect()
+}
+
 /// What an owner approval admits. Droidd's `ARCA_ACTIONS`, plus the service and database verbs an action proposal names.
 /// `install` belongs to the recipes tier and is refused here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +160,7 @@ pub enum ArcaAction {
     Enroll,
     TenantCreate,
     TenantCapsSet,
+    PoolSet,
     TenantRemove,
     TenantImageImport,
     DeployRemove,
@@ -166,7 +187,7 @@ pub enum ArcaAction {
 impl ArcaAction {
     /// Whether the owner must tap a passkey on the action's approval card.
     pub fn passkey_only(self) -> bool {
-        matches!(self, Self::GroupCreate | Self::GroupRemove)
+        matches!(self, Self::GroupCreate | Self::GroupRemove | Self::PoolSet)
     }
 
     /// The action's name as a statement writes it. For an action proposal it is the gated verb's own name.
@@ -204,6 +225,7 @@ impl ArcaAction {
             Self::Enroll => "enroll",
             Self::TenantCreate => "tenant_create",
             Self::TenantCapsSet => "tenant_caps_set",
+            Self::PoolSet => "pool_set",
             Self::TenantRemove => "tenant_remove",
             Self::TenantImageImport => "tenant_image_import",
             Self::DeployRemove => "deploy_remove",
@@ -260,6 +282,7 @@ impl ArcaAction {
             "enroll" => Some(Self::Enroll),
             "tenant_create" => Some(Self::TenantCreate),
             "tenant_caps_set" => Some(Self::TenantCapsSet),
+            "pool_set" => Some(Self::PoolSet),
             "tenant_remove" => Some(Self::TenantRemove),
             "tenant_image_import" => Some(Self::TenantImageImport),
             "deploy_remove" => Some(Self::DeployRemove),

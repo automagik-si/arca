@@ -18,13 +18,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use arca_fc_agent::{Guest, Identity, Start};
+use arca_fc_agent::{CxStart, Guest, Identity, Role, Start};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::helper::{
     API_SOCKET, Command, FIRECRACKER_LOG, Helper, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE,
-    VSOCK_SOCKET, WorkspaceCommand,
+    VSOCK_SOCKET, WorkspaceCommand, class_snapshot_present,
 };
 use crate::LaunchError;
 
@@ -43,6 +43,8 @@ struct World {
     api: Vec<ApiCall>,
     identities: Vec<(String, Identity)>,
     starts: Vec<(String, Start)>,
+    cx_calls: Vec<(String, &'static str)>,
+    fail_cx_starts: u32,
     fail_restores: u32,
     fail_boots: u32,
     fail_ends: u32,
@@ -67,6 +69,7 @@ struct FakeVm {
     root: PathBuf,
     slot: u32,
     stopped: AtomicBool,
+    cx: AtomicBool,
     agent: Mutex<Option<Arc<FakeAgent>>>,
 }
 
@@ -144,6 +147,14 @@ impl FakeHelper {
     /// Every runner start a fake agent was given, with its jail.
     pub fn starts(&self) -> Vec<(String, Start)> {
         lock(&self.world).starts.clone()
+    }
+
+    pub fn cx_calls(&self) -> Vec<(String, &'static str)> {
+        lock(&self.world).cx_calls.clone()
+    }
+
+    pub fn fail_cx_starts(&self, count: u32) {
+        lock(&self.world).fail_cx_starts = count;
     }
 
     /// The next `count` snapshot loads fail, and their Firecracker ends, as the real one does.
@@ -255,6 +266,7 @@ impl FakeHelper {
             root: root.to_path_buf(),
             slot,
             stopped: AtomicBool::new(false),
+            cx: AtomicBool::new(false),
             agent: Mutex::new(None),
         });
         let listener =
@@ -322,12 +334,24 @@ impl FakeHelper {
         });
         let (status, answer, then_stop) = match (method.as_str(), path.as_str()) {
             ("GET", "/") => (200, json!({ "state": "Running" }).to_string(), false),
+            ("PUT", "/boot-source") => {
+                if let Some(args) = body["boot_args"].as_str() {
+                    let role = Role::from_kernel(Ok(args.as_bytes().to_vec()));
+                    vm.cx.store(role == Ok(Role::Cx), Ordering::SeqCst);
+                }
+                (204, String::new(), false)
+            }
             ("PUT", "/actions") => {
                 self.start_agent(vm);
                 (204, String::new(), false)
             }
             ("PUT", "/snapshot/create") => {
-                let _ = fs::write(vm.root.join(SNAPSHOT_STATE), "state");
+                let state = if vm.cx.load(Ordering::SeqCst) {
+                    "cx"
+                } else {
+                    "state"
+                };
+                let _ = fs::write(vm.root.join(SNAPSHOT_STATE), state);
                 let _ = fs::write(vm.root.join(SNAPSHOT_MEMORY), "memory");
                 (204, String::new(), false)
             }
@@ -350,6 +374,9 @@ impl FakeHelper {
                         true,
                     )
                 } else {
+                    let cx = fs::read_to_string(vm.root.join(SNAPSHOT_STATE))
+                        .is_ok_and(|state| state == "cx");
+                    vm.cx.store(cx, Ordering::SeqCst);
                     self.start_agent(vm);
                     (204, String::new(), false)
                 }
@@ -382,6 +409,11 @@ impl FakeHelper {
     fn start_agent(&self, vm: &Arc<FakeVm>) {
         let not_ready = lock(&self.world).not_ready;
         let agent = Arc::new(FakeAgent {
+            role: if vm.cx.load(Ordering::SeqCst) {
+                Role::Cx
+            } else {
+                Role::Runner
+            },
             name: vm.name.clone(),
             root: vm.root.clone(),
             world: Arc::clone(&self.world),
@@ -424,12 +456,14 @@ impl FakeHelper {
 #[derive(Default)]
 struct AgentState {
     runner: Option<String>,
+    identified: bool,
     started: bool,
     exit: Option<i64>,
 }
 
 /// A fake guest agent: the real protocol, the machine's state in memory and on the jail's disk file.
 struct FakeAgent {
+    role: Role,
     name: String,
     root: PathBuf,
     world: Arc<Mutex<World>>,
@@ -447,6 +481,38 @@ impl FakeAgent {
 }
 
 impl Guest for FakeAgent {
+    fn role(&self) -> Role {
+        self.role
+    }
+
+    fn cx_identified(&self) -> bool {
+        self.state().identified
+    }
+
+    fn cx_start(&self, start: &CxStart) -> Result<(), String> {
+        let mut state = self.state();
+        let mut world = lock(&self.world);
+        world.cx_calls.push((self.name.clone(), "start"));
+        if world.fail_cx_starts > 0 {
+            world.fail_cx_starts -= 1;
+            return Err("fixture refused CX start".into());
+        }
+        if !start.secrets.contains_key("ALEX_DAEMON_TOKEN") {
+            return Err("fixture saw no daemon token".into());
+        }
+        state.started = true;
+        Ok(())
+    }
+
+    fn cx_health(&self) -> bool {
+        self.state().started
+    }
+
+    fn cx_stop(&self) -> Result<(), String> {
+        self.state().started = false;
+        Ok(())
+    }
+
     fn ready(&self) -> bool {
         let mut left = self
             .not_ready
@@ -460,6 +526,12 @@ impl Guest for FakeAgent {
     }
 
     fn identity(&self, identity: &Identity) -> Result<(), String> {
+        if self.role() == Role::Cx {
+            self.state().identified = true;
+            lock(&self.world)
+                .cx_calls
+                .push((self.name.clone(), "identity"));
+        }
         lock(&self.world)
             .identities
             .push((self.name.clone(), identity.clone()));
@@ -519,13 +591,9 @@ impl Guest for FakeAgent {
     }
 }
 
-fn fake_key(command: &Command) -> String {
+fn fake_digest(command: &Command) -> String {
     let digest = Sha256::digest(command.args().join(" ").as_bytes());
-    digest
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl Helper for FakeHelper {
@@ -607,18 +675,15 @@ impl FakeHelper {
         let refused = |why: String| LaunchError(format!("the fake helper: {why}"));
         match command {
             Command::Workspace(command) => self.workspace(command),
-            Command::NetUp { .. } | Command::NetDown { .. } | Command::Reconcile { .. } => {
-                Ok(String::new())
-            }
+            Command::NetUp { .. }
+            | Command::CxNetUp { .. }
+            | Command::NetDown { .. }
+            | Command::Reconcile { .. } => Ok(String::new()),
             Command::Key { pool, .. } => {
-                let key = fake_key(command);
-                let present = self
-                    .store()
-                    .join(pool)
-                    .join(&key)
-                    .join(SNAPSHOT_MEMORY)
-                    .exists();
-                Ok(json!({ "key": key, "present": present }).to_string())
+                let digest = fake_digest(command);
+                let key = &digest[..16];
+                let present = class_snapshot_present(&self.store().join(pool).join(key));
+                Ok(json!({ "key": key, "digest": digest, "present": present }).to_string())
             }
             Command::JailBoot { name, slot, .. } => {
                 {
@@ -642,7 +707,7 @@ impl FakeHelper {
                 ..
             } => {
                 let class = self.store().join(pool).join(key);
-                if !class.join(SNAPSHOT_MEMORY).exists() {
+                if !class_snapshot_present(&class) {
                     return Err(refused(format!("pool {pool} has no snapshot {key}")));
                 }
                 let root = self.jail_root(name);

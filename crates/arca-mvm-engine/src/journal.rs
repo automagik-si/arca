@@ -304,7 +304,7 @@ impl<S: JournalStore> Journal<S> {
             .map(|generation| &self.records[generation])
     }
 
-    pub(crate) fn is_in_flight(&self, generation: u64) -> bool {
+    pub fn is_in_flight(&self, generation: u64) -> bool {
         self.in_flight.contains(&generation)
     }
 
@@ -394,29 +394,39 @@ impl<S: JournalStore> Journal<S> {
         next: InstanceState,
         effect: impl FnOnce(&JournalRecord) -> Result<T, LaunchError>,
     ) -> Result<T, LaunchError> {
-        let result = (|| {
-            let record = self.record(generation)?;
-            if !record.state.allows(next) {
-                return Err(LaunchError(format!(
-                    "invalid instance transition {:?} -> {next:?}",
-                    record.state
-                )));
-            }
-            if next != InstanceState::Draining
-                && (!self.accepting || !self.is_current(record) || self.has_predecessor(record))
-            {
-                return Err(LaunchError(format!(
-                    "instance generation {generation} is fenced"
-                )));
-            }
-            self.set_state(generation, next)?;
-            self.in_flight.insert(generation);
-            effect(self.record(generation)?)
-        })();
+        let result = self
+            .begin_step(generation, next)
+            .and_then(|record| effect(&record));
         if result.is_err() || next == InstanceState::Running {
             self.finish_step(generation);
         }
         result
+    }
+
+    /// Persist an intent and protect it from periodic reconciliation while the
+    /// controller performs its effect outside the journal lock.
+    pub fn begin_step(
+        &mut self,
+        generation: u64,
+        next: InstanceState,
+    ) -> Result<JournalRecord, LaunchError> {
+        let record = self.record(generation)?;
+        if !record.state.allows(next) {
+            return Err(LaunchError(format!(
+                "invalid instance transition {:?} -> {next:?}",
+                record.state
+            )));
+        }
+        if next != InstanceState::Draining
+            && (!self.accepting || !self.is_current(record) || self.has_predecessor(record))
+        {
+            return Err(LaunchError(format!(
+                "instance generation {generation} is fenced"
+            )));
+        }
+        self.set_state(generation, next)?;
+        self.in_flight.insert(generation);
+        Ok(self.record(generation)?.clone())
     }
 
     /// Confirm activity for idle expiry. A touch never moves the clock backwards.
