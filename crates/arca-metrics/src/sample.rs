@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use arca_incus::IncusRead;
+use arca_incus::{IncusError, IncusRead};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -23,6 +23,7 @@ use crate::power::{self, PackageCounter, Power};
 use crate::probe::{self, ProbeTarget};
 use crate::procfs::{self, CpuTotals, NicTotals};
 use crate::smart::{self, DrivesReading};
+use crate::sysupdate::{self, SecurityKnown, SysupdateSource};
 use crate::usage::{self, CpuBefore, InstanceCpu, Seen};
 
 /// The window `node_metrics` reads when the caller names no minutes.
@@ -270,9 +271,10 @@ pub struct Readings {
     pub instances: Option<Vec<InstanceReading>>,
     /// The newest latency probe round. `None` before the first round, and always when no target is named.
     pub latency: Option<LatencyReading>,
-    /// The incus-osd reading, taken every 5 min. `None` when either document cannot be read, as on a plain Incus that answers
-    /// 404, and before the first read.
+    /// The OS and security reading, taken every 5 min.
     pub osd: Option<OsdReading>,
+    /// Which security fields are known when an OS reading is present.
+    pub osd_security: SecurityKnown,
     /// The SMART state of the drives with SMART enabled, taken every 10 min. `None` when the storage document cannot be read, as
     /// on a plain Incus that answers 404, and before the first read.
     pub drives: Option<DrivesReading>,
@@ -311,7 +313,8 @@ struct Previous {
 /// Samples the host and Incus, and keeps a ring of the most recent samples.
 pub struct Sampler<R: IncusRead> {
     cfg: SamplerConfig,
-    incus: R,
+    incus: Option<R>,
+    native: Option<NativeReaders>,
     capacity: usize,
     ring: VecDeque<HostSample>,
     previous: Option<Previous>,
@@ -329,6 +332,7 @@ pub struct Sampler<R: IncusRead> {
     /// The update result and last success time carried between incus-osd reads, so an in-progress or skipped status keeps the
     /// previous result. A failed read leaves it as it was.
     osd_memory: UpdateMemory,
+    native_update_memory: UpdateMemory,
     /// The update state the newest incus-osd read gave, for the `os_update` verb. `None` before the first read.
     os_update: Option<OsUpdate>,
     /// When the incus-osd storage document was last read for SMART, in epoch milliseconds. `None` until the first read.
@@ -376,13 +380,29 @@ pub struct Sampler<R: IncusRead> {
     read_offsets: BTreeMap<(String, String), u64>,
 }
 
+struct NativeReaders {
+    updates: Arc<dyn SysupdateSource>,
+    metadata_path: PathBuf,
+    disk_by_id: PathBuf,
+}
+
 impl<R: IncusRead> Sampler<R> {
     pub fn new(cfg: SamplerConfig, incus: R) -> Self {
+        Self::with_optional_incus(cfg, Some(incus))
+    }
+
+    /// Construct a sampler whose local host may have no Incus daemon.
+    pub fn with_optional_incus(mut cfg: SamplerConfig, incus: Option<R>) -> Self {
+        if incus.is_none() {
+            cfg.incus_local = true;
+            cfg.mode_retry = None;
+        }
         let capacity = ring_capacity(&cfg);
         let mode_retry = cfg.mode_retry.clone();
         Self {
             cfg,
             incus,
+            native: None,
             capacity,
             ring: VecDeque::new(),
             previous: None,
@@ -393,6 +413,7 @@ impl<R: IncusRead> Sampler<R> {
             probed_at: None,
             osd_read_at: None,
             osd_memory: UpdateMemory::default(),
+            native_update_memory: UpdateMemory::default(),
             os_update: None,
             smart_read_at: None,
             mode_retry,
@@ -415,6 +436,21 @@ impl<R: IncusRead> Sampler<R> {
         }
     }
 
+    /// Read the local OS and drives when no Incus is configured or the corresponding incus-osd endpoint is absent.
+    pub fn with_native_readers(
+        mut self,
+        updates: Arc<dyn SysupdateSource>,
+        metadata_path: PathBuf,
+        disk_by_id: PathBuf,
+    ) -> Self {
+        self.native = Some(NativeReaders {
+            updates,
+            metadata_path,
+            disk_by_id,
+        });
+        self
+    }
+
     /// Uses `deadline` for each instance's state read and `budget` for a tick's reads together, instead of
     /// [`incus::STATE_DEADLINE`] and [`incus::STATE_BUDGET`]. A test shortens them; a build never needs to.
     pub fn with_state_reads(mut self, deadline: Duration, budget: Duration) -> Self {
@@ -432,6 +468,9 @@ impl<R: IncusRead> Sampler<R> {
     /// each under the state deadline and all under the tick's budget. One that does not answer, or that the budget does
     /// not reach, keeps its CPU and memory `None` for this tick and is named in [`Sampler::instances_not_read`].
     fn read_usages(&mut self, instances: &mut [InstanceReading]) {
+        let Some(incus) = self.incus.as_ref() else {
+            return;
+        };
         self.ticks += 1;
         let tick = self.ticks;
         let key = |instance: &InstanceReading| (instance.project.clone(), instance.name.clone());
@@ -458,7 +497,7 @@ impl<R: IncusRead> Sampler<R> {
                 Err(incus::BUDGET_SPENT)
             } else {
                 incus::read_usage(
-                    &self.incus,
+                    incus,
                     &instance.project,
                     &instance.name,
                     left.min(self.state_deadline),
@@ -543,24 +582,31 @@ impl<R: IncusRead> Sampler<R> {
     pub fn sample(&mut self, now_ms: u64) -> &HostSample {
         self.retry_mode();
         let previous = self.previous;
-        let host = read_host(&self.cfg, &self.incus, previous, now_ms);
-        let pools = incus::read_pools(&self.incus, &self.cfg.pools);
+        let host = read_host(&self.cfg, self.incus.as_ref(), previous, now_ms);
+        let pools = self
+            .incus
+            .as_ref()
+            .and_then(|incus| incus::read_pools(incus, &self.cfg.pools));
         let mut identities: BTreeMap<(String, String), (Option<String>, Option<String>)> =
             BTreeMap::new();
-        let instances = incus::read_instances(&self.incus).map(|listed| {
-            identities = listed
-                .iter()
-                .map(|row| {
-                    (
-                        (row.reading.project.clone(), row.reading.name.clone()),
-                        (row.created.clone(), row.last_used.clone()),
-                    )
-                })
-                .collect();
-            let mut instances = self.count_starts(listed, now_ms);
-            self.read_usages(&mut instances);
-            instances
-        });
+        let instances = self
+            .incus
+            .as_ref()
+            .and_then(incus::read_instances)
+            .map(|listed| {
+                identities = listed
+                    .iter()
+                    .map(|row| {
+                        (
+                            (row.reading.project.clone(), row.reading.name.clone()),
+                            (row.created.clone(), row.last_used.clone()),
+                        )
+                    })
+                    .collect();
+                let mut instances = self.count_starts(listed, now_ms);
+                self.read_usages(&mut instances);
+                instances
+            });
         if instances.is_none() {
             self.not_read.clear();
         }
@@ -595,23 +641,15 @@ impl<R: IncusRead> Sampler<R> {
         } else {
             self.readings.latency.clone()
         };
-        let osd = if self.osd_due(now_ms) {
+        let (osd, osd_security) = if self.osd_due(now_ms) {
             self.osd_read_at = Some(now_ms);
-            // The uptime is a local reading, so it says nothing about a remote incus-osd's update age.
-            let uptime_ms = self
-                .cfg
-                .incus_local
-                .then(|| procfs::read_uptime_ms(&self.cfg.proc_root))
-                .flatten();
-            let (reading, state) = osd::read(&self.incus, now_ms, &mut self.osd_memory, uptime_ms);
-            self.os_update = Some(state);
-            reading
+            self.read_osd(now_ms)
         } else {
-            self.readings.osd.clone()
+            (self.readings.osd.clone(), self.readings.osd_security)
         };
         let drives = if self.smart_due(now_ms) {
             self.smart_read_at = Some(now_ms);
-            smart::read(&self.incus, now_ms)
+            self.read_smart(now_ms)
         } else {
             self.readings.drives.clone()
         };
@@ -654,6 +692,7 @@ impl<R: IncusRead> Sampler<R> {
             instances,
             latency,
             osd,
+            osd_security,
             drives,
             gpus_gone: self.gpu_gone.clone(),
         };
@@ -669,6 +708,47 @@ impl<R: IncusRead> Sampler<R> {
         self.ring
             .back()
             .expect("the sample just pushed is in the ring")
+    }
+
+    fn read_osd(&mut self, at: u64) -> (Option<OsdReading>, SecurityKnown) {
+        let uptime = self
+            .cfg
+            .incus_local
+            .then(|| procfs::read_uptime_ms(&self.cfg.proc_root))
+            .flatten();
+        let (mut reading, mut state, absent) = self.incus.as_ref().map_or_else(
+            || (None, OsUpdate::unknown(at), true),
+            |incus| osd::read(incus, at, &mut self.osd_memory, uptime),
+        );
+        let mut security = SecurityKnown::default();
+        if let Some(native) = self
+            .native
+            .as_ref()
+            .filter(|_| absent && self.cfg.incus_local)
+        {
+            (reading, state, security) = sysupdate::read(
+                native.updates.as_ref(),
+                &self.cfg.sys_root,
+                &native.metadata_path,
+                at,
+                &mut self.native_update_memory,
+                uptime,
+            );
+        }
+        self.os_update = Some(state);
+        (reading, security)
+    }
+
+    fn read_smart(&self, at: u64) -> Option<DrivesReading> {
+        match self.incus.as_ref().map(|incus| smart::read(incus, at)) {
+            None | Some(Err(IncusError::Status { code: 404, .. })) => self
+                .native
+                .as_ref()
+                .filter(|_| self.cfg.incus_local)
+                .and_then(|native| smart::read_host(&native.disk_by_id, at)),
+            Some(Ok(reading)) => reading,
+            Some(Err(_)) => None,
+        }
     }
 
     /// The power block of this sample. A local host reads its package counters, measured against the previous sample's,
@@ -702,7 +782,7 @@ impl<R: IncusRead> Sampler<R> {
     /// wrong machine. A local host without the tool reports [`gpu::NVIDIA_MISSING`], and a failed read [`gpu::NVIDIA_FAILED`];
     /// a card the tool does not list reads [`NO_READING_YET`]. None of them is a zero.
     fn read_gpu(&mut self, instances: Option<&[InstanceReading]>) -> GpuSection {
-        let Some(inventory) = gpu::read_inventory(&self.incus) else {
+        let Some(inventory) = self.incus.as_ref().and_then(gpu::read_inventory) else {
             return GpuSection {
                 reason: Some(INVENTORY_REASON.to_string()),
                 skipped: None,
@@ -811,7 +891,7 @@ impl<R: IncusRead> Sampler<R> {
     /// the rate counters, so a mean never mixes the two sources and no rate spans them. The window and the cadence use the
     /// monotonic [`MonotonicClock`], so a wall-clock step cannot settle the mode early.
     fn retry_mode(&mut self) {
-        let Some(retry) = self.mode_retry.clone() else {
+        let (Some(retry), Some(incus)) = (self.mode_retry.clone(), self.incus.as_ref()) else {
             return;
         };
         let now = self.clock.now_ms();
@@ -830,7 +910,7 @@ impl<R: IncusRead> Sampler<R> {
             return;
         }
         let choice = choose_host_mode_within(
-            &self.incus,
+            incus,
             retry.explicit,
             retry.path_is_local,
             &self.cfg.proc_root,
@@ -877,6 +957,10 @@ impl<R: IncusRead> Sampler<R> {
             self.ring.clear();
             self.previous = None;
             self.energy_before = None;
+            if self.native.is_some() {
+                self.osd_read_at = None;
+                self.smart_read_at = None;
+            }
         }
         if let Some(shared) = &self.mode_choice {
             *shared.lock().unwrap_or_else(PoisonError::into_inner) = choice;
@@ -988,7 +1072,7 @@ impl<R: IncusRead> Sampler<R> {
         &self.readings
     }
 
-    /// The update state of the newest incus-osd read, taken with the alert reading every 5 min. `None` before the first read.
+    /// The update state taken with the alert reading every 5 min. `None` before the first read.
     pub fn os_update(&self) -> Option<&OsUpdate> {
         self.os_update.as_ref()
     }
@@ -1028,7 +1112,7 @@ struct HostReadings {
 /// local machine's numbers.
 fn read_host<R: IncusRead>(
     cfg: &SamplerConfig,
-    incus: &R,
+    incus: Option<&R>,
     previous: Option<Previous>,
     now_ms: u64,
 ) -> HostReadings {
@@ -1061,7 +1145,7 @@ fn read_host<R: IncusRead>(
         };
     }
     let load_reason = Some(REMOTE_HOST_REASON.to_string());
-    match incus::read_host_totals(incus) {
+    match incus.and_then(incus::read_host_totals) {
         Some(totals) => HostReadings {
             cpu: Cpu {
                 used_pct: None,

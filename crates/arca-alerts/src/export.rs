@@ -578,26 +578,29 @@ pub fn points_of(sample: &HostSample, readings: &Readings, inputs: &Inputs) -> V
             push(&mut out, LATENCY, SeriesKind::Gauge, &labels, *seconds);
         }
     }
-    // The incus-osd reading is written only while it is no older than its maximum age at the tick. A failed read is no reading.
+    // The OS reading is written only while it is no older than its maximum age at the tick. A failed read is no reading.
     if let Some(osd) = readings
         .osd
         .as_ref()
         .filter(|osd| inputs.at.saturating_sub(osd.at) <= OSD_MAX_AGE_MS)
     {
-        let flag = |value: bool| Some(if value { 1.0 } else { 0.0 });
+        let flag = |value: bool| if value { 1.0 } else { 0.0 };
         push(
             &mut out,
             SECURE_BOOT,
             SeriesKind::Gauge,
             &[],
-            flag(osd.secure_boot),
+            readings
+                .osd_security
+                .secure_boot
+                .then(|| flag(osd.secure_boot)),
         );
         push(
             &mut out,
             TPM_PRESENT,
             SeriesKind::Gauge,
             &[],
-            flag(osd.tpm_ok),
+            readings.osd_security.tpm.then(|| flag(osd.tpm_ok)),
         );
         push(
             &mut out,
@@ -611,7 +614,7 @@ pub fn points_of(sample: &HostSample, readings: &Readings, inputs: &Inputs) -> V
             UPDATE_FAILED,
             SeriesKind::Gauge,
             &[],
-            osd.update_failed.and_then(flag),
+            osd.update_failed.map(flag),
         );
     }
     // The SMART state is written only while it is no older than its maximum age at the tick, one point per drive with SMART enabled.

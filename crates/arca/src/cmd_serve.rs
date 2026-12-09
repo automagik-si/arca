@@ -307,7 +307,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     )
     .map_err(store_failure)?;
 
-    // The sampler takes its first sample on its own thread, so the listeners start without waiting on Incus. The handlers read
+    // The sampler takes its first sample on its own thread, so the listeners start without waiting on Incus or the local host tools. The handlers read
     // the samples and the alerts it publishes and never take part in a read.
     // The watch sweep runs on its own thread, so a slow sweep never delays the tick. The tick reads its newest answer, and
     // `watch_report` answers from the same handler, so neither starts a sweep.
@@ -1821,6 +1821,152 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn an_incus_free_tick_serves_native_os_update_and_health_metrics() {
+        use arca_alerts::{
+            eval::{Inputs, Rules},
+            export,
+        };
+        use arca_mcp::{Caller, ToolHandler};
+        use arca_metrics::{Sampler, SamplerConfig, smart, sysupdate::SysupdateSource};
+        use serde_json::json;
+
+        struct SystemdFixture;
+        impl SysupdateSource for SystemdFixture {
+            fn installed_versions(&self) -> Option<Value> {
+                Some(json!({"current": "202611030000", "all": ["202611030000", "202611020000"]}))
+            }
+            fn boot_status(&self) -> Option<String> {
+                Some("good".into())
+            }
+            fn booted_version(&self) -> Option<String> {
+                Some("202611020000".into())
+            }
+        }
+
+        const AT: u64 = 1_793_527_200_000;
+        let dir = StateDir::new("native-os-update");
+        let sys = dir.0.join("sys");
+        let secureboot =
+            sys.join("firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+        fs::create_dir_all(secureboot.parent().unwrap()).unwrap();
+        fs::write(&secureboot, [7, 0, 0, 0, 1]).unwrap();
+        let tpm = sys.join("class/tpm/tpm0");
+        fs::create_dir_all(&tpm).unwrap();
+        fs::write(tpm.join("tpm_version_major"), "2").unwrap();
+        let metadata = dir.0.join("os-update-state.json");
+        fs::write(
+            &metadata,
+            json!({
+                "channel": "stable", "check_frequency": "6h", "automatic": true,
+                "last_check": AT, "last_result": "success",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sampler = Sampler::<UnixIncus>::with_optional_incus(
+            SamplerConfig {
+                proc_root: dir.0.join("proc"),
+                sys_root: sys,
+                pools: Vec::new(),
+                interval_ms: 5_000,
+                history_minutes: 60,
+                incus_local: true,
+                mode_retry: None,
+            },
+            None,
+        )
+        .with_native_readers(Arc::new(SystemdFixture), metadata, dir.0.join("by-id"));
+        let store = Store::open(&dir.0, AT).unwrap().store;
+        let engine = Engine::start(store, Rules::default(), false, AT).unwrap();
+        let state = OsUpdatePublished::default();
+        let alerts = AlertsPublished::default();
+        let published = Published::default();
+        let mut ticker = Ticker::new(sampler, engine, published.clone(), alerts.clone())
+            .with_os_update(state.clone());
+        ticker.tick(AT);
+        let handler = OsUpdateHandler { published: state };
+        let caller = Caller {
+            token_id: "viewer".into(),
+            scope: arca_api::Scope::Viewer,
+            tools: None,
+            limits: Default::default(),
+        };
+        let actual = handler.call(json!({}), &caller).unwrap();
+        let schema = (arca_api::verb("os_update").unwrap().result)();
+        arca_api::conforms(&schema, &actual).unwrap();
+        assert_eq!(
+            actual,
+            json!({
+                "known": true, "asOf": AT, "version": "202611020000", "channel": "stable",
+                "checkFrequency": "6h", "automatic": true, "lastCheckAt": AT, "lastSuccessAt": AT,
+                "lastUpdatedVersion": null, "lastUpdatedAt": null, "needsReboot": true,
+                "pendingVersion": "202611030000", "previousVersion": null, "goodVersion": "202611020000",
+                "lastResult": "success", "lastReason": null, "lastErrorKind": null, "trust": null,
+            })
+        );
+
+        let snapshot = alerts.current();
+        for (name, value) in [
+            ("arca_secureboot_enabled", 1.0),
+            ("arca_tpm_present", 1.0),
+            ("arca_update_failed", 0.0),
+            (
+                "arca_update_last_success_timestamp_seconds",
+                AT as f64 / 1_000.0,
+            ),
+        ] {
+            assert!(
+                snapshot
+                    .points
+                    .iter()
+                    .any(|point| point.name == name && point.value == value),
+                "{name}"
+            );
+        }
+
+        fs::remove_file(secureboot).unwrap();
+        ticker.tick(AT + 300_000);
+        let snapshot = alerts.current();
+        assert!(
+            !snapshot
+                .points
+                .iter()
+                .any(|point| point.name == "arca_secureboot_enabled")
+        );
+        assert!(
+            snapshot
+                .points
+                .iter()
+                .any(|point| point.name == "arca_tpm_present" && point.value == 1.0)
+        );
+
+        // The exporter consumes the same native SMART result the sampler uses after device discovery.
+        let report = json!({
+            "device": {"name": "/dev/sda"}, "model_name": "FAKE MODEL", "serial_number": "FAKE SERIAL",
+            "smart_support": {"enabled": true}, "smart_status": {"passed": false},
+            "smartctl": {"exit_status": 8},
+        });
+        let id = "/dev/disk/by-id/ata-FAKE_MODEL_SERIAL";
+        let readings = arca_metrics::Readings {
+            drives: smart::from_smartctl_reports(&[(id, &report)], AT + 300_000),
+            ..Default::default()
+        };
+        let inputs = Inputs {
+            at: AT + 300_000,
+            ..Inputs::default()
+        };
+        let samples = published.current();
+        let points = export::points_of(samples.last().unwrap(), &readings, &inputs);
+        let point = points
+            .iter()
+            .find(|point| point.name == "arca_smart_passed")
+            .unwrap();
+        assert_eq!(point.value, 0.0);
+        assert_eq!(point.labels["device"], smart::device_label(id));
     }
 
     #[test]

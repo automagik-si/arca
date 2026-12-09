@@ -10,7 +10,7 @@
 //! check frequency, automatic flag, check and update times, the health versions, and the OS's own error kind and trust
 //! fields, passed through as the OS classified them. The raw `last_error` text is never read.
 
-use arca_incus::IncusRead;
+use arca_incus::{IncusError, IncusRead};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -30,14 +30,15 @@ pub const STALE_CHECK_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 /// A node up this long with no completed update check is failed, in milliseconds.
 pub const NEVER_CHECKED_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// What incus-osd reported at one read. A read that fails, or a body without the fields this module needs, is no reading.
+/// The OS and security reading shared by both backends. For local reads, the sampler carries security availability
+/// alongside the two flags in [`crate::Readings::osd_security`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsdReading {
     /// Epoch milliseconds when the read ran.
     pub at: u64,
     /// Whether Secure Boot is enabled.
     pub secure_boot: bool,
-    /// Whether incus-osd reports the TPM as `ok`. `pcr mismatch` and `swtpm` are not ok.
+    /// Whether the TPM is usable. With incus-osd this means the TPM status is `ok`.
     pub tpm_ok: bool,
     /// `Some(true)` when the latest classified check failed or no successful check is known within 14 days, `Some(false)` when
     /// the latest classified check succeeded within 14 days. Also `Some(true)` when no completed check is known, no usable
@@ -64,8 +65,8 @@ pub struct UpdateMemory {
     updated: Option<(String, Option<u64>)>,
 }
 
-/// The update state of one node as the `os_update` verb serves it, in camelCase with `null` for what is unknown. `known` is
-/// false when the update document could not be read, as on a plain Incus that answers 404: never an error.
+/// The update state of one node as the `os_update` verb serves it, in camelCase with `null` for what is unknown.
+/// `known` is false when the update source could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OsUpdate {
@@ -169,12 +170,12 @@ fn classify(status: &str) -> StatusKind {
 /// GET fails, as a plain Incus answers 404, so an unreachable or unlike host is unknown and never a reading of `false`. A failed
 /// read leaves `memory` as it was. The update state comes from the same update GET, after the reading has advanced `memory`;
 /// `/os/1.0` is asked only when the update document's health names no version.
-pub fn read<R: IncusRead>(
+pub(crate) fn read<R: IncusRead>(
     incus: &R,
     at: u64,
     memory: &mut UpdateMemory,
     uptime_ms: Option<u64>,
-) -> (Option<OsdReading>, OsUpdate) {
+) -> (Option<OsdReading>, OsUpdate, bool) {
     // Both GETs are sent even when the first fails, so one tick never hides which document an Incus lacks.
     let security = incus.get(SECURITY_PATH);
     let update = incus.get(UPDATE_PATH);
@@ -192,7 +193,10 @@ pub fn read<R: IncusRead>(
         }
         Err(_) => OsUpdate::unknown(at),
     };
-    (reading, state)
+    let absent = [&security, &update]
+        .into_iter()
+        .all(|result| matches!(result, Err(IncusError::Status { code: 404, .. })));
+    (reading, state, absent)
 }
 
 /// The update state the update document and, when given, the `/os/1.0` document say at `at`, with the success and update
@@ -217,8 +221,7 @@ pub fn update_state(
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         });
-    let last_error_kind = text_at(update, "/state/last_error_kind")
-        .filter(|kind| ERROR_KINDS.contains(&kind.as_str()));
+    let last_error_kind = error_kind_at(update, "/state/last_error_kind");
     let embedded = fingerprint_at(update, "/state/embedded_ca_fingerprint");
     let presented = fingerprint_at(update, "/state/presented_ca_fingerprint");
     let failures = update
@@ -264,7 +267,7 @@ pub fn update_state(
 }
 
 /// The non-empty string at `pointer`. incus-osd omits or empties a field it has no value for, so both are `None`.
-fn text_at(document: &Value, pointer: &str) -> Option<String> {
+pub(crate) fn text_at(document: &Value, pointer: &str) -> Option<String> {
     document
         .pointer(pointer)
         .and_then(Value::as_str)
@@ -273,7 +276,7 @@ fn text_at(document: &Value, pointer: &str) -> Option<String> {
 }
 
 /// The SHA-256 fingerprint at `pointer`, as hex pairs joined by colons. Any other text is `None`.
-fn fingerprint_at(document: &Value, pointer: &str) -> Option<String> {
+pub(crate) fn fingerprint_at(document: &Value, pointer: &str) -> Option<String> {
     text_at(document, pointer).filter(|text| {
         text.len() <= 95
             && text
@@ -287,6 +290,10 @@ fn fingerprint_at(document: &Value, pointer: &str) -> Option<String> {
 /// kept.
 fn updated_version(status: &str) -> Option<String> {
     let (_, version) = status.split_once(" has been updated to version ")?;
+    plain_version(version)
+}
+
+pub(crate) fn plain_version(version: &str) -> Option<String> {
     let plain = !version.is_empty()
         && version.len() <= 64
         && version
@@ -307,49 +314,86 @@ pub fn from_documents(
     let secure_boot = security.pointer("/state/secure_boot_enabled")?.as_bool()?;
     let tpm_ok = security.pointer("/state/tpm_status")?.as_str()? == "ok";
     let status = update.pointer("/state/status")?.as_str()?;
-    let kind = classify(status);
     let last_check_ms = check_time(update);
-    match kind {
-        StatusKind::Failure => memory.failed = Some(true),
-        StatusKind::Success => {
-            memory.failed = Some(false);
-            // A completed status without a usable time keeps the earlier success time rather than guessing one.
-            if last_check_ms.is_some() {
-                memory.last_success_ms = last_check_ms;
-            }
-            if let Some(version) = updated_version(status) {
-                memory.updated = Some((version, last_check_ms));
-            }
-        }
-        StatusKind::Carry => {}
+    memory.observe(classify(status), updated_version(status), last_check_ms);
+    Some(memory.reading(at, secure_boot, tpm_ok, last_check_ms, uptime_ms))
+}
+
+pub(crate) fn error_kind_at(document: &Value, pointer: &str) -> Option<String> {
+    text_at(document, pointer).filter(|kind| ERROR_KINDS.contains(&kind.as_str()))
+}
+
+impl UpdateMemory {
+    pub(crate) fn observe_status(&mut self, status: &str, last_check_ms: Option<u64>) {
+        let kind = match status {
+            "success" => StatusKind::Success,
+            "failed" => StatusKind::Failure,
+            _ => classify(status),
+        };
+        self.observe(kind, updated_version(status), last_check_ms);
     }
-    // The age of the last success. incus-osd sets the check time when each check starts, so the last success is never newer
-    // than the last check: with no success seen, the check time still bounds its age from below. With neither, staleness is
-    // unknown, never "not stale".
-    let stale = memory
-        .last_success_ms
-        .or(last_check_ms)
-        .map(|since| at.saturating_sub(since) >= STALE_CHECK_MS);
-    let update_failed = match (memory.failed, stale) {
-        (Some(true), _) | (_, Some(true)) => Some(true),
-        (Some(false), Some(false)) => Some(false),
-        _ => None,
-    };
-    // This check measures how long the node has run. Sampler start time resets on every arca restart and would postpone
-    // the alert by another 24 hours, so use node uptime from procfs. Unknown uptime cannot establish a failure.
-    let never_checked = last_check_ms.is_none()
-        && memory.last_success_ms.is_none()
-        && memory.failed != Some(false)
-        && uptime_ms.is_some_and(|uptime| uptime >= NEVER_CHECKED_MS);
-    let update_failed = update_failed.or(never_checked.then_some(true));
-    Some(OsdReading {
-        at,
-        secure_boot,
-        tpm_ok,
-        update_failed,
-        last_check_ms,
-        last_success_ms: memory.last_success_ms,
-    })
+
+    fn observe(&mut self, kind: StatusKind, version: Option<String>, last_check_ms: Option<u64>) {
+        match kind {
+            StatusKind::Failure => self.failed = Some(true),
+            StatusKind::Success => {
+                self.failed = Some(false);
+                // A completed status without a usable time keeps the earlier success time rather than guessing one.
+                if last_check_ms.is_some() {
+                    self.last_success_ms = last_check_ms;
+                }
+                if let Some(version) = version {
+                    self.updated = Some((version, last_check_ms));
+                }
+            }
+            StatusKind::Carry => {}
+        }
+    }
+
+    pub(crate) fn populate(&self, state: &mut OsUpdate) {
+        state.last_success_at = self.last_success_ms;
+        if let Some((version, at)) = &self.updated {
+            state.last_updated_version = Some(version.clone());
+            state.last_updated_at = *at;
+        }
+    }
+
+    pub(crate) fn reading(
+        &self,
+        at: u64,
+        secure_boot: bool,
+        tpm_ok: bool,
+        last_check_ms: Option<u64>,
+        uptime_ms: Option<u64>,
+    ) -> OsdReading {
+        // The age of the last success. incus-osd sets the check time when each check starts, so the last success is never newer
+        // than the last check: with no success seen, the check time still bounds its age from below. With neither, staleness is
+        // unknown, never "not stale".
+        let stale = self
+            .last_success_ms
+            .or(last_check_ms)
+            .map(|since| at.saturating_sub(since) >= STALE_CHECK_MS);
+        let update_failed = match (self.failed, stale) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+        // This check measures how long the node has run. Sampler start time resets on every arca restart and would postpone
+        // the alert by another 24 hours, so use node uptime from procfs. Unknown uptime cannot establish a failure.
+        let never_checked = last_check_ms.is_none()
+            && self.last_success_ms.is_none()
+            && self.failed != Some(false)
+            && uptime_ms.is_some_and(|uptime| uptime >= NEVER_CHECKED_MS);
+        let update_failed = update_failed.or(never_checked.then_some(true));
+        OsdReading {
+            at,
+            secure_boot,
+            tpm_ok,
+            update_failed,
+            last_check_ms,
+            last_success_ms: self.last_success_ms,
+        }
+    }
 }
 
 /// The update document's check time. The zero time, a missing field and text that does not parse as RFC 3339 are all "no
@@ -896,7 +940,7 @@ mod tests {
     #[test]
     fn the_update_state_maps_the_documents_fields() {
         let incus = Fake::new(Some(arca_update("OS update check completed")), None);
-        let (reading, state) = read(&incus, AT, &mut UpdateMemory::default(), None);
+        let (reading, state, _) = read(&incus, AT, &mut UpdateMemory::default(), None);
         assert!(reading.is_some());
         assert!(state.known);
         assert_eq!(state.as_of, AT);
@@ -959,7 +1003,7 @@ mod tests {
             .remove("current_version");
         let os = json!({ "environment": { "os_name": "Arca OS", "os_version": "202610010000" } });
         let incus = Fake::new(Some(doc.clone()), Some(os));
-        let (_, state) = read(&incus, AT, &mut UpdateMemory::default(), None);
+        let (_, state, _) = read(&incus, AT, &mut UpdateMemory::default(), None);
         assert_eq!(state.version.as_deref(), Some("202610010000"));
         assert!(
             incus
@@ -971,7 +1015,7 @@ mod tests {
         );
         // Without either version the field is null, and a failed /os/1.0 read is not a failed update read.
         let incus = Fake::new(Some(doc), None);
-        let (_, state) = read(&incus, AT, &mut UpdateMemory::default(), None);
+        let (_, state, _) = read(&incus, AT, &mut UpdateMemory::default(), None);
         assert!(state.known);
         assert_eq!(state.version, None);
     }
@@ -1025,7 +1069,7 @@ mod tests {
     #[test]
     fn a_plain_incus_or_a_failed_read_is_not_known() {
         let incus = Fake::new(None, None);
-        let (reading, state) = read(&incus, AT, &mut UpdateMemory::default(), None);
+        let (reading, state, _) = read(&incus, AT, &mut UpdateMemory::default(), None);
         assert_eq!(reading, None);
         assert_eq!(state, OsUpdate::unknown(AT));
         assert!(!state.known);
@@ -1042,14 +1086,14 @@ mod tests {
             )),
             None,
         );
-        let (_, state) = read(&incus, AT, &mut memory, None);
+        let (_, state, _) = read(&incus, AT, &mut memory, None);
         assert_eq!(state.last_updated_version.as_deref(), Some("202611010000"));
         assert_eq!(state.last_updated_at, Some(AT));
         // A later plain completed check keeps the last update.
         let mut later = arca_update("OS update check completed");
         later["state"]["last_check"] = json!("2026-11-02T10:00:00Z");
         let incus = Fake::new(Some(later), None);
-        let (_, state) = read(&incus, AT + DAY, &mut memory, None);
+        let (_, state, _) = read(&incus, AT + DAY, &mut memory, None);
         assert_eq!(state.last_updated_version.as_deref(), Some("202611010000"));
         assert_eq!(state.last_updated_at, Some(AT));
         assert_eq!(state.last_success_at, Some(AT + DAY));
@@ -1065,7 +1109,7 @@ mod tests {
     fn no_raw_error_text_reaches_the_update_state() {
         let mut memory = UpdateMemory::default();
         let incus = Fake::new(Some(arca_update("Failed to check for OS updates")), None);
-        let (_, state) = read(&incus, AT, &mut memory, None);
+        let (_, state, _) = read(&incus, AT, &mut memory, None);
         let shown = [
             format!("{state:?}"),
             format!("{memory:?}"),
