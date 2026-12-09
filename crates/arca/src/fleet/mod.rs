@@ -31,12 +31,13 @@ use heartbeat::{
     class_digest,
 };
 use sse::Hub;
-use view::{Directory, Thresholds};
+use view::{Directory, Liveness, Thresholds};
 
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(2);
 const CLASSES_PERIOD: Duration = Duration::from_secs(30);
-const JOIN_MIN: Duration = Duration::from_secs(10);
-const JOIN_MAX: Duration = Duration::from_secs(60);
+const CLASS_REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
+const JOIN_MIN: Duration = Duration::from_secs(4);
+const JOIN_MAX: Duration = Duration::from_secs(6);
 const JOIN_PARTNERS: usize = 2;
 const BOOT_FILE: &str = "fleet-boot";
 
@@ -94,6 +95,8 @@ pub(crate) struct Fleet {
     cx: Option<Arc<arca_cx::Manager>>,
     #[cfg(test)]
     gossip_counts: tests::GossipCounts,
+    #[cfg(test)]
+    gossip_membership: Option<iroh_gossip::MembershipConfig>,
 }
 
 pub(crate) struct Running {
@@ -124,6 +127,8 @@ impl Fleet {
             hub: Hub::default(),
             #[cfg(test)]
             gossip_counts: tests::GossipCounts::default(),
+            #[cfg(test)]
+            gossip_membership: None,
         }
     }
 
@@ -177,7 +182,14 @@ impl Fleet {
             boot,
             self.cx.clone(),
         );
-        let gossip = Gossip::builder().spawn(link.endpoint().clone());
+        let gossip = Gossip::builder();
+        #[cfg(test)]
+        let gossip = if let Some(membership) = &self.gossip_membership {
+            gossip.membership_config(membership.clone())
+        } else {
+            gossip
+        };
+        let gossip = gossip.spawn(link.endpoint().clone());
         ready.send_replace(Some(gossip.clone()));
         let lookup = MemoryLookup::new();
         link.endpoint()
@@ -187,7 +199,14 @@ impl Fleet {
         let peers = link.paired_peers();
         let own = key.public();
         let paired = update_peers(&lookup, &config, &peers.borrow(), &BTreeSet::new(), own);
-        let seeds = paired.iter().copied().filter(|id| *id != own).collect();
+        // Start at our successor so the same two peers do not seed every node.
+        let seeds = paired
+            .range(own..)
+            .skip(1)
+            .chain(paired.range(..own))
+            .take(JOIN_PARTNERS)
+            .copied()
+            .collect();
         let topic = gossip
             .subscribe(topic(&self.config.cluster_id), seeds)
             .await
@@ -205,6 +224,7 @@ impl Fleet {
             receiver,
             sample: Box::new(publisher.into_sample()),
             last_class: None,
+            class_refresh_pending: false,
             paired,
             next_join: tokio::time::Instant::now() + JOIN_MIN,
             join_delay: JOIN_MIN,
@@ -266,7 +286,8 @@ struct Publisher {
     sender: GossipSender,
     receiver: GossipReceiver,
     sample: Sample,
-    last_class: Option<(String, Instant)>,
+    last_class: Option<(String, tokio::time::Instant)>,
+    class_refresh_pending: bool,
     paired: BTreeSet<EndpointId>,
     next_join: tokio::time::Instant,
     join_delay: Duration,
@@ -284,8 +305,8 @@ impl Publisher {
         let mut tick_failed = false;
         loop {
             tokio::select! {
-                _ = tick.tick() => {
-                    match self.tick().await {
+                now = tick.tick() => {
+                    match self.tick(now).await {
                         Ok(()) => tick_failed = false,
                         Err(error) => {
                             if !tick_failed {
@@ -308,10 +329,13 @@ impl Publisher {
                         // The delivering neighbor can differ from the author on a relayed broadcast.
                         self.receive(&message.content, message.delivered_from, message.scope.is_direct());
                     }
+                    Some(Ok(Event::NeighborUp(id))) => {
+                        #[cfg(test)]
+                        self.fleet.gossip_counts.up(id);
+                        self.class_refresh_pending |= self.paired.contains(&id);
+                    }
                     #[cfg(test)]
-                    Some(Ok(Event::NeighborUp(_))) => self.fleet.gossip_counts.up(),
-                    #[cfg(test)]
-                    Some(Ok(Event::NeighborDown(_))) => self.fleet.gossip_counts.down(),
+                    Some(Ok(Event::NeighborDown(id))) => self.fleet.gossip_counts.down(id),
                     Some(Ok(_)) => {}
                     Some(Err(error)) => eprintln!("arca: fleet gossip receive failed: {error}"),
                     None => {
@@ -336,18 +360,31 @@ impl Publisher {
         self.fleet.update(&directory, Instant::now(), now_ms());
     }
 
-    async fn tick(&mut self) -> Result<(), iroh_gossip::Error> {
-        let now = tokio::time::Instant::now();
-        if self
+    async fn tick(&mut self, now: tokio::time::Instant) -> Result<(), iroh_gossip::Error> {
+        let own = self.key.public();
+        let connected = self
             .receiver
             .neighbors()
-            .any(|id| self.paired.contains(&id))
-        {
+            .any(|id| self.paired.contains(&id));
+        let peers = self.paired.iter().copied().filter(|id| *id != own);
+        let unreachable: BTreeSet<_> = {
+            let directory = self.fleet.directory.lock().expect("fleet directory");
+            let observed_at = Instant::now();
+            peers
+                .clone()
+                .filter(|id| {
+                    matches!(
+                        directory.liveness(*id, observed_at),
+                        None | Some(Liveness::Silent)
+                    )
+                })
+                .collect()
+        };
+        if connected && unreachable.is_empty() {
             self.join_delay = JOIN_MIN;
             self.next_join = now + JOIN_MIN;
         } else if now >= self.next_join && self.paired.len() > 1 {
-            let own = self.key.public();
-            let peers = self.paired.iter().copied().filter(|id| *id != own);
+            let peers = peers.filter(|id| !connected || unreachable.contains(id));
             let seeds: Vec<_> = peers
                 .clone()
                 .filter(|id| self.last_join_peer.is_none_or(|last| *id > last))
@@ -358,29 +395,38 @@ impl Publisher {
             self.next_join = now + self.join_delay;
             self.join_delay = (self.join_delay * 2).min(JOIN_MAX);
             self.sender.join_peers(seeds).await?;
+            #[cfg(test)]
+            self.fleet.gossip_counts.join();
         }
-        self.publish().await
+        self.publish(connected, now).await
     }
 
-    fn receive(&self, wire: &[u8], delivered: EndpointId, direct: bool) {
+    fn receive(&mut self, wire: &[u8], delivered: EndpointId, direct: bool) {
         let now = Instant::now();
         let mut directory = self.fleet.directory.lock().expect("fleet directory");
-        if directory
-            .receive(
-                wire,
-                &self.paired,
-                delivered,
-                direct,
-                self.sender.max_content_size(),
-                now,
-            )
-            .is_ok()
-        {
+        if let Ok(arrived) = directory.receive_update(
+            wire,
+            &self.paired,
+            delivered,
+            direct,
+            self.sender.max_content_size(),
+            now,
+        ) {
+            if arrived.is_some_and(|signer| signer != self.key.public()) {
+                self.join_delay = JOIN_MIN;
+                self.next_join = self.next_join.min(tokio::time::Instant::now() + JOIN_MIN);
+                // A returning peer can be reached through the overlay without becoming our neighbor.
+                self.class_refresh_pending = true;
+            }
             self.fleet.update(&directory, now, now_ms());
         }
     }
 
-    async fn publish(&mut self) -> Result<(), iroh_gossip::Error> {
+    async fn publish(
+        &mut self,
+        connected: bool,
+        now: tokio::time::Instant,
+    ) -> Result<(), iroh_gossip::Error> {
         self.seq += 1;
         let at = now_ms();
         let (mut hb, rows) = (self.sample)(self.seq, at);
@@ -389,9 +435,11 @@ impl Publisher {
         };
         self.receive(&wire, self.key.public(), true);
         self.broadcast(wire).await?;
-        let now = Instant::now();
         if self.last_class.as_ref().is_none_or(|(digest, sent)| {
-            *digest != hb.classes_digest || now.duration_since(*sent) >= CLASSES_PERIOD
+            let elapsed = now.duration_since(*sent);
+            *digest != hb.classes_digest
+                || elapsed >= CLASSES_PERIOD
+                || (self.class_refresh_pending && elapsed >= CLASS_REFRESH_COOLDOWN)
         }) && let Ok(chunks) = classes.signed_chunks(
             &self.key,
             &self.fleet.config.cluster_id,
@@ -400,9 +448,14 @@ impl Publisher {
         ) {
             for wire in chunks {
                 self.receive(&wire, self.key.public(), true);
-                self.broadcast(wire).await?;
+                if connected {
+                    self.broadcast(wire).await?;
+                }
             }
-            self.last_class = Some((hb.classes_digest, now));
+            if connected {
+                self.last_class = Some((hb.classes_digest, now));
+                self.class_refresh_pending = false;
+            }
         }
         Ok(())
     }

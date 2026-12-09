@@ -1,6 +1,9 @@
 use super::*;
 use heartbeat::{Gpu, GpuMode, Rejection, Vendor};
-use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
+use iroh::{
+    Endpoint, EndpointAddr, RelayMode,
+    endpoint::{QuicTransportConfig, presets},
+};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -653,14 +656,18 @@ pub(super) struct GossipCounts {
     up: AtomicUsize,
     down: AtomicUsize,
     broadcasts: AtomicUsize,
+    joins: AtomicUsize,
+    neighbors: Mutex<BTreeSet<EndpointId>>,
 }
 
 impl GossipCounts {
-    pub(super) fn up(&self) {
+    pub(super) fn up(&self, peer: EndpointId) {
+        self.neighbors.lock().unwrap().insert(peer);
         self.up.fetch_add(1, Relaxed);
     }
 
-    pub(super) fn down(&self) {
+    pub(super) fn down(&self, peer: EndpointId) {
+        self.neighbors.lock().unwrap().remove(&peer);
         self.down.fetch_add(1, Relaxed);
     }
 
@@ -668,40 +675,55 @@ impl GossipCounts {
         self.broadcasts.fetch_add(1, Relaxed);
     }
 
-    fn totals(&self) -> [usize; 3] {
+    pub(super) fn join(&self) {
+        self.joins.fetch_add(1, Relaxed);
+    }
+
+    fn totals(&self) -> [usize; 4] {
         [
             self.up.load(Relaxed),
             self.down.load(Relaxed),
             self.broadcasts.load(Relaxed),
+            self.joins.load(Relaxed),
         ]
     }
 }
 
 impl TestNode {
     fn new(name: &str) -> Self {
-        let dir = Temp::new();
-        let state = State::new(&dir.0).unwrap();
-        let id = state.secret().unwrap().public();
-        let fleet = Arc::new(Fleet::with_thresholds(
-            Config {
-                enabled: true,
-                cluster_id: CLUSTER.into(),
-                ..Config::default()
-            },
-            None,
+        Self::with_thresholds(
+            name,
             Thresholds {
                 suspect: Duration::from_millis(2800),
                 silent: Duration::from_millis(4300),
             },
-        ));
+        )
+    }
+
+    fn with_thresholds(name: &str, thresholds: Thresholds) -> Self {
+        let dir = Temp::new();
+        let state = State::new(&dir.0).unwrap();
+        let id = state.secret().unwrap().public();
         Self {
             wire: loopback::Wire::new(),
             state,
             dir,
             id,
             name: name.into(),
-            fleet,
+            fleet: Self::test_fleet(thresholds),
         }
+    }
+
+    fn test_fleet(thresholds: Thresholds) -> Arc<Fleet> {
+        Arc::new(Fleet::with_thresholds(
+            Config {
+                enabled: true,
+                cluster_id: CLUSTER.into(),
+                ..Config::default()
+            },
+            None,
+            thresholds,
+        ))
     }
 
     fn addr(&self) -> EndpointAddr {
@@ -725,12 +747,19 @@ impl TestNode {
     }
 
     async fn start(&self) -> (Link, Running) {
-        let network = Network::configured(
-            Endpoint::builder(presets::Minimal)
-                .clear_ip_transports()
-                .relay_mode(RelayMode::Disabled)
-                .add_custom_transport(self.wire.transport()),
-        );
+        let mut endpoint = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .relay_mode(RelayMode::Disabled)
+            .add_custom_transport(self.wire.transport());
+        if self.fleet.gossip_membership.is_some() {
+            endpoint = endpoint.transport_config(
+                QuicTransportConfig::builder()
+                    .max_idle_timeout(Some(Duration::from_secs(2).try_into().unwrap()))
+                    .keep_alive_interval(Duration::from_millis(500))
+                    .build(),
+            );
+        }
+        let network = Network::configured(endpoint);
         let config = arca_link::Config {
             name: Some(self.name.clone()),
             ..arca_link::Config::default()
@@ -746,9 +775,16 @@ impl TestNode {
             .directory
             .lock()
             .unwrap()
+            .liveness(other.id, Instant::now())
+    }
+
+    fn has_classes(&self, other: &Self) -> bool {
+        self.fleet
+            .directory
+            .lock()
+            .unwrap()
             .observe(Instant::now())
-            .find(|row| row.heartbeat.node_id == other.id.to_string())
-            .map(|row| row.liveness)
+            .any(|row| row.heartbeat.node_id == other.id.to_string() && row.overflow.is_some())
     }
 }
 
@@ -762,8 +798,7 @@ async fn eventually(timeout: Duration, predicate: impl Fn() -> bool) {
     .expect("fleet did not converge within the deadline");
 }
 
-#[tokio::test]
-async fn ten_live_gossip_nodes_settle_without_join_or_broadcast_storms() {
+fn ten_paired_nodes() -> Vec<TestNode> {
     let nodes: Vec<_> = (0..10)
         .map(|index| TestNode::new(&format!("node-{index}")))
         .collect();
@@ -775,6 +810,12 @@ async fn ten_live_gossip_nodes_settle_without_join_or_broadcast_storms() {
                 .collect::<Vec<_>>(),
         );
     }
+    nodes
+}
+
+#[tokio::test]
+async fn ten_live_gossip_nodes_settle_without_join_or_broadcast_storms() {
+    let nodes = ten_paired_nodes();
     let running = futures_util::future::join_all(nodes.iter().map(TestNode::start)).await;
     let converged = || {
         nodes.iter().all(|node| {
@@ -789,27 +830,162 @@ async fn ten_live_gossip_nodes_settle_without_join_or_broadcast_storms() {
         })
     };
     eventually(Duration::from_secs(15), converged).await;
+    eventually(Duration::from_secs(4), || {
+        nodes
+            .iter()
+            .all(|node| nodes.iter().all(|peer| node.has_classes(peer)))
+    })
+    .await;
     // Let pending joins from the initial subscription and HyParView's first retry drain.
     tokio::time::sleep(Duration::from_secs(12)).await;
     let totals = || {
         nodes
             .iter()
             .map(|node| node.fleet.gossip_counts.totals())
-            .fold([0; 3], |a, b| std::array::from_fn(|i| a[i] + b[i]))
+            .fold([0; 4], |a, b| std::array::from_fn(|i| a[i] + b[i]))
     };
     let start = totals();
     assert!(converged());
     tokio::time::sleep(Duration::from_secs(10)).await;
     let end = totals();
-    let [up, down, broadcasts] = std::array::from_fn(|i| end[i] - start[i]);
+    let [up, down, broadcasts, joins] = std::array::from_fn(|i| end[i] - start[i]);
     assert!(converged());
     assert!(
-        up <= 10 && down <= 10,
-        "steady-state churn: {up} up, {down} down"
+        up == 0 && down == 0 && joins == 0,
+        "steady-state churn: {up} up, {down} down, {joins} joins"
     );
     assert!(
         (40..=70).contains(&broadcasts),
         "steady-state broadcasts: {broadcasts}"
+    );
+    futures_util::future::join_all(running.into_iter().map(|(link, task)| async move {
+        drop(task);
+        link.shutdown().await;
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_restarted_peer_gets_classes_through_another_neighbor() {
+    let thresholds = Thresholds::default();
+    let (a, b, mut c) = (
+        TestNode::with_thresholds("a", thresholds),
+        TestNode::with_thresholds("b", thresholds),
+        TestNode::with_thresholds("c", thresholds),
+    );
+    a.pair(&[&b, &c]);
+    b.pair(&[&a, &c]);
+    c.pair(&[&a, &b]);
+    // A can observe C's new boot, but can never get a NeighborUp for C.
+    a.wire.block_ports([c.wire.port()]);
+    c.wire.block_ports([a.wire.port()]);
+    let ((la, task_a), (lb, task_b), (lc, task_c)) = tokio::join!(a.start(), b.start(), c.start());
+    eventually(Duration::from_secs(6), || {
+        a.has_classes(&c) && c.has_classes(&a)
+    })
+    .await;
+    // Drain any class refresh queued by the initial joins before restarting C.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    drop(task_c);
+    lc.shutdown().await;
+    assert!(matches!(
+        a.status(&c),
+        Some(Liveness::Fresh | Liveness::Suspect)
+    ));
+    c.fleet = TestNode::test_fleet(thresholds);
+    let (lc, task_c) = c.start().await;
+    eventually(Duration::from_secs(6), || c.has_classes(&a)).await;
+    drop((task_a, task_b, task_c));
+    tokio::join!(la.shutdown(), lb.shutdown(), lc.shutdown());
+}
+
+#[tokio::test]
+async fn ten_live_gossip_nodes_heal_a_four_six_partition_after_teardown() {
+    let mut nodes = ten_paired_nodes();
+    let mut membership = iroh_gossip::MembershipConfig::default();
+    membership.neighbor_request_timeout = Duration::from_millis(300);
+    membership.shuffle_interval = Duration::from_secs(2);
+    for node in &mut nodes {
+        Arc::get_mut(&mut node.fleet).unwrap().gossip_membership = Some(membership.clone());
+    }
+    let running = futures_util::future::join_all(nodes.iter().map(TestNode::start)).await;
+    let (left, right) = nodes.split_at(4);
+    let sides = [(left, right), (right, left)];
+    let cross_pairs = || {
+        sides.into_iter().flat_map(|(local, remote)| {
+            local
+                .iter()
+                .flat_map(move |node| remote.iter().map(move |peer| (node, peer)))
+        })
+    };
+    let across = |status| cross_pairs().all(|(node, peer)| node.status(peer) == Some(status));
+    eventually(Duration::from_secs(10), || across(Liveness::Fresh)).await;
+    let is_neighbor = |node: &TestNode, peer: &TestNode| {
+        node.fleet
+            .gossip_counts
+            .neighbors
+            .lock()
+            .unwrap()
+            .contains(&peer.id)
+    };
+    assert!(cross_pairs().any(|(node, peer)| is_neighbor(node, peer)));
+
+    let cut_at = tokio::time::Instant::now();
+    for (local, remote) in sides {
+        for node in local {
+            node.wire
+                .block_ports(remote.iter().map(|peer| peer.wire.port()));
+        }
+    }
+    eventually(Duration::from_secs(10), || {
+        across(Liveness::Silent) && cross_pairs().all(|(node, peer)| !is_neighbor(node, peer))
+    })
+    .await;
+    let joins_before: Vec<_> = nodes
+        .iter()
+        .map(|node| node.fleet.gossip_counts.joins.load(Relaxed))
+        .collect();
+    // Let HyParView exhaust its dead passive peers and the publisher reach its retry cap.
+    tokio::time::sleep_until(cut_at + Duration::from_secs(24)).await;
+    assert!(across(Liveness::Silent));
+    assert!(cross_pairs().all(|(node, peer)| !is_neighbor(node, peer)));
+    for (local, _) in sides {
+        for node in local {
+            assert!(local.iter().any(|peer| is_neighbor(node, peer)));
+            assert!(
+                local
+                    .iter()
+                    .all(|peer| node.status(peer) == Some(Liveness::Fresh))
+            );
+        }
+    }
+    let retried_during_cut = nodes
+        .iter()
+        .zip(joins_before)
+        .all(|(node, before)| node.fleet.gossip_counts.joins.load(Relaxed) > before);
+
+    for node in &nodes {
+        node.wire.block_ports([]);
+    }
+    let fresh_pairs = || {
+        cross_pairs()
+            .filter(|(node, peer)| node.status(peer) == Some(Liveness::Fresh))
+            .count()
+    };
+    let healed = tokio::time::timeout(Duration::from_secs(10), async {
+        while fresh_pairs() < 48 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        healed.is_ok(),
+        "recovered {}/48 cross pairs in 10 s",
+        fresh_pairs()
+    );
+    assert!(
+        retried_during_cut,
+        "each side must retry while its local overlay is still up"
     );
     futures_util::future::join_all(running.into_iter().map(|(link, task)| async move {
         drop(task);
@@ -827,7 +1003,10 @@ async fn three_live_gossip_nodes_converge_partition_and_heal_without_writes() {
     let (la, task_a) = a.start().await;
     let (lb, task_b) = b.start().await;
     eventually(Duration::from_secs(6), || {
-        a.status(&b) == Some(Liveness::Fresh) && b.status(&a) == Some(Liveness::Fresh)
+        a.status(&b) == Some(Liveness::Fresh)
+            && b.status(&a) == Some(Liveness::Fresh)
+            && a.has_classes(&b)
+            && b.has_classes(&a)
     })
     .await;
     let (lc, task_c) = c.start().await;
@@ -835,7 +1014,7 @@ async fn three_live_gossip_nodes_converge_partition_and_heal_without_writes() {
     eventually(Duration::from_secs(6), || {
         all.iter().all(|node| {
             all.iter()
-                .all(|peer| node.status(peer) == Some(Liveness::Fresh))
+                .all(|peer| node.status(peer) == Some(Liveness::Fresh) && node.has_classes(peer))
         })
     })
     .await;

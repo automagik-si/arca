@@ -1,10 +1,11 @@
 //! A loopback UDP path that iroh treats as a custom transport. It can coexist with an
 //! IP path and can drop packets without changing pairing state or stopping endpoints.
 use std::{
+    collections::BTreeSet,
     io::{self, IoSliceMut},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, ready},
@@ -36,6 +37,7 @@ impl Wire {
                 socket: Arc::new(UdpSocket::from_std(socket).unwrap()),
                 local: Watchable::new(vec![address(port)]),
                 cut: Arc::default(),
+                blocked: Arc::default(),
             }),
         }
     }
@@ -52,6 +54,16 @@ impl Wire {
     pub fn set_cut(&self, cut: bool) {
         self.transport.cut.store(cut, Ordering::SeqCst);
     }
+
+    #[allow(dead_code)]
+    pub fn block_ports(&self, peers: impl IntoIterator<Item = u16>) {
+        *self.transport.blocked.lock().unwrap() = peers.into_iter().collect();
+    }
+
+    #[allow(dead_code)]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
 }
 
 fn address(port: u16) -> CustomAddr {
@@ -63,6 +75,13 @@ struct Loopback {
     socket: Arc<UdpSocket>,
     local: Watchable<Vec<CustomAddr>>,
     cut: Arc<AtomicBool>,
+    blocked: Arc<Mutex<BTreeSet<u16>>>,
+}
+
+impl Loopback {
+    fn blocks(&self, port: u16) -> bool {
+        self.cut.load(Ordering::SeqCst) || self.blocked.lock().unwrap().contains(&port)
+    }
 }
 
 impl CustomTransport for Loopback {
@@ -90,7 +109,7 @@ impl CustomEndpoint for Loopback {
         loop {
             let mut buf = tokio::io::ReadBuf::new(&mut bufs[0]);
             let remote = ready!(self.socket.poll_recv_from(cx, &mut buf))?;
-            if self.cut.load(Ordering::SeqCst) {
+            if self.blocks(remote.port()) {
                 continue;
             }
             let len = buf.filled().len();
@@ -118,10 +137,10 @@ impl CustomSender for Loopback {
         _: Option<&CustomAddr>,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.cut.load(Ordering::SeqCst) {
+        let port = u16::from_be_bytes(dst.data().try_into().expect("valid destination"));
+        if self.blocks(port) {
             return Poll::Ready(Ok(()));
         }
-        let port = u16::from_be_bytes(dst.data().try_into().expect("valid destination"));
         let dst = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         ready!(self.socket.poll_send_to(cx, transmit.contents, dst))?;
         Poll::Ready(Ok(()))

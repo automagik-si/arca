@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arca_mcp::http::FLEET_STREAM_LIFETIME;
 use axum::{
     body::{Body, Bytes},
     http::{HeaderMap, header},
@@ -24,7 +25,6 @@ use super::{
 
 const LIMIT: usize = 16_384;
 const REPLAY: usize = 4096;
-const LIFETIME: Duration = Duration::from_secs(300);
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const WINDOW: Duration = Duration::from_secs(1);
 
@@ -765,7 +765,7 @@ impl Hub {
             .get("last-event-id")
             .and_then(|header| header.to_str().ok())
             .and_then(EventId::parse);
-        let deadline = tokio::time::Instant::now() + LIFETIME;
+        let deadline = tokio::time::Instant::now() + FLEET_STREAM_LIFETIME;
         let change = self.change.subscribe();
         let feed = self.feed.clone();
         let (cursor, pending) = feed.lock().expect("fleet feed").resume(after);
@@ -899,16 +899,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn streams_close_at_the_deadline_and_resume_from_the_last_id() {
         let hub = Hub::default();
+        let start = tokio::time::Instant::now();
         let mut stream = hub
             .response(&HeaderMap::new())
             .into_body()
             .into_data_stream();
         let (last, _, _) = read(&stream.next().await.unwrap().unwrap());
-        tokio::time::advance(LIFETIME - Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(299)).await;
         assert!(hub.emit(event(), Instant::now()));
         let before_deadline = read(&stream.next().await.unwrap().unwrap());
         assert_eq!(before_deadline.0.seq, last.seq + 1);
         assert!(stream.next().await.is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(300));
 
         assert!(hub.emit(event(), Instant::now()));
         let mut headers = HeaderMap::new();

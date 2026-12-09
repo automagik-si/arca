@@ -30,6 +30,18 @@ impl Default for Thresholds {
     }
 }
 
+impl Thresholds {
+    fn classify(self, age: Duration) -> Liveness {
+        if age > self.silent {
+            Liveness::Silent
+        } else if age >= self.suspect {
+            Liveness::Suspect
+        } else {
+            Liveness::Fresh
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Liveness {
@@ -110,22 +122,23 @@ impl Directory {
         }
     }
 
+    pub(super) fn liveness(&self, id: EndpointId, now: Instant) -> Option<Liveness> {
+        let entry = self.nodes.get(&id).filter(|entry| entry.admitted)?;
+        Some(
+            self.thresholds
+                .classify(now.saturating_duration_since(entry.received)),
+        )
+    }
+
     pub fn observe(&self, now: Instant) -> impl Iterator<Item = Observed<'_>> {
         self.nodes
             .values()
             .filter(|entry| entry.admitted)
             .map(move |entry| {
                 let age = now.saturating_duration_since(entry.received);
-                let liveness = if age > self.thresholds.silent {
-                    Liveness::Silent
-                } else if age >= self.thresholds.suspect {
-                    Liveness::Suspect
-                } else {
-                    Liveness::Fresh
-                };
                 Observed {
                     heartbeat: &entry.heartbeat,
-                    liveness,
+                    liveness: self.thresholds.classify(age),
                     age,
                     classes: entry
                         .classes
@@ -160,14 +173,31 @@ impl Directory {
         limit: usize,
         now: Instant,
     ) -> Result<(), Rejection> {
+        self.receive_update(wire, paired, delivered, direct, limit, now)
+            .map(|_| ())
+    }
+
+    /// Reports the signer when a heartbeat introduces, restarts, or revives a node.
+    pub(super) fn receive_update(
+        &mut self,
+        wire: &[u8],
+        paired: &BTreeSet<EndpointId>,
+        delivered: EndpointId,
+        direct: bool,
+        limit: usize,
+        now: Instant,
+    ) -> Result<Option<EndpointId>, Rejection> {
         let (signer, message) =
             heartbeat::verify(wire, &self.cluster, paired, delivered, direct, limit)?;
-        match message {
+        let arrived = match message {
             Message::Heartbeat(heartbeat) => self.heartbeat(signer, *heartbeat, now)?,
-            Message::Classes(chunk) => self.chunk(signer, chunk)?,
-        }
+            Message::Classes(chunk) => {
+                self.chunk(signer, chunk)?;
+                false
+            }
+        };
         self.complete(signer);
-        Ok(())
+        Ok(arrived.then_some(signer))
     }
 
     fn heartbeat(
@@ -175,7 +205,8 @@ impl Directory {
         signer: EndpointId,
         heartbeat: Heartbeat,
         now: Instant,
-    ) -> Result<(), Rejection> {
+    ) -> Result<bool, Rejection> {
+        let mut arrived = true;
         let mut classes = None;
         let mut classes_seq = 0;
         if let Some(previous) = self.nodes.get_mut(&signer) {
@@ -184,6 +215,11 @@ impl Directory {
                 return Err(Rejection::Replay);
             }
             if heartbeat.boot_id == old.boot_id {
+                arrived = !previous.admitted
+                    || self
+                        .thresholds
+                        .classify(now.saturating_duration_since(previous.received))
+                        == Liveness::Silent;
                 classes_seq = previous.classes_seq;
                 classes = previous.classes.take();
             }
@@ -205,7 +241,7 @@ impl Directory {
                 admitted: true,
             },
         );
-        Ok(())
+        Ok(arrived)
     }
 
     fn chunk(&mut self, signer: EndpointId, chunk: ClassChunk) -> Result<(), Rejection> {
@@ -308,5 +344,86 @@ impl Pending {
             pools: 0,
             gpus: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderMap;
+    use futures_util::StreamExt as _;
+    use iroh::SecretKey;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::fleet::{
+        heartbeat::Warm,
+        sse::Hub,
+        tests::{class, heartbeat},
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_boot_clears_classes_even_with_the_same_digest() {
+        let key = SecretKey::from_bytes(&[4; 32]);
+        let signer = key.public();
+        let paired = BTreeSet::from([signer]);
+        let mut hb = heartbeat(&key);
+        let row = class(0, Warm::Ready);
+        let mut directory = Directory::new(hb.cluster_id.clone(), Thresholds::default());
+        let now = Instant::now();
+        let (wire, classes) = Classes::prepare(&mut hb, vec![row.clone()], &key).unwrap();
+        directory
+            .receive(&wire, &paired, signer, true, 2048, now)
+            .unwrap();
+        for chunk in classes
+            .signed_chunks(&key, &hb.cluster_id, &hb.boot_id, 2048)
+            .unwrap()
+        {
+            directory
+                .receive(&chunk, &paired, signer, true, 2048, now)
+                .unwrap();
+        }
+        assert_eq!(directory.observe(now).next().unwrap().classes.len(), 1);
+
+        let hub = Hub::default();
+        hub.update(directory.observe(now), now, 0);
+        let mut stream = hub
+            .response(&HeaderMap::new())
+            .into_body()
+            .into_data_stream();
+        let snapshot = stream.next().await.unwrap().unwrap();
+        assert!(
+            std::str::from_utf8(&snapshot)
+                .unwrap()
+                .contains("event: fleet.snapshot\n")
+        );
+
+        hb.boot_id = "0000000000000002".into();
+        hb.seq = 1;
+        let wire = hb.signed(&key).unwrap();
+        let later = now + Duration::from_secs(2);
+        directory
+            .receive(&wire, &paired, signer, true, 2048, later)
+            .unwrap();
+        let restarted = directory.observe(later).next().unwrap();
+        assert_eq!(restarted.heartbeat.boot_id, hb.boot_id);
+        assert_eq!(restarted.heartbeat.classes_digest, classes.digest());
+        assert!(restarted.classes.is_empty());
+
+        hub.update(directory.observe(later), later, 1);
+        let change: Value = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let frame = stream.next().await.unwrap().unwrap();
+                let text = std::str::from_utf8(&frame).unwrap();
+                if let Some((_, data)) = text.split_once("\nevent: class.warm\ndata: ") {
+                    break serde_json::from_str(data).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("the restarted node's class must become absent");
+        assert_eq!(change["nodeId"], hb.node_id);
+        assert_eq!(change["key"], row.key);
+        assert_eq!(change["from"], "ready");
+        assert_eq!(change["to"], "absent");
     }
 }
