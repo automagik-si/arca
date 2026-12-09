@@ -16,9 +16,9 @@ use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
-const POOL: &str = "cx-test";
+const POOL: &str = "a";
 const TENANT: &str = "tenant-a";
-const OTHER_POOL: &str = "cx-other";
+const OTHER_POOL: &str = "b";
 const OTHER_TENANT: &str = "tenant-b";
 // The production subnet parser accepts only RFC 1918 pool networks.
 const SUBNET: &str = "192.168.77.0/28";
@@ -39,12 +39,18 @@ const DEFAULT_BUDGET: Budget = Budget {
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
-        let mut bytes = [0u8; 6];
-        getrandom::fill(&mut bytes).unwrap();
-        let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("cx-{id}"));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        // With one-letter pools, /hhhh/jails/a-cx-<32 hex>/root/api.sock adds 63 bytes to TMPDIR.
+        let temp = std::env::temp_dir();
+        loop {
+            let mut bytes = [0u8; 2];
+            getrandom::fill(&mut bytes).unwrap();
+            let path = temp.join(format!("{:04x}", u16::from_be_bytes(bytes)));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create scratch directory {}: {err}", path.display()),
+            }
+        }
     }
 }
 impl Drop for Scratch {
@@ -67,8 +73,8 @@ impl Rig {
     fn open(router: Option<Arc<dyn DrainRouter + Send + Sync>>, two_pools: bool) -> Self {
         let scratch = Scratch::new();
         let helper = FakeHelper::new(&scratch.0);
-        // The fake List reports its entire inventory. Give each pool its own.
-        let other_helper = two_pools.then(|| FakeHelper::new(&scratch.0.join("b")));
+        // Each fake has its own List inventory. Pool names separate the jails and snapshots on disk.
+        let other_helper = two_pools.then(|| FakeHelper::new(&scratch.0));
         let foreign = NodeKey::generate();
         let manager = Self::manager(&scratch, &helper, other_helper.as_ref(), &foreign);
         let manager = if let Some(router) = router {
