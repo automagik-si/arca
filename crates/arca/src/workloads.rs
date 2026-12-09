@@ -43,9 +43,15 @@ pub struct ConfiguredPool {
 }
 
 impl ConfiguredPool {
-    fn open(&self) -> Result<Pool, String> {
+    fn open(&self, role: WorkloadRole) -> Result<Pool, String> {
         let helper = ExecHelper::new(self.settings.helper.clone()).map_err(|err| err.0)?;
-        Pool::new(self.name.clone(), self.settings.clone(), Arc::new(helper)).map_err(|err| err.0)
+        Pool::new(
+            self.name.clone(),
+            self.settings.clone(),
+            role,
+            Arc::new(helper),
+        )
+        .map_err(|err| err.0)
     }
 }
 
@@ -79,8 +85,12 @@ impl Config {
             .chain(cx)
             .map(|(name, range, subnet)| Ok((pool_tag(name), range, Subnet::parse(subnet)?)))
             .collect::<Result<Vec<_>, String>>()?;
-        for pool in self.app.iter().chain(&self.function) {
-            pool.open()?;
+        for (pool, role) in self.app.iter().map(|pool| (pool, WorkloadRole::App)).chain(
+            self.function
+                .iter()
+                .map(|pool| (pool, WorkloadRole::Function)),
+        ) {
+            pool.open(role)?;
             let subnet = Subnet::parse(&pool.settings.subnet)?;
             let tag = pool_tag(&pool.name);
             let range = pool.settings.uid_range;
@@ -141,20 +151,21 @@ impl Workloads {
         let Some(config) = &cfg.workloads else {
             return Ok(None);
         };
-        let open = |configured: &ConfiguredPool, dns_only| {
-            let pool = configured.open()?;
-            pool.start(dns_only).map_err(|err| err.0)?;
+        let open = |configured: &ConfiguredPool, role| {
+            let pool = configured.open(role)?;
+            pool.start(matches!(role, WorkloadRole::Function))
+                .map_err(|err| err.0)?;
             Ok::<_, String>(Arc::new(pool))
         };
         let app = config
             .app
             .as_ref()
-            .map(|pool| open(pool, false))
+            .map(|pool| open(pool, WorkloadRole::App))
             .transpose()?;
         let function = config
             .function
             .as_ref()
-            .map(|pool| open(pool, true))
+            .map(|pool| open(pool, WorkloadRole::Function))
             .transpose()?;
         let service = Arc::new_cyclic(|weak| Self {
             kernel: Arc::downgrade(kernel),
@@ -916,6 +927,20 @@ mod tests {
             config.check(&cfg).unwrap_err(),
             "the function pool may only reach its configured DNS servers"
         );
+        let settings = &mut config.function.as_mut().unwrap().settings;
+        settings.public_egress = true;
+        settings.egress.clear();
+        settings.dns = vec!["1.1.1.1".parse().unwrap()];
+        assert_eq!(
+            config.check(&cfg).unwrap_err(),
+            "publicEgress is only available for workload apps"
+        );
+
+        config.app = config.function.take();
+        assert!(config.check(&cfg).is_ok());
+        let settings = &mut config.app.as_mut().unwrap().settings;
+        settings.dns = vec!["10.0.0.1".parse().unwrap()];
+        assert!(config.check(&cfg).is_err());
     }
 
     fn templates() -> PathBuf {
@@ -1068,6 +1093,7 @@ mod tests {
             Pool::new(
                 "apps".into(),
                 pool_settings("10.218.0.0/28"),
+                WorkloadRole::App,
                 helper.clone(),
             )
             .unwrap(),

@@ -676,6 +676,7 @@ impl FakeHelper {
         match command {
             Command::Workspace(command) => self.workspace(command),
             Command::NetUp { .. }
+            | Command::AppNetUp { .. }
             | Command::CxNetUp { .. }
             | Command::NetDown { .. }
             | Command::Reconcile { .. } => Ok(String::new()),

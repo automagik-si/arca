@@ -9246,8 +9246,14 @@ helper's images directory. Build the supervisor with
 and systemd 254 or newer. The node builds unprivileged OCI filesystems under
 `stateDir/workload-images`. The helper publishes the read-only backing file
 and attaches each app's ext4 volume to at most one jail. Add the app's allowed
-egress IPv4 destinations to the app pool. The function pool can reach its
-configured DNS servers on TCP and UDP port 53.
+egress IPv4 destinations to the app pool. For public IPv4 egress, set
+`workloads.app.settings.publicEgress` to `true`, set `egress` to `[]`, and
+list at least one public IPv4 DNS server in `dns`. The helper's `app-net-up`
+rules allow outbound DNS on TCP and UDP port 53 and HTTPS on TCP port 443 to
+public IPv4 destinations. The rules block private and reserved destinations
+and new connections from the guest to the host. The host's HTTP router can
+connect to the app and receive its replies.
+The function pool can reach its configured DNS servers on TCP and UDP port 53.
 
 Workit selects Firecracker in its template. Use `service_secret_set` to
 provide `WK_MCP_MASTER_KEY` as a 32-byte key encoded in hex or base64. Workit

@@ -110,3 +110,22 @@ fn exited(answer: &str) -> Result<bool, LaunchError> {
         Err(LaunchError("invalid workspace wait response".into()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_helper_passes_app_net_up_to_the_binary() {
+        let helper = ExecHelper::new(vec!["printf".into(), "%s\\n".into()]).unwrap();
+        let command = Command::AppNetUp {
+            pool: "apps".into(),
+            subnet: Subnet::parse("10.218.0.0/28").unwrap(),
+            users: 21,
+        };
+        assert_eq!(
+            helper.run(&command).unwrap(),
+            "app-net-up\napps\n10.218.0.0/28\n21\n"
+        );
+    }
+}
