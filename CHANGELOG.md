@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.120.0 (2026-12-09)
+
+- fix(workloads): accept Firecracker create grants and add public egress (#525)
+
 ## 0.119.0 (2026-12-09)
 
 - feat(fleet): add the advisory fleet plane and Canvas stream (#524)
