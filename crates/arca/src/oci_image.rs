@@ -312,7 +312,7 @@ mod tests {
         ).await.unwrap();
         assert_eq!(
             image.path.file_name().unwrap(),
-            "4107e78e1eff6d9994f495c2c86873385606418b1176bf1c4356acd549688d14.squashfs"
+            "4107e78e1eff6d9994f495c2c86873385606418b1176bf1c4356acd549688d14.v1.squashfs"
         );
         let output = std::process::Command::new("unsquashfs")
             .arg("-ls")

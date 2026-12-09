@@ -1,11 +1,12 @@
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::{flatten::MAX_TAR_BYTES, gzip};
 use crate::LaunchError;
 
 const MAX_MANIFEST: u64 = 4 << 20;
@@ -178,20 +179,67 @@ fn fetch(source: &dyn LayerSource, layer: &Descriptor, path: &Path) -> Result<()
     Ok(())
 }
 
-fn decompressor(media_type: &str) -> Result<Option<&'static str>, LaunchError> {
+enum Encoding {
+    Tar,
+    Gzip,
+    Zstd,
+}
+
+fn encoding(media_type: &str) -> Result<Encoding, LaunchError> {
     match media_type {
         "application/vnd.oci.image.layer.v1.tar"
-        | "application/vnd.oci.image.layer.nondistributable.v1.tar" => Ok(None),
+        | "application/vnd.oci.image.layer.nondistributable.v1.tar"
+        | "application/vnd.docker.image.rootfs.diff.tar" => Ok(Encoding::Tar),
         "application/vnd.oci.image.layer.v1.tar+gzip"
         | "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip"
         | "application/vnd.docker.image.rootfs.diff.tar.gzip"
-        | "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip" => Ok(Some("gzip")),
+        | "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip" => Ok(Encoding::Gzip),
         "application/vnd.oci.image.layer.v1.tar+zstd"
-        | "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd" => Ok(Some("zstd")),
+        | "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd" => Ok(Encoding::Zstd),
         _ => Err(LaunchError(format!(
             "unsupported OCI layer media type {media_type}"
         ))),
     }
+}
+
+fn decode_zstd(
+    blob: &Path,
+    mut output: File,
+    limit: u64,
+    layer: &Descriptor,
+) -> Result<u64, LaunchError> {
+    let mut child = Command::new("zstd")
+        .args(["-dc", "--"])
+        .arg(blob)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            LaunchError(format!("cannot run zstd for {}: {error}", layer.media_type))
+        })?;
+    let mut stdout = child.stdout.take().expect("piped zstd stdout");
+    let mut copy = || -> io::Result<u64> {
+        let size = io::copy(&mut (&mut stdout).take(limit), &mut output)?;
+        if stdout.read(&mut [0])? != 0 {
+            return Err(io::Error::other(
+                "uncompressed OCI layer exceeds byte limit",
+            ));
+        }
+        Ok(size)
+    };
+    let result = copy();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(io_error)?;
+    let size = result.map_err(io_error)?;
+    if !status.success() {
+        return Err(LaunchError(format!(
+            "zstd could not decode OCI layer {}",
+            layer.digest
+        )));
+    }
+    Ok(size)
 }
 
 pub(super) fn layers(
@@ -201,34 +249,39 @@ pub(super) fn layers(
     staging: &Path,
 ) -> Result<(String, Vec<PathBuf>), LaunchError> {
     let (manifest, layers) = descriptors(source, digest, platform)?;
-    let paths = layers
-        .iter()
-        .enumerate()
-        .map(|(index, layer)| {
-            let decoder = decompressor(&layer.media_type)?;
-            let tar = staging.join(format!("layer-{index}.tar"));
-            if let Some(program) = decoder {
-                let blob = staging.join("compressed");
-                fetch(source, layer, &blob)?;
-                let status = Command::new(program)
-                    .args(["-dc", "--"])
-                    .arg(&blob)
-                    .stdin(Stdio::null())
-                    .stdout(File::create(&tar).map_err(io_error)?)
-                    .status()
-                    .map_err(io_error)?;
-                if !status.success() {
-                    return Err(LaunchError(format!(
-                        "{program} could not decode OCI layer {}",
-                        layer.digest
-                    )));
+    let mut paths = Vec::with_capacity(layers.len());
+    let mut remaining = MAX_TAR_BYTES;
+    for (index, layer) in layers.iter().enumerate() {
+        let tar = staging.join(format!("layer-{index}.tar"));
+        let encoding = encoding(&layer.media_type)?;
+        let max_blob = if matches!(encoding, Encoding::Tar) {
+            remaining
+        } else {
+            MAX_TAR_BYTES
+        };
+        if layer.size > max_blob {
+            return Err(LaunchError("OCI layer exceeds byte limit".into()));
+        }
+        let size = if matches!(encoding, Encoding::Tar) {
+            fetch(source, layer, &tar)?;
+            layer.size
+        } else {
+            let blob = staging.join("compressed");
+            fetch(source, layer, &blob)?;
+            let output = File::create(&tar).map_err(io_error)?;
+            let size = match encoding {
+                Encoding::Gzip => {
+                    let input = File::open(&blob).map_err(io_error)?;
+                    gzip::decode(BufReader::new(input), output, remaining).map_err(io_error)?
                 }
-                std::fs::remove_file(blob).map_err(io_error)?;
-            } else {
-                fetch(source, layer, &tar)?;
-            }
-            Ok(tar)
-        })
-        .collect::<Result<_, _>>()?;
+                Encoding::Zstd => decode_zstd(&blob, output, remaining, layer)?,
+                Encoding::Tar => unreachable!(),
+            };
+            std::fs::remove_file(blob).map_err(io_error)?;
+            size
+        };
+        remaining -= size;
+        paths.push(tar);
+    }
     Ok((manifest, paths))
 }

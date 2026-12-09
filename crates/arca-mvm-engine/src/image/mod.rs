@@ -1,10 +1,13 @@
 //! Verified OCI root filesystems. Registry transport belongs to the caller.
-//! The builder needs Python 3 for archive metadata, gzip or zstd for matching
-//! OCI media types, and either erofs-utils with tar mode or SquashFS tools
-//! with stdin tar support. Archive members are never extracted onto the host.
+//! The builder reads plain tar and gzip layers directly. Optional zstd layers
+//! require the zstd tool. Image creation uses erofs-utils with tar mode or
+//! SquashFS tools with stdin tar support. Members are never extracted onto the host.
 
 mod erofs;
+mod flatten;
+mod gzip;
 mod pull;
+mod tar;
 
 pub use erofs::FilesystemBuilder;
 pub use pull::{LayerSource, Platform};

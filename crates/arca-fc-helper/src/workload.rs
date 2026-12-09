@@ -27,7 +27,22 @@ pub struct WorkloadImage {
 impl WorkloadImage {
     pub fn parse(name: &str) -> Result<Self, String> {
         let (digest, suffix) = name.split_once('.').ok_or("invalid OCI image file name")?;
-        let format = match suffix {
+        let extension = match suffix.split_once('.') {
+            Some((version, extension)) => {
+                let number = version
+                    .strip_prefix('v')
+                    .ok_or("invalid OCI image file version")?;
+                if number.is_empty()
+                    || number.starts_with('0')
+                    || !number.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err("invalid OCI image file version".into());
+                }
+                extension
+            }
+            None => suffix,
+        };
+        let format = match extension {
             "erofs" => WorkloadImageFormat::Erofs,
             "squashfs" => WorkloadImageFormat::Squashfs,
             _ => return Err("invalid OCI image file extension".into()),
@@ -187,6 +202,8 @@ pub(crate) fn install(
     let (kind, name) = data.words();
     let install = WorkloadData::parse(kind, name).and_then(|data| {
         data_disk(settings, pool, &data, &data_path)?;
+        // For persistent volumes this changes the shared inode's owner.
+        // S7 tooling must expect the owner from the most recent attachment.
         if let Err(error) = chown(&data_path, jail_uid(settings, users, slot), settings.gid) {
             let _ = fs::remove_file(&data_path);
             return Err(error);
@@ -207,14 +224,31 @@ mod tests {
 
     #[test]
     fn workload_device_arguments_only_accept_pinned_images_and_named_ext4_disks() {
-        let image = format!("{}.erofs", "ab".repeat(32));
+        let digest = "ab".repeat(32);
+        let image = format!("{digest}.erofs");
         let parse = |image: &str, kind: &str, disk: &str| {
             crate::Command::parse(
                 &["jail-image", "test", "test-job", image, kind, disk].map(str::to_owned),
             )
         };
-        let command = parse(&image, "scratch", "empty.ext4").unwrap();
-        assert_eq!(command, crate::Command::parse(&command.args()).unwrap());
+        for name in [
+            &image,
+            &format!("{digest}.v1.erofs"),
+            &format!("{digest}.v1.squashfs"),
+        ] {
+            let command = parse(name, "scratch", "empty.ext4").unwrap();
+            assert_eq!(command, crate::Command::parse(&command.args()).unwrap());
+        }
+        for suffix in [
+            "v.erofs",
+            "v0.erofs",
+            "v01.erofs",
+            "v1.extra.erofs",
+            "v1/erofs",
+            "v1.raw",
+        ] {
+            assert!(parse(&format!("{digest}.{suffix}"), "scratch", "empty.ext4").is_err());
+        }
         assert!(parse("root.erofs", "scratch", "empty.ext4").is_err());
         assert!(parse(&image, "persistent", "../data.ext4").is_err());
         assert!(parse(&image, "persistent", "data").is_err());
@@ -252,7 +286,9 @@ mod tests {
             fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
         }
         fs::create_dir(&settings.images).unwrap();
-        let source = settings.images.join(format!("{}.erofs", "ab".repeat(32)));
+        let source = settings
+            .images
+            .join(format!("{}.v1.erofs", "ab".repeat(32)));
         fs::write(&source, b"image").unwrap();
         let backing = lab.join("backing.erofs");
         assert!(read_only_image(&settings, &source, &backing).is_err());

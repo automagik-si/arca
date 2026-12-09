@@ -6,10 +6,13 @@ use std::process::{Command, Stdio};
 
 use rustix::fs::{FlockOperation, flock};
 
+use super::flatten::Archive;
 use super::pull::{self, LayerSource, Platform};
 use super::{BuiltImage, ImageBuilder, ImageFormat};
 use crate::LaunchError;
 
+// Bump when changes to the archive or mkfs flags require rebuilding cached images.
+const CACHE_VERSION: &str = "v1";
 const UUID: &str = "7ec5d735-cd00-4bb7-b76b-8fe37f3ede97";
 
 /// Uses the system's image tools. Set `prefer_erofs` to false on nodes where
@@ -56,10 +59,20 @@ impl Drop for Staging {
 }
 
 impl FilesystemBuilder {
-    fn mkfs(&self, tar: &Path, output: &Path) -> Result<ImageFormat, LaunchError> {
+    fn mkfs(
+        &self,
+        archive: &Archive<'_>,
+        tar: &Path,
+        output: &Path,
+    ) -> Result<ImageFormat, LaunchError> {
         if self.prefer_erofs {
+            archive
+                .write_tar(tar, ImageFormat::Erofs)
+                .map_err(io_error)?;
             match Command::new(&self.mkfs_erofs)
-                .args(["--tar=f", "--aufs", "-T", "0", "-U", UUID])
+                // The merged tar has already applied whiteouts. Disable
+                // inline file tails so the guest kernel can enable S_DAX.
+                .args(["--tar=f", "-Enoinline_data", "-T", "0", "-U", UUID])
                 .arg(output)
                 .arg(tar)
                 .stdin(Stdio::null())
@@ -72,17 +85,28 @@ impl FilesystemBuilder {
                 Err(error) => return Err(io_error(error)),
             }
         }
+        // SquashFS 4.6.1 resolves tar owner names against the build host and
+        // lacks -numeric-owner. Supply only numeric IDs for every version.
+        archive
+            .write_tar(tar, ImageFormat::Squashfs)
+            .map_err(io_error)?;
         let status = Command::new(&self.mksquashfs)
             .arg("-")
             .arg(output)
             .args([
                 "-tar",
-                "-numeric-owner",
                 "-default-uid",
                 "0",
                 "-default-gid",
                 "0",
-                "-no-strip",
+                "-default-mode",
+                "0755",
+                "-root-mode",
+                "0755",
+                "-root-uid",
+                "0",
+                "-root-gid",
+                "0",
                 "-noappend",
                 "-mkfs-time",
                 "0",
@@ -118,21 +142,10 @@ impl ImageBuilder for FilesystemBuilder {
         let (manifest, layers) = pull::layers(source, digest, platform, &staging.0)?;
         let hex = pull::sha256_hex(&manifest)?;
         let tar = staging.0.join("root.tar");
-        let status = Command::new("python3")
-            .args(["-I", "-c", include_str!("flatten.py")])
-            .arg(&tar)
-            .args(layers)
-            .stdin(Stdio::null())
-            .status()
-            .map_err(io_error)?;
-        if !status.success() {
-            return Err(io_error(format!(
-                "OCI changeset merge exited with {status}"
-            )));
-        }
         let output = staging.0.join("image");
-        let format = self.mkfs(&tar, &output)?;
-        let path = images_dir.join(format!("{hex}.{}", format.extension()));
+        let archive = Archive::read(&layers).map_err(io_error)?;
+        let format = self.mkfs(&archive, &tar, &output)?;
+        let path = images_dir.join(format!("{hex}.{CACHE_VERSION}.{}", format.extension()));
         let metadata = fs::symlink_metadata(&output).map_err(io_error)?;
         if !metadata.is_file() || metadata.len() == 0 {
             return Err(io_error(
@@ -150,7 +163,9 @@ impl ImageBuilder for FilesystemBuilder {
         flock(&directory, FlockOperation::LockExclusive).map_err(io_error)?;
         match fs::symlink_metadata(&path) {
             Ok(meta)
-                if meta.is_file() && meta.len() > 0 && meta.permissions().mode() & 0o222 == 0 => {}
+                if meta.is_file()
+                    && meta.len() > 0
+                    && meta.permissions().mode() & 0o7777 == 0o444 => {}
             Ok(_) => {
                 return Err(io_error(
                     "the existing OCI image is not an immutable regular file",

@@ -145,6 +145,22 @@ fn command_ok(command: &[&str]) -> bool {
         && command.iter().all(|arg| !arg.contains('\0'))
 }
 
+struct AccountRecord {
+    name: String,
+    alias: String,
+    data: serde_json::Value,
+}
+
+impl AccountRecord {
+    fn new(name: &str, id: u32, kind: &str, data: serde_json::Value) -> Self {
+        Self {
+            name: format!("{name}.{kind}"),
+            alias: format!("{id}.{kind}"),
+            data,
+        }
+    }
+}
+
 impl Launch {
     fn valid(&self) -> bool {
         absolute(&self.workdir)
@@ -167,11 +183,42 @@ impl Launch {
         unit: Option<&str>,
         command: &[&str],
     ) -> Result<(), String> {
-        let properties = [
+        let user = format!("arca-u{}", self.uid);
+        let group = format!("arca-g{}", self.gid);
+        let records = [
+            (self.gid != 0).then(|| {
+                AccountRecord::new(
+                    &group,
+                    self.gid,
+                    "group",
+                    serde_json::json!({
+                        "groupName": group,
+                        "gid": self.gid,
+                        "members": [],
+                        "disposition": "regular",
+                    }),
+                )
+            }),
+            (self.uid != 0).then(|| {
+                AccountRecord::new(
+                    &user,
+                    self.uid,
+                    "user",
+                    serde_json::json!({
+                        "userName": user,
+                        "uid": self.uid,
+                        "gid": self.gid,
+                        "homeDirectory": "/",
+                        "shell": "/sbin/nologin",
+                        "disposition": "regular",
+                    }),
+                )
+            }),
+        ];
+        let mut properties = vec![
             format!("RootDirectory={ROOT}"),
             format!("WorkingDirectory={}", self.workdir),
-            format!("User={}", self.uid),
-            format!("Group={}", self.gid),
+            "SupplementaryGroups=".into(),
             "NoNewPrivileges=yes".into(),
             "CapabilityBoundingSet=".into(),
             "PrivateDevices=yes".into(),
@@ -181,6 +228,13 @@ impl Launch {
             "TimeoutStopSec=10s".into(),
             "KillSignal=SIGTERM".into(),
         ];
+        // PID 1 already runs as root. Leaving User= unset for UID 0 also
+        // avoids initgroups("root", gid) when the OCI primary group differs.
+        if self.uid != 0 {
+            properties.push(format!("User={user}"));
+        }
+        let group = if self.gid == 0 { "root" } else { &group };
+        properties.push(format!("Group={group}"));
         let mut args = vec!["--quiet", "--service-type=exec", "--expand-environment=no"];
         args.extend(
             properties
@@ -207,9 +261,34 @@ impl Launch {
         args.extend(env.iter().flat_map(|value| ["--setenv", value.as_str()]));
         args.push("--");
         args.extend(command);
-        machine
-            .run("systemd-run", &args)
-            .map_err(|_| "workload command failed".into())
+        // S4b's supervisor rootfs needs systemd >= 254 and nss-systemd in
+        // both passwd: files systemd and group: files systemd. Reserve the
+        // arca-u* and arca-g* names in that rootfs. PID 1 resolves credentials
+        // before RootDirectory=, and the synthetic name keeps initgroups
+        // from picking up a supervisor account's memberships.
+        let mut installed = Vec::new();
+        let launch = (|| {
+            for record in records.iter().flatten() {
+                machine.install_userdb_record(
+                    &record.name,
+                    &record.alias,
+                    record.data.to_string().as_bytes(),
+                )?;
+                installed.push(record);
+            }
+            machine
+                .run("systemd-run", &args)
+                .map_err(|_| "workload command failed".into())
+        })();
+
+        // Type=exec waits for credential setup and exec; Exec also waits for
+        // exit. There are no restart or stop commands that need the records.
+        // Remove them while the workload lock still serializes launches.
+        let mut cleanup = Ok(());
+        for record in installed.into_iter().rev() {
+            cleanup = cleanup.and(machine.remove_userdb_record(&record.name, &record.alias));
+        }
+        launch.and(cleanup)
     }
 }
 
@@ -350,6 +429,8 @@ fn seal_root(machine: &dyn Machine) -> Result<(), String> {
 
 impl Workload {
     pub(crate) fn ready(machine: &dyn Machine, role: Role, image: Option<ImageDevice>) -> bool {
+        // The App class snapshot needs the image attached. Tenant identity
+        // and secrets arrive after restore, before AppStart and Health.
         image.is_some()
             && (role == Role::App
                 || template(machine).is_ok_and(|template| template.function.is_some()))

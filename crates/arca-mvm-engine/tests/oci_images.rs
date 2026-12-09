@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use arca_fc_helper::{WorkloadImage, WorkloadImageFormat};
 use arca_mvm_engine::LaunchError;
 use arca_mvm_engine::image::{FilesystemBuilder, ImageBuilder, ImageFormat, LayerSource, Platform};
 use serde_json::json;
@@ -70,6 +71,8 @@ fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         header[148..156].fill(b' ');
         header[156] = b'0';
         header[257..265].copy_from_slice(b"ustar\x0000");
+        header[265..269].copy_from_slice(b"root");
+        header[297..301].copy_from_slice(b"root");
         let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
         header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
         tar.extend(header);
@@ -84,6 +87,9 @@ fn fixture() -> (Source, String, String) {
     let mut source = Source::default();
     let base = archive(&[
         ("keep", b"keep"),
+        ("unaligned-small", &[42; 300]),
+        ("unaligned-large", &[42; 10_000]),
+        ("block-aligned", &[42; 8192]),
         ("gone", b"delete me"),
         ("replace", b"old"),
         ("opaque/old/leaf", b"gone"),
@@ -100,7 +106,7 @@ fn fixture() -> (Source, String, String) {
     let manifest = json!({
         "schemaVersion": 2,
         "layers": [
-            { "mediaType": "application/vnd.oci.image.layer.v1.tar", "size": base.len(), "digest": base_digest },
+            { "mediaType": "application/vnd.docker.image.rootfs.diff.tar", "size": base.len(), "digest": base_digest },
             { "mediaType": "application/vnd.oci.image.layer.v1.tar", "size": upper.len(), "digest": upper_digest },
         ],
     }).to_string().into_bytes();
@@ -118,7 +124,7 @@ fn mock_erofs(temp: &Temp) -> PathBuf {
         r#"#!/bin/sh
 set -eu
 test "$#" -eq 8
-test "$1 $2 $3 $4 $5 $6" = '--tar=f --aufs -T 0 -U 7ec5d735-cd00-4bb7-b76b-8fe37f3ede97'
+test "$1 $2 $3 $4 $5 $6" = '--tar=f -Enoinline_data -T 0 -U 7ec5d735-cd00-4bb7-b76b-8fe37f3ede97'
 cp -- "$8" "$7"
 "#,
     )
@@ -145,7 +151,15 @@ fn two_builds(
     assert_eq!(two.format, format);
     assert_eq!(
         one.path.file_name(),
-        Some(format!("{}.{}", &manifest[7..], format.extension()).as_ref())
+        Some(format!("{}.v1.{}", &manifest[7..], format.extension()).as_ref())
+    );
+    let helper = WorkloadImage::parse(one.path.file_name().unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(
+        helper.format(),
+        match format {
+            ImageFormat::Erofs => WorkloadImageFormat::Erofs,
+            ImageFormat::Squashfs => WorkloadImageFormat::Squashfs,
+        }
     );
     let bytes = fs::read(&one.path).unwrap();
     let hash = digest(&bytes);
@@ -216,6 +230,39 @@ fn recording_erofs_argv_and_merged_whiteouts_are_reproducible() {
 }
 
 #[test]
+fn an_existing_versioned_image_keeps_its_inode_and_requires_exact_mode() {
+    let temp = Temp::new();
+    let (source, manifest, _) = fixture();
+    let builder = FilesystemBuilder {
+        mkfs_erofs: mock_erofs(&temp),
+        ..FilesystemBuilder::default()
+    };
+    let images = temp.0.join("images");
+    let build = || builder.build(&source, &manifest, &PLATFORM, &images);
+    let path = images.join(format!("{}.v1.erofs", &manifest[7..]));
+    let first = build().unwrap();
+    assert_eq!(first.path, path);
+    let original = fs::metadata(&path).unwrap();
+    assert_eq!(original.mode() & 0o7777, 0o444);
+    assert_eq!(build().unwrap().path, path);
+    let reused = fs::metadata(&path).unwrap();
+    assert_eq!(reused.ino(), original.ino());
+    assert_eq!(reused.mode() & 0o7777, 0o444);
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&path, b"tampered").unwrap();
+    let error = build().unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("existing OCI image is not an immutable regular file")
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"tampered");
+    assert_eq!(fs::metadata(path).unwrap().ino(), original.ino());
+    assert_eq!(fs::read_dir(images).unwrap().count(), 1);
+}
+
+#[test]
 fn a_tampered_layer_cannot_publish_an_image() {
     let temp = Temp::new();
     let (mut source, manifest, upper) = fixture();
@@ -277,6 +324,25 @@ fn live_squashfs_fallback_is_reproducible_and_applies_both_whiteouts() {
     let (path, bytes) = two_builds(&temp, &builder, ImageFormat::Squashfs, &source, &manifest);
     assert_eq!(&bytes[..4], b"hsqs");
     check_listing(&output("unsquashfs", &["-ls"], &path), "squashfs-root/");
+    let listing = output("unsquashfs", &["-lln"], &path);
+    assert!(
+        listing.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some("drwxr-xr-x")
+                && fields.next() == Some("0/0")
+                && fields.last() == Some("squashfs-root")
+        }),
+        "{listing}"
+    );
+    assert!(
+        listing.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some("-rw-r--r--")
+                && fields.next() == Some("1000/1001")
+                && fields.last() == Some("squashfs-root/keep")
+        }),
+        "{listing}"
+    );
     let result = Command::new("unsquashfs")
         .arg("-cat")
         .arg(path)
@@ -289,13 +355,23 @@ fn live_squashfs_fallback_is_reproducible_and_applies_both_whiteouts() {
 
 #[test]
 fn live_erofs_is_reproducible_when_installed() {
-    if Command::new("mkfs.erofs").arg("-V").output().is_err() {
-        eprintln!("skipping live EROFS test: mkfs.erofs is unavailable");
-        return;
+    for tool in ["mkfs.erofs", "dump.erofs"] {
+        match Command::new(tool).arg("-V").output() {
+            Ok(version) => assert!(version.status.success(), "{tool} -V failed"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                assert!(
+                    std::env::var_os("ARCA_REQUIRE_EROFS_TEST").is_none(),
+                    "{tool} is required"
+                );
+                eprintln!("skipping live EROFS test: {tool} is unavailable");
+                return;
+            }
+            Err(error) => panic!("{tool}: {error}"),
+        }
     }
     let temp = Temp::new();
     let (source, manifest, _) = fixture();
-    let (_, bytes) = two_builds(
+    let (path, bytes) = two_builds(
         &temp,
         &FilesystemBuilder::default(),
         ImageFormat::Erofs,
@@ -303,4 +379,27 @@ fn live_erofs_is_reproducible_when_installed() {
         &manifest,
     );
     assert_eq!(&bytes[1024..1028], &[0xe2, 0xe1, 0xf5, 0xe0]);
+    for (name, size) in [
+        ("unaligned-small", 300),
+        ("unaligned-large", 10_000),
+        ("block-aligned", 8192),
+    ] {
+        let inode = output("dump.erofs", &[&format!("--path=/{name}")], &path);
+        assert_eq!(
+            inode
+                .split_once("Layout:")
+                .and_then(|(_, value)| value.split_whitespace().next()),
+            Some("0"),
+            "{inode}"
+        );
+        assert_eq!(
+            inode
+                .split_once("Size:")
+                .and_then(|(_, value)| value.split_whitespace().next())
+                .and_then(|size| size.parse().ok()),
+            Some(size),
+            "{inode}"
+        );
+        eprintln!("EROFS {name}: size {size}, layout 0");
+    }
 }
