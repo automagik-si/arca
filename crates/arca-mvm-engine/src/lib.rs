@@ -1114,6 +1114,31 @@ mod tests {
     }
 
     #[test]
+    fn class_snapshot_jail_receives_no_identity_or_runner_start() {
+        let bench = Bench::new();
+        let helper = &bench.helper;
+        let launcher = bench.launcher(&[(2, 4096)]);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        assert_eq!(helper.snapshots().len(), 1);
+        let snapshot_jails: Vec<_> = helper
+            .commands()
+            .into_iter()
+            .filter_map(|command| {
+                if let Command::JailBoot { name, .. } = command {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(snapshot_jails.len(), 1);
+        let jail = &snapshot_jails[0];
+        assert!(jail.starts_with("acme-s-"));
+        assert!(helper.identities().iter().all(|(name, _)| name != jail));
+        assert!(helper.starts().iter().all(|(name, _)| name != jail));
+    }
+
+    #[test]
     fn a_log_line_that_stalls_after_a_failed_end_hides_no_snapshot_jail() {
         let bench = Bench::new();
         let helper = &bench.helper;

@@ -28,13 +28,14 @@ pub fn drain_instance(
         [generation],
         router,
         timeout.unwrap_or(SERVICE_DRAIN_TIMEOUT),
+        false,
         destroy,
     )
 }
 
-/// Stop admission and drain all running instances against one shared stream
-/// deadline. Every cleanup is attempted even after another fails. The deadline
-/// bounds the stream wait. Cleanup itself runs to completion or returns its error.
+/// Stop admission and drain all instances. Starting instances are destroyed
+/// immediately, and serving instances share one stream deadline. Every cleanup
+/// is attempted even after another fails. Cleanup itself runs to completion.
 pub fn drain_host(
     journal: &mut Journal<impl JournalStore>,
     router: Option<&dyn DrainRouter>,
@@ -42,17 +43,11 @@ pub fn drain_host(
     destroy: impl FnMut(&JournalRecord) -> Result<(), LaunchError>,
 ) -> Result<(), LaunchError> {
     journal.stop_admitting();
-    let running: Vec<_> = journal
+    let generations: Vec<_> = journal
         .active_records()
-        .filter(|record| {
-            matches!(
-                record.state,
-                InstanceState::Running | InstanceState::Draining | InstanceState::Destroying
-            )
-        })
         .map(|record| record.generation)
         .collect();
-    drain(journal, running, router, timeout, destroy)
+    drain(journal, generations, router, timeout, true, destroy)
 }
 
 pub fn drain_expired(
@@ -64,7 +59,7 @@ pub fn drain_expired(
     destroy: impl FnMut(&JournalRecord) -> Result<(), LaunchError>,
 ) -> Result<(), LaunchError> {
     let expired = pool.expired(journal, now_s);
-    drain(journal, expired, router, timeout, destroy)
+    drain(journal, expired, router, timeout, false, destroy)
 }
 
 fn drain(
@@ -72,12 +67,16 @@ fn drain(
     generations: impl IntoIterator<Item = u64>,
     router: Option<&dyn DrainRouter>,
     timeout: Duration,
+    destroy_starting: bool,
     mut destroy: impl FnMut(&JournalRecord) -> Result<(), LaunchError>,
 ) -> Result<(), LaunchError> {
     let started = Instant::now();
     let mut waiting = Vec::new();
     let mut failures = Vec::new();
     for generation in generations {
+        if journal.is_gone(generation) {
+            continue;
+        }
         let Some(record) = journal.get(generation) else {
             failures.push(format!("unknown instance generation {generation}"));
             continue;
@@ -89,20 +88,22 @@ fn drain(
                 journal.advance(generation, InstanceState::Draining, stop_routing)
             }
             InstanceState::Draining => stop_routing(record),
-            InstanceState::Destroying => {
+            state if state == InstanceState::Destroying || destroy_starting => {
                 if let Err(error) = journal.destroy(generation, &mut destroy) {
                     failures.push(error.0);
                 }
                 continue;
             }
-            InstanceState::Gone => continue,
             _ => Err(LaunchError(format!(
                 "instance generation {generation} has not finished starting"
             ))),
         };
         match result {
             Ok(()) => waiting.push(generation),
-            Err(error) => failures.push(error.0),
+            Err(error) => {
+                journal.finish_step(generation);
+                failures.push(error.0);
+            }
         }
     }
     while !waiting.is_empty() {
@@ -116,6 +117,7 @@ fn drain(
                     Ok(0) => {}
                     Ok(_) => return true,
                     Err(error) => {
+                        journal.finish_step(generation);
                         failures.push(error.0);
                         return false;
                     }

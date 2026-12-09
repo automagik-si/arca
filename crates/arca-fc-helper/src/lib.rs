@@ -1216,6 +1216,12 @@ fn clear_starting_jail(settings: &Settings) -> Result<(), String> {
 
 fn recover_interrupted_jail(settings: &Settings) -> Result<(), String> {
     let path = settings.jails.join(STARTING_JAIL);
+    let temp = path.with_extension("tmp");
+    if let Err(error) = fs::remove_file(&temp)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(format!("{}: {error}", temp.display()));
+    }
     let name = match fs::read_to_string(&path) {
         Ok(name) => name,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1226,7 +1232,15 @@ fn recover_interrupted_jail(settings: &Settings) -> Result<(), String> {
     }
     let jail = settings.jail(&name);
     if let Some(_lock) = lock_jail(&jail)? {
-        remove_jail(&jail)?;
+        let mark = jail.join("arca-pool");
+        let workspace_jail = match fs::read_to_string(&mark) {
+            Ok(owner) => owner == workspace::MARK,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(format!("{}: {error}", mark.display())),
+        };
+        if !workspace_jail {
+            remove_jail(&jail)?;
+        }
     }
     let parent = jail.parent().ok_or("a jail has a parent folder")?;
     fs::File::open(parent)
@@ -1236,8 +1250,14 @@ fn recover_interrupted_jail(settings: &Settings) -> Result<(), String> {
 }
 
 fn write_durable_mark(path: &Path, contents: &str) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+
     let temp = path.with_extension("tmp");
-    let mut file = fs::File::create(&temp)?;
+    let mut file = fs::File::from(rustix::fs::open(
+        &temp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o666),
+    )?);
     file.write_all(contents.as_bytes())?;
     file.sync_all()?;
     fs::rename(temp, path)?;

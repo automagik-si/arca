@@ -8,10 +8,13 @@ use std::time::{Duration, Instant};
 
 use arca_mvm_engine::LaunchError;
 use arca_mvm_engine::class::ClassKey;
-use arca_mvm_engine::drain::{DrainRouter, drain_expired, drain_host, drain_instance};
+use arca_mvm_engine::drain::{
+    DrainRouter, SERVICE_DRAIN_TIMEOUT, drain_expired, drain_host, drain_instance,
+};
 use arca_mvm_engine::helper::{Command, Helper, POOL_USERS, Subnet};
 use arca_mvm_engine::journal::{
-    FileJournalStore, InstanceState, Journal, JournalRecord, JournalStore, MemoryJournalStore,
+    FileJournalStore, InstanceState, Journal, JournalCheckpoint, JournalRecord, JournalStore,
+    MemoryJournalStore, Step,
 };
 use arca_mvm_engine::pool::{AdmissionRequest, PoolAdmission, PoolBudget, PoolUsage};
 use arca_mvm_engine::reconcile::{RECONCILE_INTERVAL, ReconcileSchedule, reconcile};
@@ -66,8 +69,12 @@ impl Scratch {
     }
 
     fn on_disk(&self, generation: u64) -> JournalRecord {
-        let bytes = fs::read(self.0.join(format!("{generation}.json"))).unwrap();
+        let bytes = fs::read(self.record_path(generation)).unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn record_path(&self, generation: u64) -> PathBuf {
+        self.0.join(format!("{generation}.json"))
     }
 }
 
@@ -153,7 +160,16 @@ impl Helper for Host {
 }
 
 fn start(journal: &mut Journal<impl JournalStore>, host: &Host, generation: u64) {
-    for state in START {
+    advance_start(journal, host, generation, &START);
+}
+
+fn advance_start(
+    journal: &mut Journal<impl JournalStore>,
+    host: &Host,
+    generation: u64,
+    states: &[InstanceState],
+) {
+    for &state in states {
         journal
             .advance(generation, state, |record| {
                 if state == InstanceState::Creating {
@@ -167,7 +183,7 @@ fn start(journal: &mut Journal<impl JournalStore>, host: &Host, generation: u64)
 
 #[test]
 fn reconcile_crash_matrix() {
-    use InstanceState::{Creating, Destroying, Gone, Identifying, Reserved, Restoring};
+    use InstanceState::{Creating, Destroying, Identifying, Reserved, Restoring};
     for crash_at in [Reserved, Creating, Restoring, Identifying, Destroying] {
         let dir = Scratch::new();
         let host = Host::default();
@@ -217,7 +233,7 @@ fn reconcile_crash_matrix() {
             PoolUsage::default(),
             "leaked reservations after {crash_at:?}"
         );
-        assert_eq!(dir.on_disk(generation).state, Gone);
+        assert!(!dir.record_path(generation).exists());
         let clean = reconcile(&mut recovered, &[], &host, &pool).unwrap();
         assert_eq!(clean.ended_orphans + clean.ended_generations, 0);
     }
@@ -225,7 +241,7 @@ fn reconcile_crash_matrix() {
 
 #[test]
 fn newest_generation_fences_a_shared_volume_until_the_predecessor_is_gone() {
-    use InstanceState::{Creating, Gone, Running};
+    use InstanceState::{Creating, Running};
     let dir = Scratch::new();
     let host = Host::default();
     let pool = pool(budget());
@@ -258,13 +274,130 @@ fn newest_generation_fences_a_shared_volume_until_the_predecessor_is_gone() {
     assert_eq!(recovered.active_generation("disk"), Some(third));
     assert_eq!(recovered.get(second).unwrap().state, Running);
     reconcile(&mut recovered, &[], &host, &pool).unwrap();
-    assert_eq!(recovered.get(second).unwrap().state, Gone);
-    assert_eq!(recovered.get(third).unwrap().state, Gone);
+    assert!(recovered.get(second).is_none());
+    assert!(recovered.get(third).is_none());
     assert_eq!(recovered.active_generation("disk"), None);
     host.assert_empty();
 
     let fourth = pool.admit(&mut recovered, on_volume(4)).unwrap();
     assert!(fourth > third);
+}
+
+#[test]
+fn compaction_keeps_predecessors_fenced_even_after_reopening() {
+    for legacy in [false, true] {
+        let dir = Scratch::new();
+        let host = Host::default();
+        let pool = pool(budget());
+        let mut journal = dir.journal();
+        let on_volume = |index| AdmissionRequest {
+            volume: Some("disk".into()),
+            ..request(index)
+        };
+        let first = pool.admit(&mut journal, on_volume(1)).unwrap();
+        start(&mut journal, &host, first);
+        let second = pool.admit(&mut journal, on_volume(2)).unwrap();
+        if legacy {
+            let mut finished = journal.get(second).unwrap().clone();
+            finished.state = InstanceState::Gone;
+            finished.step = Step::ReleaseResources;
+            finished.inverse = None;
+            drop(journal);
+            FileJournalStore::open(&dir.0)
+                .unwrap()
+                .save(&finished)
+                .unwrap();
+        } else {
+            journal.destroy(second, |record| host.end(record)).unwrap();
+            assert_eq!(journal.active_generation("disk"), None);
+            drop(journal);
+        }
+        let mut recovered = dir.journal();
+        assert!(!dir.record_path(second).exists());
+        assert!(recovered.get(second).is_none());
+        assert_eq!(recovered.active_generation("disk"), None);
+        assert!(recovered.touch(first, 0).is_err());
+        reconcile(&mut recovered, &[], &host, &pool).unwrap();
+        host.assert_empty();
+        assert_eq!(pool.usage(&recovered), PoolUsage::default());
+        assert_eq!(pool.admit(&mut recovered, on_volume(3)).unwrap(), 3);
+    }
+}
+
+#[test]
+fn file_journal_compacts_fifty_finished_generations_and_reopens_at_fifty_one() {
+    let dir = Scratch::new();
+    let host = Host::default();
+    let pool = pool(budget());
+    let mut journal = dir.journal();
+    for index in 1..=50 {
+        let generation = pool.admit(&mut journal, request(index)).unwrap();
+        assert_eq!(generation, u64::from(index));
+        start(&mut journal, &host, generation);
+        journal
+            .destroy(generation, |record| host.end(record))
+            .unwrap();
+    }
+    assert!((1..=50).all(|generation| journal.get(generation).is_none()));
+    let mut files: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["high_water.json", "journal.lock"]);
+    host.assert_empty();
+    assert_eq!(pool.usage(&journal), PoolUsage::default());
+    drop(journal);
+    assert_eq!(pool.admit(&mut dir.journal(), request(51)).unwrap(), 51);
+}
+
+#[test]
+fn periodic_reconcile_preserves_a_restore_that_startup_would_clean() {
+    let dir = Scratch::new();
+    let host = Host::default();
+    let pool = pool(budget());
+    let mut journal = dir.journal();
+    let mut schedule = ReconcileSchedule::default();
+    let now = Instant::now();
+    schedule
+        .tick(now, &mut journal, || Ok(Vec::new()), &host, &pool)
+        .unwrap();
+
+    let generation = pool.admit(&mut journal, request(1)).unwrap();
+    advance_start(&mut journal, &host, generation, &START[..2]);
+    assert_eq!(dir.on_disk(generation).state, InstanceState::Restoring);
+    let report = schedule
+        .tick(
+            now + RECONCILE_INTERVAL,
+            &mut journal,
+            || Ok(vec![request(1).jail]),
+            &host,
+            &pool,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.ended_generations, 0, "the restore is in flight");
+    assert_eq!(report.ended_orphans, 0, "the restore still owns its jail");
+    advance_start(&mut journal, &host, generation, &START[2..]);
+    assert_eq!(dir.on_disk(generation).state, InstanceState::Running);
+    assert_eq!(host.0.lock().unwrap().jails.len(), 1);
+    journal
+        .destroy(generation, |record| host.end(record))
+        .unwrap();
+
+    let interrupted = pool.admit(&mut journal, request(2)).unwrap();
+    advance_start(&mut journal, &host, interrupted, &START[..2]);
+    drop(journal);
+    let mut recovered = dir.journal();
+    assert_eq!(
+        recovered.get(interrupted).unwrap().state,
+        InstanceState::Restoring
+    );
+    let report = reconcile(&mut recovered, &[], &host, &pool).unwrap();
+    assert_eq!(report.ended_generations, 1);
+    assert!(recovered.get(interrupted).is_none());
+    host.assert_empty();
+    assert_eq!(pool.usage(&recovered), PoolUsage::default());
 }
 
 #[test]
@@ -316,6 +449,66 @@ fn reconcile_keeps_a_running_jail_and_releases_missing_resources_on_the_periodic
 }
 
 #[test]
+fn periodic_reconcile_keeps_an_in_flight_drain_and_retries_failed_steps() {
+    let host = Host::default();
+    let pool = pool(budget());
+    let mut journal = Journal::open(MemoryJournalStore::default()).unwrap();
+    let mut schedule = ReconcileSchedule::default();
+    let now = Instant::now();
+    schedule
+        .tick(now, &mut journal, || Ok(Vec::new()), &host, &pool)
+        .unwrap();
+
+    let draining = pool.admit(&mut journal, request(1)).unwrap();
+    start(&mut journal, &host, draining);
+    journal
+        .advance(draining, InstanceState::Draining, |_| Ok(()))
+        .unwrap();
+    let failed_start = pool.admit(&mut journal, request(2)).unwrap();
+    advance_start(&mut journal, &host, failed_start, &START[..2]);
+    assert!(
+        journal
+            .advance::<()>(failed_start, InstanceState::Identifying, |_| {
+                Err(LaunchError("identity step failed".into()))
+            })
+            .is_err()
+    );
+    let failed_drain = pool.admit(&mut journal, request(3)).unwrap();
+    start(&mut journal, &host, failed_drain);
+    assert!(
+        journal
+            .advance::<()>(failed_drain, InstanceState::Draining, |_| {
+                Err(LaunchError("router step failed".into()))
+            })
+            .is_err()
+    );
+
+    let report = schedule
+        .tick(
+            now + RECONCILE_INTERVAL,
+            &mut journal,
+            || Ok(Vec::new()),
+            &host,
+            &pool,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.ended_generations, 2);
+    assert_eq!(report.ended_orphans, 0);
+    assert!(journal.get(failed_start).is_none());
+    assert!(journal.get(failed_drain).is_none());
+    assert_eq!(
+        journal.get(draining).unwrap().state,
+        InstanceState::Draining
+    );
+    drain_instance(&mut journal, draining, None, None, |record| {
+        host.end(record)
+    })
+    .unwrap();
+    host.assert_empty();
+}
+
+#[test]
 fn journal_write_failure_prevents_the_effect() {
     #[derive(Default)]
     struct FailsAfterReserve(MemoryJournalStore);
@@ -329,6 +522,18 @@ fn journal_write_failure_prevents_the_effect() {
             } else {
                 Err(io::Error::other("injected fsync failure"))
             }
+        }
+
+        fn load_checkpoint(&mut self) -> io::Result<JournalCheckpoint> {
+            self.0.load_checkpoint()
+        }
+
+        fn compact(
+            &mut self,
+            checkpoint: &JournalCheckpoint,
+            gone: &BTreeSet<u64>,
+        ) -> io::Result<()> {
+            self.0.compact(checkpoint, gone)
         }
     }
     let pool = pool(budget());
@@ -516,8 +721,64 @@ fn drain_journals_before_router_and_destroy_and_waits_for_streams() {
         router.events.into_inner(),
         ["weight zero", "poll streams", "poll streams", "destroy"]
     );
-    assert_eq!(dir.on_disk(generation).state, InstanceState::Gone);
+    assert!(!dir.record_path(generation).exists());
     host.assert_empty();
+}
+
+#[test]
+fn host_drain_destroys_restoring_instances_before_waiting_for_streams() {
+    struct Router<'a> {
+        host: &'a Host,
+    }
+    impl DrainRouter for Router<'_> {
+        fn set_weight(&self, record: &JournalRecord, weight: u32) -> Result<(), LaunchError> {
+            assert_eq!(record.instance_id, "vm-1");
+            assert_eq!(weight, 0);
+            Ok(())
+        }
+
+        fn active_streams(&self, record: &JournalRecord) -> Result<u64, LaunchError> {
+            assert_eq!(record.instance_id, "vm-1");
+            assert!(
+                !self
+                    .host
+                    .0
+                    .lock()
+                    .unwrap()
+                    .jails
+                    .contains_key(&request(2).jail),
+                "the restore is gone before waiting on the running instance"
+            );
+            Ok(0)
+        }
+    }
+
+    let dir = Scratch::new();
+    let host = Host::default();
+    let pool = pool(budget());
+    let mut journal = dir.journal();
+    let running = pool.admit(&mut journal, request(1)).unwrap();
+    start(&mut journal, &host, running);
+    let restoring = pool.admit(&mut journal, request(2)).unwrap();
+    advance_start(&mut journal, &host, restoring, &START[..2]);
+    assert_eq!(host.0.lock().unwrap().jails.len(), 2);
+
+    drain_host(
+        &mut journal,
+        Some(&Router { host: &host }),
+        SERVICE_DRAIN_TIMEOUT,
+        |record| {
+            assert_eq!(
+                dir.on_disk(record.generation).state,
+                InstanceState::Destroying
+            );
+            host.end(record)
+        },
+    )
+    .unwrap();
+    host.assert_empty();
+    assert!(journal.get(restoring).is_none());
+    assert_eq!(pool.usage(&journal), PoolUsage::default());
 }
 
 #[test]

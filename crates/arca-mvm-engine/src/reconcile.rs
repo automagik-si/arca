@@ -1,5 +1,4 @@
-//! Recover a journal-managed pool at startup and during operation. A controller
-//! serializes reconciliation with complete lifecycle operations through its journal.
+//! Recover a journal-managed pool at startup and between lifecycle steps.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -17,7 +16,13 @@ pub struct ReconcileReport {
     pub ended_orphans: usize,
 }
 
-/// Sweep a pool whose jails all belong to this controller. The launcher inventory is
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReconcileMode {
+    Startup,
+    Periodic,
+}
+
+/// Sweep a pool at startup. The launcher inventory is
 /// scoped to the same pool. The helper's durable inventory also sees half-made jails
 /// and survives a launcher restart. End removes the jail and its tap idempotently.
 /// Only after End succeeds does Gone release its slot, volume claim and pool budget.
@@ -26,6 +31,22 @@ pub fn reconcile(
     existing_jails: &[String],
     helper: &dyn Helper,
     budget: &PoolAdmission,
+) -> Result<ReconcileReport, LaunchError> {
+    reconcile_in_mode(
+        journal,
+        existing_jails,
+        helper,
+        budget,
+        ReconcileMode::Startup,
+    )
+}
+
+fn reconcile_in_mode(
+    journal: &mut Journal<impl JournalStore>,
+    existing_jails: &[String],
+    helper: &dyn Helper,
+    budget: &PoolAdmission,
+    mode: ReconcileMode,
 ) -> Result<ReconcileReport, LaunchError> {
     let pool = budget.pool();
     let listed = helper.run(&Command::List { pool: pool.into() })?;
@@ -44,6 +65,9 @@ pub fn reconcile(
     let mut cleanup = Vec::new();
     for record in budget.records(journal) {
         claimed.insert(record.jail.clone());
+        if mode == ReconcileMode::Periodic && journal.is_in_flight(record.generation) {
+            continue;
+        }
         if record.state != InstanceState::Running
             || !journal.is_current(record)
             || !helper_jails.contains(&record.jail)
@@ -98,7 +122,12 @@ impl ReconcileSchedule {
         {
             return Ok(None);
         }
-        let report = reconcile(journal, &existing()?, helper, budget)?;
+        let mode = if self.last_success.is_some() {
+            ReconcileMode::Periodic
+        } else {
+            ReconcileMode::Startup
+        };
+        let report = reconcile_in_mode(journal, &existing()?, helper, budget, mode)?;
         self.last_success = Some(now);
         Ok(Some(report))
     }

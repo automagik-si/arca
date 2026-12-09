@@ -103,21 +103,49 @@ pub struct Reservation {
 pub trait JournalStore {
     fn load(&mut self) -> io::Result<Vec<JournalRecord>>;
     fn save(&mut self, record: &JournalRecord) -> io::Result<()>;
+    fn load_checkpoint(&mut self) -> io::Result<JournalCheckpoint>;
+    /// Persist the checkpoint before deleting any of the supplied Gone records.
+    fn compact(&mut self, checkpoint: &JournalCheckpoint, gone: &BTreeSet<u64>) -> io::Result<()>;
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct JournalCheckpoint {
+    /// The greatest generation observed when the checkpoint was written.
+    pub high_water: u64,
+    /// Live generations superseded by records that have already been compacted.
+    pub fenced: BTreeSet<u64>,
 }
 
 #[derive(Default)]
-pub struct MemoryJournalStore(BTreeMap<u64, JournalRecord>);
+pub struct MemoryJournalStore {
+    records: BTreeMap<u64, JournalRecord>,
+    checkpoint: JournalCheckpoint,
+}
 
 impl JournalStore for MemoryJournalStore {
     fn load(&mut self) -> io::Result<Vec<JournalRecord>> {
-        Ok(self.0.values().cloned().collect())
+        Ok(self.records.values().cloned().collect())
     }
 
     fn save(&mut self, record: &JournalRecord) -> io::Result<()> {
-        self.0.insert(record.generation, record.clone());
+        self.records.insert(record.generation, record.clone());
+        Ok(())
+    }
+
+    fn load_checkpoint(&mut self) -> io::Result<JournalCheckpoint> {
+        Ok(self.checkpoint.clone())
+    }
+
+    fn compact(&mut self, checkpoint: &JournalCheckpoint, gone: &BTreeSet<u64>) -> io::Result<()> {
+        self.checkpoint = checkpoint.clone();
+        for generation in gone {
+            self.records.remove(generation);
+        }
         Ok(())
     }
 }
+
+const CHECKPOINT_FILE: &str = "high_water.json";
 
 /// Each generation has one file containing its current intent. Save syncs the
 /// replacement, renames it over the old record and syncs the directory before
@@ -147,6 +175,26 @@ impl FileJournalStore {
             _lock: lock,
         })
     }
+
+    fn write_json(&self, name: &str, value: &impl Serialize) -> io::Result<()> {
+        let temp = self.path.join("record.tmp");
+        // Discard the temp left by an interrupted write. Creation is exclusive.
+        if let Err(error) = fs::remove_file(&temp)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)?;
+        serde_json::to_writer(&mut file, value)?;
+        file.flush()?;
+        file.sync_all()?;
+        fs::rename(temp, self.path.join(name))?;
+        self.directory.sync_all()
+    }
 }
 
 impl JournalStore for FileJournalStore {
@@ -154,9 +202,10 @@ impl JournalStore for FileJournalStore {
         let mut records = Vec::new();
         for entry in fs::read_dir(&self.path)? {
             let path = entry?.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "json")
+            if path.file_name().is_some_and(|name| name != CHECKPOINT_FILE)
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
             {
                 let record: JournalRecord = serde_json::from_reader(File::open(&path)?)?;
                 if path
@@ -177,22 +226,24 @@ impl JournalStore for FileJournalStore {
     }
 
     fn save(&mut self, record: &JournalRecord) -> io::Result<()> {
-        let temp = self.path.join("record.tmp");
-        // Discard the temp left by an interrupted write. Creation is exclusive.
-        if let Err(error) = fs::remove_file(&temp)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(error);
+        self.write_json(&format!("{}.json", record.generation), record)
+    }
+
+    fn load_checkpoint(&mut self) -> io::Result<JournalCheckpoint> {
+        match File::open(self.path.join(CHECKPOINT_FILE)) {
+            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(JournalCheckpoint::default())
+            }
+            Err(error) => Err(error),
         }
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temp)?;
-        serde_json::to_writer(&mut file, record)?;
-        file.flush()?;
-        file.sync_all()?;
-        fs::rename(temp, self.path.join(format!("{}.json", record.generation)))?;
+    }
+
+    fn compact(&mut self, checkpoint: &JournalCheckpoint, gone: &BTreeSet<u64>) -> io::Result<()> {
+        self.write_json(CHECKPOINT_FILE, checkpoint)?;
+        for generation in gone {
+            fs::remove_file(self.path.join(format!("{generation}.json")))?;
+        }
         self.directory.sync_all()
     }
 }
@@ -201,8 +252,10 @@ pub struct Journal<S> {
     store: S,
     records: BTreeMap<u64, JournalRecord>,
     active: BTreeSet<u64>,
+    in_flight: BTreeSet<u64>,
     latest_instance: BTreeMap<String, u64>,
     latest_volume: BTreeMap<String, u64>,
+    checkpoint: JournalCheckpoint,
     accepting: bool,
     failed: bool,
 }
@@ -210,15 +263,19 @@ pub struct Journal<S> {
 impl<S: JournalStore> Journal<S> {
     pub fn open(mut store: S) -> Result<Self, LaunchError> {
         let records = store.load().map_err(journal_error)?;
+        let checkpoint = store.load_checkpoint().map_err(journal_error)?;
         let mut journal = Self {
             store,
             records: BTreeMap::new(),
             active: BTreeSet::new(),
+            in_flight: BTreeSet::new(),
             latest_instance: BTreeMap::new(),
             latest_volume: BTreeMap::new(),
+            checkpoint,
             accepting: true,
             failed: false,
         };
+        let mut gone = BTreeSet::new();
         for record in records {
             if record.generation == 0
                 || journal.records.contains_key(&record.generation)
@@ -226,7 +283,13 @@ impl<S: JournalStore> Journal<S> {
             {
                 return Err(LaunchError("invalid lifecycle journal record".into()));
             }
+            if record.state == InstanceState::Gone {
+                gone.insert(record.generation);
+            }
             journal.index(record);
+        }
+        if !gone.is_empty() {
+            journal.compact_gone(&gone)?;
         }
         Ok(journal)
     }
@@ -241,6 +304,21 @@ impl<S: JournalStore> Journal<S> {
             .map(|generation| &self.records[generation])
     }
 
+    pub(crate) fn is_in_flight(&self, generation: u64) -> bool {
+        self.in_flight.contains(&generation)
+    }
+
+    pub(crate) fn finish_step(&mut self, generation: u64) {
+        self.in_flight.remove(&generation);
+    }
+
+    pub(crate) fn is_gone(&self, generation: u64) -> bool {
+        self.get(generation).map_or_else(
+            || generation != 0 && generation <= self.checkpoint.high_water,
+            |record| record.state == InstanceState::Gone,
+        )
+    }
+
     /// The newest live intent for this volume. A predecessor may still be undergoing
     /// cleanup. Creating the successor is fenced until that cleanup is confirmed.
     pub fn active_generation(&self, volume: &str) -> Option<u64> {
@@ -250,7 +328,8 @@ impl<S: JournalStore> Journal<S> {
     }
 
     pub fn is_current(&self, record: &JournalRecord) -> bool {
-        self.latest_instance.get(&record.instance_id) == Some(&record.generation)
+        !self.checkpoint.fenced.contains(&record.generation)
+            && self.latest_instance.get(&record.instance_id) == Some(&record.generation)
             && record
                 .volume
                 .as_ref()
@@ -278,9 +357,8 @@ impl<S: JournalStore> Journal<S> {
             ));
         }
         let generation = self
-            .records
-            .last_key_value()
-            .map_or(0, |(&generation, _)| generation)
+            .checkpoint
+            .high_water
             .checked_add(1)
             .ok_or_else(|| LaunchError("lifecycle journal generations exhausted".into()))?;
         let state = InstanceState::Reserved;
@@ -304,6 +382,7 @@ impl<S: JournalStore> Journal<S> {
             updated_at_s: now,
             last_active_at_s: now,
         })?;
+        self.in_flight.insert(generation);
         Ok(generation)
     }
 
@@ -315,22 +394,29 @@ impl<S: JournalStore> Journal<S> {
         next: InstanceState,
         effect: impl FnOnce(&JournalRecord) -> Result<T, LaunchError>,
     ) -> Result<T, LaunchError> {
-        let record = self.record(generation)?;
-        if !record.state.allows(next) {
-            return Err(LaunchError(format!(
-                "invalid instance transition {:?} -> {next:?}",
-                record.state
-            )));
+        let result = (|| {
+            let record = self.record(generation)?;
+            if !record.state.allows(next) {
+                return Err(LaunchError(format!(
+                    "invalid instance transition {:?} -> {next:?}",
+                    record.state
+                )));
+            }
+            if next != InstanceState::Draining
+                && (!self.accepting || !self.is_current(record) || self.has_predecessor(record))
+            {
+                return Err(LaunchError(format!(
+                    "instance generation {generation} is fenced"
+                )));
+            }
+            self.set_state(generation, next)?;
+            self.in_flight.insert(generation);
+            effect(self.record(generation)?)
+        })();
+        if result.is_err() || next == InstanceState::Running {
+            self.finish_step(generation);
         }
-        if next != InstanceState::Draining
-            && (!self.accepting || !self.is_current(record) || self.has_predecessor(record))
-        {
-            return Err(LaunchError(format!(
-                "instance generation {generation} is fenced"
-            )));
-        }
-        self.set_state(generation, next)?;
-        effect(self.record(generation)?)
+        result
     }
 
     /// Confirm activity for idle expiry. A touch never moves the clock backwards.
@@ -354,10 +440,12 @@ impl<S: JournalStore> Journal<S> {
         cleanup: impl FnOnce(&JournalRecord) -> Result<(), LaunchError>,
     ) -> Result<(), LaunchError> {
         self.check_writable()?;
-        match self.record(generation)?.state {
-            InstanceState::Gone => return Ok(()),
-            InstanceState::Destroying => {}
-            _ => self.set_state(generation, InstanceState::Destroying)?,
+        if self.is_gone(generation) {
+            return Ok(());
+        }
+        self.finish_step(generation);
+        if self.record(generation)?.state != InstanceState::Destroying {
+            self.set_state(generation, InstanceState::Destroying)?;
         }
         cleanup(self.record(generation)?)?;
         self.set_state(generation, InstanceState::Gone)
@@ -404,12 +492,18 @@ impl<S: JournalStore> Journal<S> {
             self.failed = true;
             return Err(journal_error(error));
         }
+        let generation = record.generation;
+        let gone = record.state == InstanceState::Gone;
         self.index(record);
+        if gone {
+            self.compact_gone(&BTreeSet::from([generation]))?;
+        }
         Ok(())
     }
 
     fn index(&mut self, record: JournalRecord) {
         let generation = record.generation;
+        self.checkpoint.high_water = self.checkpoint.high_water.max(generation);
         let latest = self
             .latest_instance
             .entry(record.instance_id.clone())
@@ -425,6 +519,40 @@ impl<S: JournalStore> Journal<S> {
             self.active.insert(generation);
         }
         self.records.insert(generation, record);
+    }
+
+    fn compact_gone(&mut self, gone: &BTreeSet<u64>) -> Result<(), LaunchError> {
+        // Removing a newer record must never make a superseded live record current again.
+        for generation in &self.active {
+            let record = &self.records[generation];
+            if self
+                .latest_instance
+                .get(&record.instance_id)
+                .is_some_and(|latest| gone.contains(latest))
+                || record
+                    .volume
+                    .as_ref()
+                    .and_then(|volume| self.latest_volume.get(volume))
+                    .is_some_and(|latest| gone.contains(latest))
+            {
+                self.checkpoint.fenced.insert(*generation);
+            }
+        }
+        self.checkpoint
+            .fenced
+            .retain(|generation| self.active.contains(generation));
+        if let Err(error) = self.store.compact(&self.checkpoint, gone) {
+            self.failed = true;
+            return Err(journal_error(error));
+        }
+        self.latest_instance
+            .retain(|_, generation| !gone.contains(generation));
+        self.latest_volume
+            .retain(|_, generation| !gone.contains(generation));
+        for generation in gone {
+            self.records.remove(generation);
+        }
+        Ok(())
     }
 }
 
