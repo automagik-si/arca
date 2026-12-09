@@ -95,6 +95,31 @@ const PROXY_BIND: Backoff = Backoff {
     max: Duration::from_secs(16),
 };
 
+pub const FLEET_STREAM_PATH: &str = "/v1/canvas/fleet/stream";
+
+type CanvasStream = Arc<dyn Fn(&HeaderMap) -> Response + Send + Sync>;
+
+/// The aggregate and fleet stream expose whole-node observations.
+pub fn canvas_scope(verbs: &[Verb], caller: &Caller) -> Result<(), &'static str> {
+    if caller.limits.tenant.is_some() || caller.limits.services.is_some() {
+        return Err("arca_status");
+    }
+    [
+        "arca_status",
+        "node_metrics",
+        "service_list",
+        "service_status",
+    ]
+    .into_iter()
+    .find(|name| {
+        !verbs
+            .iter()
+            .find(|verb| verb.name == *name)
+            .is_some_and(|verb| caller.admits(verb))
+    })
+    .map_or(Ok(()), Err)
+}
+
 /// The server: the verb table, the token store, one handler per verb and the GET routes.
 pub struct Server {
     pub(crate) verbs: &'static [Verb],
@@ -104,6 +129,7 @@ pub struct Server {
     gets: Vec<(&'static str, &'static str, Arc<dyn GetHandler>)>,
     /// Each POST route other than `/mcp`: its path pattern, the verb that admits a caller to it, and its handler.
     posts: Vec<(&'static str, &'static str, Arc<dyn PostHandler>)>,
+    fleet_stream: Option<CanvasStream>,
     /// Whether the node only looks: it reads and answers, and changes nothing. Every answer of such a node says so.
     pub(crate) only_looks: bool,
     /// Where the line for an answer of "internal" goes: the process's standard error, unless a test collects it.
@@ -163,6 +189,7 @@ impl Server {
             handlers: HashMap::new(),
             gets: Vec::new(),
             posts: Vec::new(),
+            fleet_stream: None,
             only_looks: false,
             log: Arc::new(|line| eprintln!("{line}")),
             approver: None,
@@ -382,6 +409,15 @@ impl Server {
         self
     }
 
+    /// Adds the optional authenticated fleet event stream.
+    pub fn canvas_fleet_stream(
+        mut self,
+        stream: impl Fn(&HeaderMap) -> Response + Send + Sync + 'static,
+    ) -> Self {
+        self.fleet_stream = Some(Arc::new(stream));
+        self
+    }
+
     /// The router: `POST /mcp`, with the body limit, and the GET routes. Any request with an `Origin` is refused before the
     /// body is read.
     pub fn router(mut self) -> Router {
@@ -407,6 +443,22 @@ impl Server {
                 post(
                     move |state: State<Arc<Server>>, uri: Uri, headers: HeaderMap| {
                         serve_post(state, handler, tool, uri, headers)
+                    },
+                ),
+            );
+        }
+        if let Some(stream) = self.fleet_stream.take() {
+            router = router.route(
+                FLEET_STREAM_PATH,
+                get(
+                    move |State(server): State<Arc<Server>>, headers: HeaderMap| async move {
+                        let Some(caller) = server.authenticate(&headers) else {
+                            return server.unauthorized(&headers);
+                        };
+                        if let Err(tool) = canvas_scope(server.verbs, &caller) {
+                            return server.forbidden(&caller, tool, false);
+                        }
+                        stream(&headers)
                     },
                 ),
             );

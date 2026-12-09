@@ -728,3 +728,58 @@ fn label_writes_obey_bound_tenants_and_service_limits_before_the_handler() {
     assert_eq!(viewer.status, 403);
     assert_eq!(door.calls.lock().unwrap().len(), before);
 }
+
+#[test]
+fn canvas_fleet_stream_refuses_tenant_service_and_tool_limited_tokens() {
+    use axum::{http::HeaderMap, response::IntoResponse as _};
+
+    let scratch = Scratch::new("canvas-fleet");
+    let bound = token(&scratch, "tenant", Scope::Operator, "tenant=abcdefgh\n");
+    let limited = token(&scratch, "service", Scope::Operator, "services=web\n");
+    let missing = token(
+        &scratch,
+        "partial",
+        Scope::Operator,
+        "tools=arca_status,node_metrics,service_list\n",
+    );
+    let open = token(&scratch, "open", Scope::Operator, "");
+    let named = token(
+        &scratch,
+        "named",
+        Scope::Viewer,
+        "tools=arca_status,node_metrics,service_list,service_status\n",
+    );
+    let server = Server::new(verbs(), TokenStore::load(scratch.path()).unwrap())
+        .canvas_fleet_stream(|headers: &HeaderMap| {
+            assert_eq!(headers["last-event-id"], "41");
+            (
+                [("content-type", "text/event-stream")],
+                "id: 42\nevent: fleet.snapshot\ndata: {}\n\n",
+            )
+                .into_response()
+        });
+    let runtime = Runtime::new().unwrap();
+    let socket = scratch.at("mcp.sock");
+    let (router, served) = (server.router(), socket.clone());
+    runtime.spawn(async move { serve_unix(router, &served).await });
+    wait_for_socket(&socket);
+    for (token, status) in [
+        (None, 401),
+        (Some(bound), 403),
+        (Some(limited), 403),
+        (Some(missing), 403),
+        (Some(open), 200),
+        (Some(named), 200),
+    ] {
+        let bearer = token.map_or_else(String::new, |token| {
+            format!("Authorization: Bearer {token}\r\n")
+        });
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: localhost\r\n{bearer}Accept: text/event-stream\r\nLast-Event-ID: 41\r\nConnection: close\r\n\r\n",
+            arca_mcp::FLEET_STREAM_PATH,
+        );
+        let reply = exchange(&mut connect_unix(&socket), request.as_bytes());
+        assert_eq!(reply.status, status);
+        assert_eq!(reply.body.contains("event: fleet.snapshot"), status == 200);
+    }
+}

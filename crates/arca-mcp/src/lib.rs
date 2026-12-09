@@ -29,9 +29,9 @@ pub use auth::{
 };
 pub use elicit::{Asking, PendingPlan, TerminalApprover};
 pub use http::{
-    GetHandler, GetReply, PostHandler, Server, loopback_addr_ok, peer_allowed, proxy_addr_ok,
-    serve_filtered, serve_loopback, serve_loopback_with, serve_proxy, serve_services,
-    serve_tailnet, serve_unix, serve_unix_bound, services_path_ok, tailnet_addr_ok,
+    FLEET_STREAM_PATH, GetHandler, GetReply, PostHandler, Server, canvas_scope, loopback_addr_ok,
+    peer_allowed, proxy_addr_ok, serve_filtered, serve_loopback, serve_loopback_with, serve_proxy,
+    serve_services, serve_tailnet, serve_unix, serve_unix_bound, services_path_ok, tailnet_addr_ok,
 };
 pub use tools::{CallError, LinkedNodes, ToolHandler};
 pub use version::{PROTOCOL_VERSION, STATELESS_PROTOCOL_VERSION, SUPPORTED_VERSIONS};

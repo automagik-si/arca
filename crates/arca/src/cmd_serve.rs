@@ -997,6 +997,14 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             hosts: linked_hosts.clone(),
         }));
     }
+    let fleet = cfg
+        .fleet
+        .enabled
+        .then(|| Arc::new(crate::fleet::Fleet::new(cfg.fleet.clone(), cx.clone())));
+    if let Some(fleet) = &fleet {
+        let hub = fleet.hub();
+        server = server.canvas_fleet_stream(move |headers| hub.response(headers));
+    }
     let mut router = server.router();
     if let Some(cx) = &cx {
         router = router.merge(crate::cx::router(cx.clone(), tokens.clone()));
@@ -1069,33 +1077,36 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             (router.clone(), router.clone(), router.clone())
         }
     };
-    let local = Arc::new(crate::local_onboard::LocalOnboard::new(
-        &cfg,
-        cfg.link
-            .as_ref()
-            .and_then(|link| link.name.clone())
-            .or_else(|| cfg.serve_host.clone())
-            .unwrap_or_else(|| kernel.lock().expect("kernel open").host().to_owned()),
-        {
-            let kernel = Arc::clone(&kernel);
-            move || {
-                kernel.lock().is_ok_and(|kernel| {
-                    kernel
-                        .retained_entries()
-                        .is_ok_and(|entries| !entries.is_empty())
-                })
-            }
-        },
-        {
-            let kernel = Arc::clone(&kernel);
-            move || {
-                let kernel = kernel.try_lock().ok()?;
-                Some(crate::local_onboard::ServiceFacts::from_entries(
-                    kernel.entries(),
-                ))
-            }
-        },
-    ));
+    let local = Arc::new(
+        crate::local_onboard::LocalOnboard::new(
+            &cfg,
+            cfg.link
+                .as_ref()
+                .and_then(|link| link.name.clone())
+                .or_else(|| cfg.serve_host.clone())
+                .unwrap_or_else(|| kernel.lock().expect("kernel open").host().to_owned()),
+            {
+                let kernel = Arc::clone(&kernel);
+                move || {
+                    kernel.lock().is_ok_and(|kernel| {
+                        kernel
+                            .retained_entries()
+                            .is_ok_and(|entries| !entries.is_empty())
+                    })
+                }
+            },
+            {
+                let kernel = Arc::clone(&kernel);
+                move || {
+                    let kernel = kernel.try_lock().ok()?;
+                    Some(crate::local_onboard::ServiceFacts::from_entries(
+                        kernel.entries(),
+                    ))
+                }
+            },
+        )
+        .with_fleet(fleet),
+    );
     let local_router = Arc::clone(&local).router();
     let loopback_router = loopback_router.merge(local_router.clone());
     // The unix socket carries the page as before, and alone carries the setup code for a terminal of the node's user.

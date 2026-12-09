@@ -549,6 +549,20 @@ camelCase keys and refuses unknown keys:
   `[2001:db8::2]:7000`). An address needs a port and must be a unicast address; a bad one stops the config at load.
   See "Preferring a private network".
 
+### Advisory fleet telemetry
+
+Set `fleet.enabled` to `true` with the same `fleet.clusterId` on each paired node. With fleet enabled, `arca serve`
+owns the Link endpoint using the existing Link key and pairings. Stop any separate `arca link serve` process before
+starting `arca serve` with this setting. The default is `false`.
+
+Use `fleet.tags` for up to eight short placement labels. Set `fleet.jailPath` to the Firecracker helper's jail
+directory if the node should advertise measured free jail disk. This slice reads local host signals and ready CX
+snapshots and budgets. It makes no admission, service, or cluster changes based on those readings.
+
+`GET /v1/canvas/fleet/stream` serves event streams to the same whole-node tokens as the Canvas aggregate. It
+accepts `Last-Event-ID` for reconnects. Fleet node IDs are Link public keys. The stream projects free-text
+metadata to opaque identifiers before writing events.
+
 ### Dual WireGuard fabric
 
 Set `fabric.storage` and `fabric.mesh` in the node JSON to describe two kernel WireGuard interfaces on separate underlays.

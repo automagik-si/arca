@@ -17,7 +17,9 @@ pub use pairing::{PairLink, PairOutput, qr};
 #[cfg(feature = "transport")]
 pub use path::PathNow;
 #[cfg(feature = "transport")]
-pub use server::{Link, Network, StreamHandler, join_running, remove_running};
+pub use server::{
+    ConnectionHandler, Handler, Link, Network, StreamHandler, join_running, remove_running,
+};
 pub use state::{Peer, State, Status};
 
 use serde::Deserialize;

@@ -1121,3 +1121,119 @@ async fn a_fixed_port_that_is_taken_is_named_in_the_error() {
         .to_string();
     assert!(message.contains(&port.to_string()), "{message}");
 }
+
+#[path = "support/loopback.rs"]
+mod loopback;
+
+#[tokio::test]
+async fn path_now_reports_selected_named_path_with_two_open_paths() {
+    use arca_link::{ConnectionHandler, Handler};
+    use iroh::{Endpoint, RelayMode, TransportAddr, endpoint::presets};
+    use std::{net::SocketAddr, sync::Arc};
+
+    const PROBE: &[u8] = b"path-test/1";
+    timeout(Duration::from_secs(15), async {
+        let (a, b) = (Temp::new(), Temp::new());
+        let (host_wire, guest_wire) = (loopback::Wire::new(), loopback::Wire::new());
+        let named: SocketAddr = (std::net::Ipv4Addr::new(127, 0, 0, 2), free_port()).into();
+        let network = |wire: &loopback::Wire, addr| {
+            Network::configured(
+                Endpoint::builder(presets::Minimal)
+                    .relay_mode(RelayMode::Disabled)
+                    .clear_ip_transports()
+                    .bind_addr(addr)
+                    .unwrap()
+                    .add_custom_transport(wire.transport()),
+            )
+        };
+        let handler: ConnectionHandler = Arc::new(|_| Box::pin(async { Ok(()) }));
+        let host = Link::start_with_protocols(
+            a.state(),
+            Config {
+                name: Some("host".into()),
+                ..Config::default()
+            },
+            network(&host_wire, named),
+            [(PROBE, Handler::Connection(handler.clone()))],
+        )
+        .await
+        .unwrap();
+        let guest = Link::start_with_protocols(
+            b.state(),
+            Config {
+                peers: BTreeMap::from([("host".into(), vec![named])]),
+                ..Config::default()
+            },
+            network(&guest_wire, ([127, 0, 0, 1], 0).into()),
+            [(PROBE, Handler::Connection(handler))],
+        )
+        .await
+        .unwrap();
+        // Let the initial membership exchange finish without peers. Use the backup as the
+        // only dial address, then advertise the named IP to iroh on that established session.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for (temp, id, name) in [
+            (&a, guest.endpoint().id(), "guest"),
+            (&b, host.endpoint().id(), "host"),
+        ] {
+            let peer = arca_link::Peer {
+                id: id.to_string(),
+                name: name.into(),
+                paired: 1,
+                seen: 1,
+                ticket: None,
+            };
+            let peers = temp.0.join("peers.json");
+            fs::write(&peers, serde_json::to_vec(&[peer]).unwrap()).unwrap();
+            fs::set_permissions(peers, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let backup = EndpointAddr::from_parts(host.endpoint().id(), [host_wire.address()]);
+        let conn = guest.endpoint().connect(backup, PROBE).await.unwrap();
+        assert_eq!(
+            conn.paths().iter().next().unwrap().remote_addr(),
+            &host_wire.address()
+        );
+        let direct = EndpointAddr::new(host.endpoint().id()).with_ip_addr(named);
+        // The second dial only introduces the address. The pairing ALPN is exempt from
+        // tracking, so PathNow can select only a path from the first connection.
+        let dialing = tokio::spawn({
+            let endpoint = guest.endpoint().clone();
+            async move {
+                if let Ok(connection) = endpoint.connect(direct, PAIR_ALPN).await {
+                    connection.close(0u32.into(), b"address learned");
+                }
+            }
+        });
+        loop {
+            let paths = conn.paths();
+            let selected = paths.iter().find(|path| path.is_selected());
+            if let Some(selected) = selected
+                && selected.remote_addr() == &TransportAddr::Ip(named)
+                && paths.iter().next().is_some_and(|path| !path.is_selected())
+            {
+                let path = &guest.paths()["host"];
+                let TransportAddr::Ip(selected) = selected.remote_addr() else {
+                    unreachable!()
+                };
+                assert_eq!(*selected, named);
+                assert_eq!(path.addr.as_deref(), Some(selected.to_string().as_str()));
+                assert!(path.named);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            arca_link::remove_running(&b.state(), "host").await.unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.closed().await,
+            iroh::endpoint::ConnectionError::LocallyClosed
+        );
+        dialing.abort();
+        guest.shutdown().await;
+        host.shutdown().await;
+    })
+    .await
+    .expect("the named path must be selected while the backup remains first");
+}

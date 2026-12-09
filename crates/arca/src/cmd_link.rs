@@ -73,6 +73,11 @@ pub fn link(args: &[String]) -> Result<Option<Value>, Failure> {
     } else {
         crate::load_config_to(&flags, does)?
     };
+    if command == "serve" && config.fleet.enabled {
+        return Err(Failure::Config(
+            "with fleet.enabled, arca serve owns the link endpoint".to_owned(),
+        ));
+    }
     let mut link_config = config.link_config();
     if command == "serve" {
         link_config

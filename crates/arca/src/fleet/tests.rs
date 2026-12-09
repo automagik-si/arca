@@ -1,0 +1,710 @@
+use super::*;
+use heartbeat::{Gpu, GpuMode, Rejection, Vendor};
+use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
+use iroh_tickets::endpoint::EndpointTicket;
+use serde_json::{Value, json};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use view::{Liveness, Observed};
+
+#[path = "../../../arca-link/tests/support/loopback.rs"]
+mod loopback;
+
+const CLUSTER: &str = "lab";
+
+pub(super) fn heartbeat(key: &SecretKey) -> Heartbeat {
+    Heartbeat {
+        v: 1,
+        cluster_id: CLUSTER.into(),
+        node_id: key.public().to_string(),
+        name: "node".into(),
+        boot_id: "0000000000000001".into(),
+        seq: 5,
+        at_ms: 42,
+        state: CapacityState::Admitting,
+        os: Os {
+            line: "arca-os-2".into(),
+            version: "202612080000".into(),
+            host_kernel: "6.18.65-arca1".into(),
+            cpu_sig: "0000000000000001".into(),
+        },
+        vmm: Vmm {
+            firecracker: Some("1.18.0".into()),
+            ..Vmm::default()
+        },
+        caps: BTreeSet::from([Cap::Firecracker, Cap::Local, Cap::Fabric]),
+        tags: BTreeMap::from([("zone".into(), "dc1".into()), ("sku".into(), "epyc".into())]),
+        cpu: Cpu {
+            logical: 10,
+            free_milli: 7000,
+            psi_some10: 18,
+        },
+        mem: Mem {
+            total_mib: 1000,
+            free_mib: 600,
+            psi_some10: 40,
+            psi_full10: 0,
+        },
+        engine: Engine {
+            jail_free_mib: 1000,
+            reflink: true,
+            slots_free: 2,
+            restore_p50_ms: 84,
+            restores_per_sec: 12,
+        },
+        gpus: vec![Gpu {
+            id: "gpu0".into(),
+            vendor: Vendor::Nvidia,
+            model: "RTX 5090".into(),
+            mode: GpuMode::Oci,
+            vram_mib: 64,
+            vram_free_mib: 60,
+            holders: 1,
+        }],
+        gpu_count: None,
+        pools: vec![Pool {
+            pool: "pool".into(),
+            free_cpu_milli: 3000,
+            free_mem_mib: 500,
+            free_instances: 2,
+            queue: 0,
+        }],
+        pool_count: None,
+        classes_digest: class_digest(&[]),
+    }
+}
+
+fn class(index: u64, warm: Warm) -> Class {
+    Class {
+        key: format!("{index:016x}"),
+        image: "sha256:012345678abc".into(),
+        role: "cx".into(),
+        runtime: Cap::Firecracker,
+        cpu_milli: 1000,
+        mib: 512,
+        warm,
+        running: 4,
+    }
+}
+
+fn fixture() -> (SecretKey, Heartbeat, BTreeSet<EndpointId>) {
+    let key = SecretKey::from_bytes(&[7; 32]);
+    (key.clone(), heartbeat(&key), BTreeSet::from([key.public()]))
+}
+
+#[test]
+fn heartbeat_schema_and_wire_budget() {
+    let (key, mut hb, paired) = fixture();
+    let gpus = (0..10).map(|index| Gpu {
+        id: index.to_string(),
+        vendor: Vendor::Amd,
+        model: "GPU".into(),
+        mode: GpuMode::Vfio,
+        vram_mib: 8,
+        vram_free_mib: 2,
+        holders: index,
+    });
+    hb.gpus = gpus.collect();
+    hb.bound_inventory();
+    let bytes = hb.signed(&key).unwrap();
+    assert!(bytes.len() < 2048, "heartbeat is {} bytes", bytes.len());
+    assert_eq!(hb.gpu_count, Some(10));
+    assert_eq!(hb.gpus.len(), 8);
+    assert_eq!(hb.gpus[0].holders, 9);
+    assert_eq!(hb.gpus[7].holders, 2);
+    assert!(heartbeat::verify(&bytes, CLUSTER, &paired, key.public(), true, 4096).is_ok());
+    let fields = serde_json::to_value(&hb).unwrap();
+    assert_eq!(fields["engine"]["restoreP50Ms"], 84);
+    assert_eq!(fields["mem"]["totalMib"], 1000);
+    assert_eq!(fields["vmm"]["cloudHypervisor"], Value::Null);
+    assert_eq!(
+        fields["caps"],
+        json!(["mvm.fc", "storage.local", "net.fabric"])
+    );
+    let mut unknown = fields;
+    unknown["cpu"]["unknown"] = json!(1);
+    assert!(serde_json::from_value::<Heartbeat>(unknown).is_err());
+    hb.pools = (0..10)
+        .map(|index| Pool {
+            pool: format!("pool-capacity-{index}"),
+            free_cpu_milli: 10_000,
+            free_mem_mib: 1234,
+            free_instances: 100,
+            queue: index,
+        })
+        .collect();
+    let wire = hb.fit(&key).unwrap();
+    assert!(wire.len() < 2048);
+    assert_eq!(hb.pool_count, Some(10));
+    assert_eq!(hb.gpu_count, Some(10));
+    assert_eq!(hb.pools[0].queue, 9);
+    hb.name = "X".repeat(2048);
+    assert_eq!(hb.signed(&key), Err(Rejection::Size));
+}
+
+fn alter_string(wire: &mut [u8], before: &str, after: &str) {
+    assert_eq!(before.len(), after.len());
+    let index = wire
+        .windows(before.len())
+        .position(|span| span == before.as_bytes())
+        .unwrap();
+    wire[index..index + before.len()].copy_from_slice(after.as_bytes());
+}
+
+#[test]
+fn bad_signature_is_rejected() {
+    let (key, hb, paired) = fixture();
+    let mut wire = hb.signed(&key).unwrap();
+    let signature = wire
+        .windows(b"\"signature\":\"".len())
+        .position(|part| part == b"\"signature\":\"")
+        .unwrap()
+        + b"\"signature\":\"".len();
+    wire[signature] = if wire[signature] == b'0' { b'1' } else { b'0' };
+    assert_eq!(
+        heartbeat::verify(&wire, CLUSTER, &paired, key.public(), true, 4096),
+        Err(Rejection::Signature),
+    );
+}
+
+#[test]
+fn signer_payload_transport_and_cluster_must_agree() {
+    let (key, hb, mut paired) = fixture();
+    let other = SecretKey::from_bytes(&[8; 32]).public();
+    let wire = hb.signed(&key).unwrap();
+    assert_eq!(
+        heartbeat::verify(&wire, CLUSTER, &paired, other, false, 4096),
+        Err(Rejection::Unpaired)
+    );
+    paired.insert(other);
+    assert_eq!(
+        heartbeat::verify(&wire, CLUSTER, &paired, other, true, 4096),
+        Err(Rejection::Identity)
+    );
+    assert!(heartbeat::verify(&wire, CLUSTER, &paired, other, false, 4096).is_ok());
+    paired.remove(&key.public());
+    assert_eq!(
+        heartbeat::verify(&wire, CLUSTER, &paired, other, false, 4096),
+        Err(Rejection::Unpaired)
+    );
+    paired.insert(key.public());
+    assert_eq!(
+        heartbeat::verify(&wire, "other", &paired, key.public(), true, 4096),
+        Err(Rejection::Cluster)
+    );
+    let mut forged = wire;
+    alter_string(
+        &mut forged,
+        &format!("\"nodeId\":\"{}\"", key.public()),
+        &format!("\"nodeId\":\"{other}\""),
+    );
+    assert_eq!(
+        heartbeat::verify(&forged, CLUSTER, &paired, key.public(), true, 4096),
+        Err(Rejection::Identity)
+    );
+}
+
+#[test]
+fn replayed_sequences_and_boots_do_not_refresh() {
+    let (key, mut hb, paired) = fixture();
+    let id = key.public();
+    let mut directory = Directory::new(CLUSTER.into(), Thresholds::default());
+    let now = Instant::now();
+    assert!(
+        directory
+            .receive(&hb.signed(&key).unwrap(), &paired, id, true, 4096, now)
+            .is_ok()
+    );
+    for seq in [5, 4] {
+        hb.seq = seq;
+        assert_eq!(
+            directory.receive(
+                &hb.signed(&key).unwrap(),
+                &paired,
+                id,
+                true,
+                4096,
+                now + Duration::from_secs(10)
+            ),
+            Err(Rejection::Replay),
+        );
+    }
+    assert_eq!(
+        directory
+            .observe(now + Duration::from_secs(7))
+            .next()
+            .unwrap()
+            .liveness,
+        Liveness::Suspect
+    );
+    hb.boot_id = "0000000000000002".into();
+    hb.seq = 1;
+    assert!(
+        directory
+            .receive(&hb.signed(&key).unwrap(), &paired, id, true, 4096, now)
+            .is_ok()
+    );
+    hb.boot_id = "0000000000000001".into();
+    hb.seq = 99;
+    assert_eq!(
+        directory.receive(&hb.signed(&key).unwrap(), &paired, id, true, 4096, now),
+        Err(Rejection::Replay)
+    );
+    directory.retain(&BTreeSet::new());
+    assert_eq!(directory.observe(now).count(), 0);
+    assert_eq!(
+        directory.receive(&hb.signed(&key).unwrap(), &paired, id, true, 4096, now),
+        Err(Rejection::Replay)
+    );
+}
+
+#[test]
+fn class_chunks_authenticate_and_commit_as_one_version() {
+    let (key, mut hb, paired) = fixture();
+    let id = key.public();
+    let rows: Vec<_> = (0..90).map(|n| class(n, Warm::Ready)).collect();
+    let classes = Classes {
+        v: 1,
+        node_id: hb.node_id.clone(),
+        seq: 10,
+        at_ms: 43,
+        classes: rows.clone(),
+    };
+    hb.classes_digest = class_digest(&rows);
+    let chunks = classes
+        .signed_chunks(&key, CLUSTER, &hb.boot_id, 4000)
+        .unwrap();
+    assert!(chunks.len() > 1);
+    assert!(chunks.iter().all(|chunk| chunk.len() <= 4000));
+    let mut directory = Directory::new(CLUSTER.into(), Thresholds::default());
+    let now = Instant::now();
+    let receive = |directory: &mut Directory, wire: &[u8]| {
+        directory.receive(wire, &paired, id, true, 4000, now)
+    };
+    assert!(receive(&mut directory, &hb.signed(&key).unwrap()).is_ok());
+    let mut forged = chunks[0].clone();
+    alter_string(&mut forged, "\"running\":4", "\"running\":3");
+    assert_eq!(receive(&mut directory, &forged), Err(Rejection::Signature));
+    for chunk in chunks[1..].iter().rev() {
+        assert!(receive(&mut directory, chunk).is_ok());
+        assert!(directory.observe(now).next().unwrap().classes.is_empty());
+    }
+    assert!(receive(&mut directory, &chunks[0]).is_ok());
+    assert_eq!(directory.observe(now).next().unwrap().classes, rows);
+    assert_eq!(receive(&mut directory, &chunks[0]), Err(Rejection::Replay));
+}
+
+#[test]
+fn placement_golden_terms_scores_and_ties() {
+    let (_, hb, _) = fixture();
+    let mut heartbeats = [hb.clone(), hb.clone(), hb.clone(), hb];
+    for (row, ch) in heartbeats.iter_mut().zip(["a", "b", "c", "d"]) {
+        row.node_id = ch.repeat(64);
+    }
+    let classes = [class(1, Warm::Ready), class(1, Warm::Building)];
+    let view = [
+        placement_node(
+            &heartbeats[3],
+            &classes[..1],
+            place::Distance::Fabric,
+            Liveness::Fresh,
+        ),
+        placement_node(&heartbeats[1], &[], place::Distance::Local, Liveness::Fresh),
+        placement_node(
+            &heartbeats[2],
+            &classes[1..],
+            place::Distance::Relay,
+            Liveness::Fresh,
+        ),
+        placement_node(&heartbeats[0], &[], place::Distance::Local, Liveness::Fresh),
+    ];
+    let request = place::Request {
+        key: "request".into(),
+        affinity_key: Some("session".into()),
+        class: classes[0].key.clone(),
+        pool: "pool".into(),
+        soft_tags: heartbeats[0].tags.clone(),
+        ..place::Request::default()
+    };
+    let ranked = place::rank(&request, &view);
+    let golden: Vec<_> = ranked
+        .iter()
+        .map(|row| (&row.node_id[..1], row.score, row.terms))
+        .collect();
+    use place::Terms;
+    assert_eq!(
+        golden,
+        [
+            (
+                "d",
+                840,
+                Terms {
+                    w: 2,
+                    a: 0,
+                    h: 60,
+                    p: 40,
+                    d: 1,
+                    t: 2
+                }
+            ),
+            (
+                "c",
+                590,
+                Terms {
+                    w: 1,
+                    a: 1,
+                    h: 60,
+                    p: 40,
+                    d: 2,
+                    t: 2
+                }
+            ),
+            (
+                "a",
+                140,
+                Terms {
+                    w: 0,
+                    a: 0,
+                    h: 60,
+                    p: 40,
+                    d: 0,
+                    t: 2
+                }
+            ),
+            (
+                "b",
+                140,
+                Terms {
+                    w: 0,
+                    a: 0,
+                    h: 60,
+                    p: 40,
+                    d: 0,
+                    t: 2
+                }
+            ),
+        ]
+    );
+    let reversed = [view[3], view[2], view[1], view[0]];
+    assert_eq!(
+        serde_json::to_vec(&ranked).unwrap(),
+        serde_json::to_vec(&place::rank(&request, &reversed)).unwrap()
+    );
+}
+
+fn placement_node<'a>(
+    hb: &'a Heartbeat,
+    classes: &'a [Class],
+    distance: place::Distance,
+    liveness: Liveness,
+) -> place::Node<'a> {
+    place::Node {
+        observed: Observed {
+            heartbeat: hb,
+            liveness,
+            age: Duration::ZERO,
+            classes,
+        },
+        distance,
+    }
+}
+
+#[test]
+fn placement_requires_all_hard_filters_and_oci_is_first_party_only() {
+    use place::{Distance, Filter, GpuRequest, Request, Storage};
+    let (_, good, _) = fixture();
+    let mut request = Request {
+        pool: "pool".into(),
+        caps: BTreeSet::from([Cap::Firecracker]),
+        required_tags: BTreeMap::from([("zone".into(), "dc1".into())]),
+        cpu_milli: 1000,
+        mib: 256,
+        reserve_mib: 128,
+        disk_mib: 50,
+        gpu: Some(GpuRequest {
+            vendor: Vendor::Nvidia,
+            vram_mib: 50,
+            first_party: false,
+        }),
+        single_writer: Some(Storage::Local),
+        ..Request::default()
+    };
+    let classify = |request: &Request, hb: &Heartbeat, live| {
+        place::explain(request, &[placement_node(hb, &[], Distance::Local, live)])
+            .excluded
+            .values()
+            .next()
+            .copied()
+    };
+    assert_eq!(
+        classify(&request, &good, Liveness::Fresh),
+        Some(Filter::Gpu)
+    );
+    request.gpu.as_mut().unwrap().first_party = true;
+    assert_eq!(classify(&request, &good, Liveness::Fresh), None);
+    assert_eq!(
+        classify(&request, &good, Liveness::Suspect),
+        Some(Filter::Unavailable)
+    );
+    type Degrade = fn(&mut Heartbeat);
+    let cases: [(Filter, Degrade); 12] = [
+        (Filter::Unavailable, |hb| hb.state = CapacityState::Draining),
+        (Filter::Requirements, |hb| {
+            hb.caps.remove(&Cap::Firecracker);
+        }),
+        (Filter::Requirements, |hb| hb.tags.clear()),
+        (Filter::PoolRoom, |hb| hb.pools[0].free_cpu_milli = 999),
+        (Filter::PoolRoom, |hb| hb.pools[0].free_mem_mib = 255),
+        (Filter::PoolRoom, |hb| hb.pools[0].free_instances = 0),
+        (Filter::HostRoom, |hb| hb.mem.free_mib = 380),
+        (Filter::HostRoom, |hb| hb.engine.slots_free = 0),
+        (Filter::HostRoom, |hb| hb.engine.jail_free_mib = 49),
+        (Filter::Gpu, |hb| hb.gpus[0].vram_free_mib = 49),
+        (Filter::Gpu, |hb| hb.gpus[0].vendor = Vendor::Amd),
+        (Filter::Storage, |hb| {
+            hb.caps.remove(&Cap::Local);
+        }),
+    ];
+    for (reason, degrade) in cases {
+        let mut hb = good.clone();
+        degrade(&mut hb);
+        assert_eq!(classify(&request, &hb, Liveness::Fresh), Some(reason));
+    }
+}
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!("arca-fleet-{}", hex::encode(random)));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TestNode {
+    wire: loopback::Wire,
+    state: State,
+    dir: Temp,
+    id: EndpointId,
+    name: String,
+    fleet: Arc<Fleet>,
+}
+
+impl TestNode {
+    fn new(name: &str) -> Self {
+        let dir = Temp::new();
+        let state = State::new(&dir.0).unwrap();
+        let id = state.secret().unwrap().public();
+        let fleet = Arc::new(Fleet::with_thresholds(
+            Config {
+                enabled: true,
+                cluster_id: CLUSTER.into(),
+                ..Config::default()
+            },
+            None,
+            Thresholds {
+                suspect: Duration::from_millis(2800),
+                silent: Duration::from_millis(4300),
+            },
+        ));
+        Self {
+            wire: loopback::Wire::new(),
+            state,
+            dir,
+            id,
+            name: name.into(),
+            fleet,
+        }
+    }
+
+    fn addr(&self) -> EndpointAddr {
+        EndpointAddr::from_parts(self.id, [self.wire.address()])
+    }
+
+    fn pair(&self, others: &[&Self]) {
+        let records: Vec<_> = others
+            .iter()
+            .map(|node| arca_link::Peer {
+                id: node.id.to_string(),
+                name: node.name.clone(),
+                paired: 1,
+                seen: 1,
+                ticket: Some(EndpointTicket::new(node.addr()).to_string()),
+            })
+            .collect();
+        let path = self.dir.0.join("peers.json");
+        fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    async fn start(&self) -> (Link, Running) {
+        let network = Network::configured(
+            Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
+                .relay_mode(RelayMode::Disabled)
+                .add_custom_transport(self.wire.transport()),
+        );
+        let config = arca_link::Config {
+            name: Some(self.name.clone()),
+            ..arca_link::Config::default()
+        };
+        self.fleet
+            .start(self.state.clone(), config, network, &self.dir.0)
+            .await
+            .unwrap()
+    }
+
+    fn status(&self, other: &Self) -> Option<Liveness> {
+        self.fleet
+            .directory
+            .lock()
+            .unwrap()
+            .observe(Instant::now())
+            .find(|row| row.heartbeat.node_id == other.id.to_string())
+            .map(|row| row.liveness)
+    }
+}
+
+async fn eventually(timeout: Duration, predicate: impl Fn() -> bool) {
+    tokio::time::timeout(timeout, async {
+        while !predicate() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fleet did not converge within the deadline");
+}
+
+#[tokio::test]
+async fn three_live_gossip_nodes_converge_partition_and_heal_without_writes() {
+    let (a, b, c) = (TestNode::new("a"), TestNode::new("b"), TestNode::new("c"));
+    a.pair(&[&b, &c]);
+    b.pair(&[&a, &c]);
+    c.pair(&[&a, &b]);
+    let (la, task_a) = a.start().await;
+    let (lb, task_b) = b.start().await;
+    eventually(Duration::from_secs(6), || {
+        a.status(&b) == Some(Liveness::Fresh) && b.status(&a) == Some(Liveness::Fresh)
+    })
+    .await;
+    let (lc, task_c) = c.start().await;
+    let all = [&a, &b, &c];
+    eventually(Duration::from_secs(6), || {
+        all.iter().all(|node| {
+            all.iter()
+                .all(|peer| node.status(peer) == Some(Liveness::Fresh))
+        })
+    })
+    .await;
+    for node in all {
+        fs::write(
+            node.dir.0.join("desired.json"),
+            br#"{"services":{"existing":"running"}}"#,
+        )
+        .unwrap();
+    }
+    let authority = || {
+        all.map(|node| {
+            fs::read_dir(&node.dir.0)
+                .unwrap()
+                .filter_map(|entry| {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name().into_string().unwrap();
+                    if !entry.file_type().unwrap().is_file()
+                        || matches!(name.as_str(), "paths.json" | "status.json")
+                        || name.starts_with('.')
+                    {
+                        return None;
+                    }
+                    Some((name, fs::read(entry.path()).unwrap()))
+                })
+                .collect::<BTreeMap<_, _>>()
+        })
+    };
+    let before = authority();
+    let across = |liveness| {
+        [&a, &b]
+            .into_iter()
+            .all(|node| node.status(&c) == Some(liveness) && c.status(node) == Some(liveness))
+    };
+    c.wire.set_cut(true);
+    eventually(Duration::from_secs(5), || across(Liveness::Suspect)).await;
+    eventually(Duration::from_secs(5), || across(Liveness::Silent)).await;
+    assert_eq!(a.status(&b), Some(Liveness::Fresh));
+    assert_eq!(authority(), before);
+    c.wire.set_cut(false);
+    eventually(Duration::from_secs(10), || across(Liveness::Fresh)).await;
+    drop((task_a, task_b, task_c));
+    tokio::join!(la.shutdown(), lb.shutdown(), lc.shutdown());
+}
+
+#[tokio::test]
+async fn gossip_admission_refuses_unknown_endpoints_in_both_directions() {
+    let target = TestNode::new("target");
+    let wire = loopback::Wire::new();
+    let outside = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .relay_mode(RelayMode::Disabled)
+        .add_custom_transport(wire.transport())
+        .bind()
+        .await
+        .unwrap();
+    let (link, task) = target.start().await;
+    let address = EndpointAddr::from_parts(outside.id(), [wire.address()]);
+    let dial = tokio::time::timeout(
+        Duration::from_secs(2),
+        link.endpoint().connect(address, ALPN),
+    )
+    .await
+    .expect("outbound hooks must reject before dialing");
+    assert!(dial.is_err());
+    let deadline = Duration::from_secs(3);
+    let result = tokio::time::timeout(deadline, outside.connect(target.addr(), ALPN))
+        .await
+        .unwrap();
+    if let Ok(connection) = result {
+        let closed = tokio::time::timeout(deadline, connection.closed())
+            .await
+            .expect("unpaired connection must close");
+        assert!(closed.to_string().contains("not paired"));
+    }
+    let outside_gossip = Gossip::builder().spawn(outside.clone());
+    let lookup = MemoryLookup::new();
+    lookup.set_endpoint_info(target.addr());
+    outside.address_lookup().unwrap().add(lookup);
+    let mut topic = outside_gossip
+        .subscribe(topic(CLUSTER), vec![target.id])
+        .await
+        .unwrap();
+    let mut hb = heartbeat(outside.secret_key());
+    hb.name = "outside".into();
+    topic
+        .broadcast(hb.signed(outside.secret_key()).unwrap().into())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), topic.joined())
+            .await
+            .is_err()
+    );
+    assert!(
+        target
+            .fleet
+            .directory
+            .lock()
+            .unwrap()
+            .observe(Instant::now())
+            .all(|row| row.heartbeat.node_id != hb.node_id)
+    );
+    drop(task);
+    link.shutdown().await;
+    outside.close().await;
+}

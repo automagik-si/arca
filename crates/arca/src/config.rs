@@ -65,6 +65,8 @@ pub struct NodeConfig<L = LauncherKind> {
     /// The node link endpoint and opaque ALPN routes.
     #[serde(default)]
     pub link: Option<arca_link::Config>,
+    #[serde(default)]
+    pub fleet: crate::fleet::Config,
     /// The kernel WireGuard storage and mesh planes.
     #[serde(default)]
     pub fabric: Option<crate::fabric::FabricConfig>,
@@ -118,6 +120,7 @@ impl<'de> Deserialize<'de> for NodeConfig {
             serve_host: raw.serve_host,
             tailnet: raw.tailnet,
             link: raw.link,
+            fleet: raw.fleet,
             fabric: raw.fabric,
             group_tunnels: raw.group_tunnels,
             approval: raw.approval,
@@ -779,6 +782,7 @@ pub enum ConfigError {
     DroiddProjectsEmpty,
     /// The link config contains an invalid name or route.
     Link(String),
+    Fleet(String),
     Fabric(String),
     ServiceCidr,
     /// The configured postgres image is not digest-pinned.
@@ -828,7 +832,7 @@ impl fmt::Display for ConfigError {
                 f,
                 "kernel.droiddProjects must list droidd's projects when kernel.projects is not empty"
             ),
-            Self::Link(why) => f.write_str(why),
+            Self::Link(why) | Self::Fleet(why) => f.write_str(why),
             Self::Fabric(why) => f.write_str(why),
             Self::ServiceCidr => write!(
                 f,
@@ -954,6 +958,10 @@ fn check_update(update: &UpdateConfig) -> Result<(), ConfigError> {
 
 /// The rules a parsed config must meet.
 pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
+    config
+        .fleet
+        .check()
+        .map_err(|error| ConfigError::Fleet(error.to_owned()))?;
     if let Some(workloads) = &config.workloads {
         workloads.check(config).map_err(ConfigError::Workloads)?;
     }

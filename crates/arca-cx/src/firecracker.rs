@@ -155,6 +155,28 @@ impl Firecracker {
         Ok(())
     }
 
+    pub(crate) fn fleet_classes(&self) -> Vec<crate::FleetClass> {
+        let Ok(cache) = self.classes.try_lock() else {
+            return Vec::new();
+        };
+        self.config
+            .classes
+            .iter()
+            .zip(cache.iter())
+            .filter_map(|(row, class)| {
+                let class = class.as_ref()?;
+                let (_, digest) = row.rootfs_ref.rsplit_once("@sha256:")?;
+                Some(crate::FleetClass {
+                    key: class.key,
+                    image: digest.get(..12)?.to_owned(),
+                    cpus: row.vcpus,
+                    ram_mib: row.ram_mib,
+                    running: 0,
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn catalog_index(&self, request: &SpawnRequest) -> Option<usize> {
         let network = if self.config.egress.is_empty() {
             CxNetwork::Airgapped

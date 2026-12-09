@@ -923,23 +923,9 @@ pub struct CanvasStats {
 
 impl CanvasStats {
     pub fn snapshot(&self, caller: &Caller) -> Result<Value, CallError> {
-        if !(caller.limits.tenant.is_none() && caller.limits.services.is_none()) {
-            return Err(CallError::Forbidden {
-                verb: "arca_status".to_string(),
-            });
-        }
-        for name in [
-            "arca_status",
-            "node_metrics",
-            "service_list",
-            "service_status",
-        ] {
-            if !arca_api::verb(name).is_some_and(|verb| caller.admits(verb)) {
-                return Err(CallError::Forbidden {
-                    verb: name.to_string(),
-                });
-            }
-        }
+        arca_mcp::canvas_scope(arca_api::verbs(), caller).map_err(|verb| CallError::Forbidden {
+            verb: verb.to_owned(),
+        })?;
         let mut status = self.status.call(json!({}), caller)?;
         status["node"] = json!(self.node_name);
         let metrics = self.metrics.call(json!({}), caller)?;
