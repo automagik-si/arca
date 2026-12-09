@@ -24,9 +24,11 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::workload::{self, ImageDevice, Workload};
+
 use crate::{
-    CxStart, Guest, Identity, Release, Role, RunningRelease, Start, WorkspaceStart,
-    WorkspaceStartError, cx_secret_name, is_digest, unhex,
+    AllowedSignal, AppStart, CxStart, Guest, Identity, Release, Role, RunningRelease, Start,
+    WorkspaceStart, WorkspaceStartError, cx_secret_name, is_digest, unhex,
 };
 
 pub const SCRIPT_PATH: &str = "/usr/local/sbin/arca-job";
@@ -110,6 +112,8 @@ pub struct SystemGuest {
     resize_wait: Duration,
     identified: Mutex<bool>,
     cx_started: Mutex<bool>,
+    image: Option<ImageDevice>,
+    workload: Mutex<Workload>,
     child: Mutex<Option<Child>>,
 }
 
@@ -149,6 +153,8 @@ impl SystemGuest {
             resize_wait: Duration::from_secs(10),
             identified: Mutex::new(false),
             cx_started: Mutex::new(false),
+            image: None,
+            workload: Mutex::new(Workload::default()),
             child: Mutex::new(None),
         }
     }
@@ -164,6 +170,7 @@ impl SystemGuest {
             && machine_id.is_none()
             && args.any(|arg| arg == "arca.snapshot=template");
         guest.has_boot_machine_id = machine_id.is_some_and(|id| !id.is_empty());
+        guest.image = ImageDevice::from_cmdline(cmdline);
         guest
     }
 
@@ -206,6 +213,17 @@ pub trait Machine: Send + Sync {
     fn create_dir(&self, path: &str, mode: u32) -> Result<(), String>;
     /// The machine's one network card.
     fn card(&self) -> Result<String, String>;
+    fn workload_target(&self, _path: &str, _file: bool) -> Result<(), String> {
+        Err("workload mount is unavailable".into())
+    }
+    fn workload_output(
+        &self,
+        _program: &str,
+        _args: &[&str],
+        _limit: u64,
+    ) -> Result<Vec<u8>, String> {
+        Err("workload output is unavailable".into())
+    }
 }
 
 /// The machine the agent runs in.
@@ -240,6 +258,42 @@ impl Machine for Host {
 
     fn card(&self) -> Result<String, String> {
         card()
+    }
+
+    fn workload_target(&self, path: &str, file: bool) -> Result<(), String> {
+        workload::prepare_target(path, file)
+    }
+
+    fn workload_output(&self, program: &str, args: &[&str], limit: u64) -> Result<Vec<u8>, String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("{program}: {error}"))?;
+        let mut output = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .expect("piped stdout")
+            .take(limit + 1)
+            .read_to_end(&mut output);
+        if read.is_err() || output.len() as u64 > limit {
+            let _ = child.kill();
+        }
+        let status = child
+            .wait()
+            .map_err(|error| format!("{program}: {error}"))?;
+        read.map_err(|error| format!("{program}: {error}"))?;
+        if output.len() as u64 > limit {
+            return Err(format!("{program}: output exceeds its limit"));
+        }
+        if status.success() {
+            Ok(output)
+        } else {
+            Err(format!("{program} failed: {status}"))
+        }
     }
 }
 
@@ -295,6 +349,7 @@ fn ready_unit(role: Role) -> &'static str {
         Role::Runner => "docker.service",
         Role::Workspace => "multi-user.target",
         Role::Cx => CX_SUPERVISOR,
+        Role::App | Role::Function => "multi-user.target",
     }
 }
 
@@ -304,6 +359,9 @@ impl Guest for SystemGuest {
     }
 
     fn ready(&self) -> bool {
+        if matches!(self.role, Role::App | Role::Function) {
+            return Workload::ready(self.machine.as_ref(), self.role, self.image);
+        }
         if self.role == Role::Runner && self.ready.load(Ordering::SeqCst) {
             return true;
         }
@@ -451,6 +509,62 @@ impl Guest for SystemGuest {
         self.machine.run("systemctl", &["stop", CX_WORKLOAD])
     }
 
+    fn workload_identified(&self) -> bool {
+        self.identified.lock().is_ok_and(|identified| *identified)
+    }
+
+    fn app_start(&self, start: &AppStart) -> Result<(), String> {
+        if self.role != Role::App || !self.workload_identified() {
+            return Err("app start requires app identity".into());
+        }
+        self.workload.lock().map_err(|_| "workload lock")?.start(
+            self.machine.as_ref(),
+            self.image.ok_or("OCI image device is unavailable")?,
+            start,
+        )
+    }
+
+    fn app_health(&self) -> bool {
+        let endpoint = self
+            .workload
+            .lock()
+            .ok()
+            .and_then(|workload| workload.health_endpoint());
+        endpoint.is_some_and(|(path, port)| workload::http_ok(&path, port))
+    }
+
+    fn app_drain(&self) -> Result<(), String> {
+        self.workload
+            .lock()
+            .map_err(|_| "workload lock")?
+            .drain(self.machine.as_ref())
+    }
+
+    fn app_signal(&self, signal: AllowedSignal) -> Result<(), String> {
+        self.workload
+            .lock()
+            .map_err(|_| "workload lock")?
+            .signal(self.machine.as_ref(), signal)
+    }
+
+    fn app_exec(&self, id: &str) -> Result<(), String> {
+        self.workload
+            .lock()
+            .map_err(|_| "workload lock")?
+            .exec(self.machine.as_ref(), id)
+    }
+
+    fn invoke(&self, payload: &[u8]) -> Result<(), String> {
+        if self.role != Role::Function || !self.workload_identified() {
+            return Err("invoke requires function identity".into());
+        }
+        self.workload.lock().map_err(|_| "workload lock")?.invoke(
+            self.machine.as_ref(),
+            self.image.ok_or("OCI image device is unavailable")?,
+            payload,
+        )
+    }
+
     fn identity(&self, identity: &Identity) -> Result<(), String> {
         let machine = self.machine.as_ref();
         if identity.machine_id.trim().is_empty() {
@@ -460,8 +574,8 @@ impl Guest for SystemGuest {
             .identified
             .lock()
             .map_err(|_| "workspace identity lock")?;
-        if self.role == Role::Cx && *identified {
-            return Err("CX already has an identity".into());
+        if matches!(self.role, Role::Cx | Role::App | Role::Function) && *identified {
+            return Err("guest already has an identity".into());
         }
         if self.role == Role::Workspace && !self.template && !self.has_boot_machine_id {
             return Err("the workspace booted without its systemd.machine_id=".into());
@@ -500,15 +614,17 @@ impl Guest for SystemGuest {
                 )?;
                 "/etc"
             }
-            Role::Workspace | Role::Cx => {
+            Role::Workspace | Role::Cx | Role::App | Role::Function => {
                 machine.create_dir(RUN_ETC, 0o755)?;
-                if (self.template || self.role == Role::Cx) && !*identified {
+                if (self.template || self.role != Role::Workspace) && !*identified {
                     let path = format!("{RUN_ETC}/machine-id");
                     let machine_id = format!("{}\n", identity.machine_id.to_ascii_lowercase());
                     machine.write(&path, machine_id.as_bytes(), 0o444)?;
                     // PID 1 uses a transient machine ID on this read-only root. A bind
                     // mount lets processes started for this tenant see its own ID.
-                    machine.run("mount", &["--bind", &path, "/etc/machine-id"])?;
+                    if matches!(self.role, Role::Workspace | Role::Cx) {
+                        machine.run("mount", &["--bind", &path, "/etc/machine-id"])?;
+                    }
                 }
                 machine.write(&format!("{RUN_ETC}/hostname"), hostname.as_bytes(), 0o644)?;
                 let hosts = format!(
@@ -575,6 +691,14 @@ impl Guest for SystemGuest {
     }
 
     fn wait(&self, wait: Duration) -> Result<Option<i64>, String> {
+        if self.role == Role::Function {
+            let invoked = self.workload.lock().map_err(|_| "workload lock")?.invoked();
+            return if invoked {
+                workload::wait(self.machine.as_ref(), wait)
+            } else {
+                Ok(None)
+            };
+        }
         let until = Instant::now() + wait;
         loop {
             {
@@ -608,6 +732,9 @@ impl Guest for SystemGuest {
     }
 
     fn logs(&self) -> Result<Option<Vec<u8>>, String> {
+        if matches!(self.role, Role::App | Role::Function) {
+            return workload::logs(self.machine.as_ref(), self.role);
+        }
         if self.role == Role::Cx {
             return Ok(self
                 .machine
@@ -709,6 +836,20 @@ mod tests {
             self.step(format!("mkdir {path} {mode:o}"));
             Ok(())
         }
+        fn workload_target(&self, path: &str, file: bool) -> Result<(), String> {
+            self.step(format!("mount target {path} file={file}"));
+            Ok(())
+        }
+
+        fn workload_output(&self, program: &str, args: &[&str], _: u64) -> Result<Vec<u8>, String> {
+            self.step(format!("output {program} {}", args.join(" ")));
+            if program == "systemctl" {
+                Ok(b"ExecMainCode=1\nExecMainStatus=7\n".to_vec())
+            } else {
+                Ok(b"fixture output\n".to_vec())
+            }
+        }
+
         fn card(&self) -> Result<String, String> {
             self.step("card".to_string());
             Ok("eth0".to_string())
@@ -726,6 +867,160 @@ mod tests {
             scope.spawn(|| crate::serve(agent, guest).expect("serve"));
             crate::call(host, request).expect("call").0
         })
+    }
+
+    #[test]
+    fn app_start_transcript_seals_root_and_materializes_owned_secrets_before_spawn() {
+        let machine = Record::with_file(
+            "/etc/arca/workload.json",
+            r#"{"exec":{"rotate":["/bin/tool","rotate"]}}"#,
+        );
+        let app = SystemGuest::from_cmdline(
+            Role::App,
+            Box::new(machine.clone()),
+            "arca.role=app arca.image=erofs",
+        );
+        let mut start = workload::app_fixture();
+        assert!(!round(&app, &Request::AppStart(start.clone())).ok);
+        assert!(machine.steps().is_empty());
+        assert!(
+            round(
+                &app,
+                &Request::Identity(identity("192.0.2.2/30", "192.0.2.1"))
+            )
+            .ok
+        );
+        machine.steps.lock().unwrap().clear();
+
+        for invalid in ["/escape", "..", "bad/path", "", "a.b"] {
+            start.secrets.insert(invalid.into(), "fixture".into());
+            assert!(app.app_start(&start).is_err(), "accepted {invalid:?}");
+            start.secrets.remove(invalid);
+        }
+        assert!(machine.steps().is_empty());
+        assert!(round(&app, &Request::AppStart(start.clone())).ok);
+        let steps = machine.steps();
+        let spawn = steps.last().unwrap();
+        assert!(spawn.starts_with("run systemd-run "));
+        assert!(spawn.contains("User=1000"));
+        assert!(spawn.contains("Group=1001"));
+        assert!(spawn.ends_with("-- /bin/workit serve"));
+        assert!(!spawn.contains("fixture-secret"));
+        let root = "/run/arca-workload/root";
+        let expected = [
+            "run mount -t erofs -o ro,dax,nodev,nosuid /dev/pmem0 /run/arca-workload/lower"
+                .to_string(),
+            format!("run mount -t ext4 -o rw,nodev,nosuid /dev/vdb {root}/data"),
+            "mkdir /run/arca-secrets 700".into(),
+            "write /run/arca-secrets/API_KEY 400 \"fixture-secret\"".into(),
+            "run chown --no-dereference 1000:1001 /run/arca-secrets/API_KEY".into(),
+            "run chown --no-dereference 1000:1001 /run/arca-secrets".into(),
+            format!("run mount -o remount,bind,ro,nodev,nosuid {root}/run/arca-secrets"),
+            format!("run mount -o remount,bind,ro,nodev,nosuid {root}"),
+        ];
+        let mut remaining = &steps[..steps.len() - 1];
+        for step in expected {
+            let index = remaining
+                .iter()
+                .position(|actual| actual == &step)
+                .unwrap_or_else(|| panic!("missing app start step: {step}\n{steps:#?}"));
+            remaining = &remaining[index + 1..];
+        }
+        assert!(!round(&app, &Request::AppStart(start)).ok);
+        assert!(
+            !round(
+                &app,
+                &Request::Exec {
+                    id: "/bin/sh".into()
+                }
+            )
+            .ok
+        );
+        assert!(
+            round(
+                &app,
+                &Request::Exec {
+                    id: "rotate".into()
+                }
+            )
+            .ok
+        );
+        assert!(
+            machine
+                .steps()
+                .last()
+                .unwrap()
+                .ends_with("-- /bin/tool rotate")
+        );
+        assert!(
+            round(
+                &app,
+                &Request::Signal {
+                    signal: AllowedSignal::Usr1
+                }
+            )
+            .ok
+        );
+        assert!(
+            machine
+                .steps()
+                .last()
+                .unwrap()
+                .ends_with("--signal USR1 arca-app.service")
+        );
+        assert!(round(&app, &Request::Drain {}).ok);
+        assert!(
+            !round(
+                &app,
+                &Request::Exec {
+                    id: "rotate".into()
+                }
+            )
+            .ok
+        );
+    }
+
+    #[test]
+    fn function_delivers_payload_on_stdin_once_and_reports_exit_status_and_output() {
+        let machine = Record::with_file(
+            "/etc/arca/workload.json",
+            r#"{
+            "function":{"entrypoint":"/bin/handler","args":[],"env":{},"workdir":"/","uid":123,"gid":456}
+        }"#,
+        );
+        let function = SystemGuest::from_cmdline(
+            Role::Function,
+            Box::new(machine.clone()),
+            "arca.role=function arca.image=squashfs",
+        );
+        assert!(function.ready());
+        assert!(
+            round(
+                &function,
+                &Request::Identity(identity("192.0.2.2/30", "192.0.2.1"))
+            )
+            .ok
+        );
+        let invoke = Request::Invoke {
+            payload: b"fixture".to_vec(),
+        };
+        assert!(round(&function, &invoke).ok);
+        assert!(!round(&function, &invoke).ok);
+        let steps = machine.steps();
+        assert!(steps.contains(&"write /run/arca-workload/payload 600 \"fixture\"".into()));
+        assert!(
+            steps
+                .last()
+                .unwrap()
+                .contains("StandardInput=file:/run/arca-workload/payload")
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.starts_with("run mount -t squashfs -o ro,nodev,nosuid /dev/vdb"))
+        );
+        assert_eq!(round(&function, &Request::Wait { ms: 0 }).exit, Some(7));
+        assert_eq!(function.logs().unwrap().unwrap(), b"fixture output\n");
     }
 
     #[test]

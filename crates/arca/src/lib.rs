@@ -65,6 +65,7 @@ mod local_onboard;
 pub mod mcp_oauth;
 pub mod move_preflight;
 pub mod nats_ha;
+pub mod oci_image;
 pub mod omni;
 pub mod page_gate;
 mod passkey_change;

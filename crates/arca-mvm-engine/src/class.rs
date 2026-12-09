@@ -114,24 +114,63 @@ pub fn snapshot_when_ready(
 }
 
 pub fn restore(root: &std::path::Path, tap: &str) -> Result<(), LaunchError> {
-    use crate::{api, helper::*};
-    use serde_json::json;
+    restore_disks(root, tap, false)
+}
+
+fn restore_disks(root: &std::path::Path, tap: &str, refresh_data: bool) -> Result<(), LaunchError> {
+    use crate::{api, helper::API_SOCKET};
 
     let socket = root.join(API_SOCKET);
     api::wait_socket(&socket, std::time::Duration::from_secs(10))?;
-    api::call(
-        &socket,
+    restore_calls(tap, refresh_data, |method, path, body| {
+        api::call(&socket, method, path, Some(&body)).map(|_| ())
+    })
+}
+
+fn restore_calls(
+    tap: &str,
+    refresh_data: bool,
+    mut call: impl FnMut(&str, &str, serde_json::Value) -> Result<(), LaunchError>,
+) -> Result<(), LaunchError> {
+    use crate::helper::{SNAPSHOT_MEMORY, SNAPSHOT_STATE, WORKLOAD_DATA_DISK};
+    use serde_json::json;
+
+    call(
         "PUT",
         "/snapshot/load",
-        Some(&json!({
+        json!({
             "snapshot_path": SNAPSHOT_STATE,
             "mem_backend": { "backend_type": "File", "backend_path": SNAPSHOT_MEMORY },
             "network_overrides": [{ "iface_id": "eth0", "host_dev_name": tap }],
             "clock_realtime": true,
-            "resume_vm": true,
-        })),
+            "resume_vm": !refresh_data,
+        }),
     )?;
+    if refresh_data {
+        // Notify the guest of the attached volume's size while it is still paused.
+        call(
+            "PATCH",
+            "/drives/workload_data",
+            json!({ "drive_id": "workload_data", "path_on_host": WORKLOAD_DATA_DISK }),
+        )?;
+        call("PATCH", "/vm", json!({ "state": "Resumed" }))?;
+    }
     Ok(())
+}
+
+/// Restores a workload snapshot after the helper stages its image and data
+/// disk. Firecracker reopens those saved paths as part of snapshot load.
+pub fn restore_workload(
+    root: &std::path::Path,
+    tap: &str,
+    image: &crate::helper::WorkloadImage,
+) -> Result<(), LaunchError> {
+    for path in [image.name(), crate::helper::WORKLOAD_DATA_DISK] {
+        if !root.join(path).is_file() {
+            return Err(LaunchError(format!("the workload jail is missing {path}")));
+        }
+    }
+    restore_disks(root, tap, true)
 }
 
 #[cfg(test)]
@@ -139,6 +178,27 @@ mod tests {
     use arca_fc_agent::{Start, WorkspaceStart};
 
     use super::*;
+
+    #[test]
+    fn workload_restore_refreshes_data_before_resuming() {
+        let mut calls = Vec::new();
+        restore_calls("tap", true, |method, path, body| {
+            calls.push((method.to_owned(), path.to_owned(), body));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].1, "/snapshot/load");
+        assert_eq!(calls[0].2["resume_vm"], false);
+        assert!(calls[0].2.get("pmem").is_none());
+        assert_eq!(calls[1].1, "/drives/workload_data");
+        assert_eq!(
+            calls[1].2["path_on_host"],
+            crate::helper::WORKLOAD_DATA_DISK
+        );
+        assert_eq!(calls[2].1, "/vm");
+        assert_eq!(calls[2].2["state"], "Resumed");
+    }
 
     #[test]
     fn class_lifecycle_and_secret_free_build() {

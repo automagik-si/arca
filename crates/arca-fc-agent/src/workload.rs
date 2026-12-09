@@ -1,0 +1,653 @@
+//! App and function commands run in a read-only OCI root. The supervisor
+//! stays on its own boot filesystem, with tenant mounts made after identity.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::system::{Machine, RUN_ETC};
+use crate::{MAX_LOGS, Role, cx_secret_name};
+
+pub const MAX_INVOKE_PAYLOAD: usize = 64 << 10;
+const SECRETS: &str = "/run/arca-secrets";
+const RUNTIME: &str = "/run/arca-workload";
+const ROOT: &str = "/run/arca-workload/root";
+const LOWER: &str = "/run/arca-workload/lower";
+const PAYLOAD: &str = "/run/arca-workload/payload";
+const TEMPLATE: &str = "/etc/arca/workload.json";
+const APP: &str = "arca-app.service";
+const FUNCTION: &str = "arca-function.service";
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppStart {
+    pub entrypoint: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub workdir: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub secrets: BTreeMap<String, String>,
+    pub health_path: String,
+    pub health_port: u16,
+    pub data_mount: String,
+}
+
+impl std::fmt::Debug for AppStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppStart").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AllowedSignal {
+    Hup,
+    Term,
+    Usr1,
+    Usr2,
+}
+
+impl AllowedSignal {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hup => "HUP",
+            Self::Term => "TERM",
+            Self::Usr1 => "USR1",
+            Self::Usr2 => "USR2",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Template {
+    #[serde(default)]
+    exec: BTreeMap<String, Vec<String>>,
+    function: Option<Function>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Function {
+    entrypoint: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    workdir: String,
+    uid: u32,
+    gid: u32,
+}
+
+fn template(machine: &dyn Machine) -> Result<Template, String> {
+    let text = machine
+        .read_small(TEMPLATE, 64 << 10)
+        .ok_or("workload template is unavailable")?;
+    serde_json::from_str(&text).map_err(|_| "invalid workload template".into())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ImageDevice {
+    Erofs,
+    Squashfs,
+}
+
+impl ImageDevice {
+    pub(crate) fn from_cmdline(cmdline: &str) -> Option<Self> {
+        cmdline
+            .split_whitespace()
+            .filter_map(|arg| arg.strip_prefix("arca.image="))
+            .next_back()
+            .and_then(|value| match value {
+                "erofs" => Some(Self::Erofs),
+                "squashfs" => Some(Self::Squashfs),
+                _ => None,
+            })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Workload {
+    attempted: bool,
+    running: Option<RunningApp>,
+    invoked: bool,
+}
+
+struct RunningApp {
+    health_path: String,
+    health_port: u16,
+    launch: Launch,
+    exec: BTreeMap<String, Vec<String>>,
+}
+
+struct Launch {
+    env: BTreeMap<String, String>,
+    workdir: String,
+    uid: u32,
+    gid: u32,
+}
+
+fn absolute(path: &str) -> bool {
+    path == "/"
+        || path.strip_prefix('/').is_some_and(|path| {
+            path.split('/')
+                .all(|part| !matches!(part, "" | "." | "..") && !part.contains('\0'))
+        })
+}
+
+fn command_ok(command: &[&str]) -> bool {
+    command
+        .first()
+        .is_some_and(|path| absolute(path) && *path != "/")
+        && command.iter().all(|arg| !arg.contains('\0'))
+}
+
+impl Launch {
+    fn valid(&self) -> bool {
+        absolute(&self.workdir)
+            && self.uid != u32::MAX
+            && self.gid != u32::MAX
+            && self.env.iter().all(|(name, value)| {
+                name.as_bytes()
+                    .first()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    && !value.contains('\0')
+            })
+    }
+
+    fn run(
+        &self,
+        machine: &dyn Machine,
+        unit: Option<&str>,
+        command: &[&str],
+    ) -> Result<(), String> {
+        let properties = [
+            format!("RootDirectory={ROOT}"),
+            format!("WorkingDirectory={}", self.workdir),
+            format!("User={}", self.uid),
+            format!("Group={}", self.gid),
+            "NoNewPrivileges=yes".into(),
+            "CapabilityBoundingSet=".into(),
+            "PrivateDevices=yes".into(),
+            "MountAPIVFS=yes".into(),
+            "ProtectProc=invisible".into(),
+            "TimeoutStartSec=10s".into(),
+            "TimeoutStopSec=10s".into(),
+            "KillSignal=SIGTERM".into(),
+        ];
+        let mut args = vec!["--quiet", "--service-type=exec", "--expand-environment=no"];
+        args.extend(
+            properties
+                .iter()
+                .flat_map(|property| ["--property", property.as_str()]),
+        );
+        match unit {
+            Some(unit) => {
+                args.extend(["--unit", unit, "--property", "RemainAfterExit=yes"]);
+                if unit == FUNCTION {
+                    args.extend([
+                        "--property",
+                        concat!("StandardInput=file:", "/run/arca-workload/payload"),
+                    ]);
+                }
+            }
+            None => args.extend(["--wait", "--collect", "--property", "RuntimeMaxSec=10s"]),
+        }
+        let env: Vec<_> = self
+            .env
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        args.extend(env.iter().flat_map(|value| ["--setenv", value.as_str()]));
+        args.push("--");
+        args.extend(command);
+        machine
+            .run("systemd-run", &args)
+            .map_err(|_| "workload command failed".into())
+    }
+}
+
+fn mount_root(machine: &dyn Machine, device: ImageDevice) -> Result<(), String> {
+    let (kind, opts, block) = match device {
+        ImageDevice::Erofs => ("erofs", "ro,dax,nodev,nosuid", "/dev/pmem0"),
+        ImageDevice::Squashfs => ("squashfs", "ro,nodev,nosuid", "/dev/vdb"),
+    };
+    machine.create_dir(RUNTIME, 0o700)?;
+    machine.run(
+        "mount",
+        &[
+            "-t",
+            "tmpfs",
+            "-o",
+            "mode=0700,nodev,nosuid",
+            "tmpfs",
+            RUNTIME,
+        ],
+    )?;
+    for dir in [
+        LOWER,
+        ROOT,
+        "/run/arca-workload/upper",
+        "/run/arca-workload/work",
+    ] {
+        machine.create_dir(dir, 0o755)?;
+    }
+    machine.run("mount", &["-t", kind, "-o", opts, block, LOWER])?;
+    machine.run("mount", &[
+        "-t", "overlay", "-o",
+        "nodev,nosuid,lowerdir=/run/arca-workload/lower,upperdir=/run/arca-workload/upper,workdir=/run/arca-workload/work",
+        "overlay", ROOT,
+    ])?;
+
+    // systemd mounts the API filesystems under RootDirectory. Supply a
+    // /run tmpfs first so its automatic mount will leave the secret bind visible.
+    for dir in ["dev", "proc", "sys", "run"] {
+        machine.workload_target(&format!("{ROOT}/{dir}"), false)?;
+    }
+    machine.run(
+        "mount",
+        &[
+            "-t",
+            "tmpfs",
+            "-o",
+            "nodev,nosuid,noexec,mode=0755",
+            "tmpfs",
+            &format!("{ROOT}/run"),
+        ],
+    )?;
+    for file in ["machine-id", "hostname", "hosts", "resolv.conf"] {
+        bind(
+            machine,
+            &format!("{RUN_ETC}/{file}"),
+            &format!("/etc/{file}"),
+            true,
+        )?;
+    }
+    let tmp = format!("{ROOT}/tmp");
+    machine.workload_target(&tmp, false)?;
+    machine.run(
+        "mount",
+        &["-t", "tmpfs", "-o", "nodev,nosuid,mode=1777", "tmpfs", &tmp],
+    )
+}
+
+fn bind(machine: &dyn Machine, source: &str, path: &str, file: bool) -> Result<(), String> {
+    let target = format!("{ROOT}{path}");
+    machine.workload_target(&target, file)?;
+    machine.run("mount", &["--bind", source, &target])?;
+    machine.run("mount", &["-o", "remount,bind,ro,nodev,nosuid", &target])
+}
+
+fn data_mount_ok(path: &str) -> bool {
+    absolute(path)
+        && path != "/"
+        && !["/run", "/dev", "/sys", "/proc", "/etc", "/tmp"]
+            .iter()
+            .any(|reserved| {
+                path == *reserved
+                    || path
+                        .strip_prefix(reserved)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
+}
+
+fn mount_data(
+    machine: &dyn Machine,
+    device: ImageDevice,
+    persistent: bool,
+    mount: &str,
+    launch: &Launch,
+) -> Result<(), String> {
+    let target = format!("{ROOT}{mount}");
+    machine.workload_target(&target, false)?;
+    if persistent {
+        let block = match device {
+            ImageDevice::Erofs => "/dev/vdb",
+            ImageDevice::Squashfs => "/dev/vdc",
+        };
+        // Drop any blocks probed on the class's scratch disk before the snapshot.
+        machine.run("blockdev", &["--flushbufs", block])?;
+        machine.run(
+            "mount",
+            &["-t", "ext4", "-o", "rw,nodev,nosuid", block, &target],
+        )?;
+    } else {
+        machine.run(
+            "mount",
+            &[
+                "-t",
+                "tmpfs",
+                "-o",
+                "rw,nodev,nosuid,mode=0700",
+                "tmpfs",
+                &target,
+            ],
+        )?;
+    }
+    chown(machine, &target, launch)
+}
+
+fn chown(machine: &dyn Machine, path: &str, launch: &Launch) -> Result<(), String> {
+    machine.run(
+        "chown",
+        &[
+            "--no-dereference",
+            &format!("{}:{}", launch.uid, launch.gid),
+            path,
+        ],
+    )
+}
+
+fn seal_root(machine: &dyn Machine) -> Result<(), String> {
+    machine.run("mount", &["-o", "remount,bind,ro,nodev,nosuid", ROOT])
+}
+
+impl Workload {
+    pub(crate) fn ready(machine: &dyn Machine, role: Role, image: Option<ImageDevice>) -> bool {
+        image.is_some()
+            && (role == Role::App
+                || template(machine).is_ok_and(|template| template.function.is_some()))
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        machine: &dyn Machine,
+        device: ImageDevice,
+        start: &AppStart,
+    ) -> Result<(), String> {
+        let launch = Launch {
+            env: start.env.clone(),
+            workdir: start.workdir.clone(),
+            uid: start.uid,
+            gid: start.gid,
+        };
+        let mut command = vec![start.entrypoint.as_str()];
+        command.extend(start.args.iter().map(String::as_str));
+        if self.attempted
+            || !launch.valid()
+            || !command_ok(&command)
+            || !data_mount_ok(&start.data_mount)
+            || !start.secrets.keys().all(|name| cx_secret_name(name))
+            || start.health_port == 0
+            || !start.health_path.starts_with('/')
+            || !start
+                .health_path
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic())
+        {
+            return Err("invalid or repeated app start".into());
+        }
+        let exec = match machine.read_small(TEMPLATE, 64 << 10) {
+            Some(text) => {
+                serde_json::from_str::<Template>(&text)
+                    .map_err(|_| "invalid workload template")?
+                    .exec
+            }
+            None => BTreeMap::new(),
+        };
+
+        // A partially configured VM is destroyed by the caller. Refuse an
+        // in-place retry, which could remount a live filesystem or replace secrets.
+        self.attempted = true;
+        mount_root(machine, device)?;
+        mount_data(machine, device, true, &start.data_mount, &launch)?;
+        machine.create_dir(SECRETS, 0o700)?;
+        for (key, value) in &start.secrets {
+            let path = format!("{SECRETS}/{key}");
+            machine.write(&path, value.as_bytes(), 0o400)?;
+            chown(machine, &path, &launch)?;
+        }
+        chown(machine, SECRETS, &launch)?;
+        bind(machine, SECRETS, SECRETS, false)?;
+        seal_root(machine)?;
+        launch.run(machine, Some(APP), &command)?;
+        self.running = Some(RunningApp {
+            health_path: start.health_path.clone(),
+            health_port: start.health_port,
+            launch,
+            exec,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn invoke(
+        &mut self,
+        machine: &dyn Machine,
+        device: ImageDevice,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        if self.attempted || payload.len() > MAX_INVOKE_PAYLOAD {
+            return Err("invalid or repeated function invocation".into());
+        }
+        let function = template(machine)?
+            .function
+            .ok_or("function command is unavailable")?;
+        let launch = Launch {
+            env: function.env,
+            workdir: function.workdir,
+            uid: function.uid,
+            gid: function.gid,
+        };
+        let mut command = vec![function.entrypoint.as_str()];
+        command.extend(function.args.iter().map(String::as_str));
+        if !launch.valid() || !command_ok(&command) {
+            return Err("invalid function command".into());
+        }
+        self.attempted = true;
+        mount_root(machine, device)?;
+        mount_data(machine, device, false, "/data", &launch)?;
+        seal_root(machine)?;
+        machine.write(PAYLOAD, payload, 0o600)?;
+        launch.run(machine, Some(FUNCTION), &command)?;
+        self.invoked = true;
+        Ok(())
+    }
+
+    pub(crate) fn health_endpoint(&self) -> Option<(String, u16)> {
+        self.running
+            .as_ref()
+            .map(|app| (app.health_path.clone(), app.health_port))
+    }
+
+    pub(crate) fn drain(&mut self, machine: &dyn Machine) -> Result<(), String> {
+        self.running.as_ref().ok_or("app has not started")?;
+        machine.run("systemctl", &["stop", APP])?;
+        self.running = None;
+        Ok(())
+    }
+
+    pub(crate) fn signal(
+        &self,
+        machine: &dyn Machine,
+        signal: AllowedSignal,
+    ) -> Result<(), String> {
+        self.running.as_ref().ok_or("app has not started")?;
+        machine.run(
+            "systemctl",
+            &["kill", "--kill-whom=main", "--signal", signal.name(), APP],
+        )
+    }
+
+    pub(crate) fn exec(&self, machine: &dyn Machine, id: &str) -> Result<(), String> {
+        let app = self.running.as_ref().ok_or("app has not started")?;
+        let command = app.exec.get(id).ok_or("unknown app command ID")?;
+        let command: Vec<_> = command.iter().map(String::as_str).collect();
+        if !command_ok(&command) {
+            return Err("invalid template command".into());
+        }
+        app.launch.run(machine, None, &command)
+    }
+
+    pub(crate) fn invoked(&self) -> bool {
+        self.invoked
+    }
+}
+
+pub(crate) fn http_ok(path: &str, port: u16) -> bool {
+    const TIMEOUT: Duration = Duration::from_secs(1);
+    let probe = || -> std::io::Result<bool> {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut status = String::new();
+        BufReader::new(stream).take(1024).read_line(&mut status)?;
+        let mut parts = status.split_whitespace();
+        Ok(matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+            && parts
+                .next()
+                .and_then(|code| code.parse::<u16>().ok())
+                .is_some_and(|code| (200..300).contains(&code)))
+    };
+    probe().unwrap_or(false)
+}
+
+pub(crate) fn wait(machine: &dyn Machine, timeout: Duration) -> Result<Option<i64>, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let answer = machine.workload_output(
+            "systemctl",
+            &[
+                "show",
+                "--property=ExecMainCode",
+                "--property=ExecMainStatus",
+                FUNCTION,
+            ],
+            4096,
+        )?;
+        let info = std::str::from_utf8(&answer).map_err(|_| "invalid function exit status")?;
+        let value = |key: &str| {
+            info.lines()
+                .find_map(|line| line.strip_prefix(key)?.parse::<i64>().ok())
+        };
+        match value("ExecMainCode=") {
+            Some(0) => {}
+            Some(1) => {
+                return value("ExecMainStatus=")
+                    .map(Some)
+                    .ok_or("missing function exit status".into());
+            }
+            Some(_) => return Ok(Some(-1)),
+            None => return Err("missing function exit code".into()),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
+
+pub(crate) fn logs(machine: &dyn Machine, role: Role) -> Result<Option<Vec<u8>>, String> {
+    let unit = if role == Role::App { APP } else { FUNCTION };
+    machine
+        .workload_output(
+            "journalctl",
+            &["--no-pager", "--quiet", "--output=cat", "--unit", unit],
+            MAX_LOGS,
+        )
+        .map(Some)
+}
+
+/// Mount targets in a verified image can still contain arbitrary filesystem
+/// entries. Never let an image symlink redirect a mount outside the OCI tree.
+pub(crate) fn prepare_target(path: &str, file: bool) -> Result<(), String> {
+    use std::fs;
+    let prepare = || -> std::io::Result<()> {
+        let path = Path::new(path);
+        let base = Path::new(ROOT);
+        let relative = path.strip_prefix(base).map_err(std::io::Error::other)?;
+        let mut target = base.to_path_buf();
+        for component in relative.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(std::io::Error::other("invalid workload mount target"));
+            };
+            target.push(name);
+            let file = file && target == path;
+            match target.symlink_metadata() {
+                Ok(meta) if (!file && meta.is_dir()) || (file && meta.is_file()) => {}
+                Ok(meta) if file && meta.is_symlink() => {
+                    // OCI images may ship a resolver symlink. Replace only
+                    // the link in the prepared overlay, without following it.
+                    fs::remove_file(&target)?;
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)?;
+                }
+                Ok(_) => return Err(std::io::Error::other("invalid workload mount target type")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if file {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&target)?;
+                    } else {
+                        fs::create_dir(&target)?;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    };
+    prepare().map_err(|error| format!("workload mount target: {error}"))
+}
+
+#[cfg(test)]
+pub(crate) fn app_fixture() -> AppStart {
+    AppStart {
+        entrypoint: "/bin/workit".into(),
+        args: vec!["serve".into()],
+        env: BTreeMap::new(),
+        workdir: "/data".into(),
+        uid: 1000,
+        gid: 1001,
+        secrets: BTreeMap::from([("API_KEY".into(), "fixture-secret".into())]),
+        health_path: "/healthz".into(),
+        health_port: 8080,
+        data_mount: "/data".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn health_checks_the_declared_path_and_requires_a_success_status() {
+        for status in ["204 No Content", "503 Service Unavailable"] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request_line = String::new();
+                    let mut reader = BufReader::new(&mut stream);
+                    reader.read_line(&mut request_line).unwrap();
+                    assert_eq!(request_line, "GET /healthz HTTP/1.1\r\n");
+                    loop {
+                        request_line.clear();
+                        reader.read_line(&mut request_line).unwrap();
+                        if request_line == "\r\n" {
+                            break;
+                        }
+                    }
+                    write!(stream, "HTTP/1.1 {status}\r\n\r\n").unwrap();
+                });
+                assert_eq!(http_ok("/healthz", port), status.starts_with("204"));
+            });
+        }
+    }
+}

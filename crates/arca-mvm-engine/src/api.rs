@@ -235,3 +235,160 @@ impl Write for AgentStream {
         self.stream.flush()
     }
 }
+
+/// The OCI workload supervised by the guest agent.
+#[derive(Debug, Clone, Copy)]
+pub enum WorkloadRole {
+    App,
+    Function,
+}
+
+/// Boots an app or function supervisor. The helper's `JailImage` command
+/// must have staged the image and scratch disk in the jail.
+pub fn boot_workload(
+    jail: &Path,
+    cpu: u32,
+    mib: u64,
+    tap: &str,
+    role: WorkloadRole,
+    image: &crate::helper::WorkloadImage,
+) -> Result<(), LaunchError> {
+    let socket = jail.join(crate::helper::API_SOCKET);
+    wait_socket(&socket, Duration::from_secs(10))?;
+    boot_workload_with(cpu, mib, tap, role, image, |path, body| {
+        call(&socket, "PUT", path, Some(&body)).map(|_| ())
+    })
+}
+
+fn boot_workload_with(
+    cpu: u32,
+    mib: u64,
+    tap: &str,
+    role: WorkloadRole,
+    image: &crate::helper::WorkloadImage,
+    mut put: impl FnMut(&str, Value) -> Result<(), LaunchError>,
+) -> Result<(), LaunchError> {
+    use crate::helper::{ROOT_DISK, WORKLOAD_DATA_DISK, WorkloadImageFormat};
+    use serde_json::json;
+
+    let role = match role {
+        WorkloadRole::App => "app",
+        WorkloadRole::Function => "function",
+    };
+    let format = match image.format() {
+        WorkloadImageFormat::Erofs => "erofs",
+        WorkloadImageFormat::Squashfs => "squashfs",
+    };
+    let boot_args = crate::BOOT_ARGS.replace(" rw ", " ro ");
+    let boot_args = format!("{boot_args} arca.role={role} arca.image={format}");
+    crate::boot_with(
+        cpu,
+        mib,
+        &boot_args,
+        tap,
+        |put| {
+            put(
+                "/drives/rootfs",
+                json!({
+                    "drive_id": "rootfs", "path_on_host": ROOT_DISK, "is_root_device": true, "is_read_only": true,
+                }),
+            )?;
+            match image.format() {
+                WorkloadImageFormat::Erofs => {
+                    put(
+                        "/pmem/rootfs_erofs",
+                        json!({
+                            "id": "rootfs_erofs", "path_on_host": image.name(), "root_device": false, "read_only": true,
+                        }),
+                    )?;
+                }
+                WorkloadImageFormat::Squashfs => {
+                    put(
+                        "/drives/rootfs_squashfs",
+                        json!({
+                            "drive_id": "rootfs_squashfs", "path_on_host": image.name(), "is_root_device": false, "is_read_only": true,
+                        }),
+                    )?;
+                }
+            }
+            put(
+                "/drives/workload_data",
+                json!({
+                    "drive_id": "workload_data", "path_on_host": WORKLOAD_DATA_DISK, "is_root_device": false,
+                    "is_read_only": false, "cache_type": "Writeback",
+                }),
+            )
+        },
+        &mut put,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helper::{WORKLOAD_DATA_DISK, WorkloadImage};
+    use serde_json::json;
+
+    #[test]
+    fn workload_root_pmem_is_read_only_with_a_separate_writable_disk() {
+        let image = WorkloadImage::parse(&format!("{}.erofs", "ab".repeat(32))).unwrap();
+        let mut calls = Vec::new();
+        boot_workload_with(1, 128, "tap", WorkloadRole::App, &image, |path, body| {
+            calls.push((path.to_owned(), body));
+            Ok(())
+        })
+        .unwrap();
+        assert!(calls.contains(&("/pmem/rootfs_erofs".into(), json!({
+            "id": "rootfs_erofs", "path_on_host": image.name(), "root_device": false, "read_only": true,
+        }))));
+        assert!(calls.contains(&("/drives/workload_data".into(), json!({
+            "drive_id": "workload_data", "path_on_host": WORKLOAD_DATA_DISK, "is_root_device": false,
+            "is_read_only": false, "cache_type": "Writeback",
+        }))));
+        let boot = &calls
+            .iter()
+            .find(|(path, _)| path == "/boot-source")
+            .unwrap()
+            .1;
+        assert!(
+            boot["boot_args"]
+                .as_str()
+                .unwrap()
+                .ends_with(" arca.role=app arca.image=erofs")
+        );
+    }
+
+    #[test]
+    fn squashfs_is_a_read_only_virtio_block_device_before_scratch() {
+        let image = WorkloadImage::parse(&format!("{}.squashfs", "ab".repeat(32))).unwrap();
+        let mut calls = Vec::new();
+        boot_workload_with(
+            1,
+            128,
+            "tap",
+            WorkloadRole::Function,
+            &image,
+            |path, body| {
+                calls.push((path.to_owned(), body));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let names: Vec<_> = calls.iter().map(|(path, _)| path.as_str()).collect();
+        assert!(names.windows(3).any(|devices| {
+            devices
+                == [
+                    "/drives/rootfs",
+                    "/drives/rootfs_squashfs",
+                    "/drives/workload_data",
+                ]
+        }));
+        let block = &calls
+            .iter()
+            .find(|(path, _)| path == "/drives/rootfs_squashfs")
+            .unwrap()
+            .1;
+        assert_eq!(block["path_on_host"], image.name());
+        assert_eq!(block["is_read_only"], true);
+    }
+}
