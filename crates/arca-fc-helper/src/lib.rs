@@ -276,6 +276,12 @@ pub enum Command {
         subnet: Subnet,
         users: u32,
     },
+    /// An app pool with public DNS and HTTPS egress and replies to host connections.
+    AppNetUp {
+        pool: String,
+        subnet: Subnet,
+        users: u32,
+    },
     /// A CX pool may forward to its configured IPv4 destinations only.
     CxNetUp {
         pool: String,
@@ -453,6 +459,11 @@ impl Command {
                 subnet: Subnet::parse(subnet)?,
                 users: users_ok(users)?,
             },
+            ["app-net-up", pool, subnet, users] => Self::AppNetUp {
+                pool: pool_ok(pool)?,
+                subnet: Subnet::parse(subnet)?,
+                users: users_ok(users)?,
+            },
             [
                 mode @ ("cx-net-up" | "function-net-up"),
                 pool,
@@ -604,6 +615,16 @@ impl Command {
                 }
                 words
             }
+            Self::AppNetUp {
+                pool,
+                subnet,
+                users,
+            } => vec![
+                "app-net-up".into(),
+                pool.clone(),
+                subnet.to_string(),
+                users.to_string(),
+            ],
             Self::CxNetUp {
                 pool,
                 subnet,
@@ -726,29 +747,44 @@ impl Command {
 /// The nftables rules of a pool: the job machines' egress-only rules (`docs/RUNNERS.md`). A packet from a tap whose
 /// source MAC or address is not the one its machine was given, or any IPv6, is dropped before anything else sees it.
 pub fn nft_rules(pool: &str, subnet: &Subnet) -> String {
-    pool_rules(pool, subnet, None, false)
+    pool_rules(pool, subnet, PoolNetwork::Runner)
 }
 
-fn pool_rules(
-    pool: &str,
-    subnet: &Subnet,
-    cx_egress: Option<&[Ipv4Addr]>,
-    dns_only: bool,
-) -> String {
+enum PoolNetwork<'a> {
+    Runner,
+    App,
+    Cx {
+        egress: &'a [Ipv4Addr],
+        dns_only: bool,
+    },
+}
+
+fn pool_rules(pool: &str, subnet: &Subnet, network: PoolNetwork<'_>) -> String {
+    const BLOCKED_DESTINATIONS: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, \
+        169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4";
+    // The remaining special-use ranges excluded by the workload pool's public DNS check.
+    const APP_BLOCKED_DESTINATIONS: &str = "192.0.0.0-192.0.0.8, 192.0.0.11-192.0.0.255, \
+        192.0.2.0/24, 192.88.99.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24";
     let table = table_name(pool);
     let taps = format!("fc{}*", pool_tag(pool));
     let given = (0..subnet.slots())
         .map(|slot| format!("\"{}\" . {}", tap_name(pool, slot), subnet.guest(slot)))
         .collect::<Vec<_>>()
         .join(", ");
-    let forward = match cx_egress {
-        None => format!(
-            "\x20   iifname \"{taps}\" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, \
-         172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} drop\n\
+    let forward = match network {
+        PoolNetwork::Runner => format!(
+            "\x20   iifname \"{taps}\" ip daddr {{ {BLOCKED_DESTINATIONS} }} drop\n\
          \x20   iifname \"{taps}\" accept\n\
 "
         ),
-        Some(egress) => {
+        PoolNetwork::App => format!(
+            "\x20   iifname \"{taps}\" ip daddr {{ {BLOCKED_DESTINATIONS}, {APP_BLOCKED_DESTINATIONS} }} drop\n\
+         \x20   iifname \"{taps}\" meta l4proto {{ udp, tcp }} th dport 53 accept\n\
+         \x20   iifname \"{taps}\" tcp dport 443 accept\n\
+         \x20   iifname \"{taps}\" drop\n\
+"
+        ),
+        PoolNetwork::Cx { egress, dns_only } => {
             let mut rules = String::new();
             if !egress.is_empty() {
                 let ips = egress
@@ -769,10 +805,10 @@ fn pool_rules(
             rules
         }
     };
-    let host_reply = if cx_egress.is_some() {
-        format!("  iifname \"{taps}\" ct state established,related accept\n")
-    } else {
+    let host_reply = if matches!(network, PoolNetwork::Runner) {
         String::new()
+    } else {
+        format!("  iifname \"{taps}\" ct state established,related accept\n")
     };
     format!(
         "table inet {table} {{}}\n\
@@ -1976,18 +2012,13 @@ fn net_up(
     pool: &str,
     subnet: &Subnet,
     users: u32,
-    cx_egress: Option<&[Ipv4Addr]>,
-    dns_only: bool,
+    network: PoolNetwork<'_>,
 ) -> Result<String, String> {
     let _lock = start_lock(settings)?;
     reserve_pool(settings, pool, users)?;
     fs::write("/proc/sys/net/ipv4/ip_forward", "1")
         .map_err(|error| format!("IPv4 forwarding: {error}"))?;
-    with_input(
-        "nft",
-        &["-f", "-"],
-        &pool_rules(pool, subnet, cx_egress, dns_only),
-    )?;
+    with_input("nft", &["-f", "-"], &pool_rules(pool, subnet, network))?;
     let blockers = capture("nft", &["-j", "list", "chains"])
         .map(|chains| forward_blockers(&chains, &table_name(pool)))
         .unwrap_or_default();
@@ -2009,14 +2040,28 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             pool,
             subnet,
             users,
-        } => net_up(settings, pool, subnet, *users, None, false),
+        } => net_up(settings, pool, subnet, *users, PoolNetwork::Runner),
+        Command::AppNetUp {
+            pool,
+            subnet,
+            users,
+        } => net_up(settings, pool, subnet, *users, PoolNetwork::App),
         Command::CxNetUp {
             pool,
             subnet,
             users,
             egress,
             dns_only,
-        } => net_up(settings, pool, subnet, *users, Some(egress), *dns_only),
+        } => net_up(
+            settings,
+            pool,
+            subnet,
+            *users,
+            PoolNetwork::Cx {
+                egress,
+                dns_only: *dns_only,
+            },
+        ),
         Command::NetDown { pool } => {
             net_down(pool)?;
             Ok(String::new())
@@ -2259,10 +2304,62 @@ mod pool_tests {
     use super::*;
 
     #[test]
+    fn app_net_up_parses_its_pool_subnet_and_uid_range() {
+        let args = ["app-net-up", "pool-fixture", "172.16.0.0/28", "0"].map(String::from);
+        let command = Command::AppNetUp {
+            pool: "pool-fixture".into(),
+            subnet: Subnet::parse("172.16.0.0/28").unwrap(),
+            users: 0,
+        };
+        assert_eq!(Command::parse(&args).unwrap(), command);
+        assert_eq!(command.args(), args);
+        assert!(Command::parse(&args[..3]).is_err());
+        for (index, invalid) in [(1, "bad/pool"), (2, "invalid"), (3, "4294967295")] {
+            let mut invalid_args = args.clone();
+            invalid_args[index] = invalid.into();
+            assert!(Command::parse(&invalid_args).is_err());
+        }
+    }
+
+    #[test]
+    fn app_pool_rules_allow_public_dns_https_and_host_replies() {
+        let subnet = Subnet::parse("172.16.0.0/28").unwrap();
+        assert_eq!(
+            pool_rules("pool-fixture", &subnet, PoolNetwork::App),
+            r#"table inet arca_fc_f01f564 {}
+delete table inet arca_fc_f01f564
+table inet arca_fc_f01f564 {
+  chain guard { type filter hook prerouting priority -300; policy accept;
+    iifname "fcf01f564*" meta nfproto ipv6 drop
+    iifname "fcf01f564*" ether saddr != 06:00:0a:d9:00:02 drop
+    iifname "fcf01f564*" iifname . ip saddr != { "fcf01f5640000" . 172.16.0.2, "fcf01f5640001" . 172.16.0.6, "fcf01f5640002" . 172.16.0.10, "fcf01f5640003" . 172.16.0.14 } drop
+  }
+  chain input { type filter hook input priority -10; policy accept;
+  iifname "fcf01f564*" ct state established,related accept
+    iifname "fcf01f564*" drop
+  }
+  chain forward { type filter hook forward priority -10; policy accept;
+    iifname "fcf01f564*" meta nfproto ipv6 drop
+    iifname "fcf01f564*" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4, 192.0.0.0-192.0.0.8, 192.0.0.11-192.0.0.255, 192.0.2.0/24, 192.88.99.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24 } drop
+    iifname "fcf01f564*" meta l4proto { udp, tcp } th dport 53 accept
+    iifname "fcf01f564*" tcp dport 443 accept
+    iifname "fcf01f564*" drop
+    oifname "fcf01f564*" ct state established,related accept
+    oifname "fcf01f564*" drop
+  }
+  chain postrouting { type nat hook postrouting priority 100; policy accept;
+    ip saddr 172.16.0.0/28 oifname != "fcf01f564*" masquerade
+  }
+}
+"#
+        );
+    }
+
+    #[test]
     fn runner_pool_rules_keep_their_existing_ruleset() {
         let subnet = Subnet::parse("172.16.0.0/28").unwrap();
         assert_eq!(
-            pool_rules("pool-fixture", &subnet, None, false),
+            nft_rules("pool-fixture", &subnet),
             r#"table inet arca_fc_f01f564 {}
 delete table inet arca_fc_f01f564
 table inet arca_fc_f01f564 {
@@ -2294,7 +2391,14 @@ table inet arca_fc_f01f564 {
         let subnet = Subnet::parse("172.16.0.0/28").unwrap();
         let egress = [Ipv4Addr::new(192, 0, 2, 53), Ipv4Addr::new(203, 0, 113, 7)];
         assert_eq!(
-            pool_rules("pool-fixture", &subnet, Some(&egress), false),
+            pool_rules(
+                "pool-fixture",
+                &subnet,
+                PoolNetwork::Cx {
+                    egress: &egress,
+                    dns_only: false,
+                },
+            ),
             r#"table inet arca_fc_f01f564 {}
 delete table inet arca_fc_f01f564
 table inet arca_fc_f01f564 {
@@ -2335,7 +2439,14 @@ table inet arca_fc_f01f564 {
         };
         assert_eq!(command.args()[0], "function-net-up");
         assert_eq!(Command::parse(&command.args()).unwrap(), command);
-        let rules = pool_rules("pool-fixture", &subnet, Some(&dns), true);
+        let rules = pool_rules(
+            "pool-fixture",
+            &subnet,
+            PoolNetwork::Cx {
+                egress: &dns,
+                dns_only: true,
+            },
+        );
         let dns_rules = rules
             .lines()
             .filter(|line| line.contains("192.0.2.53"))

@@ -156,7 +156,7 @@ impl Pool {
 
     fn network(&self, dns_only: bool) -> Command {
         if self.settings.public_egress && !dns_only {
-            return Command::NetUp {
+            return Command::AppNetUp {
                 pool: self.name.clone(),
                 subnet: self.subnet,
                 users: self.settings.uid_range,
@@ -463,12 +463,12 @@ mod tests {
     }
 
     #[test]
-    fn public_egress_uses_net_up_for_apps() {
+    fn public_egress_uses_app_net_up_for_apps() {
         let pool = open(settings(), WorkloadRole::App).unwrap();
         let network = pool.network(false);
         assert_eq!(
             network,
-            Command::NetUp {
+            Command::AppNetUp {
                 pool: "apps".into(),
                 subnet: Subnet::parse("10.218.0.0/28").unwrap(),
                 users: 21,
