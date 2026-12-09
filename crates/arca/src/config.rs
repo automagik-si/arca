@@ -1723,6 +1723,24 @@ mod tests {
     }
 
     #[test]
+    fn node_runner_pool_defaults_to_incus_without_a_launcher() {
+        let mut node = plain();
+        node["runners"] = serde_json::json!({"pools": [{
+            "name": "acme", "binding": "gh-acme",
+            "budget": {"cpu": 16, "memory": "64GiB"},
+            "project": "arcak-runners",
+            "image": "arca-runner-image/image",
+            "classes": [{"labels": ["acme-ubuntu"], "cpu": 4, "memory": "16GiB", "max": 4}]
+        }]});
+        let cfg = parse(&node.to_string()).expect("parse node config");
+        assert_eq!(
+            cfg.runners.as_ref().unwrap().pools[0].launcher,
+            arca_runners::LauncherKind::Incus
+        );
+        check(&cfg).expect("validate the node config");
+    }
+
+    #[test]
     fn firecracker_uid_ranges_follow_pool_names_across_config_order() {
         use serde_json::json;
         let node = plain();

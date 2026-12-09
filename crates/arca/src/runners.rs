@@ -338,7 +338,7 @@ fn remove_gone_pools_with(
         .iter()
         .flat_map(|runners| runners.pools.iter())
         .collect();
-    if cfg.incus.socket.exists()
+    if !matches!(cfg.incus.socket.try_exists(), Ok(false))
         || configured
             .iter()
             .any(|pool| pool.launcher == LauncherKind::Incus)
@@ -462,26 +462,37 @@ mod tests {
     const TOKEN: &str = "fake-installation-token";
     const LABEL: &str = "acme-4vcpu-ubuntu-2404";
 
-    #[test]
-    fn cleanup_skips_incus_without_a_socket_or_incus_pools() {
-        let dir =
-            std::env::temp_dir().join(format!("arca-runners-no-incus-{}", std::process::id()));
-        fs::create_dir(&dir).expect("test directory");
-        let mut node = json!({
-            "stateDir": dir,
-            "incus": {"socket": dir.join("incus.sock")},
-            "listen": {"unix": dir.join("arca.sock")},
-            "tokens": {"hashDir": dir.join("tokens")},
-            "kernel": {"droiddProjects": ["droid"]},
-        });
-        let check = |node| {
-            let cfg: NodeConfig = serde_json::from_value(node).expect("node config");
-            assert!(!cfg.incus.socket.exists());
-            remove_gone_pools_with(&cfg, |_, _, _| panic!("Incus sweep attempted"))
-                .expect("runner cleanup");
-        };
-        check(node.clone());
-        node["runners"] = json!({"pools": [{
+    struct CleanupDir(PathBuf);
+
+    impl CleanupDir {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("arca-runners-{tag}-{}", std::process::id()));
+            fs::create_dir(&dir).expect("test directory");
+            Self(dir)
+        }
+
+        fn node(&self, pools: Option<Vec<serde_json::Value>>) -> NodeConfig {
+            serde_json::from_value(json!({
+                "stateDir": self.0,
+                "incus": {"socket": self.0.join("incus.sock")},
+                "listen": {"unix": self.0.join("arca.sock")},
+                "tokens": {"hashDir": self.0.join("tokens")},
+                "kernel": {"droiddProjects": ["droid"]},
+                "runners": pools.map(|pools| json!({"pools": pools})),
+            }))
+            .expect("node config")
+        }
+    }
+
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn firecracker_pool() -> serde_json::Value {
+        json!({
             "name": "example", "binding": "example", "launcher": "firecracker",
             "budget": {"cpu": 2, "memory": "2GiB"},
             "classes": [{"labels": ["example"], "cpu": 2, "memory": "2GiB", "max": 1}],
@@ -490,9 +501,57 @@ mod tests {
                 "subnet": format!("{}/24", std::net::Ipv4Addr::new(10, 0, 0, 0)),
                 "helper": ["true"]
             }
-        }]});
-        check(node);
-        fs::remove_dir_all(dir).expect("remove test directory");
+        })
+    }
+
+    #[test]
+    fn cleanup_skips_incus_without_a_socket_or_incus_pools() {
+        let dir = CleanupDir::new("no-incus");
+        for pools in [None, Some(vec![firecracker_pool()])] {
+            let cfg = dir.node(pools);
+            assert!(!cfg.incus.socket.exists());
+            remove_gone_pools_with(&cfg, |_, _, _| panic!("Incus sweep attempted"))
+                .expect("runner cleanup");
+        }
+    }
+
+    #[test]
+    fn cleanup_sweeps_incus_with_a_socket_but_without_incus_pools() {
+        let dir = CleanupDir::new("incus-socket");
+        for (pools, names) in [
+            (vec![], vec![]),
+            (vec![firecracker_pool()], vec!["example"]),
+        ] {
+            let cfg = dir.node(Some(pools));
+            fs::write(&cfg.incus.socket, []).expect("Incus socket path");
+            assert_incus_sweep(&cfg, &names, &[]);
+        }
+    }
+
+    #[test]
+    fn cleanup_sweeps_incus_with_an_incus_pool_but_without_a_socket() {
+        let dir = CleanupDir::new("incus-pool");
+        let cfg = dir.node(Some(vec![json!({
+            "name": "example", "binding": "example", "launcher": "incus",
+            "budget": {"cpu": 2, "memory": "2GiB"},
+            "classes": [{"labels": ["example"], "cpu": 2, "memory": "2GiB", "max": 1}],
+            "project": "runners", "image": "runner/image",
+        })]));
+        assert!(!cfg.incus.socket.exists());
+        assert_incus_sweep(&cfg, &["example"], &["example"]);
+    }
+
+    fn assert_incus_sweep(cfg: &NodeConfig, expected_pools: &[&str], expected_own: &[&str]) {
+        let mut calls = 0;
+        remove_gone_pools_with(cfg, |socket, pools, own| {
+            calls += 1;
+            assert_eq!(socket, cfg.incus.socket);
+            assert_eq!(pools, expected_pools);
+            assert_eq!(own, expected_own);
+            Vec::new()
+        })
+        .expect("runner cleanup");
+        assert_eq!(calls, 1, "Incus sweep calls for {expected_pools:?}");
     }
 
     #[test]
