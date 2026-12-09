@@ -1,0 +1,24 @@
+[package]
+name = "arca-uffd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Firecracker userfaultfd paging and its Linux syscall boundary"
+
+[dependencies]
+serde.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["net"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["pipe"] }
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints.rust]
+unsafe_code = "deny"

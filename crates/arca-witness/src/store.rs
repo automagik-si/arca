@@ -5,7 +5,7 @@ use crate::{
 };
 use arca_link::State;
 use ed25519_dalek::SigningKey;
-use iroh::EndpointId;
+use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,

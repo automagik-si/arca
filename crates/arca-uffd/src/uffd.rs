@@ -11,9 +11,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::transport::MAX_CHUNK_BYTES;
-
 pub const MIN_PAGE_BYTES: u64 = 4096;
+pub const MAX_PAGE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_MEMORY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -27,7 +26,7 @@ pub struct GuestRegionUffdMapping {
 impl GuestRegionUffdMapping {
     fn page_bytes(&self) -> Option<u64> {
         let size = self.page_size_kib.checked_mul(1024)?;
-        (size.is_power_of_two() && (MIN_PAGE_BYTES..=MAX_CHUNK_BYTES as u64).contains(&size))
+        (size.is_power_of_two() && (MIN_PAGE_BYTES..=MAX_PAGE_BYTES).contains(&size))
             .then_some(size)
     }
 }
@@ -224,7 +223,9 @@ impl<B: UffdBackend> UffdPager<B> {
         self.feed_when(fetcher, || true).await
     }
 
-    pub(crate) async fn feed_when(
+    /// Resolves faults immediately and prefetches when `background_ready` allows it.
+    /// The stream owner handles a failure as in [`Self::feed`].
+    pub async fn feed_when(
         &mut self,
         fetcher: &mut impl PageFetcher,
         background_ready: impl Fn() -> bool + Send,

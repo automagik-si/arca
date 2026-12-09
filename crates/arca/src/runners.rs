@@ -323,24 +323,36 @@ fn firecracker_launcher(pool: &PoolConfig) -> Result<FirecrackerLauncher, String
         .map_err(|error| error.to_string())
 }
 
-/// Deletes the network ACL and the own bridge of every pool that is gone from the node's config (a pool's are made at
-/// its start and reused at the next), and the own bridge of a pool that now names a network, logging each one. A node with no pool at all still runs it: its last pool may
-/// just have gone.
+/// Sweeps retired Firecracker pools and, on Incus hosts, removes retired Incus pool networks. The Incus sweep
+/// also removes the own bridge of a pool that now names an existing network.
 pub fn remove_gone_pools(cfg: &NodeConfig) -> Result<(), String> {
+    remove_gone_pools_with(cfg, arca_runners::incus::remove_gone_pools)
+}
+
+fn remove_gone_pools_with(
+    cfg: &NodeConfig,
+    sweep_incus: impl FnOnce(&Path, &[&str], &[&str]) -> Vec<String>,
+) -> Result<(), String> {
     let configured: Vec<&PoolConfig> = cfg
         .runners
         .iter()
         .flat_map(|runners| runners.pools.iter())
         .collect();
-    let pools: Vec<&str> = configured.iter().map(|pool| pool.name.as_str()).collect();
-    // A pool that names a network uses no bridge of its own: one left from before it named it is swept.
-    let own: Vec<&str> = configured
-        .iter()
-        .filter(|pool| pool.network.is_none() && pool.launcher == LauncherKind::Incus)
-        .map(|pool| pool.name.as_str())
-        .collect();
-    for line in arca_runners::incus::remove_gone_pools(&cfg.incus.socket, &pools, &own) {
-        eprintln!("arca: runners: {line}");
+    if !matches!(cfg.incus.socket.try_exists(), Ok(false))
+        || configured
+            .iter()
+            .any(|pool| pool.launcher == LauncherKind::Incus)
+    {
+        let pools: Vec<&str> = configured.iter().map(|pool| pool.name.as_str()).collect();
+        // A pool that names a network uses no bridge of its own: one left from before it named it is swept.
+        let own: Vec<&str> = configured
+            .iter()
+            .filter(|pool| pool.network.is_none() && pool.launcher == LauncherKind::Incus)
+            .map(|pool| pool.name.as_str())
+            .collect();
+        for line in sweep_incus(&cfg.incus.socket, &pools, &own) {
+            eprintln!("arca: runners: {line}");
+        }
     }
     let firecracker: Vec<_> = configured
         .iter()
@@ -449,6 +461,98 @@ mod tests {
 
     const TOKEN: &str = "fake-installation-token";
     const LABEL: &str = "acme-4vcpu-ubuntu-2404";
+
+    struct CleanupDir(PathBuf);
+
+    impl CleanupDir {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("arca-runners-{tag}-{}", std::process::id()));
+            fs::create_dir(&dir).expect("test directory");
+            Self(dir)
+        }
+
+        fn node(&self, pools: Option<Vec<serde_json::Value>>) -> NodeConfig {
+            serde_json::from_value(json!({
+                "stateDir": self.0,
+                "incus": {"socket": self.0.join("incus.sock")},
+                "listen": {"unix": self.0.join("arca.sock")},
+                "tokens": {"hashDir": self.0.join("tokens")},
+                "kernel": {"droiddProjects": ["droid"]},
+                "runners": pools.map(|pools| json!({"pools": pools})),
+            }))
+            .expect("node config")
+        }
+    }
+
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn firecracker_pool() -> serde_json::Value {
+        json!({
+            "name": "example", "binding": "example", "launcher": "firecracker",
+            "budget": {"cpu": 2, "memory": "2GiB"},
+            "classes": [{"labels": ["example"], "cpu": 2, "memory": "2GiB", "max": 1}],
+            "firecracker": {
+                "kernel": "vmlinux", "rootfs": "root.ext4",
+                "subnet": format!("{}/24", std::net::Ipv4Addr::new(10, 0, 0, 0)),
+                "helper": ["true"]
+            }
+        })
+    }
+
+    #[test]
+    fn cleanup_skips_incus_without_a_socket_or_incus_pools() {
+        let dir = CleanupDir::new("no-incus");
+        for pools in [None, Some(vec![firecracker_pool()])] {
+            let cfg = dir.node(pools);
+            assert!(!cfg.incus.socket.exists());
+            remove_gone_pools_with(&cfg, |_, _, _| panic!("Incus sweep attempted"))
+                .expect("runner cleanup");
+        }
+    }
+
+    #[test]
+    fn cleanup_sweeps_incus_with_a_socket_but_without_incus_pools() {
+        let dir = CleanupDir::new("incus-socket");
+        for (pools, names) in [
+            (vec![], vec![]),
+            (vec![firecracker_pool()], vec!["example"]),
+        ] {
+            let cfg = dir.node(Some(pools));
+            fs::write(&cfg.incus.socket, []).expect("Incus socket path");
+            assert_incus_sweep(&cfg, &names, &[]);
+        }
+    }
+
+    #[test]
+    fn cleanup_sweeps_incus_with_an_incus_pool_but_without_a_socket() {
+        let dir = CleanupDir::new("incus-pool");
+        let cfg = dir.node(Some(vec![json!({
+            "name": "example", "binding": "example", "launcher": "incus",
+            "budget": {"cpu": 2, "memory": "2GiB"},
+            "classes": [{"labels": ["example"], "cpu": 2, "memory": "2GiB", "max": 1}],
+            "project": "runners", "image": "runner/image",
+        })]));
+        assert!(!cfg.incus.socket.exists());
+        assert_incus_sweep(&cfg, &["example"], &["example"]);
+    }
+
+    fn assert_incus_sweep(cfg: &NodeConfig, expected_pools: &[&str], expected_own: &[&str]) {
+        let mut calls = 0;
+        remove_gone_pools_with(cfg, |socket, pools, own| {
+            calls += 1;
+            assert_eq!(socket, cfg.incus.socket);
+            assert_eq!(pools, expected_pools);
+            assert_eq!(own, expected_own);
+            Vec::new()
+        })
+        .expect("runner cleanup");
+        assert_eq!(calls, 1, "Incus sweep calls for {expected_pools:?}");
+    }
 
     #[test]
     fn removing_the_last_firecracker_pool_keeps_its_helper_until_cleanup_succeeds() {

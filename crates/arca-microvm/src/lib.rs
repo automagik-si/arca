@@ -20,11 +20,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use arca_fc_agent::{Request, RunningRelease};
-use arca_runners::firecracker::api;
-use arca_runners::firecracker::helper::{
-    Command, Helper, VSOCK_SOCKET, WorkspaceCommand, WorkspaceNetwork,
-};
-use arca_runners::launcher::LaunchError;
+use arca_mvm_engine::LaunchError;
+use arca_mvm_engine::api;
+use arca_mvm_engine::helper::{Command, Helper, VSOCK_SOCKET, WorkspaceCommand, WorkspaceNetwork};
 use serde::Deserialize;
 
 pub struct Workspace<'a> {
@@ -106,7 +104,7 @@ mod tests {
     use std::sync::Mutex;
 
     use arca_fc_agent::{Identity, Request, WorkspaceStart};
-    use arca_runners::firecracker::fake::FakeHelper;
+    use arca_mvm_engine::fake::FakeHelper;
     use serde_json::json;
 
     use super::*;

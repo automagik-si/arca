@@ -9,7 +9,7 @@ use arca_fc_agent::{Request, Response};
 use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde_json::Value;
 
-use crate::launcher::LaunchError;
+use crate::LaunchError;
 
 /// How long one API or agent call may take.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);

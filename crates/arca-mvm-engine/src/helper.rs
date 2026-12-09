@@ -5,7 +5,7 @@ use std::process::{Output, Stdio};
 
 pub use arca_fc_helper::*;
 
-use crate::launcher::LaunchError;
+use crate::LaunchError;
 
 /// Whoever runs the helper's commands: [`ExecHelper`] runs the binary; the tests give a fake one.
 pub trait Helper: Send + Sync + 'static {

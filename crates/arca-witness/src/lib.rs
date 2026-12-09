@@ -3,10 +3,12 @@
 
 mod lease;
 mod store;
+#[cfg(feature = "transport")]
 mod wire;
 
 pub use lease::{SignedLease, VerifyError, verify_lease};
 pub use store::{LeaseStatus, LeaseStore};
+#[cfg(feature = "transport")]
 pub use wire::{WitnessClient, read_lease, serve};
 
 use serde::{Deserialize, Serialize};
@@ -220,7 +222,7 @@ impl FailoverPolicy {
 mod test_support {
     use super::*;
     use arca_link::State;
-    use iroh::SecretKey;
+    use iroh_base::SecretKey;
     use std::path::PathBuf;
 
     pub struct Temp(PathBuf);

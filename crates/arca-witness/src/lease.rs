@@ -1,7 +1,7 @@
 use crate::{MAX_TTL_MS, MIN_TTL_MS};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use iroh::EndpointId;
+use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -121,7 +121,7 @@ pub fn verify_lease(expected_witness: &str, lease: &SignedLease) -> Result<(), V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroh::SecretKey;
+    use iroh_base::SecretKey;
 
     fn id(byte: u8) -> String {
         SecretKey::from_bytes(&[byte; 32]).public().to_string()

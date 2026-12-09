@@ -1,0 +1,18 @@
+[package]
+name = "arca-mvm-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Firecracker microVM lifecycle, snapshot classes, and host and guest clients"
+
+[dependencies]
+arca-fc-agent.workspace = true
+arca-fc-helper.workspace = true
+getrandom.workspace = true
+rustix = { workspace = true, features = ["net"] }
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

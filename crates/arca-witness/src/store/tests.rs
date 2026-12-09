@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_support::{Temp, claim, granted, inspect, release};
-use iroh::SecretKey;
+use iroh_base::SecretKey;
 
 fn node(byte: u8) -> EndpointId {
     SecretKey::from_bytes(&[byte; 32]).public()

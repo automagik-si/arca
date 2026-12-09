@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Join};
 pub const MIGRATE_ALPN: &[u8] = b"arca/fc-migrate/1";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const _: () = assert!(arca_uffd::MAX_PAGE_BYTES as usize <= MAX_CHUNK_BYTES);
 const MAX_HEADER_BYTES: usize = 4096;
 const DIGEST_BYTES: usize = 32;
 

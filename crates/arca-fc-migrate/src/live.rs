@@ -11,7 +11,7 @@ use crate::{
     },
 };
 use arca_microvm::snapshot::{FirecrackerApi, UnixFirecracker};
-use arca_runners::firecracker::{
+use arca_mvm_engine::{
     api,
     helper::{API_SOCKET, workspace::validate_block_device_path},
 };
