@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.119.0 (2026-12-09)
+
+- feat(fleet): add the advisory fleet plane and Canvas stream (#524)
+
 ## 0.118.0 (2026-12-09)
 
 - chore(link): bump iroh from 1.4.1 to 1.6.0 (#523)
