@@ -1284,6 +1284,22 @@ fn egress_policy(cfg: &ServiceConfig, hosts: &Value) -> Vec<PolicyRule> {
         );
         open.sort();
         open.dedup();
+        if block.is_none() {
+            let router_ports = edge
+                .routes
+                .iter()
+                .filter(|route| {
+                    route.workload_id.is_some() && route.address == gateway && route.ok()
+                })
+                .map(|route| route.port)
+                .collect();
+            return arca_netproject::tenant::edge_egress_policy(
+                gateway,
+                hosts,
+                &open,
+                router_ports,
+            );
+        }
         return arca_netproject::tenant::egress_policy(gateway, hosts, block, &open);
     }
     arca_netproject::tenant::egress_policy(gateway, hosts, block, &cfg.destinations)

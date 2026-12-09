@@ -1,4 +1,6 @@
+use super::service_routes::{self, WorkloadRouteChange};
 use super::*;
+use crate::route::{Reach, Route, WorkloadRoute};
 use crate::service::{self, Runtime, ServiceConfig, TemplateContent};
 use crate::workloads::Workloads;
 
@@ -269,7 +271,9 @@ fn route_row(
     cfg: &ServiceConfig,
     route: &crate::route::WorkloadRoute,
 ) -> Value {
-    let url = if node.listen().port() == 80 {
+    let url = if route.reach != Reach::Private {
+        format!("https://{host}{}", route.path_prefix)
+    } else if node.listen().port() == 80 {
         format!("http://{host}{}", route.path_prefix)
     } else {
         format!(
@@ -280,7 +284,7 @@ fn route_row(
     };
     json!({
         "hostname": host, "url": url, "instance": cfg.instance, "project": cfg.project,
-        "address": node.listen().ip().to_string(), "port": route.port, "reach": "private",
+        "address": node.listen().ip().to_string(), "port": route.port, "reach": route.reach.as_str(),
         "runtime": "firecracker", "pathPrefix": route.path_prefix,
     })
 }
@@ -314,6 +318,10 @@ impl ServiceHandler {
         args: &Value,
         caller: &Caller,
     ) -> Result<Option<Value>, CallError> {
+        // The Incus listing can begin while a removal holds the kernel lock.
+        if self.verb == "service_list" && self.cfg.incus.is_some() {
+            return Ok(None);
+        }
         let (node, entries) = {
             let kernel = lock(&self.kernel)?;
             (kernel.workloads.clone(), kernel.entries().to_vec())
@@ -536,10 +544,11 @@ impl ServiceHandler {
                 json!({"ok":true})
             }
             "route_add" | "route_remove" | "route_list" => {
-                self.workload_routes(&node, &records, target, host.as_deref(), args, now)?
+                self.workload_routes(&node, &records, target, args, caller, now)?
             }
             "service_remove" | "function_remove" => {
                 let (entry, cfg) = target.ok_or_else(|| service_not_found("unknown workload"))?;
+                let mut cfg = cfg.clone();
                 if (self.verb == "function_remove") != cfg.function.is_some() {
                     return Err(service_refused("the workload has a different role"));
                 }
@@ -551,9 +560,9 @@ impl ServiceHandler {
                         "switch the retained Incus instance back before removing the service",
                     ));
                 }
-                if !cfg.workload_routes.is_empty() {
+                if cfg.function.is_some() && !cfg.workload_routes.is_empty() {
                     return Err(service_refused(
-                        "remove the workload routes before removing the workload",
+                        "remove the workload routes before removing the function",
                     ));
                 }
                 gate(&mut *lock(&self.kernel)?, self.verb, args)?;
@@ -564,7 +573,13 @@ impl ServiceHandler {
                         return Err(service_refused("the function run is still stopping"));
                     }
                 } else {
+                    cfg.start = false;
+                    put(&mut *lock(&self.kernel)?, &cfg, now)?;
+                    node.sync();
                     node.stop_app(&entry.id.0).map_err(service_refused)?;
+                    for host in cfg.workload_routes.keys().cloned().collect::<Vec<_>>() {
+                        self.remove_workload_route(&node, &mut cfg, &host, caller, now)?;
+                    }
                 }
                 lock(&self.kernel)?
                     .propose(
@@ -697,6 +712,9 @@ impl ServiceHandler {
             }
             updated.workload_app = Some(app);
         } else {
+            updated.start = false;
+            put(&mut *lock(&self.kernel)?, &updated, now)?;
+            node.sync();
             node.stop_app(&entry.id.0).map_err(service_refused)?;
             updated.workload_app = None;
         }
@@ -712,8 +730,8 @@ impl ServiceHandler {
         node: &Workloads,
         records: &[(arca_kernel::desired::Entry, ServiceConfig)],
         target: Option<&(arca_kernel::desired::Entry, ServiceConfig)>,
-        host: Option<&str>,
         args: &Value,
+        caller: &Caller,
         now: u64,
     ) -> Result<Value, CallError> {
         if self.verb == "route_list" {
@@ -721,78 +739,204 @@ impl ServiceHandler {
                 json!({"edge":edge_row(node), "routes": workload_route_rows(node, records)}),
             );
         }
-        let host = host
+        let host = args["hostname"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
             .filter(|host| crate::route::hostname_ok(host))
             .ok_or_else(|| CallError::Invalid("invalid route hostname".into()))?;
         let previous = records
             .iter()
-            .find(|(_, cfg)| cfg.workload_routes.contains_key(host));
-        let mut reply = if self.verb == "route_add" {
-            let (_, cfg) = target
-                .filter(|(_, cfg)| !cfg.runtime.is_incus())
-                .ok_or_else(|| {
-                    service_refused(
-                        "remove the Firecracker route before routing this hostname to Incus",
-                    )
-                })?;
-            if args["reach"]
-                .as_str()
-                .is_some_and(|reach| reach != "private")
-                || args["adopt_unmanaged_dns"] == true
-                || args["project"]
-                    .as_str()
-                    .is_some_and(|project| project != cfg.project)
-            {
-                return Err(service_refused(
-                    "Firecracker routes use the node router listener",
-                ));
-            }
-            if previous.is_some_and(|(_, previous)| previous.entry_id() != cfg.entry_id())
-                || records.iter().any(|(_, cfg)| {
-                    cfg.edge
-                        .as_ref()
-                        .is_some_and(|edge| edge.routes.iter().any(|route| route.hostname == host))
-                })
-            {
-                return Err(service_refused(
-                    "the hostname is already routed by another workload or edge",
-                ));
-            }
-            let port = args["port"]
-                .as_u64()
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port != 0)
-                .ok_or_else(|| CallError::Invalid("invalid route port".into()))?;
-            if cfg.function.is_none() && !cfg.ports.contains(&port) {
-                return Err(service_refused("the app does not declare the route port"));
-            }
-            let path = args["pathPrefix"].as_str().unwrap_or("/");
-            if !path.starts_with('/') || path.contains(['?', '#']) {
-                return Err(CallError::Invalid("invalid path prefix".into()));
-            }
-            let route = crate::route::WorkloadRoute {
-                port,
-                path_prefix: path.into(),
+            .find(|(_, cfg)| cfg.workload_routes.contains_key(&host));
+        if self.verb == "route_remove" {
+            return match previous {
+                Some((_, cfg)) => {
+                    self.remove_workload_route(node, &mut cfg.clone(), &host, caller, now)
+                }
+                None => Ok(
+                    json!({"hostname":host, "url":format!("http://{host}/"), "removed":false,
+                    "edge":edge_row(node), "applied":true, "reloaded":true}),
+                ),
             };
-            let mut cfg = cfg.clone();
-            cfg.workload_routes.insert(host.into(), route.clone());
-            put(&mut *lock(&self.kernel)?, &cfg, now)?;
-            route_row(node, host, &cfg, &route)
-        } else if let Some((_, cfg)) = previous {
-            let mut cfg = cfg.clone();
-            let route = cfg.workload_routes.remove(host).expect("existing route");
-            put(&mut *lock(&self.kernel)?, &cfg, now)?;
-            let mut reply = route_row(node, host, &cfg, &route);
-            reply["removed"] = json!(true);
-            reply
-        } else {
-            json!({"hostname":host,"url":format!("http://{host}/"),"removed":false})
+        }
+        let (_, cfg) = target
+            .filter(|(_, cfg)| !cfg.runtime.is_incus())
+            .ok_or_else(|| {
+                service_refused(
+                    "remove the Firecracker route before routing this hostname to Incus",
+                )
+            })?;
+        if args["project"]
+            .as_str()
+            .is_some_and(|project| project != cfg.project)
+        {
+            return Err(service_refused("the project does not own this workload"));
+        }
+        if previous.is_some_and(|(_, previous)| previous.entry_id() != cfg.entry_id())
+            || records
+                .iter()
+                .filter_map(|(_, record)| record.edge.as_ref())
+                .filter_map(|edge| edge.find(&host))
+                .any(|route| route.workload_id.is_none() || route.workload_id != cfg.id)
+        {
+            return Err(service_refused(
+                "the hostname is already routed by another workload or edge",
+            ));
+        }
+        let port = args["port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+            .ok_or_else(|| CallError::Invalid("invalid route port".into()))?;
+        if cfg.function.is_none() && !cfg.ports.contains(&port) {
+            return Err(service_refused("the app does not declare the route port"));
+        }
+        if !node.supports(cfg.function.is_some()) {
+            return Err(service_refused("the node has no pool for this workload"));
+        }
+        let path = args["pathPrefix"].as_str().unwrap_or("/");
+        if !path.starts_with('/') || path.contains(['?', '#']) {
+            return Err(CallError::Invalid("invalid path prefix".into()));
+        }
+        let reach = match args.get("reach") {
+            None => Reach::Private,
+            Some(value) => match value.as_str().and_then(Reach::parse) {
+                Some(reach @ (Reach::Private | Reach::Public | Reach::Tailnet)) => reach,
+                _ => {
+                    return Err(CallError::Invalid(
+                        "Firecracker reach must be private, public or tailnet".into(),
+                    ));
+                }
+            },
         };
+        let route = WorkloadRoute {
+            port,
+            path_prefix: path.into(),
+            reach,
+        };
+        let mut cfg = cfg.clone();
+        let prior = cfg.workload_routes.insert(host.clone(), route.clone());
+        let mut reply = route_row(node, &host, &cfg, &route);
+        let paired =
+            reach != Reach::Private || prior.is_some_and(|prior| prior.reach != Reach::Private);
+        if paired {
+            let entries = lock(&self.kernel)?.entries().to_vec();
+            let (_, edge) =
+                service_routes::edge_of(&entries).ok_or_else(service_routes::no_edge)?;
+            if reach == Reach::Tailnet
+                && edge
+                    .edge
+                    .as_ref()
+                    .and_then(crate::route::EdgeRecord::tailnet)
+                    .is_none()
+            {
+                return Err(service_refused(
+                    "configure the edge's embedded tailnet before adding a tailnet route",
+                ));
+            }
+            let upstream = if reach == Reach::Private {
+                None
+            } else {
+                let address = node.edge_upstream(&edge).map_err(service_refused)?;
+                Some(Route {
+                    hostname: host.clone(),
+                    instance: cfg.instance.clone(),
+                    project: cfg.project.clone(),
+                    workspace_id: None,
+                    workload_id: Some(cfg.id.clone().ok_or_else(internal)?),
+                    address: *address.ip(),
+                    port: address.port(),
+                    reach,
+                    group: None,
+                    peer_upstreams: Vec::new(),
+                })
+            };
+            let change = WorkloadRouteChange {
+                config: &cfg,
+                upstream,
+            };
+            let applied = self.call_routes(args, caller, &entries, now, Some(change));
+            node.sync();
+            copy_edge_result(&mut reply, applied?);
+        } else {
+            if crate::route::adopt_unmanaged_dns(args).map_err(CallError::Invalid)? {
+                return Err(CallError::Invalid(
+                    "DNS adoption requires a public edge route".into(),
+                ));
+            }
+            self.save_private_workload_route(node, &cfg, &mut reply, now)?;
+        }
+        Ok(reply)
+    }
+
+    fn remove_workload_route(
+        &self,
+        node: &Workloads,
+        cfg: &mut ServiceConfig,
+        host: &str,
+        caller: &Caller,
+        now: u64,
+    ) -> Result<Value, CallError> {
+        let route = cfg
+            .workload_routes
+            .remove(host)
+            .expect("existing workload route");
+        let mut reply = route_row(node, host, cfg, &route);
+        reply["removed"] = json!(true);
+        let entries = lock(&self.kernel)?.entries().to_vec();
+        let paired = service_routes::edge_of(&entries).is_some_and(|(_, edge)| {
+            edge.edge
+                .as_ref()
+                .and_then(|edge| edge.find(host))
+                .is_some_and(|route| route.workload_id.is_some() && route.workload_id == cfg.id)
+        });
+        if paired {
+            let change = WorkloadRouteChange {
+                config: cfg,
+                upstream: None,
+            };
+            let applied = self.call_routes(
+                &json!({"hostname":host}),
+                caller,
+                &entries,
+                now,
+                Some(change),
+            );
+            node.sync();
+            copy_edge_result(&mut reply, applied?);
+        } else {
+            self.save_private_workload_route(node, cfg, &mut reply, now)?;
+        }
+        Ok(reply)
+    }
+
+    fn save_private_workload_route(
+        &self,
+        node: &Workloads,
+        cfg: &ServiceConfig,
+        reply: &mut Value,
+        now: u64,
+    ) -> Result<(), CallError> {
+        put(&mut *lock(&self.kernel)?, cfg, now)?;
         node.sync();
         reply["edge"] = edge_row(node);
         reply["applied"] = json!(true);
         reply["reloaded"] = json!(true);
-        Ok(reply)
+        Ok(())
+    }
+}
+
+fn copy_edge_result(reply: &mut Value, applied: Value) {
+    for field in [
+        "edge",
+        "applied",
+        "reloaded",
+        "note",
+        "cloudflareSynced",
+        "cloudflareNote",
+    ] {
+        if let Some(value) = applied.get(field) {
+            reply[field] = value.clone();
+        }
     }
 }
 

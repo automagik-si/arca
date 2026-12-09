@@ -2935,6 +2935,7 @@ fn the_shipped_templates_and_nothing_else_load_and_are_pinned() {
             "postgres-autopg",
             "postgres-autopg-replica",
             "tailscale",
+            "workit",
             "workspace-vm"
         ]
     );
@@ -4927,7 +4928,8 @@ fn every_shipped_entrypoint_reaches_init_as_its_own_words_on_either_liblxc() {
             "nats-replica",
             "postgres-autopg",
             "postgres-autopg-replica",
-            "tailscale"
+            "tailscale",
+            "workit"
         ]
     );
     let script = fs::read_to_string(dir.join("postgres-autopg.sh")).expect("the script");
@@ -5480,7 +5482,7 @@ fn templates_install_puts_every_shipped_template_and_its_script_in_place_in_one_
         service::entrypoint(&loaded, &dir).expect("its entrypoint script is installed with it");
         service::first_boot(&loaded, &dir).expect("its first-boot script is installed with it");
     }
-    assert_eq!(templates, 19);
+    assert_eq!(templates, 20);
     assert!(installed.contains(&"gitlab.sh"));
     assert!(installed.contains(&"postgres-autopg.sh"));
     // One script serves nats and nats-primary; the replica has its own.

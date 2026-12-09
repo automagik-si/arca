@@ -1,6 +1,6 @@
 {
   "name": "arca-edge",
-  "description": "This node's edge: Caddy with Cloudflare DNS and embedded Tailscale. Arca writes and reloads its Caddyfile from route_add. Host HTTPS uses port 443 with the PROXY header. Use edge_cloudflare_configure for public tunnel ingress and edge_tailnet_configure for the embedded listener. Set CLOUDFLARE_API_TOKEN (Zone DNS Edit) with service_secret_set. CLOUDFLARE_INGRESS_TOKEN and TS_AUTHKEY can be set separately. Creation requires owner approval.",
+  "description": "This node's edge: Caddy with Cloudflare DNS and embedded Tailscale. Arca writes and reloads its Caddyfile from route_add. Host HTTPS uses port 443 with the PROXY header. Use edge_cloudflare_configure for public tunnel ingress and edge_tailnet_configure for the embedded listener. Set CLOUDFLARE_API_TOKEN (Zone DNS Edit) with service_secret_set. CLOUDFLARE_INGRESS_TOKEN and TS_AUTHKEY can be set separately. Creation requires owner approval. Firecracker v0 lacks the Incus Caddyfile API.",
   "kind": "oci",
   "firecracker": { "role": "app", "uid": 0, "gid": 0 },
   "image": "ghcr.io/automagik-si/arca-edge",

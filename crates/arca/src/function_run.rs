@@ -561,13 +561,11 @@ impl FunctionRunner {
             let clean = workload_output(&output.logs, &output.secrets);
             self.keep_output(&config.name, &ticket.run, &clean);
             let result = result_line(&clean, &output.secrets);
-            let outcome = match &output.exit {
-                None if ticket.cancel.load(Ordering::SeqCst) => "interrupted",
-                None => "timeout",
-                Some(_) if result.as_ref().is_some_and(|result| result["ok"] == true) => "ok",
-                Some(_) if result.is_some() => "failed",
-                Some(_) => "died",
-            };
+            let outcome = workload_outcome(
+                output.exit,
+                ticket.cancel.load(Ordering::SeqCst),
+                result.as_ref(),
+            );
             let measured = Measured {
                 duration_ms: Some(millis(started.elapsed())),
                 ..Measured::default()
@@ -931,6 +929,16 @@ pub fn function_entries(entries: &[Entry]) -> Vec<(Entry, ServiceConfig)> {
 
 pub(crate) fn workload_output(logs: &[u8], secrets: &[String]) -> String {
     clean_output(&String::from_utf8_lossy(logs), secrets)
+}
+
+fn workload_outcome(exit: Option<i64>, interrupted: bool, result: Option<&Value>) -> &'static str {
+    match exit {
+        None if interrupted => "interrupted",
+        None => "timeout",
+        Some(_) if result.is_some_and(|result| result["ok"] == true) => "ok",
+        Some(_) if result.is_some() => "failed",
+        Some(_) => "died",
+    }
 }
 
 /// A run's output as it is kept and shown: each line cleaned of control sequences, with every known secret value
@@ -1441,17 +1449,105 @@ mod tests {
 #[cfg(test)]
 mod workload_log_tests {
     use super::*;
+    use arca_fc_agent::system::{Machine, SystemGuest};
+    use arca_fc_agent::{Guest, Role};
+    use std::process::{Command, Stdio};
+
+    struct FunctionLog(PathBuf);
+
+    impl Machine for FunctionLog {
+        fn seed(&self, _: &[u8]) -> Result<(), String> {
+            unreachable!()
+        }
+        fn run(&self, _: &str, _: &[&str]) -> Result<(), String> {
+            unreachable!()
+        }
+        fn read(&self, _: &str) -> Option<String> {
+            unreachable!()
+        }
+        fn read_small(&self, _: &str, _: u64) -> Option<String> {
+            unreachable!()
+        }
+        fn write(&self, _: &str, _: &[u8], _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn create_dir(&self, _: &str, _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn install_userdb_record(&self, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
+            unreachable!()
+        }
+        fn remove_userdb_record(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn card(&self) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn workload_output(
+            &self,
+            program: &str,
+            args: &[&str],
+            limit: u64,
+        ) -> Result<Vec<u8>, String> {
+            assert_eq!(program, "tail");
+            assert_eq!(limit as usize, arca_incus::function_run::OUTPUT_MAX);
+            assert_eq!(
+                args,
+                [
+                    "-c",
+                    &limit.to_string(),
+                    "--",
+                    "/run/arca-workload/function.log"
+                ]
+            );
+            let output = Command::new(program)
+                .args(&args[..3])
+                .arg(&self.0)
+                .output()
+                .map_err(|error| error.to_string())?;
+            assert!(output.status.success());
+            Ok(output.stdout)
+        }
+    }
 
     #[test]
     fn workload_logs_match_legacy_console_capture() {
-        let guest_logs = b"running fixture\nresult: fixture\n{\"ok\":true,\"count\":2}\n";
-        let incus_console = "running fixture\r\nresult: fixture\r\n{\"ok\":true,\"count\":2}\r\n";
-        let actual = workload_output(guest_logs, &[]);
-        let reference = clean_output(incus_console, &[]);
-        assert_eq!(actual, reference);
-        assert_eq!(
-            result_line(&actual, &[]),
-            Some(json!({"ok":true,"count":2}))
-        );
+        for (code, ok, outcome) in [(0, true, "ok"), (1, false, "failed")] {
+            let path = std::env::temp_dir().join(format!(
+                "arca-function-output-{}-{code}",
+                std::process::id()
+            ));
+            let log = OpenOptions::new()
+                .create_new(true)
+                .append(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            let status = Command::new("sh")
+                .args(["-c", r#"printf 'stdout\n'; printf 'stderr\n' >&2; printf '{"ok":%s}\n' "$1"; exit "$2""#,
+                    "fixture", &ok.to_string(), &code.to_string()])
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log))
+                .status().unwrap();
+            let guest = SystemGuest::with(Role::Function, Box::new(FunctionLog(path.clone())));
+            let logs = guest.logs();
+            fs::remove_file(path).unwrap();
+            let logs = logs.unwrap().unwrap();
+            assert_eq!(status.code(), Some(code));
+            assert_eq!(
+                logs,
+                format!("stdout\nstderr\n{{\"ok\":{ok}}}\n").as_bytes()
+            );
+            let actual = workload_output(&logs, &[]);
+            let legacy = clean_output(&format!("stdout\r\nstderr\r\n{{\"ok\":{ok}}}\r\n"), &[]);
+            assert_eq!(actual, legacy);
+            let result = result_line(&actual, &[]);
+            assert_eq!(result, Some(json!({"ok":ok})));
+            assert_eq!(
+                workload_outcome(status.code().map(i64::from), false, result.as_ref()),
+                outcome
+            );
+        }
     }
 }

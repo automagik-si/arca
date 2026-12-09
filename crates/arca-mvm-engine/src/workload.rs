@@ -105,7 +105,7 @@ impl Pool {
                 "invalid workload pool budget or DNS allowlist".into(),
             ));
         }
-        Command::parse(&pool.network().args()).map_err(LaunchError)?;
+        Command::parse(&pool.network(false).args()).map_err(LaunchError)?;
         Command::parse(
             &pool
                 .key(Resources::new(1, 128), "0000000000000000".into())
@@ -119,18 +119,19 @@ impl Pool {
         &self.name
     }
 
-    fn network(&self) -> Command {
+    fn network(&self, dns_only: bool) -> Command {
         Command::CxNetUp {
             pool: self.name.clone(),
             subnet: self.subnet,
             users: self.settings.uid_range,
             egress: self.settings.egress.clone(),
+            dns_only,
         }
     }
 
     /// The node exclusively owns the configured pool. Reap leftovers before admitting work.
-    pub fn start(&self) -> Result<(), LaunchError> {
-        self.helper.run(&self.network())?;
+    pub fn start(&self, dns_only: bool) -> Result<(), LaunchError> {
+        self.helper.run(&self.network(dns_only))?;
         self.sweep()
     }
 

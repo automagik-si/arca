@@ -2,7 +2,7 @@
 //! runtime. Its image and command are bound by the create or runtime-change card.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -15,7 +15,6 @@ use arca_mvm_engine::image::{ImageConfig, Platform};
 use arca_mvm_engine::workload::{Instance, Pool, Resources, Settings, remaining};
 use arca_router::{Activator, Operation, RouteEntry, Router, ServiceBackend};
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, State};
 use serde::Deserialize;
 use tokio::runtime::Handle;
 
@@ -30,6 +29,8 @@ pub(crate) const ACTIVATION: Duration = Duration::from_secs(60);
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
+    #[serde(default)]
+    pub edge_peers: BTreeSet<IpAddr>,
     pub app: Option<ConfiguredPool>,
     pub function: Option<ConfiguredPool>,
 }
@@ -140,13 +141,21 @@ impl Workloads {
         let Some(config) = &cfg.workloads else {
             return Ok(None);
         };
-        let open = |configured: &ConfiguredPool| {
+        let open = |configured: &ConfiguredPool, dns_only| {
             let pool = configured.open()?;
-            pool.start().map_err(|err| err.0)?;
+            pool.start(dns_only).map_err(|err| err.0)?;
             Ok::<_, String>(Arc::new(pool))
         };
-        let app = config.app.as_ref().map(open).transpose()?;
-        let function = config.function.as_ref().map(open).transpose()?;
+        let app = config
+            .app
+            .as_ref()
+            .map(|pool| open(pool, false))
+            .transpose()?;
+        let function = config
+            .function
+            .as_ref()
+            .map(|pool| open(pool, true))
+            .transpose()?;
         let service = Arc::new_cyclic(|weak| Self {
             kernel: Arc::downgrade(kernel),
             handle,
@@ -156,10 +165,32 @@ impl Workloads {
             live: Mutex::default(),
             registered: Mutex::default(),
             listen: config.listen,
-            router: Router::new(Arc::new(Activate(weak.clone()))),
+            router: Router::new(Arc::new(Activate(weak.clone())))
+                .with_edge_peers(config.edge_peers.clone()),
         });
         service.sync();
         Ok(Some(service))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_router(
+        kernel: &Arc<Mutex<Kernel>>,
+        app: Arc<Pool>,
+        listen: SocketAddr,
+        router: Router,
+        state: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            kernel: Arc::downgrade(kernel),
+            handle: Handle::current(),
+            app: Some(app),
+            function: None,
+            state,
+            live: Mutex::default(),
+            registered: Mutex::default(),
+            listen,
+            router,
+        })
     }
 
     pub(crate) fn supports(&self, function: bool) -> bool {
@@ -172,6 +203,27 @@ impl Workloads {
 
     pub(crate) fn listen(&self) -> SocketAddr {
         self.listen
+    }
+
+    pub(crate) fn edge_upstream(&self, edge: &ServiceConfig) -> Result<SocketAddrV4, String> {
+        let gateway = edge
+            .gateway
+            .parse::<Ipv4Addr>()
+            .map_err(|_| "the edge has no bridge gateway")?;
+        let SocketAddr::V4(listen) = self.listen else {
+            return Err("the router needs an IPv4 listener on the edge bridge".into());
+        };
+        if !listen.ip().is_unspecified() && *listen.ip() != gateway {
+            return Err("bind the router to the edge bridge gateway or an IPv4 wildcard".into());
+        }
+        if !edge
+            .ipv4
+            .parse()
+            .is_ok_and(|ip| self.router.is_edge_peer(ip))
+        {
+            return Err("add the edge service IPv4 address to workloads.edgePeers".into());
+        }
+        Ok(SocketAddrV4::new(gateway, listen.port()))
     }
 
     /// Refresh from the signed desired state after a mutation or daemon restart.
@@ -212,31 +264,6 @@ impl Workloads {
 
     pub(crate) async fn serve(self: &Arc<Self>) -> std::io::Result<()> {
         let listener = tokio::net::TcpListener::bind(self.listen).await?;
-        let app = axum::Router::new()
-            .fallback(
-                |State(router): State<Router>,
-                 ConnectInfo(peer): ConnectInfo<SocketAddr>,
-                 request: axum::http::Request<Body>| async move {
-                    match peer.ip() {
-                        IpAddr::V4(ip)
-                            if ip.is_loopback()
-                                || ip.is_private()
-                                || (ip.octets()[0] == 100
-                                    && (64..=127).contains(&ip.octets()[1])) =>
-                        {
-                            router.handle(request, peer.ip(), "http").await
-                        }
-                        IpAddr::V6(ip) if ip.is_loopback() => {
-                            router.handle(request, peer.ip(), "http").await
-                        }
-                        _ => axum::http::Response::builder()
-                            .status(403)
-                            .body(Body::empty())
-                            .expect("valid status"),
-                    }
-                },
-            )
-            .with_state(self.router.clone());
         let reaper = self.router.clone();
         let sweep = async move {
             let mut ticks = tokio::time::interval(Duration::from_millis(250));
@@ -246,7 +273,7 @@ impl Workloads {
             }
         };
         tokio::select! {
-            outcome = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => outcome,
+            outcome = self.router.serve(listener) => outcome,
             () = sweep => unreachable!("reaper runs with the listener"),
         }
     }
@@ -279,7 +306,7 @@ impl Workloads {
     ) -> Result<IpAddr, String> {
         let live = self.live(&config.entry_id());
         let mut state = live.lock().await;
-        if (!pinned && !config.start) || state.retiring {
+        if state.retiring || (!pinned && !self.record(&config.entry_id())?.start) {
             return Err("the Firecracker app is stopped or draining".into());
         }
         if let Some(app) = &state.app {
@@ -354,21 +381,26 @@ impl Workloads {
         .map_err(|err| err.to_string())??;
         let ip = slot.address().into();
         state.app = Some(slot);
-        state.pinned = pinned;
+        state.pinned |= pinned;
         state.leases = usize::from(!pinned);
         Ok(ip)
     }
 
-    async fn release_app(&self, id: &str, route: bool) -> Result<(), String> {
+    async fn release_app(&self, id: &str, route: bool, failed: bool) -> Result<(), String> {
         let live = self.live(id);
         let mut state = live.lock_owned().await;
         if route {
             state.leases = state.leases.saturating_sub(1);
-        } else {
-            state.pinned = false;
-            state.retiring = true;
         }
-        if state.leases != 0 || state.pinned {
+        if !route {
+            state.pinned = false;
+        }
+        state.retiring |= !route || failed;
+        if state.leases != 0 || (state.pinned && !state.retiring) {
+            return Ok(());
+        }
+        if state.app.is_none() {
+            state.retiring = false;
             return Ok(());
         }
         state.retiring = true;
@@ -392,19 +424,29 @@ impl Workloads {
     }
 
     pub(crate) fn stop_app(&self, id: &str) -> Result<(), String> {
-        self.handle.block_on(async {
-            self.release_app(id, false).await?;
-            let until = tokio::time::Instant::now() + CONTROL;
-            let live = self.live(id);
-            while live.lock().await.app.is_some() {
-                if tokio::time::Instant::now() >= until {
-                    return Err("the Firecracker app is draining active requests".into());
-                }
-                self.router.reap().await;
-                tokio::time::sleep(Duration::from_millis(25)).await;
+        self.handle.block_on(self.stop_app_after(id, CONTROL))
+    }
+
+    async fn stop_app_after(&self, id: &str, grace: Duration) -> Result<(), String> {
+        self.release_app(id, false, false).await?;
+        let until = tokio::time::Instant::now() + grace;
+        let live = self.live(id);
+        loop {
+            self.router.reap_app(id).await;
+            if live.lock().await.app.is_none() {
+                return Ok(());
             }
-            Ok(())
-        })
+            if tokio::time::Instant::now() >= until {
+                self.router.force_drain_app(id);
+                self.router.reap_app(id).await;
+                // Retry teardown if a route release was waiting on the guest or helper.
+                self.release_app(id, false, false).await?;
+                if live.lock().await.app.is_none() {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     pub(crate) fn app_address(&self, id: &str) -> Option<std::net::Ipv4Addr> {
@@ -586,11 +628,12 @@ impl Activator for Activate {
         &'a self,
         route: &'a RouteEntry,
         _: &'a arca_router::Instance,
+        failed: bool,
     ) -> Operation<'a, ()> {
         Box::pin(async move {
             let node = self.0.upgrade().ok_or("the node is shutting down")?;
             if let ServiceBackend::App(id) = &route.backend {
-                node.release_app(id, true).await?;
+                node.release_app(id, true, failed).await?;
             }
             Ok(())
         })
@@ -820,6 +863,56 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    fn pool_settings(subnet: &str) -> Settings {
+        serde_json::from_value(json!({
+            "subnet":subnet, "uidRange":21, "dns":["192.0.2.53"], "egress":["192.0.2.53"],
+            "kernel":"vmlinux","supervisor":"workload.ext4","scratch":"empty.ext4",
+            "helper":["true"],"maxInstances":2
+        }))
+        .unwrap()
+    }
+
+    fn template_record(content: &service::TemplateContent) -> ServiceConfig {
+        let template = &content.template;
+        serde_json::from_value(json!({
+            "name":template.name, "template":template.name, "instance":template.name, "ipv4":"",
+            "ports":template.ports, "health":template.health, "data":template.data,
+            "created":0, "source":null, "pool":"apps", "project":"arca-services", "bridge":"", "gateway":"",
+            "runtime":"firecracker", "workloadApp":content.workload_app(template).unwrap(),
+        })).unwrap()
+    }
+
+    #[test]
+    fn function_pool_rejects_non_dns_destinations() {
+        let cfg: NodeConfig = serde_json::from_value(json!({
+            "stateDir":"/tmp/arca-workload-config","kernel":{"projects":[],"droiddProjects":[]},
+            "listen":{"unix":"/tmp/arca-workload-config/sock"},
+            "tokens":{"hashDir":"/tmp/arca-workload-config/tokens"}
+        }))
+        .unwrap();
+        let mut config = Config {
+            listen: "127.0.0.1:8088".parse().unwrap(),
+            edge_peers: BTreeSet::new(),
+            app: None,
+            function: Some(ConfiguredPool {
+                name: "functions".into(),
+                settings: pool_settings("10.218.0.0/28"),
+            }),
+        };
+        assert!(config.check(&cfg).is_ok());
+        config
+            .function
+            .as_mut()
+            .unwrap()
+            .settings
+            .egress
+            .push("198.51.100.22".parse().unwrap());
+        assert_eq!(
+            config.check(&cfg).unwrap_err(),
+            "the function pool may only reach its configured DNS servers"
+        );
+    }
+
     fn templates() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates")
     }
@@ -849,7 +942,247 @@ mod tests {
             for (key, value) in fields.as_object().unwrap() {
                 assert_eq!(&shipped[key], value, "{name}.{key}");
             }
+            let template = &content.template;
+            let record = template_record(&content);
+            let address = "192.0.2.3";
+            let secrets: BTreeMap<_, _> = template
+                .secrets
+                .iter()
+                .map(|key| (key.clone(), format!("fixture-{key}")))
+                .collect();
+            let start = app_settings(
+                &record,
+                ImageConfig {
+                    entrypoint: Some(vec!["/fixture-image-entrypoint".into()]),
+                    ..ImageConfig::default()
+                },
+                secrets.clone(),
+                address.parse().unwrap(),
+            )
+            .unwrap();
+            let environment = template
+                .env
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        service::render(
+                            value,
+                            &name,
+                            address,
+                            "",
+                            template.ports.first().copied(),
+                            &secrets,
+                        )
+                        .unwrap(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let mut guest_env = start.env;
+            for (variable, key) in start.secret_env {
+                guest_env.insert(variable, start.secrets[&key].clone());
+            }
+            assert_eq!(guest_env, environment, "{name} environment");
+            assert_eq!(start.secrets, secrets, "{name} secret files");
+            assert_eq!(
+                app.secrets, template.secrets,
+                "{name} required and optional secret names"
+            );
+            assert_eq!(
+                app.optional_secrets, template.optional_secrets,
+                "{name} optional secrets"
+            );
+            assert_eq!(
+                (start.health_port, start.health_path.as_str()),
+                template.health.as_ref().map_or((0, ""), |health| (
+                    health.port,
+                    health.http_path.as_deref().unwrap_or("")
+                )),
+                "{name} health"
+            );
+            assert_eq!(
+                (start.data_mount.as_str(), start.uid, start.gid),
+                template
+                    .data
+                    .as_ref()
+                    .map_or(("", app.engine.uid, app.engine.gid), |data| (
+                        data.path.as_str(),
+                        data.uid.unwrap_or_default(),
+                        data.gid.unwrap_or_default()
+                    )),
+                "{name} storage and user"
+            );
+            assert_eq!(
+                volume(&record).unwrap(),
+                template.data.as_ref().map(|data| {
+                    let size = data
+                        .size
+                        .as_deref()
+                        .unwrap()
+                        .trim_end_matches("GiB")
+                        .parse::<u64>()
+                        .unwrap();
+                    size << 30
+                })
+            );
         }
+    }
+
+    struct StreamingApp {
+        node: Weak<Workloads>,
+        address: IpAddr,
+    }
+
+    impl Activator for StreamingApp {
+        fn activate<'a>(
+            &'a self,
+            _: &'a RouteEntry,
+            _: tokio::time::Instant,
+        ) -> Operation<'a, arca_router::Instance> {
+            Box::pin(async { Ok(arca_router::Instance::App(self.address)) })
+        }
+        fn drain_and_release<'a>(
+            &'a self,
+            route: &'a RouteEntry,
+            _: &'a arca_router::Instance,
+            failed: bool,
+        ) -> Operation<'a, ()> {
+            Box::pin(async move {
+                let node = self.node.upgrade().unwrap();
+                let ServiceBackend::App(id) = &route.backend else {
+                    unreachable!()
+                };
+                node.release_app(id, true, failed).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_app_releases_the_vm_and_interrupts_a_stream_after_grace() {
+        use arca_mvm_engine::fake::FakeHelper;
+        use arca_mvm_engine::helper::Command;
+        use arca_mvm_engine::image::{BuiltImage, ImageFormat};
+        use axum::body::HttpBody;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = std::env::temp_dir().join(format!("arca-stop-app-{}", std::process::id()));
+        let helper = Arc::new(FakeHelper::new(&state));
+        let pool = Arc::new(
+            Pool::new(
+                "apps".into(),
+                pool_settings("10.218.0.0/28"),
+                helper.clone(),
+            )
+            .unwrap(),
+        );
+        let image = BuiltImage {
+            path: state.join(format!("{}.v1.erofs", "a".repeat(64))),
+            format: ImageFormat::Erofs,
+        };
+        std::fs::write(&image.path, "").unwrap();
+        let instance = {
+            let pool = pool.clone();
+            tokio::task::spawn_blocking(move || {
+                pool.activate(
+                    &image,
+                    WorkloadRole::App,
+                    Resources::new(1, 128),
+                    None,
+                    Instant::now() + Duration::from_secs(5),
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(helper.jails().len(), 1);
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = backend.local_addr().unwrap();
+        let stream = tokio::spawn(async move {
+            let (mut connection, _) = backend.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(connection.read(&mut request).await.unwrap() > 0);
+            connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n").await.unwrap();
+            // Keep the upstream open until the router drops its socket.
+            assert_eq!(connection.read(&mut request).await.unwrap(), 0);
+        });
+        let node: Arc<Workloads> = Arc::new_cyclic(|node| Workloads {
+            kernel: Weak::new(),
+            handle: Handle::current(),
+            app: Some(pool),
+            function: None,
+            state: state.clone(),
+            live: Mutex::default(),
+            registered: Mutex::default(),
+            listen: address,
+            router: Router::new(Arc::new(StreamingApp {
+                node: node.clone(),
+                address: address.ip(),
+            })),
+        });
+        *node.live("service-workit").lock().await = Live {
+            app: Some(instance),
+            leases: 1,
+            pinned: true,
+            retiring: false,
+        };
+        let route = RouteEntry {
+            id: "workit.example.com".into(),
+            host: "workit.example.com".into(),
+            path_prefix: "/".into(),
+            backend: ServiceBackend::App("service-workit".into()),
+            pool_id: "apps".into(),
+            target_port: address.port(),
+            edge_only: false,
+            activation_deadline: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(60),
+            max_queue_depth: 1,
+            max_concurrent: 1,
+        };
+        node.router.register(route.clone()).unwrap();
+        let request = axum::http::Request::builder()
+            .header("host", &route.host)
+            .body(Body::empty())
+            .unwrap();
+        let reply = node
+            .router
+            .handle(request, Ipv4Addr::LOCALHOST.into())
+            .await;
+        assert_eq!(reply.status(), 200);
+        let mut body = reply.into_body();
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.into_data().unwrap(), "hello");
+        assert!(node.router.unregister(&route.id));
+        let grace = Duration::from_millis(30);
+        let started = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            node.stop_app_after("service-workit", grace),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(started.elapsed() >= grace);
+        assert!(node.app_address("service-workit").is_none());
+        assert!(helper.jails().is_empty());
+        assert!(matches!(
+            helper.commands().last(),
+            Some(Command::End { .. })
+        ));
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap();
+        assert!(
+            frame
+                .unwrap_err()
+                .to_string()
+                .contains("workload was drained")
+        );
+        stream.await.unwrap();
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
@@ -861,19 +1194,37 @@ mod tests {
             app.image,
             "ghcr.io/automagik-si/workit@sha256:24b00d43f589bd7f2635a55b6c2a505c98dc9b723d7e62358119b260aff943b2"
         );
-        let record: ServiceConfig = serde_json::from_value(json!({
-            "name":"workit", "template":"workit", "instance":"workit", "ipv4":"",
-            "ports":content.template.ports, "health":content.template.health, "data":content.template.data,
-            "created":0, "source":null, "pool":"apps", "project":"arca-services", "bridge":"", "gateway":"",
-            "runtime":"firecracker", "workloadApp":app,
-        })).unwrap();
-        let start = app_settings(
-            &record,
-            ImageConfig::default(),
-            BTreeMap::new(),
-            "192.0.2.1".parse().unwrap(),
-        )
-        .unwrap();
+        let record = template_record(&content);
+        let oci = ImageConfig {
+            user: "10001:10001".into(),
+            entrypoint: Some(vec!["/usr/local/bin/wk".into()]),
+            cmd: Some(vec!["mcp".into(), "serve".into()]),
+            env: Some(vec!["WK_MCP_DB_PATH=/var/lib/workit/mcp_tokens.db".into()]),
+            ..ImageConfig::default()
+        };
+        assert_eq!(image_ids(&oci.user).unwrap(), (10001, 10001));
+        let secrets: BTreeMap<_, _> = app
+            .secrets
+            .iter()
+            .map(|key| (key.clone(), "a".repeat(64)))
+            .collect();
+        let start =
+            app_settings(&record, oci, secrets.clone(), "192.0.2.1".parse().unwrap()).unwrap();
+        assert_eq!(start.secrets, secrets);
+        assert_eq!(
+            app.secrets
+                .iter()
+                .filter(|key| !app.optional_secrets.contains(key))
+                .collect::<Vec<_>>(),
+            ["WK_MCP_MASTER_KEY"]
+        );
+        assert!(content.template.generate.is_empty());
+        let database = &start.env["WK_MCP_DB_PATH"];
+        assert_eq!(database, "/data/mcp_tokens.db");
+        assert_eq!(
+            Path::new(database).strip_prefix(&start.data_mount).unwrap(),
+            Path::new("mcp_tokens.db")
+        );
         assert_eq!((start.uid, start.gid), (10001, 10001));
         assert_eq!(start.entrypoint, "/usr/local/bin/wk");
         assert_eq!(start.args, ["mcp", "serve"]);

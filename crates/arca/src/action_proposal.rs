@@ -692,8 +692,8 @@ impl ActionKind {
         let rows = match self {
             Self::ServiceCreate => {
                 let mut rows = vec![row("Name", text("name")), row("Template", text("template"))];
-                if text("runtime") == "firecracker" {
-                    rows.push(row("Runtime", "Firecracker app with an OCI image pinned by digest"));
+                if args.get("runtime").is_some() {
+                    rows.push(row("Runtime", text("runtime")));
                 }
                 // A create at another build of the template's own image names its digest, as an update does.
                 if args.get("digest").is_some() {
@@ -817,11 +817,17 @@ impl ActionKind {
                 }
                 rows
             }
-            Self::ServiceReconfigure if args.get("runtime").is_some() => vec![
-                row("Service", text("name")),
-                row("Runtime", text("runtime")),
-                row("Effect", "The service stays stopped after switching. Each runtime retains its own data volume."),
-            ],
+            Self::ServiceReconfigure if args.get("runtime").is_some() => {
+                let mut rows = vec![
+                    row("Service", text("name")),
+                    row("Runtime", text("runtime")),
+                    row("Effect", "The service stays stopped after switching. Each runtime retains its own data volume."),
+                ];
+                if args.get("runtimeTemplateDigest").is_some() {
+                    rows.push(row("Template content", text("runtimeTemplateDigest")));
+                }
+                rows
+            },
             Self::ServiceReconfigure => reconfigure_rows(args),
             Self::ServiceRebind => {
                 let mut rows = vec![row("Name", text("name"))];
@@ -1172,9 +1178,12 @@ impl ActionKind {
                     ),
                     row(
                         "Effect",
-                        "The edge passes requests to the backend on this port. A Firecracker workspace opens that port to the edge's IPv4. Cloudflare serves HTTPS for a tunneled public route, Tailscale supplies certificates for embedded routes under .ts.net, and the edge obtains all other certificates through Cloudflare DNS-01. Adding an address that already has a route moves it here.",
+                        "The edge passes requests to the backend on this port. A Firecracker workspace opens that port to the edge's IPv4. Firecracker apps and functions use the node router directly for private reach or through the edge for public and tailnet HTTPS. Cloudflare serves HTTPS for a tunneled public route, Tailscale supplies certificates for embedded routes under .ts.net, and the edge obtains all other certificates through Cloudflare DNS-01. Adding an address that already has a route moves it here.",
                     ),
                 ];
+                if args.get("pathPrefix").is_some() {
+                    rows.push(row("Path prefix", text("pathPrefix")));
+                }
                 if args["adopt_unmanaged_dns"] == true {
                     rows.push(row(
                         "Cloudflare DNS",

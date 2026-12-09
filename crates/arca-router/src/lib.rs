@@ -2,14 +2,14 @@
 
 mod proxy;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header, uri::Authority};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, timeout_at};
@@ -28,6 +28,7 @@ pub struct RouteEntry {
     pub backend: ServiceBackend,
     pub pool_id: String,
     pub target_port: u16,
+    pub edge_only: bool,
     pub activation_deadline: Duration,
     pub idle_timeout: Duration,
     pub max_queue_depth: usize,
@@ -52,6 +53,7 @@ pub trait Activator: Send + Sync + 'static {
         &'a self,
         route: &'a RouteEntry,
         instance: &'a Instance,
+        failed: bool,
     ) -> Operation<'a, ()>;
 
     fn invoke<'a>(
@@ -68,6 +70,7 @@ pub trait Activator: Send + Sync + 'static {
 pub struct Router {
     activator: Arc<dyn Activator>,
     table: Arc<Mutex<Table>>,
+    edge_peers: Arc<BTreeSet<IpAddr>>,
 }
 
 #[derive(Default)]
@@ -86,11 +89,14 @@ struct Route {
 struct State {
     activation: Option<watch::Receiver<Option<bool>>>,
     ready: Option<Instance>,
+    abort: Option<watch::Sender<bool>>,
     active: usize,
     last_activity: Option<Instant>,
     retired: bool,
     release_due: bool,
     releasing: bool,
+    force: bool,
+    failed: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -102,7 +108,13 @@ impl Router {
         Self {
             activator,
             table: Arc::default(),
+            edge_peers: Arc::default(),
         }
+    }
+
+    pub fn with_edge_peers(mut self, peers: BTreeSet<IpAddr>) -> Self {
+        self.edge_peers = Arc::new(peers);
+        self
     }
 
     pub fn register(&self, mut entry: RouteEntry) -> Result<(), &'static str> {
@@ -156,12 +168,50 @@ impl Router {
         true
     }
 
-    pub async fn handle(
-        &self,
-        request: Request<Body>,
-        peer: IpAddr,
-        scheme: &'static str,
-    ) -> Response<Body> {
+    pub fn is_edge_peer(&self, peer: IpAddr) -> bool {
+        self.edge_peers.contains(&peer)
+    }
+
+    pub async fn serve(&self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
+        use hyper_util::rt::{TokioIo, TokioTimer};
+        loop {
+            let (stream, peer) = listener.accept().await?;
+            let ip = peer.ip();
+            let private = match ip {
+                IpAddr::V4(ip) => {
+                    ip.is_loopback()
+                        || ip.is_private()
+                        || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
+                }
+                IpAddr::V6(ip) => ip.is_loopback(),
+            };
+            let allowed = private || self.is_edge_peer(ip);
+            let router = self.clone();
+            tokio::spawn(async move {
+                let http = hyper::service::service_fn(move |request| {
+                    let router = router.clone();
+                    async move {
+                        let reply = if allowed {
+                            router.handle(request.map(Body::new), ip).await
+                        } else {
+                            axum::http::Response::builder()
+                                .status(403)
+                                .body(Body::empty())
+                                .expect("valid response")
+                        };
+                        Ok::<_, std::convert::Infallible>(reply)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(10))
+                    .serve_connection(TokioIo::new(stream), http)
+                    .await;
+            });
+        }
+    }
+
+    pub async fn handle(&self, mut request: Request<Body>, peer: IpAddr) -> Response<Body> {
         if request.method() == Method::CONNECT {
             return response(StatusCode::METHOD_NOT_ALLOWED);
         }
@@ -173,31 +223,52 @@ impl Router {
         let Some(route) = host.and_then(|host| self.lookup(&host, request.uri().path())) else {
             return response(StatusCode::NOT_FOUND);
         };
+        let from_edge = self.is_edge_peer(peer);
+        if route.entry.edge_only && !from_edge {
+            return response(StatusCode::FORBIDDEN);
+        }
+        let payload = if matches!(route.entry.backend, ServiceBackend::Function(_)) {
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                function_payload(std::mem::take(request.body_mut())),
+            )
+            .await
+            {
+                Ok(Ok(payload)) => Some(payload),
+                Ok(Err(status)) => return response(status),
+                Err(_) => return response(StatusCode::REQUEST_TIMEOUT),
+            }
+        } else {
+            None
+        };
         let deadline = Instant::now() + route.entry.activation_deadline;
         let Some((instance, lease)) = self.acquire(&route, deadline).await else {
             return unavailable();
         };
         let upstream = match instance {
             Instance::App(address) => {
-                proxy::send(
+                let answer = proxy::send(
                     request,
                     SocketAddr::new(address, route.entry.target_port),
                     peer,
-                    scheme,
-                    deadline,
+                    from_edge,
+                    lease.abort.clone(),
                 )
-                .await
+                .await;
+                match answer {
+                    Ok(answer) => answer,
+                    Err(ProxyError::Upstream) => {
+                        if !*lease.abort.borrow() {
+                            self.force_release(&route.entry.backend, true);
+                        }
+                        return unavailable();
+                    }
+                    Err(ProxyError::Draining) => return unavailable(),
+                }
             }
             Instance::Function => {
-                let payload = match timeout_at(
-                    deadline,
-                    axum::body::to_bytes(request.into_body(), 64 << 10),
-                )
-                .await
-                {
-                    Ok(Ok(payload)) => payload,
-                    Ok(Err(_)) => return response(StatusCode::PAYLOAD_TOO_LARGE),
-                    Err(_) => return unavailable(),
+                let Some(payload) = payload else {
+                    return unavailable();
                 };
                 self.activator
                     .invoke(&route.entry, payload, deadline)
@@ -242,13 +313,20 @@ impl Router {
                 let (result, pending) = watch::channel(None);
                 let route = route.clone();
                 let activator = self.activator.clone();
+                let guard = Activation(route);
                 tokio::spawn(async move {
-                    let instance = activator.activate(&route.entry, deadline).await.ok();
-                    let mut state = lock(&route.state);
+                    let instance = activator.activate(&guard.0.entry, deadline).await.ok();
                     let success = instance.is_some();
-                    state.ready = instance;
-                    state.last_activity = Some(Instant::now());
-                    state.activation = None;
+                    {
+                        let mut state = lock(&guard.0.state);
+                        state.ready = instance;
+                        if success {
+                            let (abort, _) = watch::channel(state.force);
+                            state.abort = Some(abort);
+                        }
+                        state.last_activity = Some(Instant::now());
+                    }
+                    drop(guard);
                     result.send_replace(Some(success));
                 });
                 pending
@@ -265,34 +343,77 @@ impl Router {
         route.lease(&mut lock(&route.state))
     }
 
-    /// Release idle instances and instances from unregistered routes. An
-    /// in-flight response retains its lease until the body ends or is dropped.
+    fn routes(&self) -> Vec<Arc<Route>> {
+        let table = lock(&self.table);
+        table
+            .routes
+            .values()
+            .chain(&table.retired)
+            .cloned()
+            .collect()
+    }
+
+    /// Abort lingering streams for an app whose registrations have been removed.
+    pub fn force_drain_app(&self, id: &str) {
+        self.force_release(&ServiceBackend::App(id.into()), false);
+    }
+
+    fn force_release(&self, backend: &ServiceBackend, failed: bool) {
+        for route in self
+            .routes()
+            .into_iter()
+            .filter(|route| &route.entry.backend == backend)
+        {
+            let mut state = lock(&route.state);
+            if state.ready.is_none() && state.activation.is_none() {
+                continue;
+            }
+            state.release_due = true;
+            state.force = true;
+            state.failed |= failed;
+            if let Some(abort) = &state.abort {
+                abort.send_replace(true);
+            }
+        }
+    }
+
+    /// Release idle, failed, or retired instances. Only forced drains
+    /// interrupt a response that still holds a lease.
     pub async fn reap(&self) {
-        let routes: Vec<_> = {
-            let table = lock(&self.table);
-            table
-                .routes
-                .values()
-                .chain(&table.retired)
-                .cloned()
-                .collect()
-        };
+        self.reap_routes(self.routes()).await;
+    }
+
+    pub async fn reap_app(&self, id: &str) {
+        let backend = ServiceBackend::App(id.into());
+        self.reap_routes(
+            self.routes()
+                .into_iter()
+                .filter(|route| route.entry.backend == backend),
+        )
+        .await;
+    }
+
+    async fn reap_routes(&self, routes: impl IntoIterator<Item = Arc<Route>>) {
         let mut releases = tokio::task::JoinSet::new();
         for route in routes {
-            let Some(instance) = route.begin_release(Instant::now()) else {
+            let Some((instance, failed)) = route.begin_release(Instant::now()) else {
                 continue;
             };
             let activator = self.activator.clone();
             releases.spawn(async move {
                 let released = activator
-                    .drain_and_release(&route.entry, &instance)
+                    .drain_and_release(&route.entry, &instance, failed)
                     .await
                     .is_ok();
                 let mut state = lock(&route.state);
                 state.releasing = false;
                 if released {
                     state.ready = None;
+                    state.abort = None;
+                    state.active = 0;
                     state.release_due = false;
+                    state.force = false;
+                    state.failed = false;
                 }
             });
         }
@@ -314,16 +435,23 @@ impl Route {
             return None;
         }
         let instance = state.ready.clone()?;
+        let abort = state.abort.as_ref()?.subscribe();
         state.active += 1;
         if instance == Instance::Function {
             state.release_due = true;
         }
-        Some((instance, Lease(self.clone())))
+        Some((
+            instance,
+            Lease {
+                route: self.clone(),
+                abort,
+            },
+        ))
     }
 
-    fn begin_release(&self, now: Instant) -> Option<Instance> {
+    fn begin_release(&self, now: Instant) -> Option<(Instance, bool)> {
         let mut state = lock(&self.state);
-        if state.active != 0 || state.releasing {
+        if (state.active != 0 && !state.force) || state.releasing {
             return None;
         }
         let idle = state
@@ -335,18 +463,70 @@ impl Route {
         let instance = state.ready.clone()?;
         state.release_due = true;
         state.releasing = true;
-        Some(instance)
+        Some((instance, state.failed))
     }
 }
 
-struct Lease(Arc<Route>);
+struct Activation(Arc<Route>);
+
+impl Drop for Activation {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.activation = None;
+        if state.ready.is_none() {
+            state.force = false;
+            state.failed = false;
+            state.release_due = false;
+        }
+    }
+}
+
+struct Lease {
+    route: Arc<Route>,
+    abort: watch::Receiver<bool>,
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = lock(&self.0.state);
-        state.active -= 1;
-        state.last_activity = Some(Instant::now());
+        let mut state = lock(&self.route.state);
+        if state
+            .abort
+            .as_ref()
+            .is_some_and(|abort| abort.subscribe().same_channel(&self.abort))
+        {
+            state.active -= 1;
+            if !state.release_due {
+                state.last_activity = Some(Instant::now());
+            }
+        }
     }
+}
+
+enum ProxyError {
+    Upstream,
+    Draining,
+}
+
+async fn aborted(mut signal: watch::Receiver<bool>) {
+    let _ = signal.wait_for(|abort| *abort).await;
+}
+
+async fn function_payload(mut body: Body) -> Result<Bytes, StatusCode> {
+    const LIMIT: usize = 64 << 10;
+    if body.size_hint().lower() > LIMIT as u64 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let mut payload = Vec::new();
+    while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Ok(bytes) = frame.into_data() {
+            if bytes.len() > LIMIT - payload.len() {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            payload.extend_from_slice(&bytes);
+        }
+    }
+    Ok(payload.into())
 }
 
 fn hostname(host: &str) -> Option<String> {

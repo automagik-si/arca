@@ -19,6 +19,9 @@ const RUNTIME: &str = "/run/arca-workload";
 const ROOT: &str = "/run/arca-workload/root";
 const LOWER: &str = "/run/arca-workload/lower";
 const PAYLOAD: &str = "/run/arca-workload/payload";
+const FUNCTION_LOG: &str = "/run/arca-workload/function.log";
+// Same capture budget as the Incus function console.
+const FUNCTION_LOG_LIMIT: u64 = 1 << 20;
 const TEMPLATE: &str = "/etc/arca/workload.json";
 const APP: &str = "arca-app.service";
 const FUNCTION: &str = "arca-function.service";
@@ -262,14 +265,20 @@ impl Launch {
                 .iter()
                 .flat_map(|property| ["--property", property.as_str()]),
         );
+        let function_io = [
+            format!("StandardInput=file:{PAYLOAD}"),
+            format!("StandardOutput=append:{FUNCTION_LOG}"),
+            format!("StandardError=append:{FUNCTION_LOG}"),
+        ];
         match unit {
             Some(unit) => {
                 args.extend(["--unit", unit, "--property", "RemainAfterExit=yes"]);
                 if unit == FUNCTION {
-                    args.extend([
-                        "--property",
-                        concat!("StandardInput=file:", "/run/arca-workload/payload"),
-                    ]);
+                    args.extend(
+                        function_io
+                            .iter()
+                            .flat_map(|value| ["--property", value.as_str()]),
+                    );
                 }
             }
             None => args.extend(["--wait", "--collect", "--property", "RuntimeMaxSec=10s"]),
@@ -576,6 +585,7 @@ impl Workload {
         mount_data(machine, device, false, "/data", &launch)?;
         mount_secrets(machine, &function.secrets, &launch)?;
         machine.write(PAYLOAD, payload, 0o600)?;
+        machine.write(FUNCTION_LOG, b"", 0o600)?;
         seal_root(machine)?;
         launch.run(machine, Some(FUNCTION), &command)?;
         self.invoked = true;
@@ -682,11 +692,19 @@ pub(crate) fn wait(machine: &dyn Machine, timeout: Duration) -> Result<Option<i6
 }
 
 pub(crate) fn logs(machine: &dyn Machine, role: Role) -> Result<Option<Vec<u8>>, String> {
-    let unit = if role == Role::App { APP } else { FUNCTION };
+    if role == Role::Function {
+        return machine
+            .workload_output(
+                "tail",
+                &["-c", &FUNCTION_LOG_LIMIT.to_string(), "--", FUNCTION_LOG],
+                FUNCTION_LOG_LIMIT,
+            )
+            .map(Some);
+    }
     machine
         .workload_output(
             "journalctl",
-            &["--no-pager", "--quiet", "--output=cat", "--unit", unit],
+            &["--no-pager", "--quiet", "--output=cat", "--unit", APP],
             MAX_LOGS,
         )
         .map(Some)

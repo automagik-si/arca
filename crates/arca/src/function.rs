@@ -602,8 +602,8 @@ pub fn create_rows(args: &Value) -> Vec<(String, String)> {
             format!("{}@{}", text(&args["image"]), text(&args["digest"])),
         ),
     ];
-    if args["runtime"] == "firecracker" {
-        rows.push(("Runtime".into(), "Firecracker function".into()));
+    if let Some(runtime) = args["runtime"].as_str() {
+        rows.push(("Runtime".into(), runtime.into()));
     }
     rows.push((
         "Kind".to_string(),

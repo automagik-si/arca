@@ -9222,13 +9222,23 @@ helper's images directory. Build the supervisor with
 and systemd 254 or newer. The node builds unprivileged OCI filesystems under
 `stateDir/workload-images`. The helper publishes the read-only backing file
 and attaches each app's ext4 volume to at most one jail. Add the app's allowed
-egress IPv4 destinations to the app pool. The function pool accepts only its
-configured DNS server addresses.
+egress IPv4 destinations to the app pool. The function pool can reach its
+configured DNS servers on TCP and UDP port 53.
 
-Workit selects Firecracker in its template. For `arca-edge`, `tailscale`,
-`cloudflare-tunnel` and `omni-api`, use `runtime: "firecracker"` on the
-`service_create` approval card to select the Firecracker variant. The same
-field on a `function_create` card selects Firecracker for that function.
+Workit selects Firecracker in its template. Use `service_secret_set` to
+provide `WK_MCP_MASTER_KEY` as a 32-byte key encoded in hex or base64. Workit
+stores its SQLite tokens at `/data/mcp_tokens.db` on its persistent volume.
+Use `runtime: "firecracker"` on the `service_create` approval card to select
+the Firecracker variant of `tailscale` or `cloudflare-tunnel`. Set the
+connector target by secret or in its remote configuration.
+
+Use the Incus `arca-edge` template for managed ingress. Arca writes Caddy's
+configuration through the Incus file API. Use the Incus `omni-api` template
+for `DATABASE_URL` and `NATS_URL` supplied through service links. Firecracker
+v0 has no support for these mechanisms.
+
+The same `runtime: "firecracker"` field on a `function_create` card
+selects Firecracker for that function.
 Firecracker functions can run on the existing timer or receive the HTTP
 request body on stdin through a router registration. The router accepts at
 most 64 KiB for a function call.
@@ -9236,10 +9246,21 @@ most 64 KiB for a function call.
 Use `route_add` with the workload's name as `instance`, a hostname, and
 the declared app or function route port. For a function the port is route
 metadata since invocation uses vsock. `pathPrefix` defaults to `/`.
-The router serves requests on its own listener and preserves the HTTP Host.
-Existing Caddy registrations stay on their edge. Apps wake on traffic and
-drain when the route has been idle for 30 seconds. Use `instance_start` to
-keep an app running, including a connector with no HTTP route.
+A `private` route uses the router's HTTP listener. For `public` or `tailnet`
+HTTPS, bind `workloads.listen` to the managed service bridge gateway and add
+the Incus edge's service IPv4 address to `workloads.edgePeers`. For example,
+with gateway `192.0.2.1` and an edge at `192.0.2.20`, use
+`"listen": "192.0.2.1:8088"` and `"edgePeers": ["192.0.2.20"]`.
+For tailnet reach, configure the edge's embedded listener first with
+`edge_tailnet_configure`.
+
+Arca registers the hostname in Caddy and the router together. Caddy passes
+the original Host and HTTPS scheme. The router accepts these routes from a
+configured edge peer only. Use `route_remove` to remove both registrations.
+Apps wake on traffic and drain after 30 seconds of inactivity.
+Use `instance_start` to keep an app running, including a connector with no
+HTTP route. An approved stop, restart, or removal gives active streams
+15 seconds to finish before closing them.
 `service_app_control` lets an admin send a fixed signal or select a command
 from the approved template's `firecracker.exec` table.
 

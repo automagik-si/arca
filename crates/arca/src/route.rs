@@ -94,6 +94,9 @@ pub struct Route {
     /// Stable service identity for a Firecracker workspace. Older routes default to Incus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    /// The paired Firecracker workload served through the node router.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_id: Option<String>,
     /// The backend IPv4 address the edge connects to.
     pub address: Ipv4Addr,
     pub port: u16,
@@ -711,6 +714,10 @@ fn proxy(out: &mut String, route: &Route, guard: Option<&str>) {
         "\treverse_proxy {}:{} {{\n",
         route.address, route.port
     ));
+    if route.workload_id.is_some() {
+        // Tunnel origins also use HTTP. The public URL Caddy advertises is HTTPS.
+        out.push_str("\t\theader_up Host {hostport}\n\t\theader_up X-Forwarded-Proto https\n");
+    }
     out.push_str("\t\tflush_interval -1\n\t}\n\theader -Server\n");
 }
 
@@ -759,6 +766,7 @@ mod tests {
             instance: "app".into(),
             project: "default".into(),
             workspace_id: None,
+            workload_id: None,
             group: None,
             peer_upstreams: Vec::new(),
             address: Ipv4Addr::new(192, 0, 2, 10),
@@ -1465,6 +1473,16 @@ mod tests {
 pub struct WorkloadRoute {
     pub port: u16,
     pub path_prefix: String,
+    #[serde(default = "private_reach", skip_serializing_if = "is_private_reach")]
+    pub reach: Reach,
+}
+
+fn private_reach() -> Reach {
+    Reach::Private
+}
+
+fn is_private_reach(reach: &Reach) -> bool {
+    *reach == Reach::Private
 }
 
 impl WorkloadRoute {
@@ -1490,10 +1508,32 @@ impl WorkloadRoute {
             backend,
             pool_id: pool.into(),
             target_port: self.port,
+            edge_only: self.reach != Reach::Private,
             activation_deadline: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(30),
             max_queue_depth: 32,
             max_concurrent: if service.function.is_some() { 1 } else { 32 },
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn function_routes_admit_only_one_invocation_at_a_time() {
+    let service: crate::service::ServiceConfig = serde_json::from_value(json!({
+        "name":"worker","template":"worker","instance":"worker","ipv4":"",
+        "ports":[],"created":0,"source":null,"pool":"functions","project":"arcak-svc","bridge":"","gateway":"",
+        "runtime":"firecracker","function":{"image":"example.com/work","digest":format!("sha256:{}", "a".repeat(64)),"everySeconds":60,"seconds":10}
+    })).unwrap();
+    let route = WorkloadRoute {
+        port: 8080,
+        path_prefix: "/".into(),
+        reach: Reach::Private,
+    };
+    let entry = route.entry("worker.example.com", &service, "functions");
+    assert!(matches!(
+        entry.backend,
+        arca_router::ServiceBackend::Function(_)
+    ));
+    assert_eq!(entry.max_concurrent, 1);
 }

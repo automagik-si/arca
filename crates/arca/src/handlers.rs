@@ -9451,7 +9451,7 @@ impl ServiceHandler {
                 "edge_tailnet_configure" | "edge_cloudflare_configure"
             )
         {
-            return self.call_routes(&args, caller, &all_entries, now);
+            return self.call_routes(&args, caller, &all_entries, now, None);
         }
         if matches!(
             self.verb,

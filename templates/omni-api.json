@@ -1,6 +1,6 @@
 {
   "name": "omni-api",
-  "description": "Omni's API by digest: v2.261024.2 by default, any build of this image when service_create or service_update names its digest. Wired by DATABASE_URL and NATS_URL: link it to postgres-autopg and to nats. Its OMNI_API_KEY is made by Arca at create (Omni takes it at its first start with a database and keeps it); telegram_bot_token and whatsapp_phone_number are the owner's, for Arca's omni tools only, never its environment. A link to it gives OMNI_API_URL.",
+  "description": "Omni's API by digest: v2.261024.2 by default, any build of this image when service_create or service_update names its digest. Wired by DATABASE_URL and NATS_URL: link it to postgres-autopg and to nats. Its OMNI_API_KEY is made by Arca at create (Omni takes it at its first start with a database and keeps it); telegram_bot_token and whatsapp_phone_number are the owner's, for Arca's omni tools only, never its environment. A link to it gives OMNI_API_URL. Firecracker v0 cannot supply linked URLs.",
   "kind": "oci",
   "firecracker": { "role": "app", "uid": 1000, "gid": 1000 },
   "image": "ghcr.io/automagik-si/omni-api",

@@ -95,6 +95,7 @@ impl Firecracker {
             pool: pool.clone(),
             subnet,
             users: config.uid_range,
+            dns_only: false,
             egress: config.egress.clone(),
         };
         Command::parse(&net.args()).map_err(LaunchError)?;
@@ -148,6 +149,7 @@ impl Firecracker {
             pool: self.pool.clone(),
             subnet: self.subnet,
             users: self.config.uid_range,
+            dns_only: false,
             egress: self.config.egress.clone(),
         })?;
         Ok(())

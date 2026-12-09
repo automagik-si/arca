@@ -223,6 +223,7 @@ pub(super) struct Applied {
 #[derive(Default)]
 pub(super) struct EdgeApply<'a> {
     pub(super) force: bool,
+    pub(super) workload_update: Option<&'a ServiceConfig>,
     pub(super) workspaces: &'a [&'a ServiceConfig],
 }
 
@@ -248,6 +249,12 @@ pub(super) fn apply_note(applied: &Result<Applied, String>) -> Option<&'static s
     }
 }
 
+/// Both records are written in the same desired-state transaction.
+pub(super) struct WorkloadRouteChange<'a> {
+    pub(super) config: &'a ServiceConfig,
+    pub(super) upstream: Option<Route>,
+}
+
 fn cloudflare_answer(answer: &mut Value, result: Result<(), String>) {
     answer["cloudflareSynced"] = json!(result.is_ok());
     if let Err(note) = result {
@@ -262,6 +269,7 @@ impl ServiceHandler {
         caller: &Caller,
         entries: &[Entry],
         now: u64,
+        workload: Option<WorkloadRouteChange<'_>>,
     ) -> Result<Value, CallError> {
         if self.verb == "route_list" {
             let mut answer = self.route_list(entries);
@@ -276,7 +284,7 @@ impl ServiceHandler {
             }
             return Ok(answer);
         }
-        if args.get("pathPrefix").is_some() {
+        if workload.is_none() && args.get("pathPrefix").is_some() {
             return Err(CallError::Invalid(
                 "pathPrefix requires a Firecracker workload".into(),
             ));
@@ -287,14 +295,40 @@ impl ServiceHandler {
         let configuring = self.verb == "edge_tailnet_configure";
         let hostname = (!configuring).then(|| hostname_arg(args)).transpose()?;
         let adopt = route::adopt_unmanaged_dns(args).map_err(CallError::Invalid)?;
+        if workload.is_none()
+            && hostname.as_ref().is_some_and(|hostname| {
+                service_entries(entries)
+                    .iter()
+                    .any(|(_, cfg)| cfg.workload_routes.contains_key(hostname))
+            })
+        {
+            return Err(service_refused(
+                "the hostname belongs to a Firecracker route",
+            ));
+        }
         let (edge_entry, mut edge) = edge_of(entries).ok_or_else(no_edge)?;
         let before = edge.edge.clone().unwrap_or_default();
+        if workload.is_none()
+            && self.verb == "route_add"
+            && hostname
+                .as_deref()
+                .and_then(|host| before.find(host))
+                .is_some_and(|route| route.workload_id.is_some())
+        {
+            return Err(service_refused(
+                "the hostname belongs to a Firecracker route",
+            ));
+        }
         let mut record = before.clone();
         if adopt && record.cloudflare.is_none() {
             return Err(CallError::Invalid(
                 "adopt_unmanaged_dns: requires a configured Cloudflare tunnel".into(),
             ));
         }
+        let removing = self.verb == "route_remove"
+            || workload
+                .as_ref()
+                .is_some_and(|change| change.upstream.is_none());
         let mut answer = match hostname.as_deref() {
             None => {
                 let tailnet = tailnet_arg(args)?;
@@ -311,7 +345,7 @@ impl ServiceHandler {
                 record.tailnet = tailnet;
                 json!({ "tailnet": record.tailnet })
             }
-            Some(hostname) if self.verb == "route_remove" => match record.remove(hostname) {
+            Some(hostname) if removing => match record.remove(hostname) {
                 Some(removed) => {
                     let mut view = removed.view();
                     view["removed"] = json!(true);
@@ -326,15 +360,20 @@ impl ServiceHandler {
                 }),
             },
             Some(hostname) => {
-                let mut route = self.route_from(args, hostname, &edge, entries)?;
-                if let Some(prior) = before.find(hostname)
+                let mut route = if let Some(change) = &workload {
+                    change.upstream.clone().expect("workload route to add")
+                } else {
+                    self.route_from(args, hostname, &edge, entries)?
+                };
+                if workload.is_none()
+                    && let Some(prior) = before.find(hostname)
                     && (route.project.as_str(), route.instance.as_str())
                         == (prior.project.as_str(), prior.instance.as_str())
                 {
                     route.group.clone_from(&prior.group);
                     route.peer_upstreams.clone_from(&prior.peer_upstreams);
                 }
-                if !record.group_tunnels.is_empty() {
+                if workload.is_none() && !record.group_tunnels.is_empty() {
                     self.assign_group_routes(entries, &record, std::slice::from_mut(&mut route))?;
                 }
                 let view = route.view();
@@ -393,7 +432,7 @@ impl ServiceHandler {
                     || is_public
                     || !record.cloudflare_removals.is_empty();
             }
-            sync |= self.verb == "route_remove"
+            sync |= removing
                 && record
                     .group_cloudflare_removals
                     .values()
@@ -431,6 +470,7 @@ impl ServiceHandler {
             now,
             EdgeApply {
                 force: sync,
+                workload_update: workload.as_ref().map(|change| change.config),
                 workspaces: workspace.as_ref().as_slice(),
             },
         )?;
@@ -561,10 +601,19 @@ impl ServiceHandler {
         apply: EdgeApply<'_>,
     ) -> Result<Result<Applied, String>, CallError> {
         let before = edge.edge.clone().unwrap_or_default();
-        if *record != before || apply.force || self.verb == "edge_cloudflare_configure" {
+        if *record != before
+            || apply.force
+            || apply.workload_update.is_some()
+            || self.verb == "edge_cloudflare_configure"
+        {
             edge.edge = Some(record.clone());
             edge.environment_patch = Some(BTreeSet::new());
-            if let Err(error) = self.put(std::slice::from_ref(edge), now) {
+            let configs = if let Some(workload) = apply.workload_update {
+                vec![edge.clone(), workload.clone()]
+            } else {
+                vec![edge.clone()]
+            };
+            if let Err(error) = self.put(&configs, now) {
                 let saved = apply.force
                     && lock(&self.kernel)?.entries().iter().any(|held| {
                         held.id == entry.id
@@ -581,6 +630,12 @@ impl ServiceHandler {
                     return Ok(Err(words(&error)));
                 }
                 return Err(error);
+            }
+        }
+        if apply.workload_update.is_some() {
+            let node = lock(&self.kernel)?.workloads.clone();
+            if let Some(node) = node {
+                node.sync();
             }
         }
         // Caddy and Cloudflare only switch traffic after the workspace firewall is ready.
@@ -744,6 +799,7 @@ impl ServiceHandler {
                 instance,
                 project,
                 workspace_id: Some(workspace_id),
+                workload_id: None,
                 group: None,
                 peer_upstreams: Vec::new(),
                 address,
@@ -794,6 +850,7 @@ impl ServiceHandler {
             instance,
             project,
             workspace_id: None,
+            workload_id: None,
             group: None,
             peer_upstreams: Vec::new(),
             address,
@@ -952,7 +1009,14 @@ impl ServiceHandler {
         let routes = edge
             .edge
             .as_ref()
-            .map(|record| record.routes.iter().map(Route::view).collect::<Vec<_>>())
+            .map(|record| {
+                record
+                    .routes
+                    .iter()
+                    .filter(|route| route.workload_id.is_none())
+                    .map(Route::view)
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         let mut answer = json!({
             "edge": {

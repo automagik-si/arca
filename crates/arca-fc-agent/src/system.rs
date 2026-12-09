@@ -1186,6 +1186,44 @@ mod tests {
     }
 
     #[test]
+    fn workit_secrets_are_private_and_owned_by_its_oci_user() {
+        let machine = Record::default();
+        let app = SystemGuest::from_cmdline(
+            Role::App,
+            Box::new(machine.clone()),
+            "arca.role=app arca.image=erofs",
+        );
+        let mut start = workload::app_fixture();
+        let template: serde_json::Value =
+            serde_json::from_str(include_str!("../../../templates/workit.json")).unwrap();
+        start.uid = 10001;
+        start.gid = 10001;
+        start.secrets = template["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| (key.as_str().unwrap().into(), "fixture".into()))
+            .collect();
+        assert!(
+            round(
+                &app,
+                &Request::Identity(identity("192.0.2.2/30", "192.0.2.1"))
+            )
+            .ok
+        );
+        assert!(round(&app, &Request::AppStart(start.clone())).ok);
+        let steps = machine.steps();
+        let launch = assert_userdb_launch(&steps, 10001, 10001);
+        for key in start.secrets.keys() {
+            let path = format!("/run/arca-secrets/{key}");
+            assert!(steps[..launch].contains(&format!("write {path} 400 \"fixture\"")));
+            assert!(
+                steps[..launch].contains(&format!("run chown --no-dereference 10001:10001 {path}"))
+            );
+        }
+    }
+
+    #[test]
     fn function_delivers_payload_on_stdin_once_and_reports_exit_status_and_output() {
         let machine = Record::with_file(
             "/etc/arca/workload.json",
@@ -1216,6 +1254,9 @@ mod tests {
         assert!(steps.contains(&"write /run/arca-workload/payload 600 \"fixture\"".into()));
         let spawn = assert_userdb_launch(&steps, 10001, 10001);
         assert!(steps[spawn].contains("StandardInput=file:/run/arca-workload/payload"));
+        assert!(steps[..spawn].contains(&r#"write /run/arca-workload/function.log 600 """#.into()));
+        assert!(steps[spawn].contains("StandardOutput=append:/run/arca-workload/function.log"));
+        assert!(steps[spawn].contains("StandardError=append:/run/arca-workload/function.log"));
         assert!(
             steps
                 .iter()
@@ -1223,6 +1264,10 @@ mod tests {
         );
         assert_eq!(round(&function, &Request::Wait { ms: 0 }).exit, Some(7));
         assert_eq!(function.logs().unwrap().unwrap(), b"fixture output\n");
+        assert_eq!(
+            machine.steps().last().unwrap(),
+            "output tail -c 1048576 -- /run/arca-workload/function.log"
+        );
     }
 
     #[test]
