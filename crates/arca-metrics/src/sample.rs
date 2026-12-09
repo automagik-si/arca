@@ -745,7 +745,7 @@ impl<R: IncusRead> Sampler<R> {
                 .native
                 .as_ref()
                 .filter(|_| self.cfg.incus_local)
-                .and_then(|native| smart::read_host(&native.disk_by_id, at)),
+                .and_then(|native| smart::read_host(&native.disk_by_id, &self.cfg.sys_root, at)),
             Some(Ok(reading)) => reading,
             Some(Err(_)) => None,
         }

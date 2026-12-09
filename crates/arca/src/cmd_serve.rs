@@ -1856,6 +1856,7 @@ mod tests {
         let tpm = sys.join("class/tpm/tpm0");
         fs::create_dir_all(&tpm).unwrap();
         fs::write(tpm.join("tpm_version_major"), "2").unwrap();
+        std::os::unix::fs::symlink("..", tpm.join("device")).unwrap();
         let metadata = dir.0.join("os-update-state.json");
         fs::write(
             &metadata,

@@ -140,8 +140,17 @@ fn read_secure_boot(sys_root: &Path) -> Option<bool> {
 fn read_tpm(sys_root: &Path) -> Option<bool> {
     let tpm = sys_root.join(TPM);
     let version = fs::read_to_string(tpm.join("tpm_version_major")).ok()?;
+    let target = fs::canonicalize(&tpm).ok()?;
+    if target
+        .ancestors()
+        .any(|path| path.ends_with("devices/virtual"))
+        || !tpm.join("device").exists()
+    {
+        return Some(false);
+    }
     let software = |name: &str| name.contains("swtpm") || name.contains("tpm_vtpm_proxy");
-    let software_tpm = fs::read_link(&tpm).is_ok_and(|target| software(&target.to_string_lossy()))
+    let software_tpm = software(&target.to_string_lossy())
+        || fs::read_link(&tpm).is_ok_and(|target| software(&target.to_string_lossy()))
         || ["device", "device/driver", "device/driver/module"]
             .iter()
             .any(|path| {
@@ -250,6 +259,7 @@ pub fn from_documents(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -281,6 +291,19 @@ mod tests {
             let path = self.root.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, contents).unwrap();
+        }
+
+        fn link(&self, target: &str, path: &str) {
+            let path = self.root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(target, path).unwrap();
+        }
+
+        fn hardware_tpm(&self, version: &str) {
+            const CHIP: &str = "devices/LNXSYSTM:00/LNXSYBUS:00/MSFT0101:00/tpm/tpm0";
+            self.write(&format!("{CHIP}/tpm_version_major"), version);
+            self.link("../..", &format!("{CHIP}/device"));
+            self.link(&format!("../../{CHIP}"), TPM);
         }
 
         fn read(
@@ -325,7 +348,7 @@ mod tests {
         let host = Fixture::new(Some("good\n"));
         host.write("list.json", br#"{"current":"202611030000","all":["202611030000","202611020000","202611010000"],"appstreamUrls":[]}"#);
         host.write(SECURE_BOOT, [7, 0, 0, 0, 1]);
-        host.write(&format!("{TPM}/tpm_version_major"), "2\n");
+        host.hardware_tpm("2\n");
         host.write("state.json", json!({
             "channel": "stable", "check_frequency": "6h", "automatic": true, "last_check": AT,
             "last_result": "OS has been updated to version 202611030000",
@@ -458,14 +481,35 @@ mod tests {
             }
         );
 
-        let tpm = format!("{TPM}/tpm_version_major");
-        host.write(&tpm, "1\n");
+        host.hardware_tpm("1\n");
         assert_eq!(read_tpm(&host.root), Some(false));
-        host.write(&tpm, "2\n");
+        host.write(&format!("{TPM}/tpm_version_major"), "2\n");
         assert_eq!(read_tpm(&host.root), Some(true));
         host.write(&format!("{TPM}/device/description"), "swtpm");
         assert_eq!(read_tpm(&host.root), Some(false));
         fs::remove_file(host.root.join(SECURE_BOOT)).unwrap();
         assert!(!host.read(AT, memory, None).2.secure_boot);
+    }
+
+    #[test]
+    fn the_kernel_vtpm_proxy_is_not_a_hardware_tpm() {
+        let host = Fixture::new(None);
+        assert_eq!(read_tpm(&host.root), None);
+        host.write("devices/virtual/tpm/tpm0/tpm_version_major", "2\n");
+        host.link("../../devices/virtual/tpm/tpm0", TPM);
+        assert_eq!(read_tpm(&host.root), Some(false));
+
+        host.link("..", "devices/virtual/tpm/tpm0/device");
+        assert_eq!(read_tpm(&host.root), Some(false));
+    }
+
+    #[test]
+    fn a_hardware_tpm2_has_a_backing_device() {
+        let host = Fixture::new(None);
+        host.hardware_tpm("2\n");
+        assert_eq!(read_tpm(&host.root), Some(true));
+
+        fs::remove_file(host.root.join(TPM).join("device")).unwrap();
+        assert_eq!(read_tpm(&host.root), Some(false));
     }
 }

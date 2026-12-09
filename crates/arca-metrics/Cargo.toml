@@ -8,6 +8,7 @@ description = "Automagik Arca's host sampler: local procfs and sysfs readings, r
 
 [dependencies]
 arca-incus.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
