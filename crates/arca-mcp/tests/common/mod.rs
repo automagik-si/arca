@@ -5,7 +5,7 @@
 use std::fs::{self, Permissions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,16 +22,28 @@ pub struct Scratch(PathBuf);
 
 impl Scratch {
     pub fn new(tag: &str) -> Scratch {
+        Self::under(&std::env::temp_dir(), tag)
+    }
+
+    /// The services listener checks the ownership and mode of every ancestor. The build volume named by TMPDIR
+    /// can belong to a separate user, so use the system's sticky temporary directory for these socket fixtures.
+    pub fn for_services_socket(tag: &str) -> Scratch {
+        Self::under(Path::new("/tmp"), tag)
+    }
+
+    fn under(parent: &Path, tag: &str) -> Scratch {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("the clock is after 1970")
             .subsec_nanos();
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("arca-mcp-{}-{nanos}-{n}-{tag}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create the scratch directory");
-        // A private directory whatever the umask: a token directory must not be writable by a group or by others.
-        fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("make it private");
+        // Leave room for the listener's staging directory and Unix socket under a longer TMPDIR.
+        let tag = &tag[..tag.floor_char_boundary(tag.len().min(16))];
+        let dir = parent.join(format!("arca-mcp-{}-{nanos}-{n}-{tag}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create a private scratch directory");
         Scratch(dir)
     }
 

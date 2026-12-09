@@ -7117,6 +7117,39 @@ What to know:
 
 ## Reaching a service over your own tailnet (Tailscale)
 
+### Minting a Tailscale key for a service
+
+1. In the tailnet policy, declare `tag:arca-workspace` in `tagOwners` and authorize the principals that may assign
+   it. Create a Tailscale OAuth client with **Auth Keys** (`auth_keys`) Write and **Devices Core**
+   (`devices:core`) Write, both scoped to this tag. When multiple Arca nodes share a tailnet, use a
+   different tag for each node (for example, `tag:arca-workspace-<node>`) to isolate device cleanup.
+   [Tailscale OAuth clients](https://tailscale.com/docs/features/oauth-clients) ·
+   [Trust credential scopes](https://tailscale.com/docs/reference/trust-credentials)
+2. As a doctor, call `tailscale_oauth_set` with `clientId` and `clientSecret`. Optional `tag` defaults to
+   `tag:arca-workspace` and `tailnet` to `-`, the OAuth client's tailnet. `tailscale_oauth_status` is a
+   viewer read of the configured flag, client ID prefix, tag and tailnet. `tailscale_oauth_remove` removes
+   the stored credential as a doctor.
+3. Use a node-level Doctor token to call `tailscale_key_mint` with `name` and, if needed, `tenant`
+   or `key`. Passing `tenant` selects that tenant's service and private secret store. Tenant-bound
+   tokens cannot list or call this tool. The template must declare the named
+   secret, which defaults to `TAILSCALE_AUTHKEY`. Arca writes a single-use, pre-authorized,
+   non-ephemeral key that expires in 15 minutes to the service's private secret store. Start the
+   service within that window so it can join the tailnet. A virtual machine receives the secret
+   as a file at instance start. A container template can use the secret directly as an environment
+   value. Keep the secret within the service that uses it.
+
+MCP replies and Arca logs omit the OAuth client secret, access token and minted key. The reply to
+`tailscale_key_mint` includes the key ID and expiry. The access token stays in memory. After a
+successful `service_remove`, Arca uses its mint record to attempt deletion of tailnet devices
+that carry the configured tag, report the removed instance's hostname, and have a creation time
+within one of the service's last 16 mint windows. Each window spans from minting to key expiry,
+with a two-minute clock tolerance on either end. Devices with missing or invalid creation times
+are skipped. Older mint records without an expiry cannot authorize deletion. The optional
+`tailscaleCleanup` reports the number of confirmed deletions and whether cleanup completed.
+Removal still succeeds if cleanup cannot run or Tailscale is unavailable. With `tailnet: "-"`,
+keep the same OAuth client ID to clean up earlier mints, or configure an explicit tailnet when
+first setting up the client.
+
 ### Embedded Tailscale in `arca-edge`
 
 `edge_tailnet_configure` requires the shipped `arca-edge` image, which embeds Tailscale through `tsnet`.

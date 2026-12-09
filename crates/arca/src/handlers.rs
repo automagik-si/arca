@@ -6244,7 +6244,7 @@ fn pg_entry(
 }
 
 /// Secret directories must be real, private and owned by this process.
-fn secret_dir(cfg: &NodeConfig, owner: &str) -> Result<PathBuf, CallError> {
+pub(crate) fn secret_dir(cfg: &NodeConfig, owner: &str) -> Result<PathBuf, CallError> {
     use std::{
         fs,
         os::unix::fs::{DirBuilderExt, MetadataExt},
@@ -6727,7 +6727,7 @@ pub fn service_handlers_with_reach(
     // The node's clock ages a hung mark: after a while a journal read may try the instance again (Rule 82).
     let exec =
         Arc::new(crate::service_exec::ServiceExec::new(cfg.clone()).with_clock(clock.clone()));
-    service_handlers_with_reach_and_exec(kernel, clock, cfg, functions, update, exec)
+    service_handlers_with_reach_and_exec(kernel, clock, cfg, functions, update, exec, None)
 }
 
 /// [`service_handlers`] using a caller-constructed [`crate::service_exec::ServiceExec`] handle (for tests injecting
@@ -6746,8 +6746,40 @@ pub fn service_handlers_with_exec(
         None,
         service_update::UpdateOptions::default(),
         exec,
+        None,
     )
     .0
+}
+
+/// Service handlers with an in-process mock endpoint for the Tailscale API.
+#[doc(hidden)]
+pub fn service_handlers_with_tailscale_api(
+    kernel: Arc<Mutex<Kernel>>,
+    clock: Clock,
+    cfg: Arc<NodeConfig>,
+    api: &str,
+) -> ServiceHandlers {
+    let exec =
+        Arc::new(crate::service_exec::ServiceExec::new(cfg.clone()).with_clock(clock.clone()));
+    service_handlers_with_reach_and_exec(
+        kernel,
+        clock,
+        cfg,
+        None,
+        service_update::UpdateOptions::default(),
+        exec,
+        Some(Arc::new(
+            crate::tailscale_api::Client::at(api).expect("test Tailscale HTTP client"),
+        )),
+    )
+    .0
+}
+
+pub fn tailscale_oauth_handlers(
+    kernel: &Mutex<Kernel>,
+    cfg: Arc<NodeConfig>,
+) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
+    crate::tailscale_handlers::handlers(cfg, write_gate(kernel))
 }
 
 fn service_handlers_with_reach_and_exec(
@@ -6757,6 +6789,7 @@ fn service_handlers_with_reach_and_exec(
     functions: Option<Arc<crate::function_run::FunctionRunner>>,
     update: service_update::UpdateOptions,
     exec: Arc<crate::service_exec::ServiceExec>,
+    tailscale_api: Option<Arc<crate::tailscale_api::Client>>,
 ) -> ServiceHandlersWithReach {
     // One gate for every handler that picks an address or a block: the kernel's own.
     let writes = write_gate(&kernel);
@@ -6775,11 +6808,13 @@ fn service_handlers_with_reach_and_exec(
         exec: exec.clone(),
         functions: functions.clone(),
         update: update.clone(),
+        tailscale_api: tailscale_api.clone(),
     });
     let handlers = [
         "service_connect",
         "service_disconnect",
         "service_secret_set",
+        "tailscale_key_mint",
         "service_labels_set",
         "service_publish",
         "service_unpublish",
@@ -6822,6 +6857,7 @@ fn service_handlers_with_reach_and_exec(
                     exec: exec.clone(),
                     functions: functions.clone(),
                     update: update.clone(),
+                    tailscale_api: tailscale_api.clone(),
                 }) as Arc<dyn ToolHandler>
             },
         )
@@ -6893,6 +6929,7 @@ struct ServiceHandler {
     functions: Option<Arc<crate::function_run::FunctionRunner>>,
     /// What `service_update` does at its edges.
     update: service_update::UpdateOptions,
+    tailscale_api: Option<Arc<crate::tailscale_api::Client>>,
 }
 
 /// A refusal in plain words, under the plain code `refused`. A refusal for want of room is never this one, and neither
@@ -8853,6 +8890,7 @@ impl ServiceHandler {
             }
             "service_connect" | "service_disconnect" => &["from", "to"],
             "service_secret_set" => &["name", "key", "value"],
+            "tailscale_key_mint" => &["name", "key"],
             "service_labels_set" => &["name", "labels"],
             "service_publish" => &["name", "reach", "approval"],
             "service_unpublish" => &["name"],
@@ -8933,6 +8971,7 @@ impl ServiceHandler {
             "service_connect"
                 | "service_disconnect"
                 | "service_secret_set"
+                | "tailscale_key_mint"
                 | "service_labels_set"
                 | "service_publish"
                 | "service_unpublish"
@@ -9020,6 +9059,7 @@ impl ServiceHandler {
                     | "service_connect"
                     | "service_disconnect"
                     | "service_secret_set"
+                    | "tailscale_key_mint"
                     | "service_labels_set"
                     | "service_import"
                     | "service_rebind"
@@ -9201,7 +9241,12 @@ impl ServiceHandler {
         };
         let tenant_id = tenant.as_ref().map(|scope| scope.id.as_str());
         // One name space, two kinds: a verb of one kind never acts on a record of the other.
-        if let Some(refusal) = function_handlers::kind_refusal(self.verb, &args, &all_entries) {
+        let kind_entries = if self.verb == "tailscale_key_mint" {
+            &entries
+        } else {
+            &all_entries
+        };
+        if let Some(refusal) = function_handlers::kind_refusal(self.verb, &args, kind_entries) {
             return Err(refusal);
         }
         if self.verb == "service_labels_set" {
@@ -9220,6 +9265,7 @@ impl ServiceHandler {
             "service_connect"
                 | "service_disconnect"
                 | "service_secret_set"
+                | "tailscale_key_mint"
                 | "service_publish"
                 | "service_unpublish"
                 | "function_secret_set"
@@ -9663,6 +9709,7 @@ impl ServiceHandler {
                     }
                     crate::workspace::remove(&self.cfg, &config)?;
                 }
+                let service_id = lock(&self.kernel)?.service_id(&id, &config);
                 let removal = lock(&self.kernel)?
                     .remove_service_spent(spent, now)
                     .map_err(|error| match error {
@@ -9702,13 +9749,23 @@ impl ServiceHandler {
                     .iter()
                     .filter_map(|(edge, before)| self.edge_relinked(edge, before, caller))
                     .collect::<Vec<_>>();
+                let mut result = json!({ "removed": true });
                 if let Some(edge) = reach_edge {
-                    Ok(json!({ "removed": true, "edge": edge }))
-                } else if edges.is_empty() {
-                    Ok(json!({ "removed": true }))
-                } else {
-                    Ok(json!({ "removed": true, "edges": edges }))
+                    result["edge"] = edge;
+                } else if !edges.is_empty() {
+                    result["edges"] = json!(edges);
                 }
+                if self.verb == "service_remove"
+                    && let Some(cleanup) = crate::tailscale_handlers::cleanup(
+                        &self.cfg,
+                        &config,
+                        &service_id,
+                        self.tailscale_api.as_deref(),
+                    )
+                {
+                    result["tailscaleCleanup"] = cleanup;
+                }
+                Ok(result)
             }
             "service_rebind" => {
                 let mut kernel = lock(&self.kernel)?;

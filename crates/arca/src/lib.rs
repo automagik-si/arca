@@ -81,6 +81,8 @@ pub mod service_import;
 mod service_rebind;
 pub mod storage;
 pub mod support_reports;
+mod tailscale_api;
+mod tailscale_handlers;
 mod ui_embed;
 pub mod vm_import;
 mod workspace;

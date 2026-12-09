@@ -380,64 +380,33 @@ impl ServiceHandler {
             }
             return Err(adopted(&name));
         }
+        let sets_secret = matches!(
+            self.verb,
+            "service_secret_set" | "function_secret_set" | "tailscale_key_mint"
+        );
         // A virtual machine takes its template's secrets on either network: they are stored here and written into its
         // guest at its next start (`crate::guest_secrets`). It is never published.
-        if cfg.on_host_bridge()
-            && !matches!(self.verb, "service_secret_set" | "function_secret_set")
-        {
+        if cfg.on_host_bridge() && !sets_secret {
             return Err(bridged_refusal(
                 &name,
                 "it cannot be published from here; reach it on its bridge's own network",
             ));
         }
-        if cfg.vm.is_some() && !matches!(self.verb, "service_secret_set" | "function_secret_set") {
+        if cfg.vm.is_some() && !sets_secret {
             return Err(vm_refusal(
                 &name,
                 "a dash is published by a tailnet node inside an Arca-built container image, and no virtual-machine image carries one",
             ));
         }
-        if matches!(self.verb, "service_secret_set" | "function_secret_set") {
-            let key = args["key"]
-                .as_str()
-                .ok_or_else(|| CallError::Invalid("key: expected a secret name".into()))?;
-            if cfg.template == "automagik-workspace" && key == "GITHUB_TOKEN" {
-                return Err(service_refused(
-                    "GITHUB_TOKEN is minted by the repository App and cannot be set by hand",
-                ));
-            }
-            if caller.scope == Scope::Doctor
-                && [
-                    "OMNI_API_KEY",
-                    "telegram_bot_token",
-                    "whatsapp_phone_number",
-                ]
-                .contains(&key)
-            {
-                return Err(service_refused(format!(
-                    "{key} is the owner's to set: a doctor token cannot set it. The owner sets it themselves, over cli.sock (the runbook's secret command)"
-                )));
-            }
-            let t = self.template(&cfg)?;
-            if cfg.function.is_some() && !t.secrets.iter().any(|k| k == key) {
-                return Err(service_refused(if t.secrets.is_empty() {
-                    format!(
-                        "the function {name} names no secret in its definition, so none can be set"
-                    )
-                } else {
-                    format!(
-                        "the function {name} does not name the secret {key} in its definition: it names {}",
-                        t.secrets.join(", ")
-                    )
-                }));
-            }
-            if !t.secrets.iter().any(|k| k == key) {
-                return Err(service_refused(
-                    if cfg.vm.is_some() && t.secrets.is_empty() {
-                        "template does not declare that secret: this virtual machine's template declares none"
-                    } else {
-                        "template does not declare that secret"
-                    },
-                ));
+        if sets_secret {
+            let key = match args.get("key") {
+                None if self.verb == "tailscale_key_mint" => crate::tailscale_handlers::DEFAULT_KEY,
+                Some(Value::String(key)) => key,
+                _ => return Err(CallError::Invalid("key: expected a secret name".into())),
+            };
+            let t = self.secret_template(&cfg, caller, key)?;
+            if self.verb == "tailscale_key_mint" {
+                return self.mint_tailscale_key(&entry, cfg, &t, key, now);
             }
             // What the value may hold depends on where it goes: a file in a virtual machine's guest, or an
             // environment value of a container or of a function's run ([`service::secret_value`]).
@@ -508,6 +477,106 @@ impl ServiceHandler {
         }
         self.publication(args, caller, &entry, &mut cfg, now, preapproved)
     }
+    fn secret_template(
+        &self,
+        cfg: &ServiceConfig,
+        caller: &Caller,
+        key: &str,
+    ) -> Result<service::Template, CallError> {
+        let name = &cfg.name;
+        if cfg.template == "automagik-workspace" && key == "GITHUB_TOKEN" {
+            return Err(service_refused(
+                "GITHUB_TOKEN is minted by the repository App and cannot be set by hand",
+            ));
+        }
+        if caller.scope == Scope::Doctor
+            && [
+                "OMNI_API_KEY",
+                "telegram_bot_token",
+                "whatsapp_phone_number",
+            ]
+            .contains(&key)
+        {
+            return Err(service_refused(format!(
+                "{key} is the owner's to set: a doctor token cannot set it. The owner sets it themselves, over cli.sock (the runbook's secret command)"
+            )));
+        }
+        let t = self.template(cfg)?;
+        if cfg.function.is_some() && !t.secrets.iter().any(|k| k == key) {
+            return Err(service_refused(if t.secrets.is_empty() {
+                format!("the function {name} names no secret in its definition, so none can be set")
+            } else {
+                format!(
+                    "the function {name} does not name the secret {key} in its definition: it names {}",
+                    t.secrets.join(", ")
+                )
+            }));
+        }
+        if !t.secrets.iter().any(|k| k == key) {
+            return Err(service_refused(
+                if cfg.vm.is_some() && t.secrets.is_empty() {
+                    "template does not declare that secret: this virtual machine's template declares none"
+                } else {
+                    "template does not declare that secret"
+                },
+            ));
+        }
+        Ok(t)
+    }
+
+    fn mint_tailscale_key(
+        &self,
+        entry: &Entry,
+        mut cfg: ServiceConfig,
+        template: &service::Template,
+        key: &str,
+        now: u64,
+    ) -> Result<Value, CallError> {
+        let pattern = format!("{{{{secret:{key}}}}}");
+        // A minted key belongs to this service alone. Its own environment can refer directly to its file.
+        let exports = template
+            .provides
+            .as_ref()
+            .and_then(|provides| provides["env"].as_object())
+            .is_some_and(|env| {
+                env.values()
+                    .any(|value| value.as_str().is_some_and(|value| value.contains(&pattern)))
+            });
+        let mut environment = BTreeSet::new();
+        for (name, value) in &template.env {
+            if value.contains(&pattern) {
+                if value != &pattern {
+                    return Err(service_refused(
+                        "the template must use the Tailscale key by itself",
+                    ));
+                }
+                environment.insert(name.clone());
+            }
+        }
+        if exports {
+            return Err(service_refused(
+                "the template must keep the Tailscale key in this service",
+            ));
+        }
+        if cfg.backend.is_none() {
+            self.live_owned(entry, &cfg)?;
+        }
+        let service_id = lock(&self.kernel)?.service_id(&entry.id, &cfg);
+        let mint = crate::tailscale_handlers::Mint::request(
+            &self.cfg,
+            &cfg,
+            self.tailscale_api.as_deref(),
+        )?;
+        let (reference, answer) = mint.store(&self.cfg, &cfg, service_id, key, now)?;
+        for name in &environment {
+            cfg.environment.insert(name.clone(), reference.clone());
+        }
+        cfg.environment_patch = Some(environment);
+        cfg.secret_refs.insert(key.into(), reference);
+        self.put(&[cfg], now)?;
+        Ok(answer)
+    }
+
     /// `service_connect` and `service_disconnect`. When the provider is an edge, its Caddyfile is written again after
     /// the link changed, so it allows the PROXY header from the services linked to it ([`crate::route::caddyfile`]).
     pub(super) fn link(

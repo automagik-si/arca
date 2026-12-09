@@ -810,6 +810,10 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             .handler()
         }))
         .chain(crate::registry::registry_handlers(Arc::new(cfg.clone())))
+        .chain(crate::handlers::tailscale_oauth_handlers(
+            &kernel,
+            Arc::new(cfg.clone()),
+        ))
         .chain(crate::handlers::tenant_handlers(
             kernel.clone(),
             clock.clone(),

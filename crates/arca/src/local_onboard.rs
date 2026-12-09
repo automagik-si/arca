@@ -339,7 +339,7 @@ fn read_provider(dir: &Path) -> Option<Provider> {
     serde_json::from_slice(&fs::read(dir.join(PROVIDER_FILE)).ok()?).ok()
 }
 
-fn atomic_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|_| io::Error::other("random bytes unavailable"))?;
     let temp = dir.join(format!(".{name}-{:032x}", u128::from_ne_bytes(random)));
