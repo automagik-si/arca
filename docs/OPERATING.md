@@ -5803,8 +5803,10 @@ or a file that is not JSON stops `serve` with exit 2. The error names a key and 
 
 Set `"enabled": false` for a sensor the node lacks, such as a CPU without a temperature sensor, or a node with no SMART
 drive. A disabled rule is never evaluated or exported, and `alerts_list` lists it under `disabled`. If a rule that has a
-firing alert is disabled, that alert resolves at the next start with reason `rule-disabled`. On a node without incus-osd,
-also disable `update-failed` and `smart-warning`; see "incus-osd readings".
+firing alert is disabled, that alert resolves at the next start with reason `rule-disabled`. Disable `update-failed` or
+`smart-warning` only if the rule stays unknown because neither incus-osd nor the native reader can supply its input. For
+example, `systemd-sysupdate` may be missing, or `arca serve` may lack privileges to read drives with `smartctl`. See
+"OS update, security and SMART readings".
 
 ### The rules
 
@@ -5819,7 +5821,7 @@ default is `forS` 60 and `clearForS` 120, so a condition that lasts 59 seconds n
 | `cpu-hot` | the CPU temperature, in °C | 85 | 5 | warning |
 | `service-down` | each health component: `incus`, `arca`, `watch`, and `shim` when configured | 0 | 0 | critical |
 | `drift` | every drift entry of the newest watch sweep, of every kind | 0 | 0 | warning |
-| `update-failed` | the incus-osd update status: a failed check, no completed check for 14 days, or a node up 24 hours with no completed check and no usable check time | 0 | 0 | warning |
+| `update-failed` | the update status from incus-osd or the native reader: a failed check, no completed check for 14 days, or a node up 24 hours with no completed check and no usable check time | 0 | 0 | warning |
 | `crash-loop` | the starts of one instance in the last 600 seconds | 2 | 2 | critical |
 | `smart-warning` | a drive's SMART health check, failed when it reports false | 0 | 0 | critical |
 | `gpu-vram-high` | each card's used VRAM, in percent of its total, keyed by PCI address | 95 | 5 | warning |
@@ -5854,7 +5856,7 @@ critical, and counted as a failed write.)
 ### Unknown data
 
 A reading is unknown when its source gave none or it is too old. The maximum ages are: the host sample and the health
-components, 15 seconds; the watch sweep and the latency probes, 90 seconds; the incus-osd update status, 15 minutes; the SMART
+components, 15 seconds; the watch sweep and the latency probes, 90 seconds; the update status, 15 minutes; the SMART
 result, 2 hours.
 
 - Unknown data never starts an alert. A pending alert keeps its state. A firing alert stays firing and is marked
@@ -6044,8 +6046,8 @@ a scraper sets that label itself. The names, types and labels below are fixed.
 | `arca_instance_memory_used_bytes` | gauge | `project`, `incus_instance` | the memory an instance uses, read as the CPU time is |
 | `arca_latency_seconds` | gauge | `target` (`gateway`, `internet`, `relay`) | the TCP connect time to a probe target |
 | `arca_secureboot_enabled` | gauge | | 1 when Secure Boot is enabled |
-| `arca_tpm_present` | gauge | | 1 only when incus-osd reports the TPM status `ok`; see "incus-osd readings" |
-| `arca_update_last_success_timestamp_seconds` | gauge | | the start time of the last completed incus-osd update check, in epoch seconds |
+| `arca_tpm_present` | gauge | | 1 when incus-osd reports the TPM status `ok`, or, from the native reader, a hardware TPM 2.0 (no PCR check); see "OS update, security and SMART readings" |
+| `arca_update_last_success_timestamp_seconds` | gauge | | the recorded time of the last completed update check, in epoch seconds. For incus-osd, this is the check's recorded start time. The native reader uses `last_check` from `os-update-state.json` |
 | `arca_update_failed` | gauge | | 1 for a failed update, no completed check in 14 days, or a node up 24 hours with no completed check and no usable check time; 0 for a known recent success; absent when unknown |
 | `arca_smart_passed` | gauge | `device` | 1 when the drive's SMART check passed, 0 when it failed; see "SMART drive labels" |
 | `arca_alert_firing` | gauge | `rule`, `severity`, and the alert's own labels | 1 for each firing alert |
@@ -6058,7 +6060,7 @@ Notes on the names above:
 - **PSI is a ratio.** `arca_node_psi_avg10_ratio` is the kernel's percentage divided by 100. The `mem-psi-high` threshold in
   `alerts.json` is still in percent, so a threshold of 25 is `0.25` on `/metrics`. There is no `cpu` `full` series.
 - **Drift.** See "Drift" above. `arca_drift_entries` has two kinds only.
-- **TPM and update.** See "incus-osd readings" above.
+- **TPM and update.** See "OS update, security and SMART readings" above.
 - **Alerts.** A firing alert has one series, with its rule, its severity and its own labels. A pending, resolved or disabled
   alert has no series, so an absent series means the alert is not firing. The `store-write-failed` and `store-commit-slow`
   alerts appear here too.
