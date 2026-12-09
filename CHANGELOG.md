@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.118.0 (2026-12-09)
+
+- chore(link): bump iroh from 1.4.1 to 1.6.0 (#523)
+
 ## 0.117.0 (2026-12-09)
 
 - feat(router): activate Firecracker apps and functions (#522)
