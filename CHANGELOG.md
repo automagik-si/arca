@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.113.0 (2026-12-09)
+
+- feat(node): make Incus configuration optional (#517)
+
 ## 0.112.0 (2026-12-09)
 
 - fix(fc-agent): use RNDADDENTROPY and RNDRESEEDCRNG when seeding guest RNG (#515)
