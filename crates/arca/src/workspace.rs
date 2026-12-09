@@ -246,13 +246,42 @@ pub(crate) fn edge(entries: &[Entry]) -> Option<ServiceConfig> {
     crate::handlers::node_edge(&service_entries(entries)).map(|(_, edge)| edge.clone())
 }
 
+/// Read the node's own IPv4 addresses for the workspace firewall on a host without Incus.
+fn local_host_addresses() -> Result<Value, CallError> {
+    let output = std::process::Command::new("ip")
+        .args(["-j", "-4", "address", "show"])
+        .output()
+        .map_err(refused)?;
+    if !output.status.success() {
+        return Err(refused("the host's IPv4 addresses could not be read"));
+    }
+    #[derive(serde::Deserialize)]
+    struct Interface {
+        addr_info: Vec<Address>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Address {
+        local: std::net::Ipv4Addr,
+        prefixlen: u8,
+    }
+    let interfaces: Vec<Interface> = serde_json::from_slice(&output.stdout).map_err(refused)?;
+    let addresses = interfaces
+        .into_iter()
+        .flat_map(|interface| interface.addr_info)
+        .map(|address| (address.local.into(), Some(address.prefixlen)))
+        .collect::<Vec<_>>();
+    Ok(arca_providers::incus::host_addresses_value(&addresses))
+}
+
 fn network(
     node: &NodeConfig,
     config: &ServiceConfig,
     edge: Option<&ServiceConfig>,
 ) -> Result<WorkspaceNetwork, CallError> {
-    let read = UnixIncus::new(node.incus.socket.clone());
-    let hosts = host_observation(&read)?;
+    let hosts = match &node.incus {
+        Some(incus) => host_observation(&UnixIncus::new(incus.socket.clone()))?,
+        None => local_host_addresses()?,
+    };
     let policy = crate::service::workspace_policy(config, &hosts, edge);
     let rules = |rules: Vec<PolicyRule>| {
         rules

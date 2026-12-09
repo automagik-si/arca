@@ -17,7 +17,7 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 /// The sockets the checks reach. `shim` exists only when `alerts.json` names a shim socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckTargets {
-    pub incus: PathBuf,
+    pub incus: Option<PathBuf>,
     pub arca: PathBuf,
     pub shim: Option<PathBuf>,
 }
@@ -30,20 +30,23 @@ pub fn components(
     watch_end_ms: Option<u64>,
     now_ms: u64,
 ) -> Timed<Vec<Component>> {
-    let mut components = vec![
-        Component {
+    let mut components = Vec::new();
+    if let Some(incus) = &t.incus {
+        components.push(Component {
             name: ComponentName::Incus,
-            ok: get_ok(&t.incus),
-        },
-        Component {
-            name: ComponentName::Arca,
-            ok: arca_ok(&t.arca),
-        },
-        Component {
+            ok: get_ok(incus),
+        });
+    }
+    components.push(Component {
+        name: ComponentName::Arca,
+        ok: arca_ok(&t.arca),
+    });
+    if t.incus.is_some() {
+        components.push(Component {
             name: ComponentName::Watch,
             ok: watch_end_ms.is_some_and(|end| now_ms.saturating_sub(end) <= WATCH_MAX_AGE_MS),
-        },
-    ];
+        });
+    }
     if let Some(shim) = &t.shim {
         components.push(Component {
             name: ComponentName::Shim,

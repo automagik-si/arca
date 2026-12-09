@@ -198,7 +198,10 @@ pub(crate) fn security(cfg: &NodeConfig, config: &Path, tokens: &DirectTokens) -
             );
         }
     }
-    if !cfg.kernel.projects.is_empty() {
+    if cfg.incus.is_none() {
+        lines.push(String::new());
+        lines.push("This node runs without Incus.".into());
+    } else if !cfg.kernel.projects.is_empty() {
         lines.push(String::new());
         lines.push(format!(
             "This node may change things. It may touch the Incus project {} and the bridge {}{}.",
@@ -297,6 +300,7 @@ pub(crate) fn words(
 ) -> String {
     let text = |key: &str| status[key].as_str().unwrap_or("unknown");
     let watch_only = text("mode") == "watch-only";
+    let incus_configured = status["incusConfigured"].as_bool() != Some(false);
     let incus = status["incusReachable"].as_bool();
     let mut lines = vec![
         format!("Automagik Arca {}, node {}", text("version"), text("node")),
@@ -311,10 +315,11 @@ pub(crate) fn words(
         format!("Up for: {}", uptime(status["uptimeS"].as_u64())),
         format!(
             "Incus: {}",
-            match incus {
-                Some(true) => "answers",
-                Some(false) => "does not answer",
-                None => "unknown",
+            match (incus_configured, incus) {
+                (false, _) => "not configured",
+                (_, Some(true)) => "answers",
+                (_, Some(false)) => "does not answer",
+                (_, None) => "unknown",
             }
         ),
         format!(
@@ -410,7 +415,13 @@ pub(crate) fn words(
     }
     lines.push(format!(
         "Next: {}",
-        next_step(watch_only, incus, page, config, screen)
+        next_step(
+            watch_only,
+            incus.filter(|_| incus_configured),
+            page,
+            config,
+            screen
+        )
     ));
     // One pointer to everything that is not the next step: who can reach what, what Arca may touch, the way to the
     // page from another computer, and what a phone needs.

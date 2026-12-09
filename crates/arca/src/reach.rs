@@ -113,7 +113,7 @@ pub(crate) fn reach_rows(
     caller: &Caller,
 ) -> Result<Vec<Value>, CallError> {
     let records = records(kernel)?;
-    let incus = UnixIncus::new(cfg.incus.socket.clone());
+    let incus = UnixIncus::new(crate::handlers::incus_socket(cfg, "reach_list")?);
     let running = |record: &service::ServiceConfig| {
         incus
             .get(&format!(
@@ -227,6 +227,7 @@ pub(crate) fn reach_sign_in(
     caller: &Caller,
     name: &str,
 ) -> Result<Option<String>, CallError> {
+    crate::handlers::require_incus(cfg, "Tailscale sign-in")?;
     let (entry, record) = records(kernel)?
         .into_iter()
         .find(|(_, record)| {

@@ -1117,7 +1117,7 @@ fn postgres_list_releases_kernel_lock_while_instance_state_get_is_stalled() {
     let listener = UnixListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut cfg = r.cfg.clone();
-    cfg.incus.socket = path;
+    cfg.incus.as_mut().unwrap().socket = path;
     let handler = handlers_of(&r.kernel, &cfg)
         .into_iter()
         .find(|(name, _)| *name == "postgres_list")

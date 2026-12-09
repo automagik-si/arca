@@ -178,7 +178,7 @@ pub(super) fn enrich_setup_proposal(
     setup.cloudflare_settings(cfg, name, edge, &records, node_tag)?;
     if edge.is_none() {
         let content = ingress_template(cfg, EDGE_TEMPLATE)?;
-        let read = UnixIncus::new(cfg.incus.socket.clone());
+        let read = UnixIncus::new(crate::handlers::incus_socket(cfg, "ingress_setup")?);
         let hosts = host_observation(&read).ok();
         let private = private_port_for(cfg, &content.template, false, None, hosts.as_ref(), None)?
             .ok_or_else(internal)?;
@@ -235,7 +235,7 @@ impl ServiceHandler {
             None
         };
         arca_api::conforms(&(api.params)(), &args).map_err(CallError::Invalid)?;
-        let read = UnixIncus::new(self.cfg.incus.socket.clone());
+        let read = UnixIncus::new(crate::handlers::incus_socket(&self.cfg, self.verb)?);
         if self.verb == "ingress_status" {
             let entries = self.ingress_entries()?;
             return Ok(self.ingress_status(&read, &entries));

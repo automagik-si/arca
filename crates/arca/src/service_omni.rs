@@ -483,6 +483,7 @@ fn instance_arg(args: &Value) -> Result<&str, CallError> {
 
 impl ToolHandler for OmniHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
+        crate::handlers::require_incus(&self.cfg, self.verb)?;
         let allowed: &[&str] = match self.verb {
             "omni_instance_create" => &["name", "instance", "channel"],
             _ => &["name", "instance"],

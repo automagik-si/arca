@@ -156,7 +156,7 @@ refused without the value being echoed back.
 | Key | Required | Meaning |
 |-----|----------|---------|
 | `stateDir` | yes | An existing directory, mode 0700. The node key and the desired-state files live in it. See the state section below. |
-| `incus.socket` | yes | The Incus unix socket. Reads only. |
+| `incus.socket` | with `incus` | The Incus unix socket. |
 | `incus.pools` | no | An allow-filter on the storage pools Incus lists. Absent, or `[]`, means every pool Incus lists. A non-empty list samples and alerts only the listed pools that Incus also lists. A listed name that Incus does not list has no row, so its firing alert resolves with `subject-gone`. A pool entry with no name makes the pool reading unknown for that tick. See "Alerts". |
 | `incus.local` | no | Whether `incus.socket` reaches the local Incus daemon. When absent, the node asks Incus `GET /1.0` for `environment.server_name` and compares it with the local host name: a match is local, a mismatch is remote. The socket path rule (the standard local daemon sockets) is the fallback only when `/1.0` or the host name cannot be read. An explicit value wins. See "Host metrics". |
 | `identityPhones` | no | Instance names the watch flags with `identity: true`. |
@@ -166,7 +166,7 @@ refused without the value being echoed back.
 | `listen.proxy` | no | `{ "addr": "<ip>:<port>", "peer": "<ip>" }`, or `null`: one address for a reverse proxy on the same host, served to the single peer address `peer`. See below. |
 | `listen.services` | no | The path of a second unix socket, or `null`: the services socket. It serves the MCP routes alone, never the approval page, to the server's own user and to root. A service with kernel access connects to it. See below, and "A service that may talk to the kernel". |
 | `tokens.hashDir` | yes | The directory of hash files. See below. |
-| `kernel.projects` | no | The project family the kernel may write in. With projects named, the writer serves only those projects. With none, the kernel is watch-only: the reconciler's provider reads only, service writes are refused, no GPU device writer exists, and a removal cannot reach Incus. |
+| `kernel.projects` | no | The project family the kernel may write in. With projects named, the writer serves only those projects. With Incus configured and no projects, the kernel is watch-only: the reconciler's provider reads only, service writes are refused, no GPU device writer exists, and a removal cannot reach Incus. |
 | `kernel.scratch` | no | When `true`, every kernel project must start with `arcak-scratch-`. |
 | `kernel.droiddProjects` | yes | droidd's projects. Required, and it must not be empty while `kernel.projects` is not. |
 | `kernel.serviceCidr` | no | Service bridge `<ipv4-network>/24`, outside every `kernel.reservedCidrs` range. Required for Postgres creation and probe consumer add; no default. |
@@ -191,6 +191,12 @@ refused without the value being echoed back.
 | `approval.trustOwnerKeysFrom` | no | Absolute paths of other kernels' owner passkeys files on this machine, which this kernel also trusts, read-only, for action approvals only (never to change its own passkeys). See "Approving on another kernel of this machine". |
 | `approval.origins` | with `trustOwnerKeysFrom` | The page origins (`approvalOrigin` form) a passkey from those files may answer from. A line for any other origin is not trusted. |
 | `approval.linkedHosts` | no | `[{ "name": "<host>", "socket": "<path>", "tokenFile": "<path>", "incusSocket": "<path>" }]`: the kernels on this machine whose proposals this kernel's approval page lists and relays approvals to. The optional `incusSocket` is that host's Incus socket on this machine (local, or forwarded to a path here); `instance_move_preflight` reads the host through it, with GETs only, and an approved `instance_move` writes through it (the copy it receives, its start, and its removal on a rollback). The optional `ceph` (`{ "cluster": "<name>", "client": "<name>", "readClient": "<name>" }`) names that host's Ceph cluster as this machine reaches it; a stopped virtual machine on Ceph then moves there by `rbd` from this machine (see [Stopped virtual machines](#moving-containers-and-stopped-virtual-machines-to-a-linked-host-instance_move)). |
+
+Omit `incus` from `node.json`, or set it to `null`, to run an Incus-free Firecracker node.
+Runner pools without a `launcher` use `firecracker` on that node and `incus` on a node with Incus configured.
+An Incus-free node rejects runner pools that explicitly select `incus`. Calls that require Incus return
+`substrate_absent`. `arca_status` reports `incusConfigured: false` and `incusReachable: false`, and
+the Canvas aggregate shows the node as available with an empty service list.
 
 The config is refused, with exit 2, when:
 

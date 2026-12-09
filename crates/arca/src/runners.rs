@@ -200,7 +200,7 @@ pub fn spawn(
     else {
         return Ok(None);
     };
-    let socket = cfg.incus.socket.clone();
+    let socket = cfg.incus.as_ref().map(|incus| incus.socket.clone());
     let (service_cidr, reserved) = (
         cfg.kernel.service_cidr.clone(),
         cfg.kernel.reserved_cidrs.clone(),
@@ -216,6 +216,12 @@ pub fn spawn(
                 return firecracker_launcher(pool)
                     .map(|launcher| Arc::new(AnyLauncher::Firecracker(launcher)));
             }
+            let socket = socket.as_deref().ok_or_else(|| {
+                format!(
+                    "pool {} needs Incus, but this node runs without Incus",
+                    pool.name
+                )
+            })?;
             // The host's routes as they are at this pool's start: a new bridge keeps clear of them, and an existing one
             // that a route now meets stops the pool.
             let routes = std::fs::read_to_string(arca_netproject::routes::ROUTES)
@@ -232,7 +238,7 @@ pub fn spawn(
                 reserved: reserved.clone(),
                 routes,
             };
-            incus_launcher(pool, &socket, &plan)
+            incus_launcher(pool, socket, &plan)
                 .map(|launcher| Arc::new(AnyLauncher::Incus(Box::new(launcher))))
         },
     )
@@ -338,10 +344,11 @@ fn remove_gone_pools_with(
         .iter()
         .flat_map(|runners| runners.pools.iter())
         .collect();
-    if !matches!(cfg.incus.socket.try_exists(), Ok(false))
-        || configured
-            .iter()
-            .any(|pool| pool.launcher == LauncherKind::Incus)
+    if let Some(incus) = &cfg.incus
+        && (!matches!(incus.socket.try_exists(), Ok(false))
+            || configured
+                .iter()
+                .any(|pool| pool.launcher == LauncherKind::Incus))
     {
         let pools: Vec<&str> = configured.iter().map(|pool| pool.name.as_str()).collect();
         // A pool that names a network uses no bridge of its own: one left from before it named it is swept.
@@ -350,7 +357,7 @@ fn remove_gone_pools_with(
             .filter(|pool| pool.network.is_none() && pool.launcher == LauncherKind::Incus)
             .map(|pool| pool.name.as_str())
             .collect();
-        for line in sweep_incus(&cfg.incus.socket, &pools, &own) {
+        for line in sweep_incus(&incus.socket, &pools, &own) {
             eprintln!("arca: runners: {line}");
         }
     }
@@ -509,10 +516,20 @@ mod tests {
         let dir = CleanupDir::new("no-incus");
         for pools in [None, Some(vec![firecracker_pool()])] {
             let cfg = dir.node(pools);
-            assert!(!cfg.incus.socket.exists());
+            assert!(!cfg.incus.as_ref().unwrap().socket.exists());
             remove_gone_pools_with(&cfg, |_, _, _| panic!("Incus sweep attempted"))
                 .expect("runner cleanup");
         }
+    }
+
+    #[test]
+    fn cleanup_never_sweeps_incus_on_an_incus_free_node() {
+        let dir = CleanupDir::new("firecracker-only");
+        let mut cfg = dir.node(Some(vec![firecracker_pool()]));
+        let old_socket = cfg.incus.take().unwrap().socket;
+        fs::write(old_socket, []).expect("leftover Incus socket path");
+        remove_gone_pools_with(&cfg, |_, _, _| panic!("Incus sweep attempted"))
+            .expect("Firecracker cleanup");
     }
 
     #[test]
@@ -523,7 +540,7 @@ mod tests {
             (vec![firecracker_pool()], vec!["example"]),
         ] {
             let cfg = dir.node(Some(pools));
-            fs::write(&cfg.incus.socket, []).expect("Incus socket path");
+            fs::write(&cfg.incus.as_ref().unwrap().socket, []).expect("Incus socket path");
             assert_incus_sweep(&cfg, &names, &[]);
         }
     }
@@ -537,7 +554,7 @@ mod tests {
             "classes": [{"labels": ["example"], "cpu": 2, "memory": "2GiB", "max": 1}],
             "project": "runners", "image": "runner/image",
         })]));
-        assert!(!cfg.incus.socket.exists());
+        assert!(!cfg.incus.as_ref().unwrap().socket.exists());
         assert_incus_sweep(&cfg, &["example"], &["example"]);
     }
 
@@ -545,7 +562,7 @@ mod tests {
         let mut calls = 0;
         remove_gone_pools_with(cfg, |socket, pools, own| {
             calls += 1;
-            assert_eq!(socket, cfg.incus.socket);
+            assert_eq!(socket, cfg.incus.as_ref().unwrap().socket);
             assert_eq!(pools, expected_pools);
             assert_eq!(own, expected_own);
             Vec::new()

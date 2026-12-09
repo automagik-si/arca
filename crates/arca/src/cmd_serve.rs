@@ -46,7 +46,7 @@ use crate::handlers::{
     ActionExecutor, ActionSlot, AlertsExport, AlertsHandler, AlertsPublished, ApprovalStatus,
     Clock, JournalListHandler, MetricsExport, MetricsHandler, OntologyQuery, OsUpdateHandler,
     OsUpdatePublished, Published, SAMPLE_INTERVAL, StatusHandler, Ticker, TokenListHandler,
-    WatchHandler, new_sampler, now_ms, plan_handlers_served, spawn_watcher,
+    WatchHandler, absent_incus_handler, new_sampler, now_ms, plan_handlers_served, spawn_watcher,
 };
 use crate::kernel::Kernel;
 use crate::{Failure, Flags};
@@ -76,10 +76,11 @@ const MAX_SERVE_WORKER_THREADS: usize = 8;
 /// The `watch_report` handler of `cfg`. Each sweep reads the adoption record in the state directory again and counts its
 /// adopted instances as live entries, so an adopted instance shows kernel-owned. A record that cannot be read counts none, and
 /// says so on stderr: its adopted instances then show as drift, never as clean.
-pub fn watch_handler(cfg: &NodeConfig) -> WatchHandler {
+pub fn watch_handler(cfg: &NodeConfig) -> Option<WatchHandler> {
+    let incus = cfg.incus.as_ref()?;
     let phones: BTreeSet<String> = cfg.identity_phones.iter().cloned().collect();
     let state_dir = cfg.state_dir.clone();
-    WatchHandler::new(cfg.incus.socket.clone(), phones).with_adopted(move || {
+    Some(WatchHandler::new(incus.socket.clone(), phones).with_adopted(move || {
         match AdoptionRecord::open(&state_dir) {
             Ok(record) => record.adopted(),
             Err(failure) => {
@@ -90,14 +91,14 @@ pub fn watch_handler(cfg: &NodeConfig) -> WatchHandler {
                 BTreeSet::new()
             }
         }
-    })
+    }))
 }
 
 /// The server watch also counts the shared kernel's service desired entries on every sweep.
-pub fn watch_kernel_handler(cfg: &NodeConfig, kernel: Arc<Mutex<Kernel>>) -> WatchHandler {
-    let base = watch_handler(cfg);
+pub fn watch_kernel_handler(cfg: &NodeConfig, kernel: Arc<Mutex<Kernel>>) -> Option<WatchHandler> {
+    let base = watch_handler(cfg)?;
     let adopted = Arc::clone(&base.adopted);
-    base.with_adopted(move || {
+    Some(base.with_adopted(move || {
         let mut live = adopted();
         let kernel = kernel
             .lock()
@@ -112,7 +113,7 @@ pub fn watch_kernel_handler(cfg: &NodeConfig, kernel: Arc<Mutex<Kernel>>) -> Wat
                 .map(|entry| entry.id.clone()),
         );
         live
-    })
+    }))
 }
 
 /// Refuses a start whose config would leave a half-state under the desired state (a network dropped from under what
@@ -267,10 +268,13 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         .map_err(kernel_failure)?;
     // The projects of the node's tenants: the kernel keeps the set, and every writer reads it.
     let tenant_projects = arca_providers::incus::TenantProjects::new(cfg.kernel.scratch);
-    let kernel_mode = !cfg.kernel.projects.is_empty();
+    let kernel_mode = !crate::handlers::node_only_looks(&cfg);
+    let incus_writer = cfg.incus.as_ref().filter(|_| kernel_mode);
     // Both checks come before the kernel opens, because opening it reconciles the desired state: a node whose mode was
     // switched must not create or repair anything of the other mode first.
-    check_bridged_start(&cfg, std::path::Path::new("/sys/class/net"))?;
+    if cfg.incus.is_some() {
+        check_bridged_start(&cfg, Path::new("/sys/class/net"))?;
+    }
     let mut kernel = Kernel::open_with_tenants(
         &cfg.state_dir,
         key,
@@ -285,7 +289,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     .map_err(kernel_failure)?;
     // A waiting import's card names the source cluster the run reads, the one of this config: a card proposed under
     // another is written again here, while this start still owns the kernel and nothing is served.
-    crate::vm_import::reword_waiting_imports(&mut kernel, &cfg);
+    if cfg.incus.is_some() {
+        crate::vm_import::reword_waiting_imports(&mut kernel, &cfg);
+    }
     let applied_seq = kernel.applied_seq_reader();
     let kernel = Arc::new(Mutex::new(kernel));
 
@@ -306,26 +312,26 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // The watch sweep runs on its own thread, so a slow sweep never delays the tick. The tick reads its newest answer, and
     // `watch_report` answers from the same handler, so neither starts a sweep.
     let clock: Clock = Arc::new(now_ms);
-    let watch = Arc::new(watch_kernel_handler(&cfg, Arc::clone(&kernel)));
-    spawn_watcher(Arc::clone(&watch), Arc::clone(&clock))
-        .map_err(|e| Failure::Runtime(e.to_string()))?;
-
+    let watch = watch_kernel_handler(&cfg, Arc::clone(&kernel)).map(Arc::new);
     let published = Published::default();
     let os_update = OsUpdatePublished::default();
     let alerts = AlertsPublished::default();
-    let targets = CheckTargets {
-        incus: cfg.incus.socket.clone(),
-        arca: cfg.listen.unix.clone(),
-        shim: alerts_file.shim_socket.clone(),
-    };
     let (sampler, metrics_source) = new_sampler(&cfg);
     let sampler = sampler.with_probes(probe_targets(&alerts_file.probes));
     let mut ticker = Ticker::new(sampler, engine, published.clone(), alerts.clone())
-        .with_checks(targets)
-        .with_watch(Arc::clone(&watch))
         .with_host_network(cfg.host_network.status.clone())
         .with_os_update(os_update.clone())
         .with_kernel_update(cfg.state_dir.clone());
+    if let Some(watch) = &watch {
+        spawn_watcher(Arc::clone(watch), Arc::clone(&clock))
+            .map_err(|e| Failure::Runtime(e.to_string()))?;
+        ticker = ticker.with_watch(Arc::clone(watch));
+    }
+    ticker = ticker.with_checks(CheckTargets {
+        incus: cfg.incus.as_ref().map(|incus| incus.socket.clone()),
+        arca: cfg.listen.unix.clone(),
+        shim: cfg.incus.as_ref().and(alerts_file.shim_socket.clone()),
+    });
     // The runner pools run only on a kernel-mode node: they create and delete their job machines. Their sign-in board
     // is read by the alerts from the first tick; the pools start once the GitHub signer is open, below.
     let runner_board = (kernel_mode
@@ -373,7 +379,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         mode,
         applied_seq,
         started,
-        socket: cfg.incus.socket.clone(),
+        socket: cfg.incus.as_ref().map(|incus| incus.socket.clone()),
         metrics_source: Arc::clone(&metrics_source),
         approval: cfg.approval.as_ref().map(|approval| ApprovalStatus {
             linked_hosts: approval
@@ -409,7 +415,13 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 published: os_update,
             }),
         )
-        .handle("watch_report", watch)
+        .handle(
+            "watch_report",
+            watch.map_or_else(
+                || absent_incus_handler("watch_report"),
+                |watch| watch as Arc<dyn arca_mcp::ToolHandler>,
+            ),
+        )
         .handle(
             "journal_list",
             Arc::new(JournalListHandler {
@@ -464,7 +476,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     }
     // A watch-only node has no device writer. A kernel-mode node writes GPU devices only in its own project family, and
     // only reads local telemetry for the VM-in-use check when the metrics source is a settled local daemon.
-    let gpu: Option<Arc<dyn crate::gpu::GpuBackend>> = if kernel_mode {
+    let gpu: Option<Arc<dyn crate::gpu::GpuBackend>> = if let Some(incus) = incus_writer {
         let family = ProjectFamily::new(
             cfg.kernel.projects.iter().map(String::as_str),
             cfg.kernel.droidd_projects.iter().map(String::as_str),
@@ -487,7 +499,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             },
         );
         Some(Arc::new(crate::gpu::IncusGpu::new(
-            cfg.incus.socket.clone(),
+            incus.socket.clone(),
             family,
             runtime,
         )))
@@ -496,17 +508,19 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     };
     // Snapshot storage reads the disks and pools on every node; only a kernel-mode node gets the snapshot writer, and it
     // writes only snapshot pools and the arcak-snapshots project.
-    let storage = Arc::new(
-        crate::storage::Storage::new(
-            cfg.incus.socket.clone(),
-            Arc::new(crate::storage::Lsblk),
-            kernel_mode,
+    let storage = cfg.incus.as_ref().map(|incus| {
+        Arc::new(
+            crate::storage::Storage::new(
+                incus.socket.clone(),
+                Arc::new(crate::storage::Lsblk),
+                kernel_mode,
+            )
+            .with_helper_pools(incus.pools.clone()),
         )
-        .with_helper_pools(cfg.incus.pools.clone()),
-    );
+    });
     // A folder copy is never resumed: a copy helper a stopped process left behind is deleted, and its copy marked
     // incomplete, before any call is taken.
-    if kernel_mode {
+    if kernel_mode && let Some(storage) = &storage {
         match storage.sweep_copy_helpers() {
             Ok(removed) if !removed.is_empty() => eprintln!(
                 "arca: removed {} folder copy helper(s) left by a stopped copy: {}",
@@ -520,29 +534,35 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             ),
         }
     }
-    server = server
-        .handle(
-            "storage_list",
-            Arc::new(crate::storage::StorageListHandler {
-                storage: Arc::clone(&storage),
-            }),
-        )
-        .handle(
-            "instance_move_preflight",
-            Arc::new(crate::move_preflight::MovePreflightHandler::new(Arc::new(
-                cfg.clone(),
-            ))),
-        )
-        .handle(
-            "snapshot_list",
-            Arc::new(crate::handlers::SnapshotListInTenant {
-                inner: Arc::new(crate::storage::SnapshotListHandler {
-                    storage: Arc::clone(&storage),
+    server = server.handle(
+        "instance_move_preflight",
+        Arc::new(crate::move_preflight::MovePreflightHandler::new(Arc::new(
+            cfg.clone(),
+        ))),
+    );
+    if let Some(storage) = &storage {
+        server = server
+            .handle(
+                "storage_list",
+                Arc::new(crate::storage::StorageListHandler {
+                    storage: Arc::clone(storage),
                 }),
-                kernel: Arc::clone(&kernel),
-                cfg: Arc::new(cfg.clone()),
-            }),
-        );
+            )
+            .handle(
+                "snapshot_list",
+                Arc::new(crate::handlers::SnapshotListInTenant {
+                    inner: Arc::new(crate::storage::SnapshotListHandler {
+                        storage: Arc::clone(storage),
+                    }),
+                    kernel: Arc::clone(&kernel),
+                    cfg: Arc::new(cfg.clone()),
+                }),
+            );
+    } else {
+        for verb in ["storage_list", "snapshot_list"] {
+            server = server.handle(verb, absent_incus_handler(verb));
+        }
+    }
     // The GitHub signer: its store is `<stateDir>/github`, and a node that only looks has none of its verbs.
     let github_signer = if kernel_mode {
         Some(
@@ -566,7 +586,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         let _entered = runtime.enter();
         signer.resume_retries();
     }
-    let repository_secrets = if kernel_mode {
+    let repository_secrets = if incus_writer.is_some() {
         let signer = github_signer
             .clone()
             .ok_or_else(|| Failure::Runtime("the repository signer is unavailable".into()))?;
@@ -588,20 +608,15 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // A watch-only node has no state writer either. A kernel-mode node starts, stops and restarts only the instances of
     // its own project family that its mark makes its own, and journals each action in the state directory.
     let lifecycle = if kernel_mode {
-        let family = ProjectFamily::new(
-            cfg.kernel.projects.iter().map(String::as_str),
-            cfg.kernel.droidd_projects.iter().map(String::as_str),
-        )
-        .map_err(Failure::Config)?;
-        let retained_kernel = Arc::clone(&kernel);
-        // A start or a restart of a virtual-machine service writes its stored secrets into its guest.
-        let guest_secrets =
-            Arc::clone(repository_secrets.as_ref().ok_or_else(|| {
-                Failure::Runtime("the guest secret writer is unavailable".into())
-            })?);
-        Some(
+        let mut lifecycle = if let Some(incus) = incus_writer {
+            let family = ProjectFamily::new(
+                cfg.kernel.projects.iter().map(String::as_str),
+                cfg.kernel.droidd_projects.iter().map(String::as_str),
+            )
+            .map_err(Failure::Config)?;
+            let retained_kernel = Arc::clone(&kernel);
             crate::lifecycle::InstanceLifecycle::new(
-                cfg.incus.socket.clone(),
+                incus.socket.clone(),
                 family,
                 move || {
                     let kernel = retained_kernel
@@ -612,16 +627,21 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 &cfg.state_dir,
             )
             .with_tenants(tenant_projects.clone())
-            .with_workspace(Arc::new(cfg.clone()), Arc::clone(&kernel))
-            .with_after_start(Arc::new(move |project, instance| {
+        } else {
+            crate::lifecycle::InstanceLifecycle::without_incus(&cfg.state_dir)
+        };
+        if let Some(guest_secrets) = &repository_secrets {
+            let guest_secrets = Arc::clone(guest_secrets);
+            lifecycle = lifecycle.with_after_start(Arc::new(move |project, instance| {
                 guest_secrets.deliver(project, instance)
-            })),
-        )
+            }));
+        }
+        Some(lifecycle.with_workspace(Arc::new(cfg.clone()), Arc::clone(&kernel)))
     } else {
         None
     };
     // A node with tenants keeps their front rules in step with the node's front service and with each deploy's state.
-    if kernel_mode && cfg.kernel.tenants.is_some() {
+    if incus_writer.is_some() && cfg.kernel.tenants.is_some() {
         crate::handlers::spawn_front_sync(
             Arc::clone(&kernel),
             Arc::new(cfg.clone()),
@@ -636,7 +656,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // the node serves everything else, with the function verbs answering that it runs no functions.
     // The images this node's own project fetched with a registry's credential are looked at now and every ten
     // minutes. It asks Incus nothing on a node where no such credential was ever set, and never stops serve.
-    if kernel_mode && cfg.kernel.service_cidr.is_some() {
+    if incus_writer.is_some() && cfg.kernel.service_cidr.is_some() {
         let sweep = Arc::new(crate::registry::ImageSweep::new(
             Arc::new(cfg.clone()),
             clock.clone(),
@@ -647,7 +667,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             );
         }
     }
-    let functions = if kernel_mode && cfg.kernel.service_cidr.is_some() {
+    let functions = if incus_writer.is_some() && cfg.kernel.service_cidr.is_some() {
         let source = Arc::clone(&metrics_source);
         match crate::function_run::FunctionRunner::new(
             Arc::clone(&kernel),
@@ -726,7 +746,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         &service_handlers,
     ));
     let groups = follower.groups().clone();
-    if kernel_mode {
+    if incus_writer.is_some() {
         groups
             .recover()
             .map_err(|error| Failure::Runtime(error.to_string()))?;
@@ -734,7 +754,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             eprintln!("arca: the group connector monitor did not start: {error}");
         }
     }
-    if kernel_mode
+    if incus_writer.is_some()
         && cfg.kernel.service_cidr.is_some()
         && let Err(error) = crate::handlers::spawn_follower(
             follower,
@@ -767,7 +787,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         Arc::clone(&kernel),
         clock.clone(),
     ));
-    if kernel_mode {
+    if incus_writer.is_some() {
         moves.recover();
     }
     let action_handlers: Vec<(&'static str, Arc<dyn arca_mcp::ToolHandler>)> =
@@ -776,7 +796,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             clock.clone(),
             cfg.kernel.postgres_image.clone(),
             gpu,
-            Some(storage),
+            storage,
             lifecycle,
             Arc::clone(&action_slot),
             Some(Arc::new(cfg.clone())),
@@ -807,7 +827,8 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                     choice.is_verified_local() && !choice.provisional
                 }),
             )
-            .handler()
+            .map(|signals| signals.handler())
+            .unwrap_or_else(|| ("replica_signals", absent_incus_handler("replica_signals")))
         }))
         .chain(crate::registry::registry_handlers(Arc::new(cfg.clone())))
         .chain(crate::handlers::tailscale_oauth_handlers(
@@ -1637,7 +1658,7 @@ fn write_provider(
     kernel_mode: bool,
     tenants: arca_providers::incus::TenantProjects,
 ) -> impl FnOnce(RetainedSet) -> Result<Box<dyn Provider + Send>, KernelError> {
-    let socket = cfg.incus.socket.clone();
+    let socket = cfg.incus.as_ref().map(|incus| incus.socket.clone());
     let secrets = cfg.state_dir.join(SECRETS_DIR);
     let family = Family {
         projects: cfg.kernel.projects.clone(),
@@ -1646,6 +1667,9 @@ fn write_provider(
         reserved_cidrs: cfg.kernel.reserved_cidrs.clone(),
     };
     move |retained| {
+        let Some(socket) = socket else {
+            return Ok(Box::new(crate::handlers::NoIncusProvider));
+        };
         if kernel_mode {
             let provider = IncusProvider::new(socket, family, secrets, retained)
                 .map_err(|refusal| KernelError::Plugin(refusal.to_string()))?
@@ -1728,7 +1752,9 @@ fn probe_targets(probes: &Probes) -> Vec<(ProbeTarget, SocketAddr)> {
 
 /// Ticks on a background thread, first at once and then every [`SAMPLE_INTERVAL`], for the life of the process. Each tick's
 /// sample and alerts are published as soon as they are taken.
-fn spawn_sampler(mut ticker: Ticker<Store>) -> io::Result<()> {
+fn spawn_sampler(
+    mut ticker: Ticker<Store, impl arca_incus::IncusRead + 'static>,
+) -> io::Result<()> {
     thread::Builder::new()
         .name("arca-sampler".to_string())
         .spawn(move || {

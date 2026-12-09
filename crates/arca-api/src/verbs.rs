@@ -4565,10 +4565,14 @@ fn summary_rows(head: String, rows: Vec<String>) -> String {
 /// A short answer for a successful `arca_status`: the version and mode, then whether Incus answers and how long the
 /// node has run.
 pub fn summary_status(v: &Value) -> String {
-    let incus = match v["incusReachable"].as_bool() {
-        Some(true) => "Incus answers",
-        Some(false) => "Incus does not answer",
-        None => "Incus unknown",
+    let incus = match (
+        v["incusConfigured"].as_bool(),
+        v["incusReachable"].as_bool(),
+    ) {
+        (Some(false), _) => "This node runs without Incus",
+        (_, Some(true)) => "Incus answers",
+        (_, Some(false)) => "Incus does not answer",
+        (_, None) => "Incus unknown",
     };
     let up = v["uptimeS"].as_u64().map_or_else(
         || "uptime unknown".to_string(),

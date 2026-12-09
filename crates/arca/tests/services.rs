@@ -1230,7 +1230,7 @@ fn node_status_answers_while_the_kernel_is_locked_and_after_it_is_poisoned() {
         mode: "kernel",
         applied_seq: kernel.applied_seq_reader(),
         started: std::time::Instant::now(),
-        socket: rig.fake.socket().to_path_buf(),
+        socket: Some(rig.fake.socket().to_path_buf()),
         metrics_source: Arc::new(Mutex::new(HostModeChoice {
             mode: HostMode::Local,
             reason: "the test names the local mode".to_string(),
@@ -2545,7 +2545,7 @@ fn the_server_watch_covers_services_and_reports_a_missing_service_object() {
         "kernel":{"projects":[PROJECT], "droiddProjects":["other"], "serviceCidr":"192.0.2.0/24"}
     }))
     .unwrap();
-    let watch = arca::cmd_serve::watch_kernel_handler(&cfg, Arc::clone(&rig.kernel));
+    let watch = arca::cmd_serve::watch_kernel_handler(&cfg, Arc::clone(&rig.kernel)).unwrap();
     rig.call("service_create", json!({"name":"nats","template":"nats"}))
         .unwrap();
     // The handler predates the record, so the sweep must read the current kernel entries.
@@ -3568,7 +3568,7 @@ fn a_service_call_with_a_listing_taken_during_removal_does_not_readopt_it() {
         }
     });
     let mut cfg = (*rig.cfg).clone();
-    cfg.incus.socket = proxy_path.clone();
+    cfg.incus.as_mut().unwrap().socket = proxy_path.clone();
     let list_handler = service_handlers(Arc::clone(&rig.kernel), Arc::new(|| NOW), Arc::new(cfg))
         .into_iter()
         .find(|(name, _)| *name == "service_list")

@@ -209,7 +209,7 @@ pub(crate) fn cutover(
     }
 
     let source_image = format!("virtual-machine_{project}_{instance}.block");
-    let writer = MoveWriter::new(node.incus.socket.clone());
+    let writer = MoveWriter::new(crate::handlers::incus_socket(node, "workspace_import")?);
     let configured_backend = || {
         let backend = select(node, Some(tenant), &config)
             .ok_or_else(|| refused("configure a Firecracker root image for this workspace"))?;

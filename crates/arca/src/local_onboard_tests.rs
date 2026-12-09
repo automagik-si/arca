@@ -36,15 +36,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        Self::with_deepseek("http://localhost:1").await
+        Self::start("http://localhost:1", true).await
     }
 
     async fn with_deepseek(base: &str) -> Self {
+        Self::start(base, true).await
+    }
+
+    async fn start(base: &str, incus_configured: bool) -> Self {
         let scratch = Scratch::new();
         let local = Arc::new(LocalOnboard {
             node_name: "test-node".into(),
             state_dir: scratch.0.clone(),
-            incus_socket: scratch.0.join("incus.sock"),
+            incus_socket: incus_configured.then(|| scratch.0.join("incus.sock")),
             has_managed_services: Box::new(|| false),
             service_facts: Box::new(|| None),
             provider_path: Some(scratch.0.as_os_str().to_owned()),
@@ -118,7 +122,7 @@ fn serve_incus<const N: usize>(
     node: &Fixture,
     reads: [(&'static str, Value); N],
 ) -> JoinHandle<()> {
-    let listener = UnixListener::bind(&node.local.incus_socket).unwrap();
+    let listener = UnixListener::bind(node.local.incus_socket.as_ref().unwrap()).unwrap();
     tokio::spawn(async move {
         for (route, metadata) in reads {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -345,6 +349,30 @@ async fn pairing_redeems_a_real_link_and_refuses_malformed_and_expired_links() {
         .await;
     assert_eq!(failed.status, 502, "{}", failed.body);
     assert!(!failed.body.contains("arca://"));
+    source.local.shutdown_link().await;
+    target.local.shutdown_link().await;
+}
+
+#[tokio::test]
+async fn incus_free_nodes_can_pair() {
+    let source = Fixture::start("http://localhost:1", false).await;
+    let target = Fixture::start("http://localhost:1", false).await;
+    assert_eq!(
+        source.request("/api/local/bootstrap", None).await.json()["incusReady"],
+        false
+    );
+    let pair = source
+        .request("/api/local/cluster/pair", Some(json!({"minutes": 1})))
+        .await;
+    assert_eq!(pair.status, 200, "{}", pair.body);
+    let joined = target
+        .request(
+            "/api/local/cluster/join",
+            Some(json!({"link": pair.json()["link"]})),
+        )
+        .await;
+    assert_eq!(joined.status, 200, "{}", joined.body);
+    assert_eq!(joined.json()["peerName"], "test-node");
     source.local.shutdown_link().await;
     target.local.shutdown_link().await;
 }
@@ -733,7 +761,7 @@ fn acp_discovery_falls_back_to_user_local_bin_dirs_when_path_omits_them() {
     let local = LocalOnboard {
         node_name: "test-node".into(),
         state_dir: scratch.0.clone(),
-        incus_socket: scratch.0.join("incus.sock"),
+        incus_socket: Some(scratch.0.join("incus.sock")),
         has_managed_services: Box::new(|| false),
         service_facts: Box::new(|| None),
         provider_path: Some(std::ffi::OsString::from("/nonexistent-path")),

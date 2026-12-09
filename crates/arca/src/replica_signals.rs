@@ -584,7 +584,8 @@ impl ReplicaSignals {
         cfg: &NodeConfig,
         clock: SampleClock,
         local: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Self {
+    ) -> Option<Self> {
+        let incus = cfg.incus.as_ref()?;
         let records: Records = {
             let kernel = Arc::clone(&kernel);
             Arc::new(move || {
@@ -621,13 +622,13 @@ impl ReplicaSignals {
                 proc: PathBuf::from(PROC_ROOT),
             })
         });
-        Self::with_parts(
+        Some(Self::with_parts(
             records,
             recall,
             locality,
-            Arc::new(IncusInstances(UnixIncus::new(cfg.incus.socket.clone()))),
+            Arc::new(IncusInstances(UnixIncus::new(incus.socket.clone()))),
             clock,
-        )
+        ))
     }
 
     /// A handler over the given records, recall, host trees, host record and clock.

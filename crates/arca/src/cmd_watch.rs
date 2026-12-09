@@ -31,11 +31,12 @@ pub fn watch(flags: &Flags) -> Result<Option<Value>, Failure> {
         return Err(Failure::Usage("watch prints JSON: pass --json".to_string()));
     }
     let cfg = crate::load_config(flags)?;
+    let socket = handlers::incus_socket(&cfg, "arca watch").map_err(call_failure)?;
     let phones: BTreeSet<String> = cfg.identity_phones.iter().cloned().collect();
     // The adopted instances are live entries, so each shows kernel-owned. A record that cannot be read fails the command.
     let adopted = AdoptionRecord::open(&cfg.state_dir)?.adopted();
     let value = handlers::watch_snapshot_scoped(
-        UnixIncus::new(cfg.incus.socket.clone()),
+        UnixIncus::new(socket),
         &phones,
         &adopted,
         handlers::now_ms(),

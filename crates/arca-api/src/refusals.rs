@@ -22,6 +22,9 @@ pub const RATE_LIMITED: &str = "RateLimited";
 /// Eight action proposals already wait. An older name, kept; it carries no field.
 pub const TOO_MANY_PROPOSALS: &str = "TooManyProposals";
 
+/// The requested operation needs Incus, which this node has no configuration for.
+pub const SUBSTRATE_ABSENT: &str = "substrate_absent";
+
 /// A group cannot be used because a member is unavailable or unhealthy.
 pub const GROUP_DEGRADED: &str = "GroupDegraded";
 /// A conflicting operation is already in progress for the group.

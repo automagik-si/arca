@@ -82,8 +82,10 @@ pub(super) fn enrich_function_create(
     }
     let mut payload = payload;
     if !destinations.is_empty() {
-        if let Ok(hosts) = host_observation(&UnixIncus::new(cfg.incus.socket.clone()))
-            && let Some(why) = own_address_refusal(&definition.name, &destinations, &hosts)
+        if let Ok(hosts) = host_observation(&UnixIncus::new(crate::handlers::incus_socket(
+            cfg,
+            "function_create",
+        )?)) && let Some(why) = own_address_refusal(&definition.name, &destinations, &hosts)
         {
             return Err(service_refused(why));
         }
@@ -338,8 +340,10 @@ impl ServiceHandler {
         ) else {
             return;
         };
-        let writer =
-            arca_incus::function_run::FunctionRun::new(self.cfg.incus.socket.clone(), family);
+        let Some(incus) = &self.cfg.incus else {
+            return;
+        };
+        let writer = arca_incus::function_run::FunctionRun::new(incus.socket.clone(), family);
         for image in images.as_array().into_iter().flatten() {
             let from = &image["update_source"];
             let kept = from["server"].as_str().unwrap_or_default();

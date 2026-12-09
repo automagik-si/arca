@@ -324,7 +324,12 @@ impl GuestSecrets {
         } else {
             family
         };
-        let power = arca_incus::StateChanger::new(self.cfg.incus.socket.clone(), family)
+        let incus = self
+            .cfg
+            .incus
+            .as_ref()
+            .ok_or_else(|| NotWritten::fixed("this node runs without Incus"))?;
+        let power = arca_incus::StateChanger::new(incus.socket.clone(), family)
             .read(project, instance)
             .map_err(|_| NotWritten::later("the workspace power state could not be read"))?;
         if power.uuid != object.uuid {

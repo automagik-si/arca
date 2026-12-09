@@ -581,10 +581,13 @@ impl Groups {
         else {
             return Ok(());
         };
+        let Some(incus) = &self.cfg.incus else {
+            return Ok(());
+        };
         let (_, seen) = self.connector_state(local.target.as_ref())?;
         if !reached(&seen, event.action) {
             let writes = arca_incus::read::writing_on(
-                &arca_incus::UnixIncus::new(self.cfg.incus.socket.clone()),
+                &arca_incus::UnixIncus::new(incus.socket.clone()),
                 arca_kernel::ownership::IncusKind::Instance,
                 &seen.project,
                 None,

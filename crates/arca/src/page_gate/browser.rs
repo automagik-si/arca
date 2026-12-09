@@ -68,6 +68,7 @@ struct PageState {
     display: Arc<dyn SetupCodeDisplay>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     trust_forwarded_for: bool,
+    incus_configured: bool,
     github_sessions: Arc<GitHubSessions>,
     actions: ActionExecutor,
     linked: Arc<Vec<LinkedHost>>,
@@ -238,6 +239,7 @@ impl Page {
                 display,
                 log: Arc::new(|line| eprintln!("{line}")),
                 trust_forwarded_for: false,
+                incus_configured: true,
                 github_sessions,
                 actions: ActionExecutor::default(),
                 linked: Arc::new(Vec::new()),
@@ -420,6 +422,7 @@ impl PageRoutes {
         .with_reach(attachments.reach)
         .with_approval_requests(attachments.requests)
         .with_linked_hosts(attachments.linked_hosts);
+        page.state.incus_configured = cfg.incus.is_some();
         if let Some(syncer) = attachments.peer_sync {
             page = page.with_peer_sync(syncer);
         }
@@ -1767,6 +1770,8 @@ async fn approve(State(state): State<Arc<PageState>>, body: Bytes) -> Response {
             Ok(outcome) => outcome,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
+    } else if !state.incus_configured {
+        Err(crate::handlers::substrate_absent("The delete plan"))
     } else {
         let mut kernel = match state.kernel.lock() {
             Ok(kernel) => kernel,

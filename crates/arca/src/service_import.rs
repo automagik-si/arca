@@ -113,11 +113,11 @@ fn target(listed: &ImportService) -> ImportTarget {
 }
 
 /// The import writer of `cfg`: every `kernel.importServices` entry, and nothing else.
-pub fn writer(cfg: &NodeConfig) -> ImportWriter {
-    ImportWriter::new(
-        cfg.incus.socket.clone(),
+pub fn writer(cfg: &NodeConfig) -> Result<ImportWriter, CallError> {
+    Ok(ImportWriter::new(
+        crate::handlers::incus_socket(cfg, "service_import")?,
         cfg.kernel.import_services.iter().map(target).collect(),
-    )
+    ))
 }
 
 fn own_config(body: &Value) -> BTreeMap<String, String> {
@@ -202,7 +202,10 @@ pub fn plan(
         return Ok(plan);
     };
     check("listed", Some(true), "kernel.importServices lists it");
-    let Some(read) = writer(cfg).read(&target(&listed))? else {
+    let Some(read) = writer(cfg)
+        .map_err(|_| IncusError::Refused("this node runs without Incus".into()))?
+        .read(&target(&listed))?
+    else {
         check(
             "found",
             Some(false),
@@ -280,11 +283,17 @@ pub fn plan(
     );
 
     // A link names its provider by name and uuid, so the record is read against every instance, as the kernel reads it.
-    let rows = UnixIncus::new(cfg.incus.socket.clone())
-        .get("/1.0/instances?all-projects=true&recursion=1")?
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let rows = UnixIncus::new(
+        cfg.incus
+            .as_ref()
+            .ok_or_else(|| IncusError::Refused("this node runs without Incus".into()))?
+            .socket
+            .clone(),
+    )
+    .get("/1.0/instances?all-projects=true&recursion=1")?
+    .as_array()
+    .cloned()
+    .unwrap_or_default();
     let gateway = crate::service::gateway(&listed.cidr)
         .map(|gateway| gateway.to_string())
         .unwrap_or_default();
@@ -381,6 +390,7 @@ pub fn import(
     entries: &[Entry],
     now: u64,
 ) -> Result<Imported, CallError> {
+    crate::handlers::require_incus(cfg, "service_import")?;
     let what = format!("import service {name}");
     let plan = plan(cfg, name, Some(entries), now).map_err(|error| read_failure(&what, error))?;
     if let Some(failed) = plan.refusal() {
@@ -411,7 +421,7 @@ pub fn import(
         .import(event(Phase::Intent, None))
         .map_err(record_failure)?;
     let changes = BTreeMap::from([(KERNEL_ENTRY_KEY.to_string(), Some(entry.0.clone()))]);
-    let writer = writer(cfg);
+    let writer = writer(cfg)?;
     match writer.patch(&entry, &object, &changes, &read.etag) {
         Ok(()) => {}
         Err(IncusError::Status { code: 412, .. }) => {
@@ -486,7 +496,7 @@ pub fn release(cfg: &NodeConfig, name: &str, project: &str) -> Result<Released, 
     // only a confirmed absence can release the record, and a present instance keeps the old refusal.
     if listed.is_none() {
         let path = format!("/1.0/instances/{name}?project={project}");
-        match UnixIncus::new(cfg.incus.socket.clone()).get(&path) {
+        match UnixIncus::new(crate::handlers::incus_socket(cfg, "service_release")?).get(&path) {
             Err(IncusError::Status { code: 404, .. }) => {}
             Ok(_) => {
                 return Err(refused(format!(
@@ -499,7 +509,7 @@ pub fn release(cfg: &NodeConfig, name: &str, project: &str) -> Result<Released, 
     let entry = target
         .entry()
         .ok_or_else(|| refused(format!("{what}: the name has no import entry")))?;
-    let writer = writer(cfg);
+    let writer = writer(cfg)?;
     let mut record = AdoptionRecord::open(&cfg.state_dir).map_err(record_failure)?;
     let imported = record.imported(name);
     let event = |uuid: &str, digest: &str, phase: Phase, why: Option<&str>| ImportEvent {
@@ -679,6 +689,7 @@ pub fn command(argv: &[String]) -> Result<Option<Value>, Failure> {
     if !crate::service::service_name_ok(name) {
         return Err(Failure::Usage("--name is a service name".to_string()));
     }
+    crate::handlers::require_incus(&cfg, "arca import service").map_err(crate::call_failure)?;
     let plan = plan(&cfg, name, None, crate::handlers::now_ms()).map_err(|error| {
         Failure::Runtime(match error {
             IncusError::Refused(reason) => reason,

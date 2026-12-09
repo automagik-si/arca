@@ -579,7 +579,7 @@ fn a_named_port_is_checked_after_start_and_its_failure_restores_the_image_and_ac
 
     template["health"] = json!({ "port": 9090 });
     rig.template("app", template);
-    let read = arca_incus::UnixIncus::new(rig.cfg.incus.socket.clone());
+    let read = arca_incus::UnixIncus::new(rig.cfg.incus.as_ref().unwrap().socket.clone());
     let healthy = Arc::new(AtomicBool::new(false));
     let answers = healthy.clone();
     let checks = Arc::new(AtomicU64::new(0));

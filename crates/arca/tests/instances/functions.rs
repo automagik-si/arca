@@ -2293,7 +2293,7 @@ fn the_sweep_settles_only_images_fetched_with_a_credential_and_deletes_only_an_o
 
     // A round that cannot reach Incus is an error in words of Arca's own, and a later round works.
     let mut away = (*rig.cfg).clone();
-    away.incus.socket = rig.dir.join("no-such-socket");
+    away.incus.as_mut().unwrap().socket = rig.dir.join("no-such-socket");
     let failed = ImageSweep::new(Arc::new(away), clock)
         .round()
         .expect_err("Incus is not there");

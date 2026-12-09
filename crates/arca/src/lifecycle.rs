@@ -74,7 +74,7 @@ pub type AfterStop = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 
 /// The state writer of a kernel-mode node, the ownership check in front of it, and the journal behind it.
 pub struct InstanceLifecycle {
-    changer: StateChanger,
+    changer: Option<StateChanger>,
     /// The projects of the node's tenants, when the node may hold any.
     tenants: Option<arca_providers::incus::TenantProjects>,
     retained: Retained,
@@ -125,7 +125,7 @@ impl InstanceLifecycle {
         state_dir: &Path,
     ) -> InstanceLifecycle {
         InstanceLifecycle {
-            changer: StateChanger::new(socket, family),
+            changer: Some(StateChanger::new(socket, family)),
             tenants: None,
             retained: Arc::new(retained),
             journal: state_dir.join(INSTANCE_ACTIONS_FILE),
@@ -134,6 +134,37 @@ impl InstanceLifecycle {
             after_stop: None,
             workspace: None,
         }
+    }
+
+    pub(crate) fn without_incus(state_dir: &Path) -> Self {
+        Self {
+            changer: None,
+            tenants: None,
+            retained: Arc::new(|| Ok(RetainedEntries::default())),
+            journal: state_dir.join(INSTANCE_ACTIONS_FILE),
+            gate: Mutex::new(0),
+            after_start: None,
+            after_stop: None,
+            workspace: None,
+        }
+    }
+
+    pub(crate) fn require_workspace(&self, args: &Value, verb: &str) -> Result<(), CallError> {
+        if self.changer.is_some() {
+            return Ok(());
+        }
+        let absent = || crate::handlers::substrate_absent(verb);
+        let (node, kernel) = self.workspace.as_ref().ok_or_else(absent)?;
+        let project = {
+            let kernel = crate::handlers::lock(kernel)?;
+            project_of(&kernel, args).map_err(|_| absent())?
+        };
+        let instance = instance_of(args).map_err(|_| absent())?;
+        let record = self
+            .workspace_record(&project, &instance)?
+            .filter(|record| record.backend.is_some())
+            .ok_or_else(absent)?;
+        crate::workspace::import::check_lifecycle(node, &record)
     }
 
     /// The same lifecycle, also over the projects of the tenants whose entries exist, as the kernel keeps them.
@@ -428,7 +459,14 @@ impl InstanceLifecycle {
         phase: &str,
     ) -> Result<Value, CallError> {
         let (node, kernel) = self.workspace.as_ref().ok_or_else(disabled)?;
-        crate::workspace::import::cutover(node, kernel, &self.changer(), tenant, name, phase)
+        crate::workspace::import::cutover(
+            node,
+            kernel,
+            &self.changer("workspace_import")?,
+            tenant,
+            name,
+            phase,
+        )
     }
 
     fn workspace_state(
@@ -522,16 +560,21 @@ impl InstanceLifecycle {
     }
 
     /// The state writer for this call: the configured family, and the tenant projects as they are now.
-    fn changer(&self) -> StateChanger {
-        self.tenants
+    fn changer(&self, verb: &str) -> Result<StateChanger, CallError> {
+        let changer = self
+            .changer
+            .as_ref()
+            .ok_or_else(|| crate::handlers::substrate_absent(verb))?;
+        Ok(self
+            .tenants
             .as_ref()
             .and_then(|tenants| tenants.snapshot().ok())
             .and_then(|projects| {
-                self.changer
+                changer
                     .with_tenants(projects.iter().map(String::as_str))
                     .ok()
             })
-            .unwrap_or_else(|| self.changer.clone())
+            .unwrap_or_else(|| changer.clone()))
     }
 
     /// The same lifecycle with what follows a start or a restart. Without one, nothing follows.
@@ -548,7 +591,7 @@ impl InstanceLifecycle {
 
     /// The same lifecycle over another state writer, so a test can shorten its deadline.
     pub fn with_changer(mut self, changer: StateChanger) -> InstanceLifecycle {
-        self.changer = changer;
+        self.changer = Some(changer);
         self
     }
 
@@ -562,15 +605,15 @@ impl InstanceLifecycle {
                 return Self::workspace_state(node, &record);
             }
         }
-        if !self.changer().allows(project) {
+        let changer = self.changer("instance lifecycle")?;
+        if !changer.allows(project) {
             return Err(not_arca(
                 project,
                 instance,
                 "its project is outside the kernel's project family",
             ));
         }
-        let state = self
-            .changer()
+        let state = changer
             .read(project, instance)
             .map_err(|error| match error {
                 IncusError::Status { code: 404, .. } => refused(
@@ -671,6 +714,9 @@ impl InstanceLifecycle {
         } else {
             None
         };
+        if workspace.is_none() && self.changer.is_none() {
+            return Err(crate::handlers::substrate_absent("instance lifecycle"));
+        }
         let workspace_lock = workspace
             .as_ref()
             .map(|record| {
@@ -837,11 +883,12 @@ impl InstanceLifecycle {
         instance: &str,
         id: &str,
     ) -> Result<Done, Stopped> {
-        let seen = self.target(project, instance).map_err(|refusal| Stopped {
+        let before_read = |refusal| Stopped {
             refusal,
             uuid: None,
             was: None,
-        })?;
+        };
+        let seen = self.target(project, instance).map_err(before_read)?;
         let named = format!("the instance {instance} in project {project}");
         let (send, changed_words, outcome) = match (action, seen.status.as_str()) {
             (StateAction::Start, "Running") => {
@@ -893,7 +940,8 @@ impl InstanceLifecycle {
         if send == StateAction::Restart {
             return self.restart(&seen, &named, id);
         }
-        match self.changer().change(&seen, send) {
+        let changer = self.changer(action.as_str()).map_err(before_read)?;
+        match changer.change(&seen, send) {
             Ok(state) => Ok(Done {
                 state,
                 changed: true,
@@ -910,10 +958,11 @@ impl InstanceLifecycle {
             Err(error) => {
                 // What the instance is now is read again, so the refusal says what is true and not what was asked.
                 let now = self
-                    .changer()
-                    .read(project, instance)
+                    .changer(action.as_str())
+                    .ok()
+                    .and_then(|changer| changer.read(project, instance).ok())
                     .map(|state| shown_status(&state.status))
-                    .unwrap_or_else(|_| "in an unknown state".to_string());
+                    .unwrap_or_else(|| "in an unknown state".to_string());
                 let verb = match action {
                     StateAction::Start => "started",
                     StateAction::Stop => "stopped",
@@ -948,7 +997,12 @@ impl InstanceLifecycle {
     /// it runs, since Incus reports a restarting instance stopped until its start half comes up, and a start sent then
     /// would join that restart. One still running after that is sent nothing more.
     fn restart(&self, seen: &InstanceState, named: &str, id: &str) -> Result<Done, Stopped> {
-        let changer = self.changer();
+        let stopped = |refusal| Stopped {
+            refusal,
+            uuid: seen.uuid.clone(),
+            was: Some(seen.status.clone()),
+        };
+        let changer = self.changer("instance_restart").map_err(stopped)?;
         let failure = match changer.change_tracked(seen, StateAction::Restart) {
             Ok(state) => {
                 return Ok(Done {
@@ -959,11 +1013,6 @@ impl InstanceLifecycle {
                 });
             }
             Err(failure) => failure,
-        };
-        let stopped = |refusal| Stopped {
-            refusal,
-            uuid: seen.uuid.clone(),
-            was: Some(seen.status.clone()),
         };
         // The writer refused before it sent the change: nothing was sent, so this is a refusal and not a failed change.
         if let IncusError::Refused(why) = &failure.error {
@@ -1103,7 +1152,14 @@ impl InstanceLifecycle {
         if self.append(&row).is_err() {
             eprintln!("arca: the separate start of instance action {id} was not journalled");
         }
-        let changer = self.changer().with_deadline(deadline);
+        let changer = self
+            .changer("instance_restart")
+            .map_err(|refusal| Stopped {
+                refusal,
+                uuid: seen.uuid.clone(),
+                was: Some(seen.status.clone()),
+            })?
+            .with_deadline(deadline);
         let start_error = match changer.change(seen, StateAction::Start) {
             Ok(state) => {
                 return Ok(Done {
@@ -1316,6 +1372,7 @@ impl ToolHandler for LifecycleHandler {
         let Some(lifecycle) = &self.lifecycle else {
             return Err(disabled());
         };
+        lifecycle.require_workspace(&args, self.action.as_str())?;
         let state_action = match self.action {
             ActionKind::InstanceStart => StateAction::Start,
             ActionKind::InstanceStop => StateAction::Stop,
@@ -1770,6 +1827,11 @@ mod tests {
     }
 
     #[test]
+    fn startup_recovers_a_firecracker_workspace_without_incus() {
+        assert_startup_recovery("post-crash-no-incus", None, None, "clean\nboot\n", None);
+    }
+
+    #[test]
     fn startup_recovers_running_marker_without_a_journal() {
         assert_startup_recovery("post-crash-marker", None, None, "clean\nboot\n", None);
     }
@@ -1996,7 +2058,10 @@ mod tests {
                         printf '%s\n' "$2" >> "$dir/calls"; exit 1;;
                     *) exit 1;;
                 esac"#;
-        let (incus, node, mut kernel, record) = workspace_fixture(&dir, helper);
+        let (incus, mut node, mut kernel, record) = workspace_fixture(&dir, helper);
+        if tag == "post-crash-no-incus" {
+            node.incus = None;
+        }
         let post_crash = tag.starts_with("post-crash-");
         if (!post_crash && tag != "superseded") || tag == "post-crash-stopped" {
             fs::write(dir.join("up"), []).unwrap();
@@ -2046,7 +2111,7 @@ mod tests {
             let lock = crate::workspace::start_lock(&node, record).unwrap();
             crate::workspace::set_intended_running(&node, record, &lock, running).unwrap();
         };
-        if tag == "post-crash-marker" {
+        if matches!(tag, "post-crash-marker" | "post-crash-no-incus") {
             set_marker(&record, true);
         }
         if tag == "post-crash-settled" {
@@ -2057,15 +2122,16 @@ mod tests {
         }
         let kernel = Arc::new(Mutex::new(kernel));
         let writes = kernel.lock().unwrap().write_gate();
-        let lifecycle = Arc::new(
-            InstanceLifecycle::new(
-                incus.socket().into(),
+        let lifecycle = match &node.incus {
+            Some(incus) => InstanceLifecycle::new(
+                incus.socket.clone(),
                 ProjectFamily::new(["arcak-svc"], []).unwrap(),
                 || Ok(Default::default()),
                 &dir,
-            )
-            .with_workspace(Arc::new(node), kernel),
-        );
+            ),
+            None => InstanceLifecycle::without_incus(&dir),
+        };
+        let lifecycle = Arc::new(lifecycle.with_workspace(Arc::new(node), kernel));
         let id = if matches!(tag, "repair" | "post-crash-aborted") {
             "ia-recovery-test"
         } else {
@@ -2286,6 +2352,7 @@ mod tests {
             "post-crash-settled"
             | "post-crash-legacy"
             | "post-crash-marker"
+            | "post-crash-no-incus"
             | "post-crash-isolation" => {
                 assert_eq!(probes, 1, "{tag}");
             }
@@ -2327,7 +2394,10 @@ mod tests {
                 assert_eq!(end(row["id"].as_str().unwrap()), Some(outcome));
             };
             match tag {
-                "post-crash-settled" | "post-crash-legacy" | "post-crash-marker" => {
+                "post-crash-settled"
+                | "post-crash-legacy"
+                | "post-crash-marker"
+                | "post-crash-no-incus" => {
                     assert_eq!(recovery.len(), 1);
                     assert_recovery(recovery[0], &record, "started");
                 }

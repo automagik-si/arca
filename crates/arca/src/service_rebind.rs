@@ -113,7 +113,7 @@ pub(crate) fn observe(
     if !family.contains(&from.instance.project) {
         return Err(refused("the service is outside the project family"));
     }
-    let read = UnixIncus::new(node.incus.socket.clone());
+    let read = UnixIncus::new(crate::handlers::incus_socket(node, "service_rebind")?);
     let get = |path: &str| {
         read.get(path)
             .map_err(|_| refused("Incus evidence is missing or unreadable"))
