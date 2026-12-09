@@ -48,6 +48,9 @@ pub enum Request {
     WorkspaceRelease,
     WorkspaceUpdateNow,
     WorkspaceStop,
+    CxStart(CxStart),
+    CxHealth {},
+    CxStop {},
 }
 
 /// What makes one job machine unlike every other restore of the same snapshot.
@@ -101,17 +104,54 @@ impl std::fmt::Debug for WorkspaceStart {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CxStart {
+    pub policy: CxPolicy,
+    pub secrets: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for CxStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CxStart").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct CxPolicy {
+    pub network: CxNetwork,
+    pub scratch_mib: u32,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CxNetwork {
+    #[default]
+    EgressAllowlist,
+    Airgapped,
+}
+
+pub fn cx_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 impl Request {
-    /// The one role that takes this request; `None` when both do. Every new request names its role here.
-    pub fn role(&self) -> Option<Role> {
+    fn allowed(&self, role: Role) -> bool {
         match self {
-            Self::Hello | Self::Identity(_) => None,
-            Self::Start(_) | Self::Wait { .. } | Self::Logs | Self::Status => Some(Role::Runner),
+            Self::Hello | Self::Identity(_) => true,
+            Self::Logs => matches!(role, Role::Runner | Role::Cx),
+            Self::Start(_) | Self::Wait { .. } | Self::Status => role == Role::Runner,
             Self::WorkspaceStart(_)
             | Self::WorkspaceReady
             | Self::WorkspaceRelease
             | Self::WorkspaceUpdateNow
-            | Self::WorkspaceStop => Some(Role::Workspace),
+            | Self::WorkspaceStop => role == Role::Workspace,
+            Self::CxStart(_) | Self::CxHealth {} | Self::CxStop {} => role == Role::Cx,
         }
     }
 }
@@ -262,6 +302,7 @@ impl Response {
 pub enum Role {
     Runner,
     Workspace,
+    Cx,
 }
 
 impl Role {
@@ -277,6 +318,7 @@ impl Role {
             .next_back();
         Ok(match last {
             Some("workspace") => Self::Workspace,
+            Some("cx") => Self::Cx,
             _ => Self::Runner,
         })
     }
@@ -317,6 +359,18 @@ pub trait Guest: Send + Sync {
     fn workspace_reboot(&self) -> Result<(), String> {
         Err("workspace reboot is unavailable".into())
     }
+    fn cx_identified(&self) -> bool {
+        false
+    }
+    fn cx_start(&self, _: &CxStart) -> Result<(), String> {
+        Err("CX start is unavailable".into())
+    }
+    fn cx_health(&self) -> bool {
+        false
+    }
+    fn cx_stop(&self) -> Result<(), String> {
+        Err("CX stop is unavailable".into())
+    }
 }
 
 /// Answers one connection: reads one request line, acts, writes one answer line (and the logs' bytes).
@@ -329,10 +383,11 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
     let mut reboot = false;
     let answer = match request {
         Err(error) => Response::failed(format!("not a request: {error}")),
-        Ok(request) if request.role().is_some_and(|role| role != guest.role()) => Response::failed(
+        Ok(request) if !request.allowed(guest.role()) => Response::failed(
             match guest.role() {
                 Role::Runner => "a job machine takes no workspace request",
                 Role::Workspace => "a workspace machine runs no job runner",
+                Role::Cx => "a CX machine takes only CX requests",
             }
             .to_string(),
         ),
@@ -402,6 +457,21 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
         Ok(Request::Status) => Response {
             log_bytes: Some(guest.log_bytes()),
             ..Response::done()
+        },
+        Ok(Request::CxStart(_)) if !guest.cx_identified() => {
+            Response::failed("CX start requires identity".into())
+        }
+        Ok(Request::CxStart(start)) => match guest.cx_start(&start) {
+            Ok(()) => Response::done(),
+            Err(_) => Response::failed("CX start failed".into()),
+        },
+        Ok(Request::CxHealth {}) => Response {
+            ready: Some(guest.cx_health()),
+            ..Response::done()
+        },
+        Ok(Request::CxStop {}) => match guest.cx_stop() {
+            Ok(()) => Response::done(),
+            Err(_) => Response::failed("CX stop failed".into()),
         },
     };
     let mut text = serde_json::to_string(&answer).map_err(io::Error::other)?;
@@ -517,7 +587,7 @@ pub fn check_identity(identity: &Identity, role: Role) -> Result<(), String> {
         .ok()
         .filter(|bits| (8..=30).contains(bits) || (role == Role::Workspace && prefix == "32"))
         .ok_or(match role {
-            Role::Runner => "the address's prefix is not 8 to 30",
+            Role::Runner | Role::Cx => "the address's prefix is not 8 to 30",
             Role::Workspace => "the address's prefix is not 8 to 30 or 32",
         })?;
     identity
@@ -721,6 +791,120 @@ mod tests {
         }
         fn log_bytes(&self) -> u64 {
             self.0.log_bytes()
+        }
+    }
+
+    struct CxGuest {
+        role: Role,
+        recorded: Recorded,
+    }
+
+    impl Guest for CxGuest {
+        fn role(&self) -> Role {
+            self.role
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn identity(&self, identity: &Identity) -> Result<(), String> {
+            self.recorded.identity(identity)
+        }
+        fn start(&self, _: &Start) -> Result<(), String> {
+            panic!("CX accepted a runner start")
+        }
+        fn wait(&self, _: Duration) -> Result<Option<i64>, String> {
+            panic!("CX accepted a runner wait")
+        }
+        fn logs(&self) -> Result<Option<Vec<u8>>, String> {
+            self.recorded.logs()
+        }
+        fn log_bytes(&self) -> u64 {
+            0
+        }
+        fn cx_identified(&self) -> bool {
+            self.recorded.identity.lock().unwrap().is_some()
+        }
+        fn cx_start(&self, _: &CxStart) -> Result<(), String> {
+            Ok(())
+        }
+        fn cx_health(&self) -> bool {
+            true
+        }
+        fn cx_stop(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cx_role_and_identity_order_are_enforced() {
+        assert_eq!(
+            Role::from_kernel(Ok(b"arca.role=workspace arca.role=cx".to_vec())),
+            Ok(Role::Cx)
+        );
+        let start = Request::CxStart(CxStart {
+            policy: CxPolicy {
+                network: CxNetwork::Airgapped,
+                scratch_mib: 64,
+            },
+            secrets: [("FIXTURE".into(), "value".into())].into(),
+        });
+        let guest = |role| CxGuest {
+            role,
+            recorded: Recorded::default(),
+        };
+        for role in [Role::Runner, Role::Workspace] {
+            let guest = guest(role);
+            assert!(round(&guest, &Request::Identity(identity())).0.ok);
+            for request in [&start, &Request::CxHealth {}, &Request::CxStop {}] {
+                assert!(
+                    !round(&guest, request).0.ok,
+                    "{role:?} accepted {request:?}"
+                );
+            }
+        }
+        let cx = guest(Role::Cx);
+        assert!(round(&cx, &Request::Hello).0.ok);
+        assert_eq!(
+            round(&cx, &start).0.error.as_deref(),
+            Some("CX start requires identity")
+        );
+        assert!(round(&cx, &Request::Identity(identity())).0.ok);
+        assert!(round(&cx, &start).0.ok);
+        assert_eq!(round(&cx, &Request::CxHealth {}).0.ready, Some(true));
+        assert!(round(&cx, &Request::Logs).0.ok);
+        assert!(round(&cx, &Request::CxStop {}).0.ok);
+        for request in [
+            Request::Start(Start {
+                script: String::new(),
+                jit: String::new(),
+                runner_dir: String::new(),
+                work_folder: String::new(),
+            }),
+            Request::Wait { ms: 1 },
+            Request::Status,
+            Request::WorkspaceReady,
+            Request::WorkspaceStart(WorkspaceStart {
+                settings: serde_json::Value::Null,
+                secrets: Default::default(),
+            }),
+            Request::WorkspaceRelease,
+            Request::WorkspaceUpdateNow,
+            Request::WorkspaceStop,
+        ] {
+            assert!(!round(&cx, &request).0.ok, "CX accepted {request:?}");
+        }
+        for line in [
+            r#"{"op":"cxStart","policy":{"network":"airgapped","scratchMib":64,"injected":true},"secrets":{}}"#,
+            r#"{"op":"cxStart","policy":{"network":"airgapped","scratchMib":64},"secrets":{},"unexpected":true}"#,
+            r#"{"op":"cxHealth","unexpected":true}"#,
+            r#"{"op":"cxStop","unexpected":true}"#,
+        ] {
+            assert!(
+                raw(&cx, &format!("{line}\n"))
+                    .error
+                    .unwrap()
+                    .starts_with("not a request:")
+            );
         }
     }
 

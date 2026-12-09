@@ -304,6 +304,10 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "instance_restart",
             "workspace_import",
             "tenant_create",
+            "pool_set",
+            "pool_status",
+            "cx_open",
+            "cx_close",
             "tenant_caps_set",
             "tenant_label_set",
             "tenant_list",
@@ -761,6 +765,7 @@ fn plan_verb_schemas_equal_their_table_rows() {
         "instance_restart",
         "tenant_create",
         "tenant_caps_set",
+        "pool_set",
         "tenant_remove",
         "tenant_image_import",
         "deploy_remove",
@@ -2368,7 +2373,7 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
         .iter()
         .map(|action| action.as_str().expect("a name"))
         .collect();
-    assert_eq!(actions.len(), 40);
+    assert_eq!(actions.len(), 41);
     let args = &params["properties"]["args"];
     assert_eq!(args["type"], json!("object"));
     assert_eq!(args["x-arca-by"], json!("action"));

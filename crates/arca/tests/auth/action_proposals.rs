@@ -339,6 +339,10 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             ActionKind::TenantCreate => json!({ "id": "abcdefgh", "caps": {
                 "instances": 4, "containers": 4, "virtualMachines": 1, "cpu": 8,
                 "memory": "16GiB", "disk": "100GiB" } }),
+            ActionKind::PoolSet => json!({
+                "pool": "cx-test", "maxInstances": 4, "maxCpu": 8,
+                "maxMemoryMib": 2048, "idleTtlSeconds": 300, "maxLifetimeSeconds": 3600,
+            }),
             ActionKind::TenantCapsSet => json!({
                 "id": "abcdefgh", "caps": { "cpu": 12, "memory": "24GiB" },
                 "previous": "a".repeat(64),
@@ -1072,6 +1076,12 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 continue;
             }
             let label = match (action, field.as_str()) {
+                (ActionKind::PoolSet, "pool") => "Pool",
+                (ActionKind::PoolSet, "maxInstances") => "Maximum instances",
+                (ActionKind::PoolSet, "maxCpu") => "Maximum vCPUs",
+                (ActionKind::PoolSet, "maxMemoryMib") => "Maximum memory (MiB)",
+                (ActionKind::PoolSet, "idleTtlSeconds") => "Idle TTL (seconds)",
+                (ActionKind::PoolSet, "maxLifetimeSeconds") => "Maximum lifetime (seconds)",
                 (_, "tenant") => "Tenant",
                 (_, "deploy") => "Deploy",
                 (ActionKind::PostgresCreate, "name") => "Database",
@@ -1140,6 +1150,10 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             // The fields that are not strings are shown in words.
             let access: String;
             let expected = match &prepared[field.as_str()] {
+                Value::Number(limit) if action == ActionKind::PoolSet => {
+                    access = limit.to_string();
+                    access.as_str()
+                }
                 Value::Bool(start) => arca::action_proposal::start_words(*start),
                 stated @ Value::Array(_) => {
                     access = arca::action_proposal::destinations_words(stated);

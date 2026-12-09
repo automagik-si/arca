@@ -705,7 +705,7 @@ fn mirrored<'a>(headers: &'a HeaderMap, name: &str) -> Mirrored<'a> {
 
 /// The token of a single `Authorization: Bearer` header. The scheme is matched without regard to case; a second
 /// `Authorization` header makes the credential ambiguous and so absent.
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let only = values.next()?;
     if values.next().is_some() {

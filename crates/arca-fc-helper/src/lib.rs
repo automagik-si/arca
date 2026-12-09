@@ -273,6 +273,13 @@ pub enum Command {
         subnet: Subnet,
         users: u32,
     },
+    /// A CX pool may forward to its configured IPv4 destinations only.
+    CxNetUp {
+        pool: String,
+        subnet: Subnet,
+        users: u32,
+        egress: Vec<Ipv4Addr>,
+    },
     /// Deletes the pool's table.
     NetDown {
         pool: String,
@@ -427,6 +434,17 @@ impl Command {
                 subnet: Subnet::parse(subnet)?,
                 users: users_ok(users)?,
             },
+            ["cx-net-up", pool, subnet, users, egress @ ..] if egress.len() <= 64 => {
+                Self::CxNetUp {
+                    pool: pool_ok(pool)?,
+                    subnet: Subnet::parse(subnet)?,
+                    users: users_ok(users)?,
+                    egress: egress
+                        .iter()
+                        .map(|ip| ip.parse().map_err(|_| "invalid CX IPv4 destination"))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
             ["net-down", pool] => Self::NetDown {
                 pool: pool_ok(pool)?,
             },
@@ -538,6 +556,21 @@ impl Command {
                 }
                 words
             }
+            Self::CxNetUp {
+                pool,
+                subnet,
+                users,
+                egress,
+            } => {
+                let mut words = vec![
+                    "cx-net-up".into(),
+                    pool.clone(),
+                    subnet.to_string(),
+                    users.to_string(),
+                ];
+                words.extend(egress.iter().map(ToString::to_string));
+                words
+            }
             Self::NetDown { pool } => vec!["net-down".into(), pool.clone()],
             Self::Reconcile { pools } => {
                 let mut words = vec!["reconcile".into()];
@@ -614,12 +647,44 @@ impl Command {
 /// The nftables rules of a pool: the job machines' egress-only rules (`docs/RUNNERS.md`). A packet from a tap whose
 /// source MAC or address is not the one its machine was given, or any IPv6, is dropped before anything else sees it.
 pub fn nft_rules(pool: &str, subnet: &Subnet) -> String {
+    pool_rules(pool, subnet, None)
+}
+
+fn pool_rules(pool: &str, subnet: &Subnet, cx_egress: Option<&[Ipv4Addr]>) -> String {
     let table = table_name(pool);
     let taps = format!("fc{}*", pool_tag(pool));
     let given = (0..subnet.slots())
         .map(|slot| format!("\"{}\" . {}", tap_name(pool, slot), subnet.guest(slot)))
         .collect::<Vec<_>>()
         .join(", ");
+    let forward = match cx_egress {
+        None => format!(
+            "\x20   iifname \"{taps}\" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, \
+         172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} drop\n\
+         \x20   iifname \"{taps}\" accept\n\
+"
+        ),
+        Some(egress) => {
+            let mut rules = String::new();
+            if !egress.is_empty() {
+                let ips = egress
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                rules.push_str(&format!(
+                    "  iifname \"{taps}\" ip daddr {{ {ips} }} accept\n"
+                ));
+            }
+            rules.push_str(&format!("  iifname \"{taps}\" drop\n"));
+            rules
+        }
+    };
+    let host_reply = if cx_egress.is_some() {
+        format!("  iifname \"{taps}\" ct state established,related accept\n")
+    } else {
+        String::new()
+    };
     format!(
         "table inet {table} {{}}\n\
          delete table inet {table}\n\
@@ -630,13 +695,12 @@ pub fn nft_rules(pool: &str, subnet: &Subnet) -> String {
          \x20   iifname \"{taps}\" iifname . ip saddr != {{ {given} }} drop\n\
          \x20 }}\n\
          \x20 chain input {{ type filter hook input priority -10; policy accept;\n\
+         {host_reply}\
          \x20   iifname \"{taps}\" drop\n\
          \x20 }}\n\
          \x20 chain forward {{ type filter hook forward priority -10; policy accept;\n\
          \x20   iifname \"{taps}\" meta nfproto ipv6 drop\n\
-         \x20   iifname \"{taps}\" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, \
-         172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} drop\n\
-         \x20   iifname \"{taps}\" accept\n\
+         {forward}\
          \x20   oifname \"{taps}\" ct state established,related accept\n\
          \x20   oifname \"{taps}\" drop\n\
          \x20 }}\n\
@@ -1818,6 +1882,24 @@ fn new_runner_jail(
     )
 }
 
+fn net_up(
+    settings: &Settings,
+    pool: &str,
+    subnet: &Subnet,
+    users: u32,
+    cx_egress: Option<&[Ipv4Addr]>,
+) -> Result<String, String> {
+    let _lock = start_lock(settings)?;
+    reserve_pool(settings, pool, users)?;
+    fs::write("/proc/sys/net/ipv4/ip_forward", "1")
+        .map_err(|error| format!("IPv4 forwarding: {error}"))?;
+    with_input("nft", &["-f", "-"], &pool_rules(pool, subnet, cx_egress))?;
+    let blockers = capture("nft", &["-j", "list", "chains"])
+        .map(|chains| forward_blockers(&chains, &table_name(pool)))
+        .unwrap_or_default();
+    Ok(json!({ "forward": blockers }).to_string())
+}
+
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.
 pub fn execute(settings: &Settings, command: &Command) -> Result<String, String> {
     match command {
@@ -1826,17 +1908,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             pool,
             subnet,
             users,
-        } => {
-            let _lock = start_lock(settings)?;
-            reserve_pool(settings, pool, *users)?;
-            fs::write("/proc/sys/net/ipv4/ip_forward", "1")
-                .map_err(|error| format!("IPv4 forwarding: {error}"))?;
-            with_input("nft", &["-f", "-"], &nft_rules(pool, subnet))?;
-            let blockers = capture("nft", &["-j", "list", "chains"])
-                .map(|chains| forward_blockers(&chains, &table_name(pool)))
-                .unwrap_or_default();
-            Ok(json!({ "forward": blockers }).to_string())
-        }
+        } => net_up(settings, pool, subnet, *users, None),
+        Command::CxNetUp {
+            pool,
+            subnet,
+            users,
+            egress,
+        } => net_up(settings, pool, subnet, *users, Some(egress)),
         Command::NetDown { pool } => {
             net_down(pool)?;
             Ok(String::new())
@@ -1867,12 +1945,16 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             mib,
             boot,
         } => {
-            let key = key_of(&key_inputs(settings, kernel, rootfs, *cpus, *mib, boot)?);
+            let inputs = key_inputs(settings, kernel, rootfs, *cpus, *mib, boot)?;
+            let key = key_of(&inputs);
+            let digest = key_digest(&inputs)
+                .map(|byte| format!("{byte:02x}"))
+                .concat();
             let class = settings.store.join(pool).join(&key);
             let present = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
                 .iter()
                 .all(|file| class.join(file).is_file());
-            Ok(json!({ "key": key, "present": present }).to_string())
+            Ok(json!({ "key": key, "digest": digest, "present": present }).to_string())
         }
         Command::JailBoot {
             pool,

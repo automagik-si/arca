@@ -2053,6 +2053,9 @@ impl ToolHandler for ActionPropose {
             let node = self.node.as_deref().ok_or_else(tenants::no_tenants)?;
             let entries = lock(&self.kernel)?.entries().to_vec();
             tenant_images::enrich(node, &entries, &payload)?
+        } else if action == ActionKind::PoolSet {
+            crate::cx::check_pool_set(self.node.as_deref(), caller, &payload)?;
+            payload
         } else if action == ActionKind::TenantCapsSet {
             tenants::check_caps_caller(caller)?;
             let node = self.node.as_deref().ok_or_else(tenants::no_tenants)?;
@@ -3388,6 +3391,7 @@ impl ActionExecutor {
                 | "instance_restart"
                 | "tenant_create"
                 | "tenant_caps_set"
+                | "pool_set"
                 | "tenant_remove"
                 | "tenant_image_import"
                 | "deploy_remove"

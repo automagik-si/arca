@@ -365,6 +365,12 @@ fn remove_gone_pools_with(
         .iter()
         .filter(|pool| pool.launcher == LauncherKind::Firecracker)
         .filter_map(|pool| Some((pool.name.clone(), pool.firecracker.as_ref()?.helper.clone())))
+        .chain(
+            cfg.cx
+                .iter()
+                .flat_map(|cx| cx.pools.iter())
+                .map(|(name, pool)| (name.clone(), pool.backend.helper.clone())),
+        )
         .collect();
     reconcile_firecracker(&cfg.state_dir, firecracker, |program, command| {
         ExecHelper::new(program.to_vec())?.run(command).map(|_| ())

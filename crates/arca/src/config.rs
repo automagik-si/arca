@@ -87,6 +87,8 @@ pub struct NodeConfig<L = LauncherKind> {
     /// none. Served only by a kernel-mode node.
     #[serde(default)]
     pub runners: Option<RunnersConfig<L>>,
+    #[serde(default)]
+    pub cx: Option<crate::cx::Config>,
     /// The machine's own console (Arca OS's screen): the file `serve` writes the console's token to. Absent, no such token
     /// is made.
     #[serde(default)]
@@ -126,6 +128,7 @@ impl<'de> Deserialize<'de> for NodeConfig {
                     .map(|pool| pool.resolve_launcher(has_incus))
                     .collect(),
             }),
+            cx: raw.cx,
             console: raw.console,
             update: raw.update,
         })
@@ -757,6 +760,7 @@ pub enum ConfigError {
     Update(&'static str),
     /// A runner pool breaks a rule; the rule is named.
     Runners(String),
+    Cx(String),
     /// `console.tokenFile` is not an absolute path that names a file in a directory.
     ConsoleTokenFile,
     /// The approval origin is not an https origin with a host name and at most a non-443 port, nor the localhost origin.
@@ -855,6 +859,7 @@ impl fmt::Display for ConfigError {
                 "follow.intervalSeconds is refused: it must be a whole number of seconds from 60 to 86400"
             ),
             Self::Runners(rule) => write!(f, "runners is refused: {rule}"),
+            Self::Cx(rule) => write!(f, "cx is refused: {rule}"),
             Self::Update(rule) => write!(f, "update is refused: {rule}"),
             Self::HostNetworkPath => write!(
                 f,
@@ -1046,6 +1051,9 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
                 )));
             }
         }
+    }
+    if let Some(cx) = &config.cx {
+        cx.check(config).map_err(ConfigError::Cx)?;
     }
     if let Some(console) = &config.console
         && !console_file_ok(&console.token_file)

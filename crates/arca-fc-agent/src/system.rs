@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::{
-    Guest, Identity, Release, Role, RunningRelease, Start, WorkspaceStart, WorkspaceStartError,
-    is_digest, unhex,
+    CxStart, Guest, Identity, Release, Role, RunningRelease, Start, WorkspaceStart,
+    WorkspaceStartError, cx_secret_name, is_digest, unhex,
 };
 
 pub const SCRIPT_PATH: &str = "/usr/local/sbin/arca-job";
@@ -39,6 +39,10 @@ pub const RUN_ETC: &str = "/run/arca-etc";
 const FOLLOW_RECORD: &str = "/data/arca-automagik/follow.json";
 const DATA_SIZE: &str = "/sys/block/vdb/size";
 const PLACEHOLDER_SECTORS: u64 = 8;
+const CX_SUPERVISOR: &str = "arca-cx-supervisor.service";
+const CX_WORKLOAD: &str = "arca-cx.service";
+const CX_RUNTIME: &str = "/run/arca-cx";
+const CX_SECRETS: &str = "/run/arca-secrets";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +109,7 @@ pub struct SystemGuest {
     has_boot_machine_id: bool,
     resize_wait: Duration,
     identified: Mutex<bool>,
+    cx_started: Mutex<bool>,
     child: Mutex<Option<Child>>,
 }
 
@@ -143,6 +148,7 @@ impl SystemGuest {
             has_boot_machine_id: true,
             resize_wait: Duration::from_secs(10),
             identified: Mutex::new(false),
+            cx_started: Mutex::new(false),
             child: Mutex::new(None),
         }
     }
@@ -288,6 +294,7 @@ fn ready_unit(role: Role) -> &'static str {
     match role {
         Role::Runner => "docker.service",
         Role::Workspace => "multi-user.target",
+        Role::Cx => CX_SUPERVISOR,
     }
 }
 
@@ -390,6 +397,60 @@ impl Guest for SystemGuest {
         self.machine.run("systemctl", &["--no-block", "reboot"])
     }
 
+    fn cx_identified(&self) -> bool {
+        self.identified.lock().is_ok_and(|identified| *identified)
+    }
+
+    fn cx_start(&self, start: &CxStart) -> Result<(), String> {
+        let mut started = self.cx_started.lock().map_err(|_| "CX start lock")?;
+        if *started
+            || start.policy.scratch_mib == 0
+            || !start.secrets.keys().all(|name| cx_secret_name(name))
+        {
+            return Err("invalid or repeated CX start".into());
+        }
+        // A partial start is terminal. The host destroys the jail on failure.
+        *started = true;
+        let machine = self.machine.as_ref();
+        machine.create_dir(CX_RUNTIME, 0o700)?;
+        machine.create_dir(CX_SECRETS, 0o700)?;
+        machine.run(
+            "mount",
+            &[
+                "-t",
+                "tmpfs",
+                "-o",
+                &format!(
+                    "nosuid,nodev,noexec,mode=0700,size={}M",
+                    start.policy.scratch_mib
+                ),
+                "tmpfs",
+                "/data",
+            ],
+        )?;
+        let policy = serde_json::to_vec(&start.policy).map_err(|e| e.to_string())?;
+        machine.write(&format!("{CX_RUNTIME}/policy.json"), &policy, 0o600)?;
+        for (name, value) in &start.secrets {
+            machine.write(&format!("{CX_SECRETS}/{name}"), value.as_bytes(), 0o600)?;
+        }
+        machine.run("systemctl", &["start", CX_WORKLOAD])
+    }
+
+    fn cx_health(&self) -> bool {
+        self.cx_started.lock().is_ok_and(|started| {
+            *started
+                && self
+                    .machine
+                    .run("systemctl", &["is-active", "--quiet", CX_WORKLOAD])
+                    .is_ok()
+        })
+    }
+
+    fn cx_stop(&self) -> Result<(), String> {
+        let _start = self.cx_started.lock().map_err(|_| "CX start lock")?;
+        self.machine.run("systemctl", &["stop", CX_WORKLOAD])
+    }
+
     fn identity(&self, identity: &Identity) -> Result<(), String> {
         let machine = self.machine.as_ref();
         if identity.machine_id.trim().is_empty() {
@@ -399,6 +460,9 @@ impl Guest for SystemGuest {
             .identified
             .lock()
             .map_err(|_| "workspace identity lock")?;
+        if self.role == Role::Cx && *identified {
+            return Err("CX already has an identity".into());
+        }
         if self.role == Role::Workspace && !self.template && !self.has_boot_machine_id {
             return Err("the workspace booted without its systemd.machine_id=".into());
         }
@@ -436,9 +500,9 @@ impl Guest for SystemGuest {
                 )?;
                 "/etc"
             }
-            Role::Workspace => {
+            Role::Workspace | Role::Cx => {
                 machine.create_dir(RUN_ETC, 0o755)?;
-                if self.template && !*identified {
+                if (self.template || self.role == Role::Cx) && !*identified {
                     let path = format!("{RUN_ETC}/machine-id");
                     let machine_id = format!("{}\n", identity.machine_id.to_ascii_lowercase());
                     machine.write(&path, machine_id.as_bytes(), 0o444)?;
@@ -478,6 +542,14 @@ impl Guest for SystemGuest {
             .map(|server| format!("nameserver {server}\n"))
             .collect();
         machine.write(&format!("{etc}/resolv.conf"), resolv.as_bytes(), 0o644)?;
+        if self.role == Role::Cx {
+            for file in ["hostname", "hosts", "resolv.conf"] {
+                machine.run(
+                    "mount",
+                    &["--bind", &format!("{etc}/{file}"), &format!("/etc/{file}")],
+                )?;
+            }
+        }
         *identified = true;
         Ok(())
     }
@@ -536,6 +608,12 @@ impl Guest for SystemGuest {
     }
 
     fn logs(&self) -> Result<Option<Vec<u8>>, String> {
+        if self.role == Role::Cx {
+            return Ok(self
+                .machine
+                .read_small(&format!("{CX_RUNTIME}/output.log"), crate::MAX_LOGS)
+                .map(String::into_bytes));
+        }
         if !Path::new(LOGS_PATH).exists() {
             return Ok(None);
         }

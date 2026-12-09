@@ -2767,6 +2767,7 @@
                           "instance_restart",
                           "tenant_create",
                           "tenant_caps_set",
+                          "pool_set",
                           "tenant_remove",
                           "tenant_image_import",
                           "deploy_remove",
@@ -2916,6 +2917,7 @@
               "instance_restart",
               "tenant_create",
               "tenant_caps_set",
+              "pool_set",
               "tenant_remove",
               "tenant_image_import",
               "deploy_remove",
@@ -4226,6 +4228,60 @@
               },
               {
                 "additionalProperties": false,
+                "description": "The args of pool_set: Set the instance, CPU, memory, idle TTL and maximum lifetime bounds of an existing CX pool. Propose the budget for owner approval before applying it. Example: {\"idleTtlSeconds\":300,\"maxCpu\":4,\"maxInstances\":4,\"maxLifetimeSeconds\":3600,\"maxMemoryMib\":1024,\"pool\":\"cx-test\"}",
+                "examples": [
+                  {
+                    "idleTtlSeconds": 300,
+                    "maxCpu": 4,
+                    "maxInstances": 4,
+                    "maxLifetimeSeconds": 3600,
+                    "maxMemoryMib": 1024,
+                    "pool": "cx-test"
+                  }
+                ],
+                "properties": {
+                  "idleTtlSeconds": {
+                    "maximum": 86400,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "maxCpu": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxInstances": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxLifetimeSeconds": {
+                    "maximum": 86400,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "maxMemoryMib": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "pool": {
+                    "maxLength": 26,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "maxInstances",
+                  "maxCpu",
+                  "maxMemoryMib",
+                  "idleTtlSeconds",
+                  "maxLifetimeSeconds",
+                  "pool"
+                ],
+                "title": "pool_set",
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "description": "The args of tenant_remove: Remove a tenant and everything in it, only from a proposal the owner approved: each instance is deleted and confirmed gone before its firewall rules, then its secrets, and last the tenant's profile and project. Example: {\"id\":\"abcdefgh\"}",
                 "examples": [
                   {
@@ -5096,6 +5152,7 @@
                 "instance_restart",
                 "tenant_create",
                 "tenant_caps_set",
+                "pool_set",
                 "tenant_remove",
                 "tenant_image_import",
                 "deploy_remove",
@@ -5610,6 +5667,7 @@
                 "instance_restart",
                 "tenant_create",
                 "tenant_caps_set",
+                "pool_set",
                 "tenant_remove",
                 "tenant_image_import",
                 "deploy_remove",
@@ -14542,6 +14600,537 @@
         }
       },
       "summary": "Create a tenant with an optional display label and a restricted Incus project on the node's managed service network, with its own address block and caps. Inside the node's standing policy (kernel.tenants: default caps, capacity, tenant count and create rate) it needs no approval, from a token whose tool allowlist names it. Caps above the node's defaults run only from a proposal the owner approved.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "pool_set",
+      "params": [
+        {
+          "name": "idleTtlSeconds",
+          "required": true,
+          "schema": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "maxCpu",
+          "required": true,
+          "schema": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "maxInstances",
+          "required": true,
+          "schema": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "maxLifetimeSeconds",
+          "required": true,
+          "schema": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "maxMemoryMib",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "pool",
+          "required": true,
+          "schema": {
+            "maxLength": 26,
+            "type": "string"
+          }
+        },
+        {
+          "name": "approval",
+          "required": false,
+          "schema": {
+            "description": "The one-shot execution grant an approved action proposal arms. A direct call carries none that works.",
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "budget": {
+              "additionalProperties": false,
+              "properties": {
+                "idleTtlSeconds": {
+                  "maximum": 86400,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxCpu": {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "maxInstances": {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "maxLifetimeSeconds": {
+                  "maximum": 86400,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxMemoryMib": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "maxInstances",
+                "maxCpu",
+                "maxMemoryMib",
+                "idleTtlSeconds",
+                "maxLifetimeSeconds"
+              ],
+              "type": "object"
+            },
+            "cpuMilli": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "instances": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "liveSlots": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "memoryMib": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pool": {
+              "type": "string"
+            },
+            "slots": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pool",
+            "budget",
+            "liveSlots",
+            "instances",
+            "slots",
+            "cpuMilli",
+            "memoryMib"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Set the instance, CPU, memory, idle TTL and maximum lifetime bounds of an existing CX pool. Propose the budget for owner approval before applying it.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "operator",
+      "x-arca-writes": true
+    },
+    {
+      "name": "pool_status",
+      "params": [
+        {
+          "name": "pool",
+          "required": true,
+          "schema": {
+            "maxLength": 26,
+            "type": "string"
+          }
+        },
+        {
+          "name": "node",
+          "required": false,
+          "schema": {
+            "description": "Ask a linked node instead of this kernel: the name of one of its linked hosts (arca_status lists them under approval.linkedHosts). Your own access is checked here first; the call then runs on that node and its answer comes back as that node gave it, with linkedNode naming it (a proposal waits on that node, and this kernel's approval page shows it with the node named). A name that is not linked, or a node that does not answer, is an error, never this kernel's answer. Absent: this kernel.",
+            "maxLength": 253,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "budget": {
+              "additionalProperties": false,
+              "properties": {
+                "idleTtlSeconds": {
+                  "maximum": 86400,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxCpu": {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "maxInstances": {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "maxLifetimeSeconds": {
+                  "maximum": 86400,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxMemoryMib": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "maxInstances",
+                "maxCpu",
+                "maxMemoryMib",
+                "idleTtlSeconds",
+                "maxLifetimeSeconds"
+              ],
+              "type": "object"
+            },
+            "cpuMilli": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "instances": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "liveSlots": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "memoryMib": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pool": {
+              "type": "string"
+            },
+            "slots": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pool",
+            "budget",
+            "liveSlots",
+            "instances",
+            "slots",
+            "cpuMilli",
+            "memoryMib"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Read the approved budget of a CX pool, its live slot ceiling, and the instances, slots, CPU and memory held by its journal.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "viewer",
+      "x-arca-writes": false
+    },
+    {
+      "name": "cx_open",
+      "params": [
+        {
+          "name": "gen_id",
+          "required": true,
+          "schema": {
+            "maxLength": 36,
+            "type": "string"
+          }
+        },
+        {
+          "name": "gen_sha256",
+          "required": true,
+          "schema": {
+            "maxLength": 71,
+            "type": "string"
+          }
+        },
+        {
+          "name": "idempotency_key",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "type": "string"
+          }
+        },
+        {
+          "name": "person_key_hmac",
+          "required": true,
+          "schema": {
+            "pattern": "^hmac:[0-9a-f]{32,128}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "resources",
+          "required": true,
+          "schema": {
+            "additionalProperties": false,
+            "properties": {
+              "idle_ttl_s": {
+                "maximum": 86400,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "max_ttl_s": {
+                "maximum": 86400,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "mem_mib": {
+                "maximum": 4294967295,
+                "minimum": 64,
+                "type": "integer"
+              },
+              "scratch_mib": {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "vcpus": {
+                "maximum": 32,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "vcpus",
+              "mem_mib",
+              "scratch_mib",
+              "idle_ttl_s",
+              "max_ttl_s"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "name": "rootfs_ref",
+          "required": true,
+          "schema": {
+            "maxLength": 512,
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant_id",
+          "required": true,
+          "schema": {
+            "maxLength": 64,
+            "type": "string"
+          }
+        },
+        {
+          "name": "network_policy",
+          "required": false,
+          "schema": {
+            "enum": [
+              "airgapped",
+              "egress_allowlist"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "pool",
+          "required": false,
+          "schema": {
+            "maxLength": 26,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "role",
+          "required": false,
+          "schema": {
+            "enum": [
+              "cx",
+              "Cx"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "schema",
+          "required": false,
+          "schema": {
+            "enum": [
+              "alex.fractal_cx.spawn.v1"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "secret_names",
+          "required": false,
+          "schema": {
+            "items": {
+              "maxLength": 128,
+              "type": "string"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "boot_id": {
+              "type": "string"
+            },
+            "boot_ms": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "daemon_token": {
+              "type": "string"
+            },
+            "endpoint": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "expires_at_ms": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "handle": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "pool": {
+              "type": "string"
+            },
+            "session_handle": {
+              "type": "string"
+            },
+            "state": {
+              "enum": [
+                "ready"
+              ],
+              "type": "string"
+            },
+            "vm_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "vm_id",
+            "boot_id",
+            "endpoint",
+            "daemon_token",
+            "handle",
+            "session_handle",
+            "node_id",
+            "pool",
+            "state",
+            "expires_at",
+            "expires_at_ms",
+            "boot_ms"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Open an ephemeral CX session in a tenant pool with a pinned class and bounded lease. Keep the returned signed handle private and use it on follow-up requests.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
+    },
+    {
+      "name": "cx_close",
+      "params": [
+        {
+          "name": "vm_id",
+          "required": true,
+          "schema": {
+            "maxLength": 63,
+            "type": "string"
+          }
+        },
+        {
+          "name": "handle",
+          "required": false,
+          "schema": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "state": {
+              "enum": [
+                "destroyed"
+              ],
+              "type": "string"
+            },
+            "vm_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "vm_id",
+            "state"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Drain a CX session and discard its local data. Use its signed handle or node owner access.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,

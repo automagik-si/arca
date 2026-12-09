@@ -37,7 +37,14 @@ pub fn offered(verb: &Verb) -> bool {
     TENANT_VERBS.contains(&verb.name)
         || matches!(
             verb.name,
-            "arca_status" | "tenant_list" | "tenant_status" | "tenant_usage" | "action_propose"
+            "arca_status"
+                | "tenant_list"
+                | "tenant_status"
+                | "tenant_usage"
+                | "action_propose"
+                | "pool_status"
+                | "cx_open"
+                | "cx_close"
         )
 }
 
@@ -74,7 +81,19 @@ pub fn resolve(
             resolve(action, tenant, inner)?;
             Ok(Some(action))
         }
-        "arca_status" | "tenant_list" => Ok(None),
+        "cx_open" => {
+            if args
+                .get("tenant_id")
+                .is_some_and(|value| value.as_str() != Some(tenant))
+            {
+                return Err("the call names another tenant");
+            }
+            args.as_object_mut()
+                .ok_or("the call has no arguments")?
+                .insert("tenant_id".into(), tenant.into());
+            Ok(None)
+        }
+        "arca_status" | "tenant_list" | "pool_status" | "cx_close" => Ok(None),
         "tenant_status" | "tenant_usage" => {
             match args.get("id") {
                 Some(value) if value.as_str() != Some(tenant) => {
@@ -131,7 +150,7 @@ mod tests {
         }
         assert_eq!(
             verbs().iter().filter(|v| offered(v)).count(),
-            TENANT_VERBS.len() + 5
+            TENANT_VERBS.len() + 8
         );
     }
 

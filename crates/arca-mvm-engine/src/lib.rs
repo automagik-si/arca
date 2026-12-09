@@ -35,10 +35,10 @@ use std::time::{Duration, Instant};
 use arca_fc_agent::{Identity, Request, Start};
 use serde_json::{Value, json};
 
-use class::{ClassState, assert_secret_free};
+use class::ClassState;
 use helper::{
-    API_SOCKET, Command, FIRECRACKER_LOG, GUEST_MAC, Helper, KERNEL, ROOT_DISK, SNAPSHOT_MEMORY,
-    SNAPSHOT_STATE, Subnet, VSOCK_SOCKET, tap_name,
+    API_SOCKET, Command, FIRECRACKER_LOG, GUEST_MAC, Helper, KERNEL, ROOT_DISK, Subnet,
+    VSOCK_SOCKET, tap_name,
 };
 
 /// Why a launcher call failed.
@@ -229,7 +229,7 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn root_of(answer: &str) -> Result<PathBuf, LaunchError> {
+pub fn root_of(answer: &str) -> Result<PathBuf, LaunchError> {
     serde_json::from_str::<Value>(answer)
         .ok()
         .and_then(|value| value.get("root").and_then(Value::as_str).map(PathBuf::from))
@@ -756,47 +756,10 @@ pub fn with_log(root: &Path, error: LaunchError) -> LaunchError {
 impl Shared {
     /// Configures and starts a class's first boot in its jail, waits for Docker, pauses it and writes its snapshot.
     fn boot_class(&self, cpu: u32, mib: u64, slot: u32, root: &Path) -> Result<(), LaunchError> {
-        {
-            let socket = root.join(API_SOCKET);
-            cold_boot(root, cpu, mib, BOOT_ARGS, &tap_name(&self.pool, slot), None)?;
-            let vsock = root.join(VSOCK_SOCKET);
-            let until = Instant::now() + self.waits.boot;
-            loop {
-                let request = Request::Hello;
-                assert_secret_free(&request)?;
-                if let Ok((answer, _)) = api::agent(&vsock, &request, Duration::from_secs(5))
-                    && answer.ready == Some(true)
-                {
-                    break;
-                }
-                if self.stopping.load(Ordering::SeqCst) {
-                    return Err(LaunchError("the launcher stopped".to_string()));
-                }
-                if Instant::now() > until {
-                    return Err(LaunchError(format!(
-                        "the class's first boot ({cpu} vCPUs, {mib} MiB) did not bring Docker up in {} s",
-                        self.waits.boot.as_secs()
-                    )));
-                }
-                if !api::alive(&socket) {
-                    return Err(LaunchError(
-                        "the class's first boot ended before Docker was up".to_string(),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            api::call(&socket, "PATCH", "/vm", Some(&json!({ "state": "Paused" })))?;
-            api::call_waiting(
-                &socket,
-                "PUT",
-                "/snapshot/create",
-                Some(
-                    &json!({ "snapshot_type": "Full", "snapshot_path": SNAPSHOT_STATE, "mem_file_path": SNAPSHOT_MEMORY }),
-                ),
-                SNAPSHOT_WAIT,
-            )?;
-            Ok(())
-        }
+        cold_boot(root, cpu, mib, BOOT_ARGS, &tap_name(&self.pool, slot), None)?;
+        class::snapshot_when_ready(root, self.waits.boot, || {
+            self.stopping.load(Ordering::SeqCst)
+        })
     }
 
     fn job(&self, name: &str) -> Result<Job, LaunchError> {
@@ -827,21 +790,31 @@ impl Shared {
     }
 
     fn identity(&self, name: &str, job: &Job) -> Result<Identity, LaunchError> {
-        let unix_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |time| {
-                u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
-            });
-        Ok(Identity {
-            hostname: name.to_string(),
-            machine_id: hex(&random(16)?),
-            seed: hex(&random(64)?),
-            unix_ms,
-            address: format!("{}/30", self.subnet.guest(job.slot)),
-            gateway: self.subnet.gateway(job.slot).to_string(),
-            dns: self.dns.clone(),
-        })
+        new_identity(name, self.subnet, job.slot, &self.dns)
     }
+}
+
+/// Generate a fresh host-seeded identity for a pool slot.
+pub fn new_identity(
+    name: &str,
+    subnet: Subnet,
+    slot: u32,
+    dns: &[String],
+) -> Result<Identity, LaunchError> {
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| {
+            u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+        });
+    Ok(Identity {
+        hostname: name.to_string(),
+        machine_id: hex(&random(16)?),
+        seed: hex(&random(64)?),
+        unix_ms,
+        address: format!("{}/30", subnet.guest(slot)),
+        gateway: subnet.gateway(slot).to_string(),
+        dns: dns.to_vec(),
+    })
 }
 
 impl Engine {
@@ -865,22 +838,9 @@ impl Engine {
                 slot,
                 users: self.shared.users,
             })?)?;
-            let socket = root.join(API_SOCKET);
-            let loaded = api::wait_socket(&socket, Duration::from_secs(10)).and_then(|()| api::call(
-                &socket,
-                "PUT",
-                "/snapshot/load",
-                Some(&json!({
-                    "snapshot_path": SNAPSHOT_STATE,
-                    "mem_backend": { "backend_type": "File", "backend_path": SNAPSHOT_MEMORY },
-                    "network_overrides": [{ "iface_id": "eth0", "host_dev_name": tap_name(&self.shared.pool, slot) }],
-                    "clock_realtime": true,
-                    "resume_vm": true,
-                })),
-            ));
-            loaded
-                .map(|_| root.clone())
-                .map_err(|error| with_log(&root, error))
+            class::restore(&root, &tap_name(&self.shared.pool, slot))
+                .map_err(|error| with_log(&root, error))?;
+            Ok(root)
         })();
         match restored {
             Ok(root) => {

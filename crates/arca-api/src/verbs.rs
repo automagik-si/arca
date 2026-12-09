@@ -115,7 +115,7 @@ pub const LINKED_NODE: &str = "linkedNode";
 /// The verbs that take [`NODE`]: the MCP door's linked reads and `action_propose`. The `owner_approval_*` verbs address
 /// the kernel that owns the requests. The approval page calls that kernel directly with its relay token.
 /// Not the `support_*` verbs either: a report is filed, read and picked up on the node it is filed with.
-pub const NODE_VERBS: [&str; 35] = [
+pub const NODE_VERBS: [&str; 36] = [
     "arca_status",
     "node_metrics",
     "watch_report",
@@ -137,6 +137,7 @@ pub const NODE_VERBS: [&str; 35] = [
     "tenant_list",
     "tenant_status",
     "tenant_usage",
+    "pool_status",
     "function_list",
     "function_runs",
     "registry_list",
@@ -176,7 +177,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 121] = [
+static VERBS: [Verb; 125] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -1155,6 +1156,66 @@ static VERBS: [Verb; 121] = [
         cut: no_cut,
         params: tenant_create_params,
         result: tenant_create_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "pool_set",
+        summary: "Set the instance, CPU, memory, idle TTL and maximum lifetime bounds of an existing CX pool. Propose the budget for owner approval before applying it.",
+        class: VerbClass::L,
+        min_scope: Scope::Operator,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_done,
+        cut: no_cut,
+        params: pool_set_params,
+        result: pool_status_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "pool_status",
+        summary: "Read the approved budget of a CX pool, its live slot ceiling, and the instances, slots, CPU and memory held by its journal.",
+        class: VerbClass::L,
+        min_scope: Scope::Viewer,
+        writes: false,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_done,
+        cut: no_cut,
+        params: on_node!(pool_status_params),
+        result: pool_status_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "cx_open",
+        summary: "Open an ephemeral CX session in a tenant pool with a pinned class and bounded lease. Keep the returned signed handle private and use it on follow-up requests.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_done,
+        cut: no_cut,
+        params: cx_open_params,
+        result: cx_open_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "cx_close",
+        summary: "Drain a CX session and discard its local data. Use its signed handle or node owner access.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_done,
+        cut: no_cut,
+        params: cx_close_params,
+        result: cx_close_result,
         target: Target::Node,
     },
     Verb {
@@ -4402,6 +4463,103 @@ fn tenant_create_params() -> Value {
     ])
 }
 
+fn pool_budget_fields() -> Vec<Field> {
+    vec![
+        ("maxInstances", true, bounded_int(0, u32::MAX.into())),
+        ("maxCpu", true, bounded_int(0, u32::MAX.into())),
+        ("maxMemoryMib", true, at_least(0)),
+        ("idleTtlSeconds", true, bounded_int(1, 86400)),
+        ("maxLifetimeSeconds", true, bounded_int(1, 86400)),
+    ]
+}
+
+fn pool_set_params() -> Value {
+    let mut fields = pool_budget_fields();
+    fields.extend([
+        ("pool", true, string_max(26)),
+        ("approval", false, approval_schema()),
+    ]);
+    params(fields)
+}
+fn pool_status_params() -> Value {
+    params(vec![("pool", true, string_max(26))])
+}
+fn pool_status_result() -> Value {
+    result(vec![
+        ("pool", true, string()),
+        ("budget", true, params(pool_budget_fields())),
+        ("liveSlots", true, at_least(0)),
+        ("instances", true, at_least(0)),
+        ("slots", true, at_least(0)),
+        ("cpuMilli", true, at_least(0)),
+        ("memoryMib", true, at_least(0)),
+    ])
+}
+
+fn cx_open_params() -> Value {
+    params(vec![
+        ("schema", false, one_of(&["alex.fractal_cx.spawn.v1"])),
+        ("tenant_id", true, string_max(64)),
+        ("pool", false, nullable(string_max(26))),
+        ("role", false, one_of(&["cx", "Cx"])),
+        (
+            "person_key_hmac",
+            true,
+            json!({"type": "string", "pattern": "^hmac:[0-9a-f]{32,128}$"}),
+        ),
+        ("session_id", true, string_max(256)),
+        ("idempotency_key", true, string_max(256)),
+        ("rootfs_ref", true, string_max(512)),
+        ("gen_id", true, string_max(36)),
+        ("gen_sha256", true, string_max(71)),
+        (
+            "resources",
+            true,
+            params(vec![
+                ("vcpus", true, bounded_int(1, 32)),
+                ("mem_mib", true, bounded_int(64, u32::MAX.into())),
+                ("scratch_mib", true, bounded_int(1, u32::MAX.into())),
+                ("idle_ttl_s", true, bounded_int(1, 86400)),
+                ("max_ttl_s", true, bounded_int(1, 86400)),
+            ]),
+        ),
+        (
+            "network_policy",
+            false,
+            one_of(&["airgapped", "egress_allowlist"]),
+        ),
+        ("secret_names", false, array(string_max(128))),
+    ])
+}
+fn cx_open_result() -> Value {
+    result(vec![
+        ("vm_id", true, string()),
+        ("boot_id", true, string()),
+        ("endpoint", true, string()),
+        ("daemon_token", true, string()),
+        ("handle", true, string()),
+        ("session_handle", true, string()),
+        ("node_id", true, string()),
+        ("pool", true, string()),
+        ("state", true, one_of(&["ready"])),
+        ("expires_at", true, string()),
+        ("expires_at_ms", true, at_least(0)),
+        ("boot_ms", true, at_least(0)),
+    ])
+}
+fn cx_close_params() -> Value {
+    params(vec![
+        ("vm_id", true, string_max(63)),
+        ("handle", false, string_max(4096)),
+    ])
+}
+fn cx_close_result() -> Value {
+    result(vec![
+        ("vm_id", true, string()),
+        ("state", true, one_of(&["destroyed"])),
+    ])
+}
+
 fn tenant_caps_set_params() -> Value {
     let mut caps = tenant_caps_fields(false);
     caps["description"] =
@@ -5515,7 +5673,7 @@ fn plan_list_result() -> Value {
 }
 
 /// The verbs an action proposal may name. The list is closed here and checked by the handler again.
-pub(crate) const ACTION_NAMES: [&str; 40] = [
+pub(crate) const ACTION_NAMES: [&str; 41] = [
     "reach_connect",
     "reach_disconnect",
     "group_create",
@@ -5542,6 +5700,7 @@ pub(crate) const ACTION_NAMES: [&str; 40] = [
     "instance_restart",
     "tenant_create",
     "tenant_caps_set",
+    "pool_set",
     "tenant_remove",
     "tenant_image_import",
     "deploy_remove",
@@ -5637,7 +5796,7 @@ pub fn kernel_filled(action: &str) -> &'static [&'static str] {
 }
 
 /// One `args` of each action, as an assistant proposes it: the fields it must name, and no field in [`KERNEL_FILLED`].
-const ACTION_EXAMPLES: [(&str, &str); 40] = [
+const ACTION_EXAMPLES: [(&str, &str); 41] = [
     ("reach_connect", r#"{"kind":"tailscale"}"#),
     ("reach_disconnect", r#"{"name":"node-ts"}"#),
     ("service_create", r#"{"name":"nats","template":"nats"}"#),
@@ -5681,6 +5840,10 @@ const ACTION_EXAMPLES: [(&str, &str); 40] = [
         r#"{"project":"arcak-svc","instance":"web"}"#,
     ),
     ("tenant_create", r#"{}"#),
+    (
+        "pool_set",
+        r#"{"pool":"cx-test","maxInstances":4,"maxCpu":4,"maxMemoryMib":1024,"idleTtlSeconds":300,"maxLifetimeSeconds":3600}"#,
+    ),
     ("tenant_caps_set", r#"{"id":"abcdefgh","caps":{"cpu":12}}"#),
     ("tenant_remove", r#"{"id":"abcdefgh"}"#),
     (
