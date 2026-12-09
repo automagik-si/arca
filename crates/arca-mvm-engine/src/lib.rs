@@ -26,6 +26,7 @@ pub mod image;
 pub mod journal;
 pub mod pool;
 pub mod reconcile;
+pub mod workload;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

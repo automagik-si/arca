@@ -435,7 +435,7 @@ impl Guest for SystemGuest {
 
     fn ready(&self) -> bool {
         if matches!(self.role, Role::App | Role::Function) {
-            return Workload::ready(self.machine.as_ref(), self.role, self.image);
+            return Workload::ready(self.image);
         }
         if self.role == Role::Runner && self.ready.load(Ordering::SeqCst) {
             return true;
@@ -605,7 +605,28 @@ impl Guest for SystemGuest {
             .lock()
             .ok()
             .and_then(|workload| workload.health_endpoint());
-        endpoint.is_some_and(|(path, port)| workload::http_ok(&path, port))
+        endpoint.is_some_and(|(path, port)| {
+            if port == 0 {
+                self.machine
+                    .workload_output(
+                        "systemctl",
+                        &["show", "--property=MainPID", "--value", "arca-app.service"],
+                        64,
+                    )
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .and_then(|pid| pid.trim().parse::<u32>().ok())
+                    .is_some_and(|pid| pid != 0)
+            } else if path.is_empty() {
+                std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                    Duration::from_secs(1),
+                )
+                .is_ok()
+            } else {
+                workload::http_ok(&path, port)
+            }
+        })
     }
 
     fn app_drain(&self) -> Result<(), String> {
@@ -629,7 +650,11 @@ impl Guest for SystemGuest {
             .exec(self.machine.as_ref(), id)
     }
 
-    fn invoke(&self, payload: &[u8]) -> Result<(), String> {
+    fn invoke(
+        &self,
+        payload: &[u8],
+        settings: Option<&crate::FunctionStart>,
+    ) -> Result<(), String> {
         if self.role != Role::Function || !self.workload_identified() {
             return Err("invoke requires function identity".into());
         }
@@ -637,6 +662,7 @@ impl Guest for SystemGuest {
             self.machine.as_ref(),
             self.image.ok_or("OCI image device is unavailable")?,
             payload,
+            settings,
         )
     }
 
@@ -1182,6 +1208,7 @@ mod tests {
         );
         let invoke = Request::Invoke {
             payload: b"fixture".to_vec(),
+            settings: None,
         };
         assert!(round(&function, &invoke).ok);
         assert!(!round(&function, &invoke).ok);

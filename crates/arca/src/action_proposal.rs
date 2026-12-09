@@ -692,6 +692,9 @@ impl ActionKind {
         let rows = match self {
             Self::ServiceCreate => {
                 let mut rows = vec![row("Name", text("name")), row("Template", text("template"))];
+                if text("runtime") == "firecracker" {
+                    rows.push(row("Runtime", "Firecracker app with an OCI image pinned by digest"));
+                }
                 // A create at another build of the template's own image names its digest, as an update does.
                 if args.get("digest").is_some() {
                     rows.push(row("Digest", text("digest")));
@@ -814,6 +817,11 @@ impl ActionKind {
                 }
                 rows
             }
+            Self::ServiceReconfigure if args.get("runtime").is_some() => vec![
+                row("Service", text("name")),
+                row("Runtime", text("runtime")),
+                row("Effect", "The service stays stopped after switching. Each runtime retains its own data volume."),
+            ],
             Self::ServiceReconfigure => reconfigure_rows(args),
             Self::ServiceRebind => {
                 let mut rows = vec![row("Name", text("name"))];
@@ -1339,6 +1347,11 @@ impl ActionKind {
                 )
             }
             Self::ServiceUpdate => format!("Update the service {} to a new image", text("name")),
+            Self::ServiceReconfigure if args.get("runtime").is_some() => format!(
+                "Switch service {} to the {} runtime",
+                text("name"),
+                text("runtime"),
+            ),
             Self::ServiceReconfigure => {
                 let changes = &args["changes"];
                 if is_hot_data_size_only(changes) {

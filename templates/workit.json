@@ -1,0 +1,13 @@
+{
+  "name": "workit",
+  "description": "Workit MCP server on Firecracker. Persistent state lives at /data. Guest secrets are available as files under /run/arca-secrets/.",
+  "kind": "oci",
+  "runtime": "firecracker",
+  "firecracker": { "role": "app", "uid": 10001, "gid": 10001 },
+  "image": "ghcr.io/automagik-si/workit",
+  "digest": "sha256:24b00d43f589bd7f2635a55b6c2a505c98dc9b723d7e62358119b260aff943b2",
+  "entrypoint": ["/usr/local/bin/wk", "mcp", "serve"],
+  "ports": [8080],
+  "health": { "port": 8080, "httpPath": "/healthz" },
+  "data": { "path": "/data", "uid": 10001, "gid": 10001, "size": "10GiB" }
+}

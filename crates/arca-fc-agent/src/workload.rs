@@ -13,6 +13,7 @@ use crate::system::{Machine, RUN_ETC};
 use crate::{MAX_LOGS, Role, cx_secret_name};
 
 pub const MAX_INVOKE_PAYLOAD: usize = 64 << 10;
+pub(crate) const INVALID_ACCOUNT: &str = "workload UID and GID cannot use reserved ID 65535";
 const SECRETS: &str = "/run/arca-secrets";
 const RUNTIME: &str = "/run/arca-workload";
 const ROOT: &str = "/run/arca-workload/root";
@@ -35,6 +36,10 @@ pub struct AppStart {
     pub health_path: String,
     pub health_port: u16,
     pub data_mount: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exec: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for AppStart {
@@ -68,18 +73,26 @@ impl AllowedSignal {
 struct Template {
     #[serde(default)]
     exec: BTreeMap<String, Vec<String>>,
-    function: Option<Function>,
+    function: Option<FunctionStart>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Function {
-    entrypoint: String,
-    args: Vec<String>,
-    env: BTreeMap<String, String>,
-    workdir: String,
-    uid: u32,
-    gid: u32,
+pub struct FunctionStart {
+    pub entrypoint: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub workdir: String,
+    pub uid: u32,
+    pub gid: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for FunctionStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FunctionStart").finish_non_exhaustive()
+    }
 }
 
 fn template(machine: &dyn Machine) -> Result<Template, String> {
@@ -162,8 +175,11 @@ impl AccountRecord {
 }
 
 impl Launch {
-    fn valid(&self) -> bool {
-        absolute(&self.workdir)
+    fn valid(&self) -> Result<(), String> {
+        if self.uid == 65535 || self.gid == 65535 {
+            return Err(INVALID_ACCOUNT.into());
+        }
+        if absolute(&self.workdir)
             && self.uid != u32::MAX
             && self.gid != u32::MAX
             && self.env.iter().all(|(name, value)| {
@@ -175,6 +191,11 @@ impl Launch {
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
                     && !value.contains('\0')
             })
+        {
+            Ok(())
+        } else {
+            Err("invalid workload working directory, credentials or environment".into())
+        }
     }
 
     fn run(
@@ -423,17 +444,29 @@ fn chown(machine: &dyn Machine, path: &str, launch: &Launch) -> Result<(), Strin
     )
 }
 
+fn mount_secrets(
+    machine: &dyn Machine,
+    secrets: &BTreeMap<String, String>,
+    launch: &Launch,
+) -> Result<(), String> {
+    machine.create_dir(SECRETS, 0o700)?;
+    for (key, value) in secrets {
+        let path = format!("{SECRETS}/{key}");
+        machine.write(&path, value.as_bytes(), 0o400)?;
+        chown(machine, &path, launch)?;
+    }
+    chown(machine, SECRETS, launch)?;
+    bind(machine, SECRETS, SECRETS, false)
+}
+
 fn seal_root(machine: &dyn Machine) -> Result<(), String> {
     machine.run("mount", &["-o", "remount,bind,ro,nodev,nosuid", ROOT])
 }
 
 impl Workload {
-    pub(crate) fn ready(machine: &dyn Machine, role: Role, image: Option<ImageDevice>) -> bool {
-        // The App class snapshot needs the image attached. Tenant identity
-        // and secrets arrive after restore, before AppStart and Health.
+    pub(crate) fn ready(image: Option<ImageDevice>) -> bool {
+        // The tenant settings are intentionally absent from the class snapshot.
         image.is_some()
-            && (role == Role::App
-                || template(machine).is_ok_and(|template| template.function.is_some()))
     }
 
     pub(crate) fn start(
@@ -442,21 +475,29 @@ impl Workload {
         device: ImageDevice,
         start: &AppStart,
     ) -> Result<(), String> {
+        let mut env = start.env.clone();
+        for (variable, secret) in &start.secret_env {
+            let value = start
+                .secrets
+                .get(secret)
+                .ok_or("unknown environment secret")?;
+            env.insert(variable.clone(), value.clone());
+        }
         let launch = Launch {
-            env: start.env.clone(),
+            env,
             workdir: start.workdir.clone(),
             uid: start.uid,
             gid: start.gid,
         };
         let mut command = vec![start.entrypoint.as_str()];
         command.extend(start.args.iter().map(String::as_str));
+        launch.valid()?;
         if self.attempted
-            || !launch.valid()
             || !command_ok(&command)
-            || !data_mount_ok(&start.data_mount)
+            || (!start.data_mount.is_empty() && !data_mount_ok(&start.data_mount))
             || !start.secrets.keys().all(|name| cx_secret_name(name))
-            || start.health_port == 0
-            || !start.health_path.starts_with('/')
+            || (!start.health_path.is_empty()
+                && (start.health_port == 0 || !start.health_path.starts_with('/')))
             || !start
                 .health_path
                 .bytes()
@@ -464,28 +505,26 @@ impl Workload {
         {
             return Err("invalid or repeated app start".into());
         }
-        let exec = match machine.read_small(TEMPLATE, 64 << 10) {
-            Some(text) => {
+        let exec = match (
+            start.exec.is_empty(),
+            machine.read_small(TEMPLATE, 64 << 10),
+        ) {
+            (true, Some(text)) => {
                 serde_json::from_str::<Template>(&text)
                     .map_err(|_| "invalid workload template")?
                     .exec
             }
-            None => BTreeMap::new(),
+            _ => start.exec.clone(),
         };
 
         // A partially configured VM is destroyed by the caller. Refuse an
         // in-place retry, which could remount a live filesystem or replace secrets.
         self.attempted = true;
         mount_root(machine, device)?;
-        mount_data(machine, device, true, &start.data_mount, &launch)?;
-        machine.create_dir(SECRETS, 0o700)?;
-        for (key, value) in &start.secrets {
-            let path = format!("{SECRETS}/{key}");
-            machine.write(&path, value.as_bytes(), 0o400)?;
-            chown(machine, &path, &launch)?;
+        if !start.data_mount.is_empty() {
+            mount_data(machine, device, true, &start.data_mount, &launch)?;
         }
-        chown(machine, SECRETS, &launch)?;
-        bind(machine, SECRETS, SECRETS, false)?;
+        mount_secrets(machine, &start.secrets, &launch)?;
         seal_root(machine)?;
         launch.run(machine, Some(APP), &command)?;
         self.running = Some(RunningApp {
@@ -502,29 +541,42 @@ impl Workload {
         machine: &dyn Machine,
         device: ImageDevice,
         payload: &[u8],
+        settings: Option<&FunctionStart>,
     ) -> Result<(), String> {
         if self.attempted || payload.len() > MAX_INVOKE_PAYLOAD {
             return Err("invalid or repeated function invocation".into());
         }
-        let function = template(machine)?
-            .function
-            .ok_or("function command is unavailable")?;
+        let function = match settings {
+            Some(settings) => settings.clone(),
+            None => template(machine)?
+                .function
+                .ok_or("function command is unavailable")?,
+        };
+        if !function.secrets.keys().all(|name| cx_secret_name(name)) {
+            return Err("invalid function secret name".into());
+        }
         let launch = Launch {
-            env: function.env,
+            env: function
+                .env
+                .into_iter()
+                .chain(function.secrets.clone())
+                .collect(),
             workdir: function.workdir,
             uid: function.uid,
             gid: function.gid,
         };
         let mut command = vec![function.entrypoint.as_str()];
         command.extend(function.args.iter().map(String::as_str));
-        if !launch.valid() || !command_ok(&command) {
+        launch.valid()?;
+        if !command_ok(&command) {
             return Err("invalid function command".into());
         }
         self.attempted = true;
         mount_root(machine, device)?;
         mount_data(machine, device, false, "/data", &launch)?;
-        seal_root(machine)?;
+        mount_secrets(machine, &function.secrets, &launch)?;
         machine.write(PAYLOAD, payload, 0o600)?;
+        seal_root(machine)?;
         launch.run(machine, Some(FUNCTION), &command)?;
         self.invoked = true;
         Ok(())
@@ -698,12 +750,28 @@ pub(crate) fn app_fixture() -> AppStart {
         health_path: "/healthz".into(),
         health_port: 8080,
         data_mount: "/data".into(),
+        exec: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_refuses_reserved_uid_and_gid() {
+        for (uid, gid) in [(65535, 10001), (10001, 65535)] {
+            let launch = Launch {
+                env: BTreeMap::new(),
+                workdir: "/".into(),
+                uid,
+                gid,
+            };
+            assert!(launch.valid().unwrap_err().contains("reserved ID 65535"));
+        }
+    }
+
     use std::net::TcpListener;
 
     #[test]

@@ -57,6 +57,7 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
     "postgres-autopg.sh",
     "tailscale.json",
     "tailscale.sh",
+    "workit.json",
     "workspace-vm.json",
 ];
 
@@ -67,6 +68,22 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
 /// v<previous>:templates/<name> | sha256sum`). A test checks the list against the release tags where the checkout has
 /// them. A hash is of a file exactly as a release shipped it, so an owner's edit never matches one.
 pub const EARLIER: &[(&str, &str)] = &[
+    (
+        "arca-edge.json",
+        "7e351760a688bb61d5ec4f0f9514c3d3418f906453ea5e88c9cc6050f60e0886",
+    ),
+    (
+        "tailscale.json",
+        "88d4b9c99765a7c4687fa3939895dd3b7bec3996733c13ad781686ab482eeedb",
+    ),
+    (
+        "cloudflare-tunnel.json",
+        "fe64802f813715590fc64b67d487e34fde08f6f22d1176870c2a4543da0848a5",
+    ),
+    (
+        "omni-api.json",
+        "5f080e2b0642a758a34d7192a38d2b9c609df319d7d01ad2a2acd58c7b6e93ac",
+    ),
     // 0.39.0-0.89.0 (JSON) and 0.14.0-0.89.0 (script), before PostgreSQL streaming replication.
     (
         "postgres-autopg.json",

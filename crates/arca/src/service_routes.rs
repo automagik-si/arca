@@ -24,6 +24,7 @@ pub(super) fn allowed(verb: &str) -> &'static [&'static str] {
             "port",
             "reach",
             "adopt_unmanaged_dns",
+            "pathPrefix",
         ],
         "route_remove" => &["hostname"],
         "edge_tailnet_configure" => &["nodeName", "clear"],
@@ -263,7 +264,22 @@ impl ServiceHandler {
         now: u64,
     ) -> Result<Value, CallError> {
         if self.verb == "route_list" {
-            return Ok(self.route_list(entries));
+            let mut answer = self.route_list(entries);
+            let node = lock(&self.kernel)?.workloads.clone();
+            if let Some(node) = node
+                && let Some(routes) = answer["routes"].as_array_mut()
+            {
+                let workload_routes =
+                    super::workload_handlers::workload_route_rows(&node, &service_entries(entries));
+                routes.extend(workload_routes);
+                routes.sort_by(|a, b| a["hostname"].as_str().cmp(&b["hostname"].as_str()));
+            }
+            return Ok(answer);
+        }
+        if args.get("pathPrefix").is_some() {
+            return Err(CallError::Invalid(
+                "pathPrefix requires a Firecracker workload".into(),
+            ));
         }
         if self.verb == "edge_cloudflare_configure" {
             return self.configure_cloudflare(args, caller, entries, now);

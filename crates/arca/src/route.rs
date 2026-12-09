@@ -1458,3 +1458,42 @@ mod tests {
         assert_eq!(instance_address(&json!({})), None);
     }
 }
+
+/// A router registration stored alongside the workload in desired state.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkloadRoute {
+    pub port: u16,
+    pub path_prefix: String,
+}
+
+impl WorkloadRoute {
+    pub(crate) fn entry(
+        &self,
+        host: &str,
+        service: &crate::service::ServiceConfig,
+        pool: &str,
+    ) -> arca_router::RouteEntry {
+        use arca_router::ServiceBackend;
+        use std::time::Duration;
+
+        let id = service.entry_id();
+        let backend = if service.function.is_some() {
+            ServiceBackend::Function(id)
+        } else {
+            ServiceBackend::App(id)
+        };
+        arca_router::RouteEntry {
+            id: host.into(),
+            host: host.into(),
+            path_prefix: self.path_prefix.clone(),
+            backend,
+            pool_id: pool.into(),
+            target_port: self.port,
+            activation_deadline: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(30),
+            max_queue_depth: 32,
+            max_concurrent: if service.function.is_some() { 1 } else { 32 },
+        }
+    }
+}

@@ -317,6 +317,13 @@
               "description": "Present only on a recorded program: true. The node holds a record of it, and nothing more.",
               "type": "boolean"
             },
+            "runtime": {
+              "enum": [
+                "incus",
+                "firecracker"
+              ],
+              "type": "string"
+            },
             "startedAt": {
               "description": "The instance's last_used_at from Incus, in RFC 3339 UTC. Null if it never started, the time is unavailable, or there is no service record.",
               "type": [
@@ -329,6 +336,7 @@
               "enum": [
                 "creating",
                 "running",
+                "idle",
                 "stopped",
                 "failed",
                 "unknown",
@@ -884,6 +892,13 @@
         ],
         "description": "Present on a running Firecracker workspace. The release record read inside the guest, or why it is unavailable."
       },
+      "runtime": {
+        "enum": [
+          "incus",
+          "firecracker"
+        ],
+        "type": "string"
+      },
       "settings": {
         "description": "The virtual machine guest settings and any recorded I/O limits. Automagik workspaces show their stored serverImage and serverVersion as installServerImage and installServerVersion. Never a secret.",
         "type": "object"
@@ -900,6 +915,7 @@
         "enum": [
           "creating",
           "running",
+          "idle",
           "stopped",
           "failed",
           "unknown",

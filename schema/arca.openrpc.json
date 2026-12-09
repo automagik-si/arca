@@ -3259,6 +3259,14 @@
                     "pattern": "^https://[a-z0-9.-]+(?::[0-9]{1,5})?$",
                     "type": "string"
                   },
+                  "runtime": {
+                    "description": "Execution runtime selected by the owner approval.",
+                    "enum": [
+                      "incus",
+                      "firecracker"
+                    ],
+                    "type": "string"
+                  },
                   "settings": {
                     "description": "For a virtual-machine template that lists createSettings: the settings this one service gets in place of the template's defaults, by name. Only a listed name is taken, and a value has the type of the template's default; an address is a plain https address. Never a secret: service_status shows them. The owner can change listed settings later with service_update.",
                     "type": "object"
@@ -3404,6 +3412,19 @@
                   "name": {
                     "description": "The service name (1-40 of a-z, 0-9 and inner \"-\", starting with a letter).",
                     "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+                    "type": "string"
+                  },
+                  "runtime": {
+                    "description": "Execution runtime selected by the owner approval.",
+                    "enum": [
+                      "incus",
+                      "firecracker"
+                    ],
+                    "type": "string"
+                  },
+                  "runtimeTemplateDigest": {
+                    "description": "The template content digest bound by a Firecracker runtime-change approval.",
+                    "pattern": "^[0-9a-f]{64}$",
                     "type": "string"
                   },
                   "tenant": {
@@ -4535,6 +4556,14 @@
                     "pattern": "^https://[a-z0-9.-]+(?::[0-9]{1,5})?$",
                     "type": "string"
                   },
+                  "runtime": {
+                    "description": "Execution runtime selected by the owner approval.",
+                    "enum": [
+                      "incus",
+                      "firecracker"
+                    ],
+                    "type": "string"
+                  },
                   "secrets": {
                     "description": "The names of the function's secrets, at most 16. Each run is given these as environment values, and no other. function_secret_set sets each value.",
                     "items": {
@@ -4744,6 +4773,12 @@
                     "description": "The Incus instance or Firecracker workspace that serves the route on this node.",
                     "maxLength": 63,
                     "minLength": 1,
+                    "type": "string"
+                  },
+                  "pathPrefix": {
+                    "description": "HTTP path prefix for a Firecracker workload route.",
+                    "maxLength": 1024,
+                    "pattern": "^/",
                     "type": "string"
                   },
                   "port": {
@@ -6930,6 +6965,18 @@
           }
         },
         {
+          "name": "runtime",
+          "required": false,
+          "schema": {
+            "description": "Execution runtime selected by the owner approval.",
+            "enum": [
+              "incus",
+              "firecracker"
+            ],
+            "type": "string"
+          }
+        },
+        {
           "name": "settings",
           "required": false,
           "schema": {
@@ -7212,11 +7259,19 @@
               "maxLength": 1024,
               "type": "string"
             },
+            "runtime": {
+              "enum": [
+                "incus",
+                "firecracker"
+              ],
+              "type": "string"
+            },
             "state": {
               "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd did not create, which it leaves alone. For a recorded program: recorded in service_list, where nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
               "enum": [
                 "creating",
                 "running",
+                "idle",
                 "stopped",
                 "failed",
                 "unknown",
@@ -7639,6 +7694,13 @@
                     "description": "Present only on a recorded program: true. The node holds a record of it, and nothing more.",
                     "type": "boolean"
                   },
+                  "runtime": {
+                    "enum": [
+                      "incus",
+                      "firecracker"
+                    ],
+                    "type": "string"
+                  },
                   "startedAt": {
                     "description": "The instance's last_used_at from Incus, in RFC 3339 UTC. Null if it never started, the time is unavailable, or there is no service record.",
                     "type": [
@@ -7651,6 +7713,7 @@
                     "enum": [
                       "creating",
                       "running",
+                      "idle",
                       "stopped",
                       "failed",
                       "unknown",
@@ -8249,6 +8312,13 @@
               ],
               "description": "Present on a running Firecracker workspace. The release record read inside the guest, or why it is unavailable."
             },
+            "runtime": {
+              "enum": [
+                "incus",
+                "firecracker"
+              ],
+              "type": "string"
+            },
             "settings": {
               "description": "The virtual machine guest settings and any recorded I/O limits. Automagik workspaces show their stored serverImage and serverVersion as installServerImage and installServerVersion. Never a secret.",
               "type": "object"
@@ -8265,6 +8335,7 @@
               "enum": [
                 "creating",
                 "running",
+                "idle",
                 "stopped",
                 "failed",
                 "unknown",
@@ -9661,6 +9732,63 @@
       "x-arca-writes": true
     },
     {
+      "name": "service_app_control",
+      "params": [
+        {
+          "name": "name",
+          "required": true,
+          "schema": {
+            "description": "The Firecracker app.",
+            "pattern": "^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "exec",
+          "required": false,
+          "schema": {
+            "pattern": "^[A-Za-z0-9-]{1,64}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "signal",
+          "required": false,
+          "schema": {
+            "enum": [
+              "hup",
+              "term",
+              "usr1",
+              "usr2"
+            ],
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "additionalProperties": false,
+          "properties": {
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Send a fixed signal or run a command by its approved template ID in a running Firecracker app. Requires an admin token.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "admin",
+      "x-arca-writes": true
+    },
+    {
       "name": "service_logs",
       "params": [
         {
@@ -10355,6 +10483,27 @@
           }
         },
         {
+          "name": "runtime",
+          "required": false,
+          "schema": {
+            "description": "Execution runtime selected by the owner approval.",
+            "enum": [
+              "incus",
+              "firecracker"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "runtimeTemplateDigest",
+          "required": false,
+          "schema": {
+            "description": "The template content digest bound by a Firecracker runtime-change approval.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        {
           "name": "tenant",
           "required": false,
           "schema": {
@@ -10725,6 +10874,13 @@
                   "description": "Present only on a recorded program: true. The node holds a record of it, and nothing more.",
                   "type": "boolean"
                 },
+                "runtime": {
+                  "enum": [
+                    "incus",
+                    "firecracker"
+                  ],
+                  "type": "string"
+                },
                 "settings": {
                   "description": "The virtual machine guest settings, when present, with the recorded template limits under limits when an I/O cap is set. Limits describe the create configuration, not measured throughput. Never a secret.",
                   "type": "object"
@@ -10734,6 +10890,7 @@
                   "enum": [
                     "creating",
                     "running",
+                    "idle",
                     "stopped",
                     "failed",
                     "unknown",
@@ -16563,6 +16720,18 @@
           }
         },
         {
+          "name": "runtime",
+          "required": false,
+          "schema": {
+            "description": "Execution runtime selected by the owner approval.",
+            "enum": [
+              "incus",
+              "firecracker"
+            ],
+            "type": "string"
+          }
+        },
+        {
           "name": "secrets",
           "required": false,
           "schema": {
@@ -21116,6 +21285,16 @@
             "default": false,
             "description": "With public reach and a configured Cloudflare tunnel, adopt an unmanaged CNAME for this exact hostname once.",
             "type": "boolean"
+          }
+        },
+        {
+          "name": "pathPrefix",
+          "required": false,
+          "schema": {
+            "description": "HTTP path prefix for a Firecracker workload route.",
+            "maxLength": 1024,
+            "pattern": "^/",
+            "type": "string"
           }
         },
         {

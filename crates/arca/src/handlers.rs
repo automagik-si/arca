@@ -1857,6 +1857,20 @@ impl ToolHandler for ActionPropose {
         if self.node.as_ref().is_some_and(|node| node.incus.is_none()) {
             match action {
                 ActionKind::GithubLink | ActionKind::HostNetworkRestore => {}
+                ActionKind::ServiceCreate
+                | ActionKind::ServiceRemove
+                | ActionKind::FunctionCreate
+                | ActionKind::FunctionRemove
+                | ActionKind::RouteAdd
+                | ActionKind::RouteRemove
+                    if self
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.workloads.is_some()) => {}
+                action
+                    if action.is_lifecycle()
+                        && workload_handlers::power_target(&*lock(&self.kernel)?, &payload)
+                            .is_some() => {}
                 action if action.is_lifecycle() => {
                     self.lifecycle
                         .as_deref()
@@ -2101,7 +2115,11 @@ impl ToolHandler for ActionPropose {
             match &self.node {
                 Some(node) => {
                     let entries = lock(&self.kernel)?.entries().to_vec();
-                    service_reconfigure::check_proposal(node, &entries, &payload)?
+                    if payload.get("runtime").is_some() {
+                        workload_handlers::bind_switch(node, &entries, &payload)?
+                    } else {
+                        service_reconfigure::check_proposal(node, &entries, &payload)?
+                    }
                 }
                 None => {
                     let mut payload = payload;
@@ -2131,7 +2149,9 @@ impl ToolHandler for ActionPropose {
         // A create whose image is on a registry this node holds a credential for names that registry, so the card
         // says where the credential will rest and the approval binds it.
         let payload = match (action, &self.node) {
-            (ActionKind::ServiceCreate | ActionKind::FunctionCreate, Some(node)) => {
+            (ActionKind::ServiceCreate | ActionKind::FunctionCreate, Some(node))
+                if payload["runtime"] != "firecracker" =>
+            {
                 function_handlers::with_registry(node, action, payload)?
             }
             _ => payload,
@@ -2151,7 +2171,9 @@ impl ToolHandler for ActionPropose {
         if let Some(storage) = storage {
             crate::storage::check_proposal(storage, action, &payload, now)?;
         }
-        if action.is_lifecycle() {
+        if action.is_lifecycle()
+            && workload_handlers::power_target(&*lock(&self.kernel)?, &payload).is_none()
+        {
             // The kernel's lock is held for the lookup only: the instance read takes it again.
             let project = {
                 let kernel = lock(&self.kernel)?;
@@ -4941,6 +4963,9 @@ fn enrich_service_create(
     card_uses: &mut Option<String>,
     now: u64,
 ) -> Result<Value, CallError> {
+    if let Some(bound) = workload_handlers::bind_app_create(cfg, entries, payload)? {
+        return Ok(bound);
+    }
     let socket = incus_socket(cfg, "service_create")?;
     // First, as in the create: the tenant the proposal names, and what the node's config and records refuse before
     // any template is read.
@@ -6784,6 +6809,8 @@ mod service_omni;
 mod service_reach;
 #[path = "service_routes.rs"]
 mod service_routes;
+#[path = "workload_handlers.rs"]
+pub(crate) mod workload_handlers;
 pub use service_follow::{
     Attestation, FollowEdges, Followed, Follower, Version as ReleaseVersion, spawn_follower,
 };
@@ -6966,6 +6993,7 @@ fn service_handlers_with_reach_and_exec(
         "service_list",
         "service_status",
         "service_logs",
+        "service_app_control",
         "service_remove",
         "service_update",
         "service_reconfigure",
@@ -8010,6 +8038,9 @@ pub(crate) fn adopted_config(
         });
     }
     Some(crate::service::ServiceConfig {
+        runtime: crate::service::Runtime::Incus,
+        workload_app: None,
+        workload_routes: BTreeMap::new(),
         id: None,
         name: name.to_string(),
         template: template.to_string(),
@@ -8382,6 +8413,9 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
     )
     .map_err(service_template_error)?;
     Ok(crate::service::ServiceConfig {
+        runtime: crate::service::Runtime::Incus,
+        workload_app: None,
+        workload_routes: BTreeMap::new(),
         id: Some(crate::service::fresh_id().map_err(|_| internal())?),
         name: parts.name.to_string(),
         template: parts.template.name.clone(),
@@ -8472,6 +8506,9 @@ fn vm_service_config(
         ),
     };
     Ok(crate::service::ServiceConfig {
+        runtime: crate::service::Runtime::Incus,
+        workload_app: None,
+        workload_routes: BTreeMap::new(),
         id: Some(crate::service::fresh_id().map_err(|_| internal())?),
         name: name.to_string(),
         template: template.name.clone(),
@@ -8888,6 +8925,9 @@ impl ToolHandler for ServiceHandler {
                 if up { "up" } else { "down" },
             )));
         }
+        if let Some(answer) = self.workload_call(&args, caller)? {
+            return Ok(answer);
+        }
         require_incus(&self.cfg, self.verb)?;
         if self.verb == "reach_list" {
             if caller.scope < Scope::Doctor {
@@ -8936,6 +8976,9 @@ impl ToolHandler for ServiceHandler {
         }
         if let Some(refusal) = service_external::recorded_refusal(&self.cfg, self.verb, &args) {
             return Err(refusal);
+        }
+        if let Some(answer) = self.workload_call(&args, caller)? {
+            return Ok(answer);
         }
         self.call_service(ServiceCall::LogStream(args), caller, self.verb)
     }
@@ -9004,6 +9047,7 @@ impl ServiceHandler {
                 "templateDigest",
                 // What a proposal is given when it is made: the `raw.lxc` lines the template gives, for the card.
                 "rawLxc",
+                "runtime",
             ],
             "service_status" => &["name"],
             "service_logs" => &["name", "lines"],
@@ -9044,6 +9088,7 @@ impl ServiceHandler {
             "function_create" => &[
                 "name",
                 "kind",
+                "runtime",
                 "image",
                 "digest",
                 "command",
@@ -9449,6 +9494,13 @@ impl ServiceHandler {
                     // rows below never show it as an instance nobody recorded.
                     if config.function.is_some() {
                         continue;
+                    }
+                    if !config.runtime.is_incus() {
+                        let workloads = lock(&self.kernel)?.workloads.clone();
+                        if let Some(workloads) = workloads {
+                            views.push(workload_handlers::app_view(&workloads, config));
+                            continue;
+                        }
                     }
                     let workspace = config
                         .backend

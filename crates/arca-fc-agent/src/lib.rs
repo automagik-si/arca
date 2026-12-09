@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod rng;
 mod workload;
-pub use workload::{AllowedSignal, AppStart, MAX_INVOKE_PAYLOAD};
+pub use workload::{AllowedSignal, AppStart, FunctionStart, MAX_INVOKE_PAYLOAD};
 pub mod system;
 
 /// The vsock port the agent listens on.
@@ -64,6 +64,8 @@ pub enum Request {
     },
     Invoke {
         payload: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<FunctionStart>,
     },
 }
 
@@ -414,7 +416,7 @@ pub trait Guest: Send + Sync {
     fn app_exec(&self, _: &str) -> Result<(), String> {
         Err("app exec is unavailable".into())
     }
-    fn invoke(&self, _: &[u8]) -> Result<(), String> {
+    fn invoke(&self, _: &[u8], _: Option<&FunctionStart>) -> Result<(), String> {
         Err("function invoke is unavailable".into())
     }
 }
@@ -526,11 +528,13 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
         }
         Ok(Request::AppStart(start)) => {
             // The command settings and any errors from the guest may contain secrets.
-            result(
-                guest
-                    .app_start(&start)
-                    .map_err(|_| "app start failed".into()),
-            )
+            result(guest.app_start(&start).map_err(|why| {
+                if why == workload::INVALID_ACCOUNT {
+                    why
+                } else {
+                    "app start failed".into()
+                }
+            }))
         }
         Ok(Request::Health {}) => Response {
             ready: Some(guest.app_health()),
@@ -542,10 +546,12 @@ pub fn serve<S: Read + Write>(stream: S, guest: &dyn Guest) -> io::Result<()> {
         Ok(Request::Invoke { .. }) if !guest.workload_identified() => {
             Response::failed("function invoke requires identity".into())
         }
-        Ok(Request::Invoke { payload }) if payload.len() > MAX_INVOKE_PAYLOAD => {
+        Ok(Request::Invoke { payload, .. }) if payload.len() > MAX_INVOKE_PAYLOAD => {
             Response::failed("function payload exceeds its size limit".into())
         }
-        Ok(Request::Invoke { payload }) => result(guest.invoke(&payload)),
+        Ok(Request::Invoke { payload, settings }) => {
+            result(guest.invoke(&payload, settings.as_ref()))
+        }
     };
     let mut text = serde_json::to_string(&answer).map_err(io::Error::other)?;
     text.push('\n');
@@ -950,7 +956,7 @@ mod tests {
         fn app_start(&self, _: &AppStart) -> Result<(), String> {
             Ok(())
         }
-        fn invoke(&self, _: &[u8]) -> Result<(), String> {
+        fn invoke(&self, _: &[u8], _: Option<&FunctionStart>) -> Result<(), String> {
             Ok(())
         }
     }
@@ -966,7 +972,10 @@ mod tests {
             recorded: Recorded::default(),
         };
         let start = Request::AppStart(crate::workload::app_fixture());
-        let invoke = Request::Invoke { payload: vec![1] };
+        let invoke = Request::Invoke {
+            payload: vec![1],
+            settings: None,
+        };
         let failed_identity = Request::Identity(Identity {
             seed: String::new(),
             ..identity()
@@ -994,6 +1003,7 @@ mod tests {
         assert!(round(&function, &Request::Logs).1.is_some());
         let oversized = Request::Invoke {
             payload: vec![0; MAX_INVOKE_PAYLOAD + 1],
+            settings: None,
         };
         assert!(!round(&function, &oversized).0.ok);
     }

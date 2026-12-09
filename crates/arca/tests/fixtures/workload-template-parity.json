@@ -1,0 +1,111 @@
+{
+  "arca-edge": {
+    "image": "ghcr.io/automagik-si/arca-edge",
+    "digest": "sha256:ffc1b7a09cdfc429993b46e20a4aab53cf280b2ed2e60b2eb09314bf510627bd",
+    "ports": [
+      443,
+      8080
+    ],
+    "health": {
+      "port": 443
+    },
+    "data": {
+      "path": "/data",
+      "uid": 0,
+      "gid": 0,
+      "size": "1GiB"
+    },
+    "env": {
+      "CLOUDFLARE_API_TOKEN": "{{secret:CLOUDFLARE_API_TOKEN}}",
+      "TS_AUTHKEY": "{{secret:TS_AUTHKEY}}"
+    },
+    "secrets": [
+      "CLOUDFLARE_API_TOKEN",
+      "CLOUDFLARE_INGRESS_TOKEN",
+      "TS_AUTHKEY"
+    ],
+    "optionalSecrets": [
+      "TS_AUTHKEY"
+    ],
+    "provides": {
+      "env": {
+        "ARCA_EDGE_TARGET": "{{host}}:{{port}}",
+        "ARCA_EDGE_TUNNEL_TARGET": "{{host}}:8080"
+      }
+    }
+  },
+  "tailscale": {
+    "image": "docker.io/tailscale/tailscale",
+    "digest": "sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4",
+    "ports": [],
+    "health": null,
+    "data": {
+      "path": "/data",
+      "uid": 0,
+      "gid": 0,
+      "size": "1GiB"
+    },
+    "env": {
+      "TS_AUTHKEY": "{{secret:TS_AUTHKEY}}",
+      "TS_TARGET": "{{secret:TS_TARGET}}",
+      "TS_HOSTNAME": "{{name}}",
+      "TS_STATE_DIR": "/data",
+      "TS_USERSPACE": "true",
+      "TS_AUTH_ONCE": "true"
+    },
+    "secrets": [
+      "TS_AUTHKEY",
+      "TS_TARGET"
+    ],
+    "optionalSecrets": [
+      "TS_AUTHKEY",
+      "TS_TARGET"
+    ],
+    "provides": null
+  },
+  "cloudflare-tunnel": {
+    "image": "docker.io/cloudflare/cloudflared",
+    "digest": "sha256:4955524aeaa379e154023d5a027c250f7b35041a2e7e950cf13f144bc9b9c5ba",
+    "ports": [],
+    "health": null,
+    "data": null,
+    "env": {
+      "TUNNEL_TOKEN": "{{secret:TUNNEL_TOKEN}}"
+    },
+    "secrets": [
+      "TUNNEL_TOKEN"
+    ],
+    "optionalSecrets": null,
+    "provides": null
+  },
+  "omni-api": {
+    "image": "ghcr.io/automagik-si/omni-api",
+    "digest": "sha256:9fd753e29af5fc6b3d0967322e6679b794641fbfb7cee2167f8cdd198b36457d",
+    "ports": [
+      8882
+    ],
+    "health": {
+      "port": 8882
+    },
+    "data": {
+      "path": "/app/data",
+      "uid": 1000,
+      "gid": 1000,
+      "size": "10GiB"
+    },
+    "env": {
+      "OMNI_API_KEY": "{{secret:OMNI_API_KEY}}"
+    },
+    "secrets": [
+      "OMNI_API_KEY",
+      "telegram_bot_token",
+      "whatsapp_phone_number"
+    ],
+    "optionalSecrets": null,
+    "provides": {
+      "env": {
+        "OMNI_API_URL": "http://{{host}}:{{port}}"
+      }
+    }
+  }
+}

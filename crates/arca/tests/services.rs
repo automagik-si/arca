@@ -1296,6 +1296,8 @@ fn hand_instance(name: &str, project: &str, devices: Value) -> Value {
 
 fn source_template(kind: &str, image: &str, digest: Option<&str>) -> service::Template {
     service::Template {
+        runtime: service::Runtime::Incus,
+        firecracker: None,
         name: "probe".into(),
         kind: kind.into(),
         image: image.into(),

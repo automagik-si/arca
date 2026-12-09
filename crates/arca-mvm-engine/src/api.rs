@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn workload_root_pmem_is_read_only_with_a_separate_writable_disk() {
-        let image = WorkloadImage::parse(&format!("{}.erofs", "ab".repeat(32))).unwrap();
+        let image = WorkloadImage::parse(&format!("{}.v1.erofs", "ab".repeat(32))).unwrap();
         let mut calls = Vec::new();
         boot_workload_with(1, 128, "tap", WorkloadRole::App, &image, |path, body| {
             calls.push((path.to_owned(), body));
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn squashfs_is_a_read_only_virtio_block_device_before_scratch() {
-        let image = WorkloadImage::parse(&format!("{}.squashfs", "ab".repeat(32))).unwrap();
+        let image = WorkloadImage::parse(&format!("{}.v1.squashfs", "ab".repeat(32))).unwrap();
         let mut calls = Vec::new();
         boot_workload_with(
             1,

@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arca_mvm_engine::LaunchError;
-use arca_mvm_engine::image::{BuiltImage, FilesystemBuilder, ImageBuilder, LayerSource, Platform};
+use arca_mvm_engine::image::{
+    BuiltImage, FilesystemBuilder, ImageBuilder, ImageConfig, LayerSource, Platform, image_config,
+};
 use reqwest::{Client, Response, StatusCode, Url, header};
 use serde::Deserialize;
 use tokio::runtime::Handle;
@@ -24,8 +26,42 @@ pub async fn build_registry_image(
     images_dir: PathBuf,
     builder: FilesystemBuilder,
 ) -> Result<BuiltImage, LaunchError> {
+    build_registry(reference, platform, images_dir, builder, false)
+        .await
+        .map(|(image, _)| image)
+}
+
+pub(crate) async fn build_registry_workload(
+    reference: &str,
+    platform: Platform<'_>,
+    images_dir: PathBuf,
+) -> Result<(BuiltImage, ImageConfig), LaunchError> {
+    let (image, config) = build_registry(
+        reference,
+        platform,
+        images_dir,
+        FilesystemBuilder::default(),
+        true,
+    )
+    .await?;
+    Ok((image, config.expect("requested OCI config")))
+}
+
+async fn build_registry(
+    reference: &str,
+    platform: Platform<'_>,
+    images_dir: PathBuf,
+    builder: FilesystemBuilder,
+    config: bool,
+) -> Result<(BuiltImage, Option<ImageConfig>), LaunchError> {
     let (location, digest) = reference.split_once('@').ok_or_else(invalid_reference)?;
     let (registry, repository) = location.split_once('/').ok_or_else(invalid_reference)?;
+    // OCI references use docker.io as the canonical name for Docker Hub.
+    let registry = if registry == "docker.io" {
+        "registry-1.docker.io"
+    } else {
+        registry
+    };
     let mut base =
         Url::parse(&format!("https://{registry}/v2/")).map_err(|_| invalid_reference())?;
     if !base.username().is_empty()
@@ -56,16 +92,16 @@ pub async fn build_registry_image(
         platform.variant.map(str::to_owned),
     );
     tokio::task::spawn_blocking(move || {
-        builder.build(
-            &source,
-            &digest,
-            &Platform {
-                os: &os,
-                architecture: &architecture,
-                variant: variant.as_deref(),
-            },
-            &images_dir,
-        )
+        let platform = Platform {
+            os: &os,
+            architecture: &architecture,
+            variant: variant.as_deref(),
+        };
+        let config = config
+            .then(|| image_config(&source, &digest, &platform))
+            .transpose()?;
+        let image = builder.build(&source, &digest, &platform, &images_dir)?;
+        Ok((image, config))
     })
     .await
     .map_err(registry_error)?

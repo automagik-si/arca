@@ -10,7 +10,7 @@ mod pull;
 mod tar;
 
 pub use erofs::FilesystemBuilder;
-pub use pull::{LayerSource, Platform};
+pub use pull::{ImageConfig, LayerSource, Platform, image_config};
 
 use std::path::{Path, PathBuf};
 
@@ -31,7 +31,7 @@ impl ImageFormat {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltImage {
     pub path: PathBuf,
     pub format: ImageFormat,

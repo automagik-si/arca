@@ -1369,6 +1369,15 @@ impl ToolHandler for LifecycleHandler {
                 verb: self.action.as_str().to_string(),
             });
         }
+        if let Some(answer) = crate::handlers::workload_handlers::power(
+            &self.kernel,
+            self.action,
+            &args,
+            caller,
+            (self.clock)(),
+        )? {
+            return Ok(answer);
+        }
         let Some(lifecycle) = &self.lifecycle else {
             return Err(disabled());
         };

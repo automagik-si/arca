@@ -177,7 +177,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 125] = [
+static VERBS: [Verb; 126] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -582,6 +582,21 @@ static VERBS: [Verb; 125] = [
         params: group_remove_params,
         result: group_change_result,
         target: Target::Node,
+    },
+    Verb {
+        name: "service_app_control",
+        summary: "Send a fixed signal or run a command by its approved template ID in a running Firecracker app. Requires an admin token.",
+        class: VerbClass::L,
+        min_scope: Scope::Admin,
+        writes: true,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: summary_service_app_control,
+        cut: no_cut,
+        params: service_app_control_params,
+        result: service_secret_set_result,
+        target: Target::Service("name"),
     },
     Verb {
         name: "service_logs",
@@ -2481,6 +2496,7 @@ fn route_add_params() -> Value {
         "additionalProperties": false,
         "properties": {
             "hostname": hostname_schema(),
+            "pathPrefix": { "type": "string", "maxLength": 1024, "pattern": "^/", "description": "HTTP path prefix for a Firecracker workload route." },
             "adopt_unmanaged_dns": {
                 "description": "With public reach and a configured Cloudflare tunnel, adopt an unmanaged CNAME for this exact hostname once.",
                 "type": "boolean",
@@ -4069,6 +4085,7 @@ fn function_create_params_base() -> Value {
     json!({
         "additionalProperties": false,
         "properties": {
+            "runtime": { "enum": ["incus", "firecracker"], "type": "string", "description": "Execution runtime selected by the owner approval." },
             "approval": {
                 "description": "The one-shot grant of the approved action proposal. The owner approves the proposal; this verb is not called with an approval of its own.",
                 "maxLength": 16384,
@@ -6451,6 +6468,7 @@ pub fn service_view_schema() -> Value {
     json!({
         "additionalProperties": false,
         "properties": {
+            "runtime": { "enum": ["incus", "firecracker"], "type": "string" },
             "note": {
                 "description": "Present when there is something to know about how this row was read: on a node that only looks, an instance of the service project that this node holds no record of is shown as it is and marked \"not recorded by this node\".",
                 "maxLength": 200,
@@ -6631,7 +6649,7 @@ pub fn service_view_schema() -> Value {
                 "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd \
                     did not create, which it leaves alone. For a recorded program: recorded in service_list, where \
                     nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
-                "enum": ["creating", "running", "stopped", "failed", "unknown", "recorded", "up", "down"],
+                "enum": ["creating", "running", "idle", "stopped", "failed", "unknown", "recorded", "up", "down"],
                 "type": "string"
             },
             "template": {
@@ -6875,6 +6893,7 @@ fn service_create_params_base() -> Value {
     json!({
         "additionalProperties": false,
         "properties": {
+            "runtime": { "enum": ["incus", "firecracker"], "type": "string", "description": "Execution runtime selected by the owner approval." },
             "name": service_name_schema("The service name (1-40 of a-z, 0-9 and inner \"-\", starting with a letter)."),
             "template": {
                 "description": "The template's name.",
@@ -7681,6 +7700,23 @@ pub fn summary_service_remove(_: &Value) -> String {
     "Service removed.".to_string()
 }
 
+fn summary_service_app_control(_: &Value) -> String {
+    "Firecracker app operation completed".into()
+}
+
+fn service_app_control_params() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "name": service_name_schema("The Firecracker app."),
+            "signal": { "enum": ["hup", "term", "usr1", "usr2"], "type": "string" },
+            "exec": { "pattern": "^[A-Za-z0-9-]{1,64}$", "type": "string" }
+        },
+        "required": ["name"]
+    })
+}
+
 fn service_logs_params() -> Value {
     with_tenant(service_logs_params_base())
 }
@@ -7895,6 +7931,8 @@ fn service_reconfigure_params() -> Value {
     with_tenant(with_confirm(json!({
         "additionalProperties": false,
         "properties": {
+            "runtimeTemplateDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The template content digest bound by a Firecracker runtime-change approval." },
+            "runtime": { "enum": ["incus", "firecracker"], "type": "string", "description": "Execution runtime selected by the owner approval." },
             "approval": {
                 "description": "The one-shot grant of the approved action proposal. The owner approves the proposal; this verb is not called with an approval of its own.",
                 "maxLength": 16384,

@@ -322,6 +322,14 @@ pub enum Command {
         slot: u32,
         users: u32,
     },
+    /// Copies one unprivileged OCI build from stdin into the protected image store.
+    PublishWorkloadImage(WorkloadImage),
+    /// Provisions an ext4 volume under the protected pool directory.
+    WorkloadVolume {
+        pool: String,
+        name: String,
+        bytes: u64,
+    },
     /// Stages the OCI image and data disk before boot or snapshot load.
     JailImage {
         pool: String,
@@ -516,6 +524,24 @@ impl Command {
                     subnet,
                 }
             }
+            ["publish-workload-image", image] => {
+                Self::PublishWorkloadImage(WorkloadImage::parse(image)?)
+            }
+            ["workload-volume", pool, name, bytes] => {
+                let bytes = number::<u64>(bytes, "volume size")?;
+                if !(16 << 20..=1 << 40).contains(&bytes) || bytes % 4096 != 0 {
+                    return Err("invalid workload volume size".into());
+                }
+                let name = file_ok(name)?;
+                if !name.ends_with(".ext4") {
+                    return Err("invalid workload volume name".into());
+                }
+                Self::WorkloadVolume {
+                    pool: pool_ok(pool)?,
+                    name,
+                    bytes,
+                }
+            }
             ["jail-image", pool, name, image, data_kind, data_name] => Self::JailImage {
                 pool: pool_ok(pool)?,
                 name: name_ok(pool, name)?,
@@ -644,6 +670,15 @@ impl Command {
                 subnet.to_string(),
                 slot.to_string(),
                 users.to_string(),
+            ],
+            Self::PublishWorkloadImage(image) => {
+                vec!["publish-workload-image".into(), image.name().into()]
+            }
+            Self::WorkloadVolume { pool, name, bytes } => vec![
+                "workload-volume".into(),
+                pool.clone(),
+                name.clone(),
+                bytes.to_string(),
             ],
             Self::JailImage {
                 pool,
@@ -2056,6 +2091,10 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 uid,
             )?;
             Ok(json!({ "root": root, "reflink": reflink }).to_string())
+        }
+        Command::PublishWorkloadImage(image) => workload::publish(settings, image),
+        Command::WorkloadVolume { pool, name, bytes } => {
+            workload::provision(settings, pool, name, *bytes)
         }
         Command::JailImage {
             pool,

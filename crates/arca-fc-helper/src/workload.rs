@@ -1,8 +1,10 @@
 //! Install OCI image backing files at the paths recorded by Firecracker.
 //! The same operation precedes both boot and snapshot load.
 
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read as _};
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use crate::{
@@ -27,21 +29,18 @@ pub struct WorkloadImage {
 impl WorkloadImage {
     pub fn parse(name: &str) -> Result<Self, String> {
         let (digest, suffix) = name.split_once('.').ok_or("invalid OCI image file name")?;
-        let extension = match suffix.split_once('.') {
-            Some((version, extension)) => {
-                let number = version
-                    .strip_prefix('v')
-                    .ok_or("invalid OCI image file version")?;
-                if number.is_empty()
-                    || number.starts_with('0')
-                    || !number.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return Err("invalid OCI image file version".into());
-                }
-                extension
-            }
-            None => suffix,
-        };
+        let (version, extension) = suffix
+            .split_once('.')
+            .ok_or("missing OCI image file version")?;
+        let number = version
+            .strip_prefix('v')
+            .ok_or("invalid OCI image file version")?;
+        if number.is_empty()
+            || number.starts_with('0')
+            || !number.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err("invalid OCI image file version".into());
+        }
         let format = match extension {
             "erofs" => WorkloadImageFormat::Erofs,
             "squashfs" => WorkloadImageFormat::Squashfs,
@@ -139,6 +138,103 @@ fn protected(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn publish(settings: &Settings, image: &WorkloadImage) -> Result<String, String> {
+    let _lock = start_lock(settings)?;
+    let path = settings.images.join(image.name());
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() != 0 && meta.mode() & 0o777 == 0o444 => {
+            return Ok(String::new());
+        }
+        Ok(_) => return Err("unsafe existing workload image".into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    let temporary = settings.images.join(format!(".{}.part", image.name()));
+    staged(&temporary, &path, |file| {
+        const MAX_IMAGE: u64 = 5 << 30;
+        let bytes = io::copy(&mut io::stdin().lock().take(MAX_IMAGE + 1), &mut &*file)
+            .map_err(|err| err.to_string())?;
+        if bytes == 0 || bytes > MAX_IMAGE {
+            return Err("invalid workload image size".into());
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o444))
+            .map_err(|err| err.to_string())
+    })
+}
+
+pub(crate) fn provision(
+    settings: &Settings,
+    pool: &str,
+    name: &str,
+    bytes: u64,
+) -> Result<String, String> {
+    let _lock = start_lock(settings)?;
+    if !crate::pool_ranges(settings)?.contains_key(pool) {
+        return Err("unknown workload pool".into());
+    }
+    let parent = settings.store.join(".workload-data");
+    let dir = parent.join(pool);
+    for path in [&parent, &dir] {
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        protected(path)?;
+    }
+    let path = dir.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta)
+            if meta.is_file()
+                && meta.len() == bytes
+                && meta.nlink() == 1
+                && meta.mode() & 0o777 == 0o600 =>
+        {
+            return Ok(String::new());
+        }
+        Ok(_) => return Err("workload volume size differs or the volume is attached".into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    let temporary = dir.join(format!(".{name}.part"));
+    staged(&temporary, &path, |file| {
+        file.set_len(bytes).map_err(|err| err.to_string())?;
+        let path = temporary
+            .to_str()
+            .ok_or("workload volume path is not UTF-8")?;
+        crate::sh("/usr/sbin/mkfs.ext4", &["-F", "-q", "-m", "0", path])
+    })
+}
+
+fn staged(
+    temporary: &Path,
+    target: &Path,
+    write: impl FnOnce(&File) -> Result<(), String>,
+) -> Result<String, String> {
+    // The caller holds the helper's lock and the staging directory is protected.
+    match fs::remove_file(temporary) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temporary)
+        .map_err(|err| err.to_string())?;
+    let publish = || -> io::Result<()> {
+        file.sync_all()?;
+        fs::rename(temporary, target)?;
+        File::open(target.parent().expect("workload store path"))?.sync_all()
+    };
+    let result = write(&file).and_then(|()| publish().map_err(|err| err.to_string()));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result.map(|()| String::new())
+}
+
 fn data_disk(
     settings: &Settings,
     pool: &str,
@@ -219,27 +315,24 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn workload_device_arguments_only_accept_pinned_images_and_named_ext4_disks() {
         let digest = "ab".repeat(32);
-        let image = format!("{digest}.erofs");
+        let image = format!("{digest}.v1.erofs");
         let parse = |image: &str, kind: &str, disk: &str| {
             crate::Command::parse(
                 &["jail-image", "test", "test-job", image, kind, disk].map(str::to_owned),
             )
         };
-        for name in [
-            &image,
-            &format!("{digest}.v1.erofs"),
-            &format!("{digest}.v1.squashfs"),
-        ] {
+        for name in [&image, &format!("{digest}.v1.squashfs")] {
             let command = parse(name, "scratch", "empty.ext4").unwrap();
             assert_eq!(command, crate::Command::parse(&command.args()).unwrap());
         }
         for suffix in [
+            "erofs",
+            "squashfs",
             "v.erofs",
             "v0.erofs",
             "v01.erofs",

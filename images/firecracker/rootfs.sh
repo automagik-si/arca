@@ -42,6 +42,7 @@ CI_PACKAGES=(
   libglib2.0-0t64
   libnspr4
   libnss3
+  libnss-systemd
   libpango-1.0-0
   libx11-6
   libxcb1
@@ -64,7 +65,7 @@ SOURCE=$1 OUT=$2 AGENT=$3
 [ -x "$AGENT" ] || { echo "rootfs: $AGENT is not an executable" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "rootfs: run it as root (it mounts file systems)" >&2; exit 2; }
 
-work=$(mktemp -d /tmp/arca-rootfs.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/arca-rootfs.XXXXXX")
 src=$work/src dst=$work/dst
 mkdir -p "$src" "$dst"
 unmount_chroot_fs() {
@@ -111,7 +112,11 @@ mount -o loop "$OUT" "$dst"
 r=$dst
 
 # One root file system on the first virtio disk; no EFI partition, no swap.
-printf 'LABEL=arca-root / ext4 defaults 0 1\n' >"$r/etc/fstab"
+if [ "${ARCA_WORKLOAD_ROOTFS:-0}" = 1 ]; then
+  printf 'LABEL=arca-root / ext4 ro 0 0\n' >"$r/etc/fstab"
+else
+  printf 'LABEL=arca-root / ext4 defaults 0 1\n' >"$r/etc/fstab"
+fi
 
 # cloud-init looks for a data source no microVM has; netplan would ask DHCP for an address the agent sets.
 mkdir -p "$r/etc/cloud"
@@ -144,6 +149,26 @@ if [ "${#missing_pkgs[@]}" -gt 0 ]; then
   unmount_chroot_fs
 fi
 
+# App and function units use transient accounts from systemd's user database.
+systemd_version=$(chroot "$r" dpkg-query -W -f='${Version}' systemd)
+if ! dpkg --compare-versions "$systemd_version" ge 254; then
+  echo "rootfs: workload supervisor requires systemd >= 254" >&2
+  exit 1
+fi
+for database in passwd group; do
+  if ! grep -Eq "^$database:[[:space:]]+([^#]*[[:space:]])?systemd([[:space:]]|$)" "$r/etc/nsswitch.conf"; then
+    sed -i "/^$database:/s/$/ systemd/" "$r/etc/nsswitch.conf"
+  fi
+  if ! awk -v key="$database:" '$1 == key { for (i = 2; i <= NF; i++) if ($i == "systemd") found = 1 } END { exit !found }' "$r/etc/nsswitch.conf"; then
+    echo "rootfs: missing systemd NSS source for $database" >&2
+    exit 1
+  fi
+done
+if grep -Eq '^arca-[ug][^:]*:' "$r/etc/passwd" "$r/etc/group"; then
+  echo "rootfs: arca-u* and arca-g* are reserved for transient workload accounts" >&2
+  exit 1
+fi
+
 # Pre-bake pinned cargo-nextest (verified by SHA-256) into /usr/local/bin/cargo-nextest on x86_64.
 if [ "$(uname -m)" = "x86_64" ] && { [ ! -x "$r/usr/local/bin/cargo-nextest" ] ||
   [ "$(chroot "$r" /usr/local/bin/cargo-nextest --version 2>/dev/null | awk 'NR == 1 { print $2 }')" != "$NEXTEST_VERSION" ]; }; then
@@ -168,6 +193,13 @@ mask() {
 mask arca-runner.service systemd-resolved.service systemd-networkd-wait-online.service \
   apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service motd-news.timer \
   fwupd-refresh.timer snapd.service snapd.socket snapd.seeded.service incus-agent.service
+
+if [ "${ARCA_WORKLOAD_ROOTFS:-0}" = 1 ]; then
+  mask docker.service docker.socket containerd.service
+  mkdir -p "$r/etc/sysctl.d"
+  # Workloads have an empty capability bounding set in their own guest.
+  printf 'net.ipv4.ip_unprivileged_port_start = 0\n' >"$r/etc/sysctl.d/60-arca-workload.conf"
+fi
 
 install -D -m 0755 "$AGENT" "$r/usr/local/sbin/arca-fc-agent"
 cat >"$r/etc/systemd/system/arca-fc-agent.service" <<'UNIT'

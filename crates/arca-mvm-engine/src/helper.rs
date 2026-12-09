@@ -12,6 +12,15 @@ pub trait Helper: Send + Sync + 'static {
     /// Runs one command and returns what it printed.
     fn run(&self, command: &Command) -> Result<String, LaunchError>;
 
+    fn publish_workload(
+        &self,
+        image: &WorkloadImage,
+        _file: std::fs::File,
+    ) -> Result<(), LaunchError> {
+        self.run(&Command::PublishWorkloadImage(image.clone()))
+            .map(|_| ())
+    }
+
     /// Waits for the workspace to exit. Returns false only for a confirmed timeout.
     fn wait_for_workspace_exit(&self, id: &str) -> Result<bool, LaunchError> {
         let answer = self.run(&Command::Workspace(WorkspaceCommand::Wait(id.into())))?;
@@ -50,6 +59,21 @@ impl Helper for ExecHelper {
         let args = command.args();
         let output = self.output(&args)?;
         answer(&args[0], &output)
+    }
+
+    fn publish_workload(
+        &self,
+        image: &WorkloadImage,
+        file: std::fs::File,
+    ) -> Result<(), LaunchError> {
+        let args = Command::PublishWorkloadImage(image.clone()).args();
+        let output = std::process::Command::new(&self.program[0])
+            .args(&self.program[1..])
+            .args(&args)
+            .stdin(Stdio::from(file))
+            .output()
+            .map_err(|err| LaunchError(format!("publishing workload image: {err}")))?;
+        answer(&args[0], &output).map(|_| ())
     }
 
     fn wait_for_workspace_exit(&self, id: &str) -> Result<bool, LaunchError> {

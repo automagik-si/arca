@@ -113,7 +113,7 @@ pub struct FunctionRunner {
     kernel: Arc<Mutex<Kernel>>,
     cfg: Arc<NodeConfig>,
     clock: Clock,
-    writer: FunctionRun,
+    writer: Option<FunctionRun>,
     flights: Mutex<BTreeMap<String, Flight>>,
     log: Mutex<RunLog>,
     sequence: AtomicU64,
@@ -145,12 +145,15 @@ impl FunctionRunner {
             [arca_netproject::PROJECT],
             cfg.kernel.droidd_projects.iter().map(String::as_str),
         )?;
-        let incus = cfg.incus.as_ref().ok_or("this node runs without Incus")?;
+        let writer = cfg
+            .incus
+            .as_ref()
+            .map(|incus| FunctionRun::new(incus.socket.clone(), family));
         let dir = cfg.state_dir.join(RUNS_DIR);
         // A run log that cannot be read is not a reason to run nothing: the lines held in memory start empty.
         let log = RunLog::open(dir);
         Ok(FunctionRunner {
-            writer: FunctionRun::new(incus.socket.clone(), family),
+            writer,
             kernel,
             cfg,
             clock,
@@ -312,8 +315,14 @@ impl FunctionRunner {
     /// kernel that is gone, so nobody watches it. It is stopped, and the run log says `interrupted`. Returns the names.
     pub fn sweep(&self) -> Vec<String> {
         let mut stopped = Vec::new();
+        let Some(writer) = self.writer.as_ref() else {
+            return stopped;
+        };
         for (entry, config) in self.functions() {
-            let Ok(seen) = self.writer.read(&config.project, &config.instance) else {
+            if !config.runtime.is_incus() {
+                continue;
+            }
+            let Ok(seen) = writer.read(&config.project, &config.instance) else {
                 continue;
             };
             if seen.is_stopped() {
@@ -330,7 +339,7 @@ impl FunctionRunner {
                 continue;
             }
             let now = (self.clock)();
-            let why = match self.writer.stop(&seen, Duration::ZERO) {
+            let why = match writer.stop(&seen, Duration::ZERO) {
                 Ok(_) => "a run was still going when the kernel started, with nothing watching it: it was stopped".to_string(),
                 Err(error) => format!(
                     "a run was still going when the kernel started, and it could not be stopped: {}",
@@ -514,7 +523,11 @@ impl FunctionRunner {
         let Some(function) = config.function.clone() else {
             return not_started(&config, "the record is not a function's".to_string());
         };
-        let missing = crate::function::missing_secrets(&config);
+        let missing = if config.runtime.is_incus() {
+            crate::function::missing_secrets(&config)
+        } else {
+            Vec::new()
+        };
         if !missing.is_empty() {
             return not_started(
                 &config,
@@ -528,7 +541,51 @@ impl FunctionRunner {
                 ),
             );
         }
-        let seen = match self.writer.read(&config.project, &config.instance) {
+        if config.runtime == crate::service::Runtime::Firecracker {
+            let workloads = lock(&self.kernel).workloads.clone();
+            let Some(workloads) = workloads else {
+                return not_started(&config, "the node has no Firecracker function pool".into());
+            };
+            let started = Instant::now();
+            let output = workloads.handle.block_on(workloads.run_function(
+                config.clone(),
+                Vec::new(),
+                started + crate::workloads::ACTIVATION,
+                ticket.cancel.clone(),
+            ));
+            let output = match output {
+                Ok(output) => output,
+                Err(error) => return not_started(&config, error),
+            };
+            let clean = workload_output(&output.logs, &output.secrets);
+            self.keep_output(&config.name, &ticket.run, &clean);
+            let result = result_line(&clean, &output.secrets);
+            let outcome = match &output.exit {
+                None if ticket.cancel.load(Ordering::SeqCst) => "interrupted",
+                None => "timeout",
+                Some(_) if result.as_ref().is_some_and(|result| result["ok"] == true) => "ok",
+                Some(_) if result.is_some() => "failed",
+                Some(_) => "died",
+            };
+            let measured = Measured {
+                duration_ms: Some(millis(started.elapsed())),
+                ..Measured::default()
+            };
+            return self.line(
+                &ticket.run,
+                &config,
+                ticket.trigger,
+                ticket.started_ms,
+                measured,
+                outcome,
+                result,
+                None,
+            );
+        }
+        let Some(writer) = self.writer.as_ref() else {
+            return not_started(&config, "the node has no Incus runtime".into());
+        };
+        let seen = match writer.read(&config.project, &config.instance) {
             Ok(seen) => seen,
             Err(error) => {
                 return not_started(
@@ -554,7 +611,7 @@ impl FunctionRunner {
                 self.settle.saturating_sub(end.elapsed())
             });
         if !seen.is_stopped() {
-            if let Err(error) = self.writer.stop(&seen, Duration::ZERO) {
+            if let Err(error) = writer.stop(&seen, Duration::ZERO) {
                 return not_started(
                     &config,
                     format!(
@@ -583,7 +640,7 @@ impl FunctionRunner {
         // A registry that asks for a credential gets this node's, read now and handed to the one call that needs it.
         let registry = crate::registry::server_of(&function.image)
             .and_then(|server| crate::registry::credential(&self.cfg, &server));
-        let root = match self.writer.fresh_root(
+        let root = match writer.fresh_root(
             &seen,
             function.fingerprint.as_deref(),
             &config.source,
@@ -603,10 +660,9 @@ impl FunctionRunner {
         };
         let root_ms = millis(rooting.elapsed());
         // A run starts with an empty log, or not at all: what is read after it is then this run's output alone.
-        let cleared = self
-            .writer
+        let cleared = writer
             .clear_output(&seen)
-            .and_then(|()| self.writer.output(&seen));
+            .and_then(|()| writer.output(&seen));
         match cleared {
             Ok(text) if text.trim().is_empty() => {}
             Ok(_) => {
@@ -639,9 +695,9 @@ impl FunctionRunner {
             );
         }
         let begun = Instant::now();
-        if let Err(error) = self.writer.start(&seen) {
+        if let Err(error) = writer.start(&seen) {
             // A start that failed may still have left it running.
-            let _ = self.writer.stop(&seen, Duration::ZERO);
+            let _ = writer.stop(&seen, Duration::ZERO);
             return not_started(
                 &config,
                 format!("Incus did not start it: {}", incus_words(&error)),
@@ -673,14 +729,14 @@ impl FunctionRunner {
             if let Some(cgroup) = &cgroup {
                 measured.sample(cgroup);
             }
-            match self.writer.status(&seen) {
+            match writer.status(&seen) {
                 Ok(status) if status == "Stopped" => break,
                 Ok(_) => failed_reads = 0,
                 Err(_) => {
                     failed_reads += 1;
                     if failed_reads >= LOST_AFTER {
                         ended = Ended::Lost;
-                        let _ = self.writer.stop(&seen, Duration::ZERO);
+                        let _ = writer.stop(&seen, Duration::ZERO);
                         break;
                     }
                 }
@@ -700,7 +756,7 @@ impl FunctionRunner {
             // look still holds what was written.
             looks += 1;
             if looks.is_multiple_of(4)
-                && let Ok(text) = self.writer.output(&seen)
+                && let Ok(text) = writer.output(&seen)
                 && !text.is_empty()
             {
                 kept_output = text;
@@ -708,7 +764,7 @@ impl FunctionRunner {
             std::thread::sleep(self.poll);
         }
         measured.duration_ms = Some(millis(running.elapsed()));
-        let output = match self.writer.output_after_exit(&seen, OUTPUT_PATIENCE) {
+        let output = match writer.output_after_exit(&seen, OUTPUT_PATIENCE) {
             Ok(text) if !text.is_empty() => text,
             _ => kept_output,
         };
@@ -771,6 +827,8 @@ impl FunctionRunner {
 
     fn stop(&self, seen: &InstanceState, grace: Duration) -> Result<bool, String> {
         self.writer
+            .as_ref()
+            .ok_or("the node has no Incus runtime")?
             .stop(seen, grace)
             .map_err(|error| incus_words(&error))
     }
@@ -868,6 +926,10 @@ pub fn function_entries(entries: &[Entry]) -> Vec<(Entry, ServiceConfig)> {
             config.function.is_some().then(|| (entry.clone(), config))
         })
         .collect()
+}
+
+pub(crate) fn workload_output(logs: &[u8], secrets: &[String]) -> String {
+    clean_output(&String::from_utf8_lossy(logs), secrets)
 }
 
 /// A run's output as it is kept and shown: each line cleaned of control sequences, with every known secret value
@@ -1372,5 +1434,23 @@ mod tests {
         assert_eq!(measured.cpu_ms, Some(12));
         assert_eq!(measured.oom_kills, Some(1));
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod workload_log_tests {
+    use super::*;
+
+    #[test]
+    fn workload_logs_match_legacy_console_capture() {
+        let guest_logs = b"running fixture\nresult: fixture\n{\"ok\":true,\"count\":2}\n";
+        let incus_console = "running fixture\r\nresult: fixture\r\n{\"ok\":true,\"count\":2}\r\n";
+        let actual = workload_output(guest_logs, &[]);
+        let reference = clean_output(incus_console, &[]);
+        assert_eq!(actual, reference);
+        assert_eq!(
+            result_line(&actual, &[]),
+            Some(json!({"ok":true,"count":2}))
+        );
     }
 }

@@ -64,6 +64,11 @@ pub(super) fn enrich_function_create(
 ) -> Result<Value, CallError> {
     let payload = function::prepare(payload).map_err(CallError::Invalid)?;
     let definition = function::definition(&payload).map_err(CallError::Invalid)?;
+    if payload["runtime"] == "firecracker" {
+        super::workload_handlers::function_allowed(cfg, &payload)?;
+        name_free(&definition.name, entries)?;
+        return Ok(payload);
+    }
     if cfg.kernel.service_cidr.is_none() {
         return Err(no_managed_network());
     }
@@ -273,7 +278,10 @@ fn providers(
 }
 
 /// One function as `function_list` shows it.
-fn function_view(config: &ServiceConfig, runner: &crate::function_run::FunctionRunner) -> Value {
+pub(super) fn function_view(
+    config: &ServiceConfig,
+    runner: &crate::function_run::FunctionRunner,
+) -> Value {
     let Some(function) = &config.function else {
         return Value::Null;
     };
@@ -372,7 +380,7 @@ impl ServiceHandler {
         }
     }
 
-    fn runner(&self) -> Result<&Arc<crate::function_run::FunctionRunner>, CallError> {
+    pub(super) fn runner(&self) -> Result<&Arc<crate::function_run::FunctionRunner>, CallError> {
         self.functions
             .as_ref()
             .ok_or_else(|| service_refused("this node runs no functions"))
@@ -641,6 +649,9 @@ impl ServiceHandler {
             .map_err(|_| service_refused("the default profile does not name a storage pool"))?;
         let mut changes = ensure_netproject(entries, &self.cfg).map_err(no_service_project)?;
         let mut config = ServiceConfig {
+            runtime: crate::service::Runtime::Incus,
+            workload_app: None,
+            workload_routes: BTreeMap::new(),
             id: None,
             name: name.clone(),
             template: function::TEMPLATE.to_string(),

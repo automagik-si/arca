@@ -32,6 +32,7 @@ arca-mvm-engine = { path = "crates/arca-mvm-engine" }
 arca-netproject = { path = "crates/arca-netproject" }
 arca-postgres = { path = "crates/arca-postgres" }
 arca-providers = { path = "crates/arca-providers" }
+arca-router = { path = "crates/arca-router" }
 arca-reconcile = { path = "crates/arca-reconcile" }
 arca-runners = { path = "crates/arca-runners" }
 arca-storage = { path = "crates/arca-storage" }
@@ -44,6 +45,7 @@ arca-wit = { path = "crates/arca-wit" }
 arca-witness = { path = "crates/arca-witness", default-features = false }
 arca-ws-keeper = { path = "crates/arca-ws-keeper" }
 axum = "=0.8.9"
+hyper = { version = "=1.12.0", default-features = false }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["server-auto", "service", "tokio", "http1"] }
 base64 = "=0.23.1"
 chrono = { version = "=0.4.45", default-features = false }
