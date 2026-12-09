@@ -401,6 +401,76 @@ fn periodic_reconcile_preserves_a_restore_that_startup_would_clean() {
 }
 
 #[test]
+fn a_failed_first_tick_never_undoes_a_start_admitted_meanwhile() {
+    let host = Host::default();
+    let pool = pool(budget());
+    let mut journal = Journal::open(MemoryJournalStore::default()).unwrap();
+    let mut schedule = ReconcileSchedule::default();
+    let now = Instant::now();
+    assert!(
+        schedule
+            .tick(
+                now,
+                &mut journal,
+                || Err(LaunchError("inventory unavailable".into())),
+                &host,
+                &pool,
+            )
+            .is_err()
+    );
+
+    let generation = pool.admit(&mut journal, request(1)).unwrap();
+    advance_start(&mut journal, &host, generation, &START[..2]);
+    let report = schedule
+        .tick(
+            now + Duration::from_secs(1),
+            &mut journal,
+            || Ok(vec![request(1).jail]),
+            &host,
+            &pool,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(report, Default::default());
+    advance_start(&mut journal, &host, generation, &START[2..]);
+    assert_eq!(
+        journal.get(generation).unwrap().state,
+        InstanceState::Running
+    );
+}
+
+#[test]
+fn first_tick_preserves_a_start_admitted_after_explicit_startup_reconcile() {
+    let host = Host::default();
+    let pool = pool(budget());
+    let mut journal = Journal::open(MemoryJournalStore::default()).unwrap();
+    assert_eq!(
+        reconcile(&mut journal, &[], &host, &pool).unwrap(),
+        Default::default()
+    );
+
+    let generation = pool.admit(&mut journal, request(1)).unwrap();
+    advance_start(&mut journal, &host, generation, &START[..2]);
+    let mut schedule = ReconcileSchedule::default();
+    let report = schedule
+        .tick(
+            Instant::now(),
+            &mut journal,
+            || Ok(vec![request(1).jail]),
+            &host,
+            &pool,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(report, Default::default());
+    advance_start(&mut journal, &host, generation, &START[2..]);
+    assert_eq!(
+        journal.get(generation).unwrap().state,
+        InstanceState::Running
+    );
+}
+
+#[test]
 fn reconcile_keeps_a_running_jail_and_releases_missing_resources_on_the_periodic_tick() {
     let host = Host::default();
     let pool = pool(budget());

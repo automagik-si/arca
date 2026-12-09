@@ -100,14 +100,16 @@ fn reconcile_in_mode(
     }
 }
 
-/// Drive this from the controller loop. The first tick sweeps at startup. A
-/// successful sweep schedules another after 30 seconds. A failure remains due.
+/// Drive this from the controller loop.
 #[derive(Default)]
 pub struct ReconcileSchedule {
     last_success: Option<Instant>,
 }
 
 impl ReconcileSchedule {
+    /// Sweep on the first tick and every 30 seconds after a successful sweep.
+    /// Failures remain due. Every sweep preserves in-flight work, and a freshly
+    /// opened journal has no in-flight work to skip during crash recovery.
     pub fn tick(
         &mut self,
         now: Instant,
@@ -122,12 +124,13 @@ impl ReconcileSchedule {
         {
             return Ok(None);
         }
-        let mode = if self.last_success.is_some() {
-            ReconcileMode::Periodic
-        } else {
-            ReconcileMode::Startup
-        };
-        let report = reconcile_in_mode(journal, &existing()?, helper, budget, mode)?;
+        let report = reconcile_in_mode(
+            journal,
+            &existing()?,
+            helper,
+            budget,
+            ReconcileMode::Periodic,
+        )?;
         self.last_success = Some(now);
         Ok(Some(report))
     }
