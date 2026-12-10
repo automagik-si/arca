@@ -2,6 +2,7 @@
 
 mod config;
 pub mod netlink;
+mod placement;
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +15,7 @@ pub use config::{
     DrbdFenceHandlers, DrbdLvmConfig, DrbdNodeSpec, DrbdVolumeBinding, NvmeThinPool, valid_lv_name,
 };
 
-use config::{Registry, RegistryEntry, resource_name};
+use config::{PoolRegistry, Registry, RegistryEntry, resource_name};
 use netlink::{ConnectionInfo, DrbdClient, DrbdCommand, DrbdReply, NetlinkTransport, PeerInfo};
 
 use crate::{
@@ -41,6 +42,9 @@ pub struct DrbdLvmBackend {
     config: DrbdLvmConfig,
     local: usize,
     registry: DurableFile,
+    /// Hot-added thin pools. Readers take it inside the registry lock, so a
+    /// binding never names a pool they cannot see.
+    pools: DurableFile,
     authority: LeaseAuthority,
     runner: Arc<dyn CommandRunner>,
     drbd: DrbdClient,
@@ -52,6 +56,10 @@ impl DrbdLvmBackend {
     /// Allocation ranges and resource directories are reserved for this backend.
     /// Provision replicas in the same order with the same ranges and pool names,
     /// so each host renders the same binding and network endpoints.
+    ///
+    /// Unhinted volumes go to the local thin pool with the most free space, which
+    /// can differ between hosts: create the volume unhinted on one data node, then
+    /// pass its binding's `vg/thin_pool` as the hint on the other replicas.
     pub fn new(
         mut config: DrbdLvmConfig,
         authority: LeaseAuthority,
@@ -61,7 +69,12 @@ impl DrbdLvmBackend {
     ) -> Result<Self, StorageError> {
         let local = config.validate(authority.this_node_id())?;
         let registry = DurableFile::open::<Registry>(&config.state_dir, "drbd-volumes.json")?;
-        registry.with_lock(|file| config.validate_registry(&file.read()?))?;
+        let pools = DurableFile::open::<PoolRegistry>(&config.state_dir, "drbd-pools.json")?;
+        registry.with_lock(|file| {
+            let effective =
+                pools.with_lock(|pools| config.effective_pools(&pools.read::<PoolRegistry>()?))?;
+            config.validate_registry(&effective, &file.read()?)
+        })?;
         fs::create_dir_all(&config.res_dir)?;
         config.res_dir = fs::canonicalize(&config.res_dir)?;
         if !config
@@ -75,6 +88,7 @@ impl DrbdLvmBackend {
             config,
             local,
             registry,
+            pools,
             authority,
             runner,
             drbd: DrbdClient::new(transport),
@@ -86,9 +100,53 @@ impl DrbdLvmBackend {
     pub fn volume_binding(&self, id: &VolumeId) -> Result<DrbdVolumeBinding, StorageError> {
         self.registry.with_lock(|file| {
             let mut registry: Registry = file.read()?;
-            self.config.validate_registry(&registry)?;
+            self.validate_registry(&registry)?;
             Ok(ready_binding(&mut registry, id)?.clone())
         })
+    }
+
+    /// Configured thin pools followed by hot-added ones, in the order added.
+    pub fn thin_pools(&self) -> Result<Vec<NvmeThinPool>, StorageError> {
+        self.pools
+            .with_lock(|file| self.config.effective_pools(&file.read::<PoolRegistry>()?))
+    }
+
+    /// Registers another per-NVMe thin pool without a restart. Existing bindings
+    /// keep their pool. The volume group must be new to this backend, and a data
+    /// node must report `vg/thin_pool` as an LVM thin pool before it is recorded.
+    /// A diskless node has no local pools, so it records the pool unchecked.
+    /// Add the pool on every replica before hinting volumes onto it.
+    pub fn add_thin_pool(&self, pool: NvmeThinPool) -> Result<(), StorageError> {
+        if !pool.valid() {
+            return Err(StorageError::InvalidInput("per-NVMe LVM thin pool"));
+        }
+        let _guard = self.lock()?;
+        self.pools.with_lock(|file| {
+            let mut added: PoolRegistry = file.read()?;
+            if self
+                .config
+                .effective_pools(&added)?
+                .iter()
+                .any(|known| known.vg == pool.vg)
+            {
+                return Err(StorageError::InvalidInput(
+                    "LVM volume group already has a registered thin pool",
+                ));
+            }
+            if !self.local().diskless_tiebreaker {
+                placement::free_bytes(self.runner.as_ref(), std::slice::from_ref(&pool))?;
+            }
+            added.push(pool);
+            file.write(&added)
+        })
+    }
+
+    /// Checks bindings against configured and hot-added pools. Call it inside
+    /// the registry lock; it returns the pools it checked against.
+    fn validate_registry(&self, registry: &Registry) -> Result<Vec<NvmeThinPool>, StorageError> {
+        let pools = self.thin_pools()?;
+        self.config.validate_registry(&pools, registry)?;
+        Ok(pools)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, ()>, StorageError> {
@@ -238,7 +296,7 @@ impl StorageBackend for DrbdLvmBackend {
         let _guard = self.lock()?;
         self.registry.with_lock(|file| {
             let mut registry: Registry = file.read()?;
-            self.config.validate_registry(&registry)?;
+            let pools = self.validate_registry(&registry)?;
             if let Some(entry) = registry.get(id) {
                 return Err(if entry.ready {
                     StorageError::VolumeAlreadyExists(id.clone())
@@ -247,7 +305,10 @@ impl StorageBackend for DrbdLvmBackend {
                 });
             }
 
-            let binding = self.config.allocate(&registry, id, spec)?;
+            let capacity = (!self.local().diskless_tiebreaker).then_some(self.runner.as_ref());
+            let binding = self.config.allocate(&registry, id, || {
+                placement::choose_pool(&pools, spec, capacity)
+            })?;
             let resource = resource_name(id);
             let path = self.config.res_dir.join(format!("{resource}.res"));
             match fs::symlink_metadata(&path) {
@@ -343,7 +404,7 @@ impl StorageBackend for DrbdLvmBackend {
         }
         self.registry.with_lock(|file| {
             let mut registry: Registry = file.read()?;
-            self.config.validate_registry(&registry)?;
+            self.validate_registry(&registry)?;
             let mut binding = ready_binding(&mut registry, id)?;
             let resource = resource_name(id);
             let mut live = self.health(&resource, binding)?;
