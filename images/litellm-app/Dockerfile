@@ -3,7 +3,10 @@ ARG LITELLM_IMAGE=ghcr.io/berriai/litellm@sha256:e66ca4822ce39747f4e27137370bc42
 FROM ${LITELLM_IMAGE}
 
 USER root
-RUN /sbin/apk add --no-cache postgresql-17 postgresql-17-client \
+# Wolfi's PostgreSQL packages require APK-managed OpenSSL 3 libraries and the
+# PostgreSQL 17 provider of the versioned ecpg dependency.
+RUN sed -i '/^!libssl3$/d; /^!libcrypto3$/d' /etc/apk/world \
+    && /sbin/apk add --no-cache postgresql-17 postgresql-17-client ecpg-17 libpq-17 \
     && rm -rf /var/cache/apk/* \
     && for binary in postgres initdb pg_ctl pg_isready psql pg_controldata; do \
         "$binary" --version || exit 1; \
