@@ -127,6 +127,66 @@ pub(super) fn function_allowed(cfg: &NodeConfig, args: &Value) -> Result<(), Cal
     Ok(())
 }
 
+/// The `service_update` options that only an Incus container takes.
+const INCUS_UPDATE_ONLY: [&str; 8] = [
+    "eraseData",
+    "withTemplate",
+    "changes",
+    "noNewPrivileges",
+    "follow",
+    "updateNow",
+    "settings",
+    "fingerprint",
+];
+
+/// What a `service_update` of the Firecracker workload `cfg` moves it to: the template's own image at the call's
+/// digest, and the source its record keeps. The proposal and the approved call both work it out here, so the owner's
+/// card binds exactly the image the run starts. A function, an option only an Incus container takes, a timeout out of
+/// bounds, a missing digest, or a digest that is not another build of the template's image is refused.
+pub(super) fn app_update_target(
+    node: &NodeConfig,
+    cfg: &ServiceConfig,
+    args: &Value,
+) -> Result<(String, Value), CallError> {
+    let name = &cfg.name;
+    if cfg.function.is_some() {
+        return Err(service_refused(format!(
+            "update service {name}: a Firecracker function is not updated in place; remove it and create it again with function_create and the new digest. Nothing was changed"
+        )));
+    }
+    if cfg.workload_app.is_none() {
+        return Err(service_refused(format!(
+            "update service {name}: the Firecracker workload is not an app. Nothing was changed"
+        )));
+    }
+    if let Some(key) = INCUS_UPDATE_ONLY
+        .iter()
+        .find(|key| args.get(**key).is_some())
+    {
+        return Err(CallError::Invalid(format!(
+            "{key}: only an Incus container update takes it; a Firecracker app update takes name, digest and timeoutSeconds"
+        )));
+    }
+    service_update::health_seconds(args)?;
+    let digest = args.get("digest").ok_or_else(|| {
+        CallError::Invalid(
+            "digest: a Firecracker app update names the sha256: digest of the template's image it moves to".into(),
+        )
+    })?;
+    let content = service::load_template_content(&node.state_dir.join("templates"), &cfg.template)
+        .map_err(service_template_error)?;
+    let at = service_update::template_at(&content.template, Some(digest))?;
+    content.workload_app(&at).map_err(service_template_error)?;
+    let image = service::template_image(&at);
+    if !service::image_by_digest(&image) {
+        return Err(service_refused(format!(
+            "update service {name}: the template's image is not pinned by digest. Nothing was changed"
+        )));
+    }
+    let source = service::source(&at).map_err(service_template_error)?;
+    Ok((image, source))
+}
+
 fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), CallError> {
     let id = config.entry_id();
     let entry = service_entry(
@@ -387,7 +447,10 @@ impl ServiceHandler {
             .ok_or_else(|| service_refused("the node has no Firecracker workload configuration"))?;
         let now = (self.clock)();
         // Serialize record mutations, including route ownership, against the Incus handlers.
-        let _write = if arca_api::verb(self.verb).is_some_and(|verb| verb.writes) {
+        // An update takes the gate itself once its image is ready: a slow fetch never holds up other writes.
+        let _write = if self.verb != "service_update"
+            && arca_api::verb(self.verb).is_some_and(|verb| verb.writes)
+        {
             Some(self.writes.lock().map_err(|_| internal())?)
         } else {
             None
@@ -611,6 +674,7 @@ impl ServiceHandler {
                 json!({"removed":true})
             }
             "service_reconfigure" => self.switch_runtime(&node, target, args, now)?,
+            "service_update" => self.update_workload_app(&node, target, args, now)?,
             _ => {
                 return Err(service_refused(
                     "this verb is unavailable for Firecracker workloads",
@@ -656,6 +720,188 @@ impl ServiceHandler {
         cfg.workload_app = Some(app);
         put(&mut kernel, &cfg, now)?;
         Ok(cfg)
+    }
+
+    /// `service_update` of a Firecracker app: moves it to the call's digest in place. Only the image and the source
+    /// change in its record; its id (and with it the data volume), secrets, routes, limits, ports and health stay.
+    ///
+    /// The owner's approval is spent first, then the new image is fetched and built while the old version still runs:
+    /// an image that cannot be had changes nothing. A running app is then stopped, the record written, and the new
+    /// version started and health-checked within the call's timeout. If it does not come up, the old record is put
+    /// back and the old version started again, and the answer says it was rolled back. A stopped app has its record
+    /// moved and stays stopped. Every step is journalled in the update journal, which holds no secret.
+    fn update_workload_app(
+        &self,
+        node: &Workloads,
+        target: Option<&(arca_kernel::desired::Entry, ServiceConfig)>,
+        args: &Value,
+        now: u64,
+    ) -> Result<Value, CallError> {
+        let (entry, cfg) = target.ok_or_else(|| service_not_found("unknown workload"))?;
+        let name = cfg.name.clone();
+        let (image, source) = app_update_target(&self.cfg, cfg, args)?;
+        let seconds = service_update::health_seconds(args)?;
+        let digest = args["digest"].as_str().ok_or_else(internal)?.to_string();
+        let said = |why: &str| service_refused(format!("update service {name}: {why}"));
+        if cfg
+            .workload_app
+            .as_ref()
+            .is_some_and(|app| app.image == image)
+        {
+            // Nothing moves. An approved card's grant is spent all the same, as an Incus update spends it.
+            if let Some(grant) = args["approval"].as_str() {
+                let _ = lock(&self.kernel)?.consume_action_grant(self.verb, args, grant);
+            }
+            return Ok(json!({
+                "updated": false, "service": name, "digest": digest,
+                "message": "the service already runs this digest; nothing was changed",
+            }));
+        }
+        let _claim = service_update::Claim::take(&service_update::claim_key(&self.cfg, &entry.id))
+            .ok_or_else(|| {
+                said("another update of this service is running. Nothing was changed")
+            })?;
+        gate(&mut *lock(&self.kernel)?, self.verb, args)?;
+        let id = cfg.entry_id();
+        let journal = service_update::Journal {
+            path: self
+                .cfg
+                .state_dir
+                .join(service_update::SERVICE_UPDATES_FILE),
+            id: format!("{id}-{now}"),
+            service: name.clone(),
+            entry: Some(id.clone()),
+            clock: self.clock.clone(),
+        };
+        let from = cfg.workload_app.as_ref().map(|app| app.image.clone());
+        journal
+            .line(
+                "begin",
+                true,
+                json!({"runtime": "firecracker", "from": from, "to": digest, "timeoutSeconds": seconds}),
+            )
+            .map_err(|_| said("the update journal could not be written. Nothing was changed"))?;
+        let unchanged = |step: &str, why: String| {
+            journal.step(step, false, json!({ "why": why }));
+            journal.step(
+                "end",
+                false,
+                json!({ "rolledBack": false, "changedAnything": false }),
+            );
+        };
+        // The image is fetched while the old version still runs: a failure here stops nothing.
+        if let Err(why) = node.prepare_app_image(&image, crate::workloads::IMAGE_BUILD) {
+            unchanged("pull", why.clone());
+            return Err(said(&format!(
+                "the new image could not be fetched and built ({why}). Nothing was changed: the app was not stopped"
+            )));
+        }
+        journal.step("pull", true, json!({ "image": image }));
+        let _write = self.writes.lock().map_err(|_| internal())?;
+        let current = service_entries(lock(&self.kernel)?.entries())
+            .into_iter()
+            .find(|(seen, _)| seen.id == entry.id)
+            .map(|(_, current)| serde_json::to_value(current).map_err(|_| internal()))
+            .transpose()?;
+        if current != Some(serde_json::to_value(cfg).map_err(|_| internal())?) {
+            unchanged("record", "the service changed during the update".into());
+            return Err(said(
+                "the service changed while its image was fetched: call service_update again. Nothing was changed",
+            ));
+        }
+        let mut updated = cfg.clone();
+        updated.workload_app.as_mut().ok_or_else(internal)?.image = image;
+        updated.source = source;
+        let was_running = cfg.start;
+        // The record moves first, parked: no request wakes the old version once it is stopped, nor the new one before
+        // its own start below. A stopped app stays parked, and that is all its update does.
+        let mut parked = updated.clone();
+        parked.start = false;
+        if let Err(error) = put(&mut *lock(&self.kernel)?, &parked, now) {
+            unchanged("record", "the record could not be written".into());
+            return Err(error);
+        }
+        node.sync();
+        journal.step("record", true, json!({}));
+        if !was_running {
+            journal.step("end", true, json!({ "digest": digest, "restarted": false }));
+            return Ok(json!({
+                "updated": true, "service": name, "digest": digest, "snapshot": null, "restarted": false,
+                "message": format!("service {name} is stopped and starts {digest} when it is started"),
+            }));
+        }
+        if let Err(why) = node.stop_app(&id) {
+            journal.step("stop", false, json!({ "why": why }));
+            return Err(self.roll_back_app(node, cfg, &journal, &digest, ("stop", &why), now));
+        }
+        journal.step("stop", true, json!({}));
+        if let Err(why) = node.start_app_with_timeout(updated.clone(), Duration::from_secs(seconds))
+        {
+            journal.step("start", false, json!({ "why": why }));
+            return Err(self.roll_back_app(node, cfg, &journal, &digest, ("start", &why), now));
+        }
+        journal.step("start", true, json!({}));
+        // Healthy: the record says it runs again, and its routes are served by the new version.
+        if put(&mut *lock(&self.kernel)?, &updated, now).is_err() {
+            let why = "the running record could not be written";
+            journal.step("record", false, json!({ "why": why }));
+            return Err(self.roll_back_app(node, cfg, &journal, &digest, ("record", why), now));
+        }
+        node.sync();
+        journal.step("end", true, json!({ "digest": digest, "restarted": true }));
+        Ok(json!({
+            "updated": true, "service": name, "digest": digest, "snapshot": null, "restarted": true,
+            "message": format!("service {name} runs {digest} and answered its health check within {seconds} seconds"),
+        }))
+    }
+
+    /// Puts the old version of an app back after the update's `step` failed for `why`: whatever runs is stopped, the
+    /// old record written again and the old version started. Answers the refusal that says how it went.
+    fn roll_back_app(
+        &self,
+        node: &Workloads,
+        old: &ServiceConfig,
+        journal: &service_update::Journal,
+        digest: &str,
+        (step, why): (&str, &str),
+        now: u64,
+    ) -> CallError {
+        let name = &old.name;
+        let id = old.entry_id();
+        let _ = node.stop_app(&id);
+        let record = lock(&self.kernel).and_then(|mut kernel| put(&mut kernel, old, now));
+        node.sync();
+        let restored = record.is_ok();
+        journal.step("put back", restored, json!({}));
+        let started = node.start_app(old.clone());
+        journal.step("start", started.is_ok(), json!({ "old": true }));
+        let rolled_back = restored && started.is_ok();
+        journal.step(
+            "end",
+            false,
+            json!({ "rolledBack": rolled_back, "recordRestored": restored, "restored": started.is_ok() }),
+        );
+        if rolled_back {
+            return CallError::Refused {
+                code: "rolled_back".into(),
+                message: format!(
+                    "update service {name} to {digest}: {step} failed: {why}. The update was rolled back: the old version is running again"
+                ),
+            };
+        }
+        CallError::Refused {
+            code: "rollback_failed".into(),
+            message: format!(
+                "update service {name} to {digest}: {step} failed: {why}. It was NOT rolled back: {}. service_status shows what is there",
+                match (&record, &started) {
+                    (Err(_), _) => "the old record could not be written again".to_string(),
+                    (Ok(()), Err(again)) => format!(
+                        "the old version did not start again ({again}); instance_start starts it"
+                    ),
+                    (Ok(()), Ok(_)) => unreachable!("rolled back"),
+                }
+            ),
+        }
     }
 
     fn switch_runtime(
@@ -1132,5 +1378,624 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1.name, "workit");
         assert!(!entries[0].1.start);
+    }
+
+    const UPDATE_NOW: u64 = 1_793_361_600_000;
+    const OLD_DIGEST: &str =
+        "sha256:24b00d43f589bd7f2635a55b6c2a505c98dc9b723d7e62358119b260aff943b2";
+    const NEW_DIGEST: &str =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const SECRET_VALUE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn old_image() -> String {
+        format!("ghcr.io/automagik-si/workit@{OLD_DIGEST}")
+    }
+
+    fn new_image() -> String {
+        format!("ghcr.io/automagik-si/workit@{NEW_DIGEST}")
+    }
+
+    /// A node with one Firecracker app pool on the fake helper, images from a fixture, a passkey owner and the workit
+    /// template installed.
+    struct UpdateRig {
+        _scratch: Scratch,
+        cfg: Arc<NodeConfig>,
+        kernel: Arc<Mutex<Kernel>>,
+        node: Arc<Workloads>,
+        helper: arca_mvm_engine::fake::FakeHelper,
+        handlers: ServiceHandlers,
+        key: test_passkey::SoftPasskey,
+        /// Every image reference the node asked the fixture for, in order.
+        pulled: Arc<Mutex<Vec<String>>>,
+        /// References the fixture refuses to fetch.
+        unreachable: Arc<Mutex<BTreeSet<String>>>,
+    }
+
+    fn update_rig() -> UpdateRig {
+        use arca_mvm_engine::api::WorkloadRole;
+        use arca_mvm_engine::image::{BuiltImage, ImageConfig, ImageFormat};
+        use arca_mvm_engine::workload::Pool;
+
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("arca-app-update-{}", fresh_nonce().unwrap())),
+        );
+        let dir = scratch.0.clone();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let templates = dir.join("templates");
+        fs::create_dir(&templates).unwrap();
+        fs::write(
+            templates.join("workit.json"),
+            include_str!("../../../templates/workit.json"),
+        )
+        .unwrap();
+        fs::set_permissions(&templates, fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = Arc::new(
+            serde_json::from_value::<NodeConfig>(json!({
+                "stateDir": dir, "kernel": {"projects": [], "droiddProjects": []},
+                "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
+            }))
+            .unwrap(),
+        );
+        let key = test_passkey::SoftPasskey::from_seed(7);
+        let lines = parse_passkeys(key.line(ARCA_NAMESPACE).as_bytes()).unwrap();
+        let verifier = ApprovalVerifier::new(
+            "node".into(),
+            OwnerKeys::new(
+                SshSigVerifier::new(vec![]),
+                PasskeyVerifier::new(
+                    lines,
+                    FileSignCounts::open(&dir.join("passkey-counts")).unwrap(),
+                ),
+            ),
+            FileNonces::open(&dir.join("nonces")).unwrap(),
+        );
+        let mut plugins = PluginSet::new();
+        plugins.add::<service::Service>().unwrap();
+        let kernel = Arc::new(Mutex::new(
+            Kernel::open(
+                &dir,
+                NodeKey::load_or_create(&dir.join("node.key")).unwrap(),
+                plugins,
+                verifier,
+                "node".into(),
+                None,
+                |_| Ok(Box::new(NoIncusProvider)),
+                UPDATE_NOW,
+            )
+            .unwrap(),
+        ));
+        let helper = arca_mvm_engine::fake::FakeHelper::new(&dir.join("fc"));
+        let pool = Arc::new(
+            Pool::new(
+                "apps".into(),
+                serde_json::from_value(json!({
+                    "subnet": "10.218.0.0/28", "uidRange": 21, "dns": ["192.0.2.53"],
+                    "egress": ["192.0.2.53"], "kernel": "vmlinux", "supervisor": "workload.ext4",
+                    "scratch": "empty.ext4", "helper": ["true"], "maxInstances": 2
+                }))
+                .unwrap(),
+                WorkloadRole::App,
+                Arc::new(helper.clone()),
+            )
+            .unwrap(),
+        );
+        let pulled = Arc::new(Mutex::new(Vec::new()));
+        let unreachable = Arc::new(Mutex::new(BTreeSet::new()));
+        let images: crate::workloads::ImageSource = {
+            let (pulled, unreachable, store) =
+                (pulled.clone(), unreachable.clone(), dir.join("built"));
+            Arc::new(move |reference: String, _, _| {
+                let (pulled, unreachable, store) =
+                    (pulled.clone(), unreachable.clone(), store.clone());
+                Box::pin(async move {
+                    pulled.lock().unwrap().push(reference.clone());
+                    if unreachable.lock().unwrap().contains(&reference) {
+                        return Err("fixture registry refused the manifest".to_string());
+                    }
+                    let hex = reference.rsplit_once("@sha256:").unwrap().1.to_string();
+                    fs::create_dir_all(&store).unwrap();
+                    let path = store.join(format!("{hex}.v1.erofs"));
+                    fs::write(&path, "").unwrap();
+                    Ok((
+                        BuiltImage {
+                            path,
+                            format: ImageFormat::Erofs,
+                        },
+                        ImageConfig::default(),
+                    ))
+                })
+            })
+        };
+        let node = Workloads::with_test_pool(&kernel, pool, images, dir.clone());
+        kernel.lock().unwrap().workloads = Some(node.clone());
+        let handlers = service_handlers(kernel.clone(), Arc::new(|| UPDATE_NOW), cfg.clone());
+        UpdateRig {
+            _scratch: scratch,
+            cfg,
+            kernel,
+            node,
+            helper,
+            handlers,
+            key,
+            pulled,
+            unreachable,
+        }
+    }
+
+    impl UpdateRig {
+        fn handler(&self, verb: &str) -> Arc<dyn ToolHandler> {
+            self.handlers
+                .iter()
+                .find(|(name, _)| *name == verb)
+                .map(|(_, handler)| handler.clone())
+                .unwrap()
+        }
+
+        /// A workit app, as an approved create records it, with its master key set and one private route.
+        fn add_app(&self, start: bool) -> ServiceConfig {
+            let content =
+                service::load_template_content(&self.cfg.state_dir.join("templates"), "workit")
+                    .unwrap();
+            let mut cfg = base("workit", "workit", UPDATE_NOW).unwrap();
+            let template = &content.template;
+            cfg.ports.clone_from(&template.ports);
+            cfg.health.clone_from(&template.health);
+            cfg.data.clone_from(&template.data);
+            cfg.limits.clone_from(&template.limits);
+            cfg.source = service::source(template).unwrap();
+            cfg.workload_app = Some(content.workload_app(template).unwrap());
+            cfg.start = start;
+            let id = cfg.entry_id();
+            secret_dir(&self.cfg, &id).unwrap();
+            let path = service::secret_file(
+                &self.cfg.state_dir.join("secrets"),
+                &id,
+                "WK_MCP_MASTER_KEY",
+            )
+            .unwrap();
+            service::write_secret(&path, SECRET_VALUE).unwrap();
+            cfg.secret_refs.insert(
+                "WK_MCP_MASTER_KEY".into(),
+                service::secret_reference(&id, "WK_MCP_MASTER_KEY"),
+            );
+            cfg.workload_routes.insert(
+                "workit.example.com".into(),
+                WorkloadRoute {
+                    port: template.ports[0],
+                    path_prefix: "/".into(),
+                    reach: Reach::Private,
+                },
+            );
+            put(&mut self.kernel.lock().unwrap(), &cfg, UPDATE_NOW).unwrap();
+            self.node.sync();
+            cfg
+        }
+
+        fn record(&self, name: &str) -> ServiceConfig {
+            service_entries(self.kernel.lock().unwrap().entries())
+                .into_iter()
+                .find(|(_, cfg)| cfg.name == name)
+                .map(|(_, cfg)| cfg)
+                .unwrap()
+        }
+
+        /// What `action_propose` makes of `args`: the node's own proposal check, then the kernel's proposal.
+        fn propose(&self, args: &Value) -> Result<Value, CallError> {
+            let kernel = self.kernel.lock().unwrap();
+            service_update::check_proposal(&self.cfg, kernel.entries(), args)
+        }
+
+        /// Proposes `args`, has the owner approve the card with the passkey, and runs it as the executor does.
+        fn approved_update(&self, args: &Value) -> Result<Value, CallError> {
+            let bound = self.propose(args)?;
+            let approved = {
+                let mut kernel = self.kernel.lock().unwrap();
+                let proposal = kernel
+                    .propose_action(ActionKind::ServiceUpdate, bound, UPDATE_NOW, None)
+                    .unwrap();
+                let statement = action_statement(
+                    "node",
+                    &proposal.id,
+                    "service_update",
+                    &proposal.args_digest,
+                    UPDATE_NOW,
+                    &fresh_nonce().unwrap(),
+                )
+                .unwrap();
+                let assertion = self.key.assert(&test_passkey::Assert::over(
+                    ARCA_NAMESPACE,
+                    statement.as_bytes(),
+                ));
+                let approval = test_passkey::passkey_approval(&statement, &assertion);
+                approve_action(
+                    &mut kernel,
+                    &json!({"plan": proposal.id, "approval": approval}),
+                    UPDATE_NOW,
+                )
+                .unwrap()
+            };
+            let executor = ActionExecutor::new(self.handlers.iter().cloned());
+            tokio::task::block_in_place(|| {
+                executor.run_as(
+                    &approved.action,
+                    &approved.args,
+                    &approved.grant,
+                    APPROVED_CALLER,
+                )
+            })
+        }
+
+        fn start(&self, cfg: &ServiceConfig) {
+            tokio::task::block_in_place(|| self.node.start_app(cfg.clone())).unwrap();
+        }
+
+        fn journal(&self) -> Vec<Value> {
+            let path = self
+                .cfg
+                .state_dir
+                .join(service_update::SERVICE_UPDATES_FILE);
+            fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn journal_text(&self) -> String {
+            fs::read_to_string(
+                self.cfg
+                    .state_dir
+                    .join(service_update::SERVICE_UPDATES_FILE),
+            )
+            .unwrap_or_default()
+        }
+    }
+
+    fn steps(journal: &[Value]) -> Vec<(String, bool)> {
+        journal
+            .iter()
+            .map(|line| {
+                (
+                    line["step"].as_str().unwrap().to_string(),
+                    line["ok"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn doctor() -> Caller {
+        Caller {
+            token_id: "doctor".into(),
+            scope: Scope::Doctor,
+            tools: None,
+            limits: Default::default(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_running_app_moves_to_the_new_digest_and_keeps_its_volume_secrets_and_routes() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        assert!(rig.node.app_address(&before.entry_id()).is_some());
+        let answer = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(
+            answer,
+            json!({
+                "updated": true, "service": "workit", "digest": NEW_DIGEST, "snapshot": null,
+                "restarted": true,
+                "message": format!("service workit runs {NEW_DIGEST} and answered its health check within 120 seconds"),
+            })
+        );
+        arca_api::conforms(
+            &(arca_api::verb("service_update").unwrap().result)(),
+            &answer,
+        )
+        .unwrap();
+        let after = rig.record("workit");
+        assert_eq!(after.workload_app.as_ref().unwrap().image, new_image());
+        assert_eq!(
+            after.source["alias"],
+            format!("automagik-si/workit@{NEW_DIGEST}")
+        );
+        // Everything but the image and the source is the record it was: the id names the data volume.
+        let mut expected = before.clone();
+        expected.workload_app.as_mut().unwrap().image = new_image();
+        expected.source = after.source.clone();
+        assert_eq!(json!(after), json!(expected));
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.secret_refs, before.secret_refs);
+        assert_eq!(after.workload_routes, before.workload_routes);
+        let secret = service::secret_file(
+            &rig.cfg.state_dir.join("secrets"),
+            &after.entry_id(),
+            "WK_MCP_MASTER_KEY",
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(secret).unwrap(), SECRET_VALUE);
+        // The image was fetched before anything was stopped, then the new version booted with the same secret.
+        assert_eq!(
+            *rig.pulled.lock().unwrap(),
+            [old_image(), new_image(), new_image()]
+        );
+        let starts = rig.helper.app_starts();
+        assert_eq!(starts.len(), 2);
+        let (_, started) = starts.last().unwrap();
+        assert_eq!(started.secrets["WK_MCP_MASTER_KEY"], SECRET_VALUE);
+        assert_eq!(started.data_mount, "/data");
+        assert!(rig.node.app_address(&after.entry_id()).is_some());
+        assert!(rig.node.router.unregister("workit.example.com"));
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal),
+            [
+                ("begin".into(), true),
+                ("pull".into(), true),
+                ("record".into(), true),
+                ("stop".into(), true),
+                ("start".into(), true),
+                ("end".into(), true),
+            ]
+        );
+        assert!(
+            journal
+                .iter()
+                .all(|line| line["entry"] == after.entry_id() && line["service"] == "workit")
+        );
+        assert!(!rig.journal_text().contains(SECRET_VALUE));
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(after.entry_id()),
+            "workit"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_app_moves_its_record_and_stays_stopped() {
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let answer = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(answer["updated"], true);
+        assert_eq!(answer["restarted"], false);
+        let after = rig.record("workit");
+        assert!(!after.start);
+        assert_eq!(after.workload_app.as_ref().unwrap().image, new_image());
+        assert_eq!(after.id, before.id);
+        assert!(rig.helper.app_starts().is_empty());
+        assert!(rig.node.app_address(&after.entry_id()).is_none());
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        assert_eq!(after.workload_routes, before.workload_routes);
+        assert_eq!(*rig.pulled.lock().unwrap(), [new_image()]);
+        assert_eq!(
+            steps(&rig.journal()),
+            [
+                ("begin".into(), true),
+                ("pull".into(), true),
+                ("record".into(), true),
+                ("end".into(), true),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_to_the_running_digest_changes_nothing() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let update = rig.handler("service_update");
+        // No card is needed when nothing would move.
+        let answer = tokio::task::block_in_place(|| {
+            update.call(json!({"name": "workit", "digest": OLD_DIGEST}), &doctor())
+        })
+        .unwrap();
+        assert_eq!(
+            answer,
+            json!({
+                "updated": false, "service": "workit", "digest": OLD_DIGEST,
+                "message": "the service already runs this digest; nothing was changed",
+            })
+        );
+        // An approved card for it changes nothing either.
+        let approved = rig
+            .approved_update(&json!({"name": "workit", "digest": OLD_DIGEST}))
+            .unwrap();
+        assert_eq!(approved["updated"], false);
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.pulled.lock().unwrap().is_empty());
+        assert!(rig.journal().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_version_that_does_not_start_is_rolled_back_to_the_old_one() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        rig.helper.fail_app_starts(1);
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST, "timeoutSeconds": 30}))
+            .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rolled_back");
+        assert!(message.contains("rolled back"), "{message}");
+        assert!(message.contains("app start failed"), "{message}");
+        assert!(!message.contains(SECRET_VALUE));
+        // The old record is back and the old version runs again.
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.node.app_address(&before.entry_id()).is_some());
+        assert!(rig.node.router.unregister("workit.example.com"));
+        assert_eq!(rig.helper.app_starts().len(), 2);
+        assert_eq!(
+            *rig.pulled.lock().unwrap(),
+            [old_image(), new_image(), new_image(), old_image()]
+        );
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal),
+            [
+                ("begin".into(), true),
+                ("pull".into(), true),
+                ("record".into(), true),
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("put back".into(), true),
+                ("start".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(journal[0]["detail"]["timeoutSeconds"], 30);
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": true, "recordRestored": true, "restored": true})
+        );
+        assert!(!rig.journal_text().contains(SECRET_VALUE));
+        // A clean rollback leaves the service settled.
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_that_cannot_be_fetched_stops_nothing() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let address = rig.node.app_address(&before.entry_id()).unwrap();
+        let jails = rig.helper.jails();
+        rig.unreachable.lock().unwrap().insert(new_image());
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { message, .. }
+                if message.contains("fixture registry refused the manifest")
+                    && message.contains("the app was not stopped")),
+            "{error:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert_eq!(rig.node.app_address(&before.entry_id()), Some(address));
+        assert_eq!(rig.helper.jails(), jails);
+        assert_eq!(rig.helper.app_starts().len(), 1);
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal),
+            [
+                ("begin".into(), true),
+                ("pull".into(), false),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal[2]["detail"],
+            json!({"rolledBack": false, "changedAnything": false})
+        );
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn firecracker_updates_refuse_functions_incus_options_bad_digests_and_no_card() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let update = rig.handler("service_update");
+        let call = |args: Value| tokio::task::block_in_place(|| update.call(args, &doctor()));
+
+        // Without the owner's card nothing moves, and nothing is fetched.
+        assert!(matches!(
+            call(json!({"name": "workit", "digest": NEW_DIGEST})).unwrap_err(),
+            CallError::Refused { code, .. } if code == "NotApproved"
+        ));
+        assert!(matches!(
+            call(json!({"name": "workit", "digest": NEW_DIGEST, "approval": "not-a-grant"})).unwrap_err(),
+            CallError::Refused { code, .. } if code == "NotApproved"
+        ));
+
+        // What only an Incus container update takes is refused by name, at the proposal and at the call.
+        for (key, value) in [
+            ("eraseData", json!(true)),
+            ("withTemplate", json!(true)),
+            ("noNewPrivileges", json!(true)),
+            ("settings", json!({})),
+        ] {
+            let mut args = json!({"name": "workit", "digest": NEW_DIGEST});
+            args[key] = value;
+            assert!(
+                matches!(rig.propose(&args), Err(CallError::Invalid(message)) if message.starts_with(key)),
+                "{key} at the proposal"
+            );
+            assert!(
+                matches!(call(args), Err(CallError::Invalid(message)) if message.starts_with(key)),
+                "{key} at the call"
+            );
+        }
+        for (key, value) in [("follow", json!(true)), ("fingerprint", json!("abc"))] {
+            let args = json!({"name": "workit", key: value});
+            assert!(
+                matches!(rig.propose(&args), Err(CallError::Invalid(message)) if message.starts_with(key)),
+                "{key} at the proposal"
+            );
+            assert!(
+                matches!(call(args), Err(CallError::Invalid(message)) if message.contains(key))
+            );
+        }
+
+        // A digest is required, must be another build of the template's own image, and the timeout is bounded.
+        for args in [
+            json!({"name": "workit"}),
+            json!({"name": "workit", "digest": "sha256:ABC"}),
+            json!({"name": "workit", "digest": format!("ghcr.io/other/image@{NEW_DIGEST}")}),
+            json!({"name": "workit", "digest": NEW_DIGEST, "timeoutSeconds": 0}),
+            json!({"name": "workit", "digest": NEW_DIGEST, "timeoutSeconds": 901}),
+        ] {
+            assert!(
+                matches!(rig.propose(&args), Err(CallError::Invalid(_))),
+                "proposal {args}"
+            );
+            assert!(
+                matches!(call(args.clone()), Err(CallError::Invalid(_))),
+                "call {args}"
+            );
+        }
+        // The proposal binds the digest and the timeout exactly as given.
+        let args = json!({"name": "workit", "digest": NEW_DIGEST, "timeoutSeconds": 45});
+        assert_eq!(rig.propose(&args).unwrap(), args);
+
+        // A Firecracker function is not updated in place.
+        let definition = crate::function::definition(
+            &crate::function::prepare(&json!({
+                "name": "job", "image": "ghcr.io/automagik-si/job", "digest": OLD_DIGEST,
+                "command": ["/bin/job"], "triggers": [{"timer": {"everySeconds": 60}}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut function = base(&definition.name, crate::function::TEMPLATE, UPDATE_NOW).unwrap();
+        function.limits = Some(definition.limits);
+        function.environment = definition.function.env.clone();
+        function.function = Some(definition.function);
+        function.source = crate::function::pinned_source(&function).unwrap();
+        put(&mut rig.kernel.lock().unwrap(), &function, UPDATE_NOW).unwrap();
+        let args = json!({"name": "job", "digest": NEW_DIGEST});
+        assert!(matches!(
+            rig.propose(&args),
+            Err(CallError::Refused { message, .. }) if message.contains("Firecracker function is not updated in place")
+        ));
+        assert!(matches!(
+            call(args),
+            Err(CallError::Refused { message, .. }) if message.contains("Firecracker function is not updated in place")
+        ));
+
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.pulled.lock().unwrap().is_empty());
+        assert!(rig.journal().is_empty());
     }
 }

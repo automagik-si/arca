@@ -183,7 +183,7 @@ fn updating() -> &'static Mutex<BTreeSet<String>> {
     SET.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
-fn claim_key(cfg: &NodeConfig, id: &EntryId) -> String {
+pub(super) fn claim_key(cfg: &NodeConfig, id: &EntryId) -> String {
     format!("{}\n{}", cfg.state_dir.display(), id.0)
 }
 
@@ -749,6 +749,17 @@ pub(super) fn check_proposal(
     entries: &[Entry],
     payload: &Value,
 ) -> Result<Value, CallError> {
+    // A Firecracker app moves to another build of its template's image: the card binds that digest, and nothing an
+    // Incus container update takes. A function is refused.
+    if payload.get("tenant").is_none()
+        && let Some(name) = payload["name"].as_str()
+        && let Some((_, config)) = service_entries(entries).into_iter().find(|(_, config)| {
+            config.name == name && config.tenant.is_none() && !config.runtime.is_incus()
+        })
+    {
+        super::workload_handlers::app_update_target(cfg, &config, payload)?;
+        return Ok(payload.clone());
+    }
     if payload.get("settings").is_some() {
         let mut bound = payload.clone();
         bound["changes"] = service_vm_settings::plan(cfg, entries, payload)?.changes;

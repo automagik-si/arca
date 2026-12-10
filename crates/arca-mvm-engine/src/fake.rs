@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use arca_fc_agent::{CxStart, Guest, Identity, Role, Start};
+use arca_fc_agent::{AppStart, CxStart, Guest, Identity, Role, Start};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -49,6 +49,8 @@ struct World {
     fail_boots: u32,
     fail_ends: u32,
     not_ready: u32,
+    fail_app_starts: u32,
+    app_starts: Vec<(String, AppStart)>,
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
     gate: Option<(String, mpsc::Sender<Command>, mpsc::Receiver<()>)>,
@@ -70,6 +72,7 @@ struct FakeVm {
     slot: u32,
     stopped: AtomicBool,
     cx: AtomicBool,
+    app: AtomicBool,
     agent: Mutex<Option<Arc<FakeAgent>>>,
 }
 
@@ -177,6 +180,16 @@ impl FakeHelper {
         lock(&self.world).not_ready = hellos;
     }
 
+    /// The next `count` app starts fail in the guest, as an app whose new version does not come up.
+    pub fn fail_app_starts(&self, count: u32) {
+        lock(&self.world).fail_app_starts = count;
+    }
+
+    /// Every app start a fake app guest took, by jail.
+    pub fn app_starts(&self) -> Vec<(String, AppStart)> {
+        lock(&self.world).app_starts.clone()
+    }
+
     /// The exit code of a runner with no fake GitHub.
     pub fn exit_code(&self, code: i64) {
         lock(&self.world).exit_code = code;
@@ -267,6 +280,7 @@ impl FakeHelper {
             slot,
             stopped: AtomicBool::new(false),
             cx: AtomicBool::new(false),
+            app: AtomicBool::new(false),
             agent: Mutex::new(None),
         });
         let listener =
@@ -338,6 +352,7 @@ impl FakeHelper {
                 if let Some(args) = body["boot_args"].as_str() {
                     let role = Role::from_kernel(Ok(args.as_bytes().to_vec()));
                     vm.cx.store(role == Ok(Role::Cx), Ordering::SeqCst);
+                    vm.app.store(role == Ok(Role::App), Ordering::SeqCst);
                 }
                 (204, String::new(), false)
             }
@@ -348,6 +363,8 @@ impl FakeHelper {
             ("PUT", "/snapshot/create") => {
                 let state = if vm.cx.load(Ordering::SeqCst) {
                     "cx"
+                } else if vm.app.load(Ordering::SeqCst) {
+                    "app"
                 } else {
                     "state"
                 };
@@ -374,9 +391,10 @@ impl FakeHelper {
                         true,
                     )
                 } else {
-                    let cx = fs::read_to_string(vm.root.join(SNAPSHOT_STATE))
-                        .is_ok_and(|state| state == "cx");
-                    vm.cx.store(cx, Ordering::SeqCst);
+                    let state =
+                        fs::read_to_string(vm.root.join(SNAPSHOT_STATE)).unwrap_or_default();
+                    vm.cx.store(state == "cx", Ordering::SeqCst);
+                    vm.app.store(state == "app", Ordering::SeqCst);
                     self.start_agent(vm);
                     (204, String::new(), false)
                 }
@@ -411,6 +429,8 @@ impl FakeHelper {
         let agent = Arc::new(FakeAgent {
             role: if vm.cx.load(Ordering::SeqCst) {
                 Role::Cx
+            } else if vm.app.load(Ordering::SeqCst) {
+                Role::App
             } else {
                 Role::Runner
             },
@@ -525,7 +545,35 @@ impl Guest for FakeAgent {
         true
     }
 
+    fn workload_identified(&self) -> bool {
+        self.role == Role::App && self.state().identified
+    }
+
+    fn app_start(&self, start: &AppStart) -> Result<(), String> {
+        let mut state = self.state();
+        let mut world = lock(&self.world);
+        if world.fail_app_starts > 0 {
+            world.fail_app_starts -= 1;
+            return Err("fixture refused app start".into());
+        }
+        world.app_starts.push((self.name.clone(), start.clone()));
+        state.started = true;
+        Ok(())
+    }
+
+    fn app_health(&self) -> bool {
+        self.state().started
+    }
+
+    fn app_drain(&self) -> Result<(), String> {
+        self.state().started = false;
+        Ok(())
+    }
+
     fn identity(&self, identity: &Identity) -> Result<(), String> {
+        if self.role() == Role::App {
+            self.state().identified = true;
+        }
         if self.role() == Role::Cx {
             self.state().identified = true;
             lock(&self.world)

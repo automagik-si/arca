@@ -2,8 +2,10 @@
 //! runtime. Its image and command are bound by the create or runtime-change card.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant};
 use arca_fc_agent::{AppStart, FunctionStart, Request, Response};
 use arca_mvm_engine::api::WorkloadRole;
 use arca_mvm_engine::helper::{ExecHelper, Subnet, pool_tag};
-use arca_mvm_engine::image::{ImageConfig, Platform};
+use arca_mvm_engine::image::{BuiltImage, ImageConfig, Platform};
 use arca_mvm_engine::workload::{Instance, Pool, Resources, Settings, remaining};
 use arca_router::{Activator, Operation, RouteEntry, Router, ServiceBackend};
 use axum::body::{Body, Bytes};
@@ -23,7 +25,60 @@ use crate::kernel::Kernel;
 use crate::service::{self, Runtime, ServiceConfig};
 
 const CONTROL: Duration = Duration::from_secs(15);
+/// How long a request's wake of an idle app may take, image fetch and boot together, so a client never waits longer.
 pub(crate) const ACTIVATION: Duration = Duration::from_secs(60);
+/// How long an explicit start (instance_start, service_update) may spend fetching and building a cold image. Its boot
+/// and health check get their own time after that, so a large image on a slow link does not eat the boot's.
+pub(crate) const IMAGE_BUILD: Duration = Duration::from_secs(300);
+
+type ImageBuild = Pin<Box<dyn Future<Output = Result<(BuiltImage, ImageConfig), String>> + Send>>;
+/// Where an app's root image comes from: the registry build, or a test's fixture.
+pub(crate) type ImageSource = Arc<dyn Fn(String, PathBuf, Instant) -> ImageBuild + Send + Sync>;
+
+fn registry_images() -> ImageSource {
+    Arc::new(|reference, dir, deadline| {
+        Box::pin(async move {
+            crate::oci_image::build_registry_workload(&reference, platform(), dir, deadline)
+                .await
+                .map_err(|err| err.0)
+        })
+    })
+}
+
+/// The time an app wake has. A request's wake shares one deadline between the image and the boot. An explicit start
+/// gives the image [`IMAGE_BUILD`], and only then starts the boot's own countdown.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Budget {
+    Shared(Instant),
+    Split { image: Instant, boot: Duration },
+}
+
+impl Budget {
+    /// An explicit start whose boot and health check have `boot` once the image is ready.
+    pub(crate) fn explicit(boot: Duration) -> Self {
+        Self::Split {
+            image: Instant::now() + IMAGE_BUILD,
+            boot,
+        }
+    }
+
+    pub(crate) fn image(self) -> Instant {
+        match self {
+            Self::Shared(deadline)
+            | Self::Split {
+                image: deadline, ..
+            } => deadline,
+        }
+    }
+
+    /// The boot's deadline, read once the image is ready.
+    pub(crate) fn boot(self) -> Instant {
+        match self {
+            Self::Shared(deadline) => deadline,
+            Self::Split { boot, .. } => Instant::now() + boot,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -130,6 +185,7 @@ pub(crate) struct Workloads {
     registered: Mutex<BTreeSet<String>>,
     listen: SocketAddr,
     pub(crate) router: Router,
+    images: ImageSource,
 }
 
 #[derive(Default)]
@@ -178,6 +234,7 @@ impl Workloads {
             listen: config.listen,
             router: Router::new(Arc::new(Activate(weak.clone())))
                 .with_edge_peers(config.edge_peers.clone()),
+            images: registry_images(),
         });
         service.sync();
         Ok(Some(service))
@@ -201,6 +258,29 @@ impl Workloads {
             registered: Mutex::default(),
             listen,
             router,
+            images: registry_images(),
+        })
+    }
+
+    /// A node whose app pool is `app` (a fake helper's) and whose images come from `images`, with the real activator.
+    #[cfg(test)]
+    pub(crate) fn with_test_pool(
+        kernel: &Arc<Mutex<Kernel>>,
+        app: Arc<Pool>,
+        images: ImageSource,
+        state: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self {
+            kernel: Arc::downgrade(kernel),
+            handle: Handle::current(),
+            app: Some(app),
+            function: None,
+            state,
+            live: Mutex::default(),
+            registered: Mutex::default(),
+            listen: "127.0.0.1:8088".parse().expect("test listen address"),
+            router: Router::new(Arc::new(Activate(weak.clone()))),
+            images,
         })
     }
 
@@ -309,10 +389,38 @@ impl Workloads {
             .clone()
     }
 
+    /// Fetches and builds `reference`'s root by `deadline`.
+    async fn image(
+        &self,
+        reference: &str,
+        deadline: Instant,
+    ) -> Result<(BuiltImage, ImageConfig), String> {
+        let build = (self.images)(
+            reference.to_owned(),
+            self.state.join("workload-images"),
+            deadline,
+        );
+        tokio::time::timeout_at(deadline.into(), build)
+            .await
+            .map_err(|_| "the image build deadline expired".to_string())?
+    }
+
+    /// Fetches and builds an app's image ahead of a start, so an update learns that the image cannot be had before it
+    /// stops anything. The built root stays in the image store, where the start finds it.
+    pub(crate) fn prepare_app_image(
+        &self,
+        reference: &str,
+        within: Duration,
+    ) -> Result<(), String> {
+        self.handle
+            .block_on(self.image(reference, Instant::now() + within))
+            .map(drop)
+    }
+
     async fn wake_app(
         &self,
         config: ServiceConfig,
-        deadline: Instant,
+        budget: Budget,
         pinned: bool,
     ) -> Result<IpAddr, String> {
         let live = self.live(&config.entry_id());
@@ -331,14 +439,9 @@ impl Workloads {
             .workload_app
             .as_ref()
             .ok_or("the app has no approved workload settings")?;
-        let (image, oci) = crate::oci_image::build_registry_workload(
-            &spec.image,
-            platform(),
-            self.state.join("workload-images"),
-            deadline,
-        )
-        .await
-        .map_err(|err| err.0)?;
+        let (image, oci) = self.image(&spec.image, budget.image()).await?;
+        // The boot's countdown starts once the image is ready.
+        let deadline = budget.boot();
         let secrets = read_secrets(
             &self.state,
             &config.entry_id(),
@@ -430,8 +533,17 @@ impl Workloads {
     }
 
     pub(crate) fn start_app(&self, config: ServiceConfig) -> Result<IpAddr, String> {
+        self.start_app_with_timeout(config, ACTIVATION)
+    }
+
+    /// Starts and pins the app: its image has [`IMAGE_BUILD`], then its boot and health check have `boot`.
+    pub(crate) fn start_app_with_timeout(
+        &self,
+        config: ServiceConfig,
+        boot: Duration,
+    ) -> Result<IpAddr, String> {
         self.handle
-            .block_on(self.wake_app(config, Instant::now() + ACTIVATION, true))
+            .block_on(self.wake_app(config, Budget::explicit(boot), true))
     }
 
     pub(crate) fn stop_app(&self, id: &str) -> Result<(), String> {
@@ -623,7 +735,7 @@ impl Activator for Activate {
             match &route.backend {
                 ServiceBackend::App(id) => {
                     let app = node.record(id)?;
-                    node.wake_app(app, deadline.into_std(), false)
+                    node.wake_app(app, Budget::Shared(deadline.into_std()), false)
                         .await
                         .map(arca_router::Instance::App)
                 }
@@ -1152,6 +1264,7 @@ mod tests {
                 node: node.clone(),
                 address: address.ip(),
             })),
+            images: registry_images(),
         });
         *node.live("service-workit").lock().await = Live {
             app: Some(instance),
@@ -1271,6 +1384,7 @@ mod tests {
             registered: Mutex::default(),
             listen: "127.0.0.1:8088".parse().unwrap(),
             router: Router::new(Arc::new(Activate(weak.clone()))),
+            images: registry_images(),
         });
         let content = service::load_template_content(&templates(), "workit").unwrap();
         let mut config = template_record(&content);
@@ -1306,7 +1420,7 @@ mod tests {
         assert_eq!(started["status"], "running");
         assert!(node.live(&id).lock().await.pinned);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Budget::Shared(Instant::now() + Duration::from_secs(5));
         // An ordinary route lease leaves the pinned app running after release.
         assert_eq!(
             node.wake_app(config.clone(), deadline, false)
@@ -1334,6 +1448,134 @@ mod tests {
             node.wake_app(config, deadline, false).await.unwrap_err(),
             "the app has no approved workload settings"
         );
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_explicit_start_gives_a_cold_image_its_own_budget_and_a_request_wake_does_not() {
+        use crate::{
+            desired_store::EntryChange, handlers::NoIncusProvider, handlers::service_entry,
+        };
+        use arca_approval::{
+            ApprovalRefusal, ApprovalVerifier, FileNonces, OwnerKeys, PasskeyVerifier,
+            SshSigVerifier,
+        };
+        use arca_kernel::identity::NodeKey;
+        use arca_mvm_engine::image::{BuiltImage, ImageFormat};
+        use arca_reconcile::PluginSet;
+
+        // The fixture registry takes longer than the boot's own budget below.
+        const FETCH: Duration = Duration::from_millis(2000);
+        const BOOT: Duration = Duration::from_millis(1500);
+        // Short: the fake helper's sockets live under it.
+        let state = std::env::temp_dir().join(format!("arca-ib-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let helper = Arc::new(FakeHelper::new(&state.join("fc")));
+        let pool = Arc::new(
+            Pool::new(
+                "apps".into(),
+                pool_settings("10.218.0.0/28"),
+                WorkloadRole::App,
+                helper.clone(),
+            )
+            .unwrap(),
+        );
+        let mut plugins = PluginSet::new();
+        plugins.add::<service::Service>().unwrap();
+        let kernel = Arc::new(Mutex::new(
+            Kernel::open(
+                &state,
+                NodeKey::load_or_create(&state.join("key")).unwrap(),
+                plugins,
+                ApprovalVerifier::new(
+                    "node".into(),
+                    OwnerKeys::new(
+                        SshSigVerifier::new(vec![]),
+                        PasskeyVerifier::refusing(ApprovalRefusal::NoVerifier),
+                    ),
+                    FileNonces::open(&state.join("nonces")).unwrap(),
+                ),
+                "node".into(),
+                None,
+                |_| Ok(Box::new(NoIncusProvider)),
+                0,
+            )
+            .unwrap(),
+        ));
+        let deadlines = Arc::new(Mutex::new(Vec::new()));
+        let images: ImageSource = {
+            let (deadlines, store) = (deadlines.clone(), state.join("built"));
+            Arc::new(move |reference: String, _, deadline| {
+                let (deadlines, store) = (deadlines.clone(), store.clone());
+                Box::pin(async move {
+                    deadlines.lock().unwrap().push(deadline);
+                    tokio::time::sleep(FETCH).await;
+                    let hex = reference.rsplit_once("@sha256:").unwrap().1;
+                    std::fs::create_dir_all(&store).unwrap();
+                    let path = store.join(format!("{hex}.v1.erofs"));
+                    std::fs::write(&path, "").unwrap();
+                    Ok((
+                        BuiltImage {
+                            path,
+                            format: ImageFormat::Erofs,
+                        },
+                        ImageConfig::default(),
+                    ))
+                })
+            })
+        };
+        let node = Workloads::with_test_pool(&kernel, pool, images, state.clone());
+        let content = service::load_template_content(&templates(), "workit").unwrap();
+        let mut config = template_record(&content);
+        config.project = arca_netproject::PROJECT.into();
+        config.id = Some(service::fresh_id().unwrap());
+        config.start = true;
+        let app = config.workload_app.as_mut().unwrap();
+        app.secrets.clear();
+        app.optional_secrets.clear();
+        let id = config.entry_id();
+        {
+            let mut kernel = kernel.lock().unwrap();
+            let entry = service_entry(&id, "arca.service", serde_json::to_value(&config).unwrap());
+            kernel.propose(vec![EntryChange::Put(entry)], 0).unwrap();
+            kernel.workloads = Some(node.clone());
+        }
+
+        // An explicit start: the fetch has IMAGE_BUILD, and the boot's shorter budget starts once the image is ready.
+        let asked = Instant::now();
+        tokio::task::block_in_place(|| node.start_app_with_timeout(config.clone(), BOOT)).unwrap();
+        let image_deadline = deadlines.lock().unwrap()[0];
+        assert!(image_deadline >= asked + IMAGE_BUILD);
+        assert!(image_deadline <= Instant::now() + IMAGE_BUILD);
+        assert!(asked.elapsed() >= FETCH);
+        assert!(node.app_address(&id).is_some());
+        assert_eq!(helper.app_starts().len(), 1);
+
+        // A request's wake keeps one deadline for both, so the same slow fetch fails it within that deadline.
+        tokio::task::block_in_place(|| node.stop_app(&id)).unwrap();
+        let deadline = tokio::time::Instant::now() + BOOT;
+        let route = RouteEntry {
+            id: "workit.example.com".into(),
+            host: "workit.example.com".into(),
+            path_prefix: "/".into(),
+            backend: ServiceBackend::App(id.clone()),
+            pool_id: "apps".into(),
+            target_port: 8080,
+            edge_only: false,
+            activation_deadline: BOOT,
+            idle_timeout: Duration::from_secs(60),
+            max_queue_depth: 1,
+            max_concurrent: 1,
+        };
+        let woken = Activate(Arc::downgrade(&node))
+            .activate(&route, deadline)
+            .await;
+        assert_eq!(woken.err().unwrap(), "the image build deadline expired");
+        assert_eq!(deadlines.lock().unwrap()[1], deadline.into_std());
+        assert!(tokio::time::Instant::now() < deadline + Duration::from_millis(500));
+        assert!(node.app_address(&id).is_none());
+        assert_eq!(helper.app_starts().len(), 1);
+        drop(node);
         std::fs::remove_dir_all(state).unwrap();
     }
 

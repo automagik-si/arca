@@ -630,7 +630,7 @@ static VERBS: [Verb; 126] = [
     },
     Verb {
         name: "service_update",
-        summary: "Update a service in place. For a VM with update.pin, set a full image reference by digest and restart a running VM, preserving its disks. For a container, move to an OCI digest or a local image fingerprint, keeping its data volume, config, secrets and firewall rules. The node checks health within timeoutSeconds (default 120) and rolls back on failure. eraseData permits rebuilding a root that holds service data. withTemplate applies the current template in the same restart. settings changes VM createSettings. Those three options require owner approval. Use follow to change automatic Automagik image updates, or updateNow to queue a Firecracker workspace release check.",
+        summary: "Update a service in place. A VM with update.pin takes a full image reference by digest and restarts if running, keeping its disks. A container moves to an OCI digest or local image fingerprint, a Firecracker app to an OCI digest of its template's image, keeping data volume, config, secrets, routes and firewall rules. Health is checked within timeoutSeconds (default 120), rolling back on failure. eraseData permits rebuilding a root holding service data. withTemplate applies the current template in the same restart. settings changes VM createSettings. These three and any Firecracker app update need owner approval. follow sets Automagik auto-updates; updateNow queues a workspace release check.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -8051,7 +8051,7 @@ fn service_update_params_base() -> Value {
         "additionalProperties": false,
         "properties": {
             "approval": {
-                "description": "Only with settings, eraseData or withTemplate: the one-shot grant of the approved action proposal. The owner approves the proposal, which says in words that the update erases the service's data, or shows every setting its template changes; this verb is not called with an approval of its own.",
+                "description": "Only with settings, eraseData or withTemplate, or for any update of a Firecracker app: the one-shot grant of the approved action proposal. The owner approves the proposal, which says in words that the update erases the service's data, or shows every setting its template changes; this verb is not called with an approval of its own.",
                 "maxLength": 16384,
                 "minLength": 1,
                 "type": "string"
@@ -8062,7 +8062,7 @@ fn service_update_params_base() -> Value {
                 "description": "For a VM, propose replacements for names in its installed template's createSettings. The card shows each previous and new value. A running VM restarts. A previously used, stopped VM boots briefly for delivery. A new VM receives the settings on first boot."
             },
             "digest": {
-                "description": "For a VM whose template declares update.pin, a full image reference <registry>/<name>@sha256:<64 lower-case hex digits>. For an OCI container, sha256: and 64 lower-case hex digits, keeping its repository. For a service made from a local image pinned by fingerprint, the new image's fingerprint with the same sha256: prefix.",
+                "description": "For a VM whose template declares update.pin, a full image reference <registry>/<name>@sha256:<64 lower-case hex digits>. For an OCI container, sha256: and 64 lower-case hex digits, keeping its repository. For a Firecracker app, sha256: and 64 lower-case hex digits of another build of its template's image; the new image is fetched before the app is stopped. For a service made from a local image pinned by fingerprint, the new image's fingerprint with the same sha256: prefix.",
                 "pattern": SERVICE_UPDATE_DIGEST_PATTERN,
                 "type": "string"
             },
