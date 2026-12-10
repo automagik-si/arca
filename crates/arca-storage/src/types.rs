@@ -206,6 +206,11 @@ pub enum StorageError {
     UnknownVolume(VolumeId),
     VolumeAlreadyExists(VolumeId),
     AllocationExhausted,
+    /// No LVM thin pool has `requested` bytes free; `largest_free` is the best pool.
+    InsufficientSpace {
+        requested: u64,
+        largest_free: u64,
+    },
     ProvisioningIncomplete(VolumeId),
     Rollback {
         operation: Box<StorageError>,
@@ -260,6 +265,13 @@ impl fmt::Display for StorageError {
             Self::UnknownVolume(id) => write!(f, "unknown volume {id}"),
             Self::VolumeAlreadyExists(id) => write!(f, "volume {id} already exists"),
             Self::AllocationExhausted => f.write_str("DRBD minor or port range exhausted"),
+            Self::InsufficientSpace {
+                requested,
+                largest_free,
+            } => write!(
+                f,
+                "no LVM thin pool has {requested} bytes free (largest free: {largest_free} bytes)"
+            ),
             Self::ProvisioningIncomplete(id) => {
                 write!(f, "volume {id} has an incomplete provisioning record")
             }

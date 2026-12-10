@@ -7,14 +7,25 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{NodeId, StorageError, VolumeId, VolumeSpec};
+use crate::{NodeId, StorageError, VolumeId};
 
 const MAX_MINOR: u32 = (1 << 20) - 1;
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NvmeThinPool {
     pub vg: String,
     pub thin_pool: String,
+}
+
+impl NvmeThinPool {
+    pub(super) fn valid(&self) -> bool {
+        valid_lvm_name(&self.vg, 63) && valid_lv_name(&self.thin_pool, 63)
+    }
+
+    pub(super) fn lvm_path(&self) -> String {
+        format!("{}/{}", self.vg, self.thin_pool)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +81,9 @@ pub(super) struct RegistryEntry {
 
 pub(super) type Registry = BTreeMap<VolumeId, RegistryEntry>;
 
+/// Hot-added thin pools, in the order they were added.
+pub(super) type PoolRegistry = Vec<NvmeThinPool>;
+
 impl DrbdLvmConfig {
     pub(super) fn validate(&self, local: &NodeId) -> Result<usize, StorageError> {
         if self.fence_handlers.as_ref().is_some_and(|handlers| {
@@ -86,11 +100,10 @@ impl DrbdLvmConfig {
         }
         let mut vgs = BTreeSet::new();
         if self.thin_pools.is_empty()
-            || self.thin_pools.iter().any(|pool| {
-                !valid_lvm_name(&pool.vg, 63)
-                    || !valid_lv_name(&pool.thin_pool, 63)
-                    || !vgs.insert(&pool.vg)
-            })
+            || self
+                .thin_pools
+                .iter()
+                .any(|pool| !pool.valid() || !vgs.insert(&pool.vg))
         {
             return Err(StorageError::InvalidInput("per-NVMe LVM thin pools"));
         }
@@ -141,14 +154,45 @@ impl DrbdLvmConfig {
             ))
     }
 
-    pub(super) fn validate_registry(&self, registry: &Registry) -> Result<(), StorageError> {
+    /// Configured pools first, then hot-added ones. A hot-added pool that the
+    /// operator later also configured is listed once; one whose volume group is
+    /// configured with another thin pool is refused.
+    pub(super) fn effective_pools(
+        &self,
+        added: &[NvmeThinPool],
+    ) -> Result<Vec<NvmeThinPool>, StorageError> {
+        let mut pools = self.thin_pools.clone();
+        let mut added_vgs = BTreeSet::new();
+        for pool in added {
+            if !pool.valid() || !added_vgs.insert(&pool.vg) {
+                return Err(StorageError::Persistence(
+                    "invalid or duplicate hot-added LVM thin pool",
+                ));
+            }
+            match self.thin_pools.iter().find(|known| known.vg == pool.vg) {
+                Some(known) if known == pool => {}
+                Some(_) => {
+                    return Err(StorageError::Persistence(
+                        "hot-added LVM thin pool conflicts with a configured pool",
+                    ));
+                }
+                None => pools.push(pool.clone()),
+            }
+        }
+        Ok(pools)
+    }
+
+    pub(super) fn validate_registry(
+        &self,
+        pools: &[NvmeThinPool],
+        registry: &Registry,
+    ) -> Result<(), StorageError> {
         let mut minors = BTreeSet::new();
         let mut ports = BTreeSet::new();
         for (id, entry) in registry {
             let binding = &entry.binding;
             if binding.lv != lv_name(id)
-                || !self
-                    .thin_pools
+                || !pools
                     .iter()
                     .any(|pool| pool.vg == binding.vg && pool.thin_pool == binding.thin_pool)
                 || !(self.base_minor..=self.max_minor).contains(&binding.minor)
@@ -164,33 +208,18 @@ impl DrbdLvmConfig {
         Ok(())
     }
 
+    /// Reserves a minor and a port, then asks `choose_pool` for the thin pool,
+    /// so a full range is refused before any pool is measured.
     pub(super) fn allocate(
         &self,
         registry: &Registry,
         id: &VolumeId,
-        spec: &VolumeSpec,
+        choose_pool: impl FnOnce() -> Result<NvmeThinPool, StorageError>,
     ) -> Result<DrbdVolumeBinding, StorageError> {
         let lv = lv_name(id);
         if !valid_lv_name(&lv, 127) {
             return Err(StorageError::InvalidInput("LVM volume name"));
         }
-        let pool = if let Some(hint) = &spec.pool_hint {
-            self.thin_pools
-                .iter()
-                .find(|pool| *hint == pool.vg || *hint == format!("{}/{}", pool.vg, pool.thin_pool))
-                .ok_or(StorageError::InvalidInput("unknown LVM thin pool hint"))?
-        } else {
-            let mut pools: Vec<_> = self.thin_pools.iter().collect();
-            pools.sort_unstable();
-            // Stable FNV-1a routing keeps unhinted placement independent of list order.
-            let hash = id
-                .as_str()
-                .bytes()
-                .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-                    (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-                });
-            pools[(hash % pools.len() as u64) as usize]
-        };
         let minors: BTreeSet<_> = registry.values().map(|entry| entry.binding.minor).collect();
         let ports: BTreeSet<_> = registry.values().map(|entry| entry.binding.port).collect();
         let minor = (self.base_minor..=self.max_minor)
@@ -199,9 +228,10 @@ impl DrbdLvmConfig {
         let port = (self.base_port..=self.max_port)
             .find(|port| !ports.contains(port))
             .ok_or(StorageError::AllocationExhausted)?;
+        let pool = choose_pool()?;
         Ok(DrbdVolumeBinding {
-            vg: pool.vg.clone(),
-            thin_pool: pool.thin_pool.clone(),
+            vg: pool.vg,
+            thin_pool: pool.thin_pool,
             lv,
             minor,
             port,

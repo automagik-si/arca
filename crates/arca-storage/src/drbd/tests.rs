@@ -69,6 +69,26 @@ fn drbdadm_args<'a>(path: &'a Path, args: &[&'a str]) -> Vec<&'a str> {
     [&["-c", path.to_str().unwrap()], args].concat()
 }
 
+const LVS_ARGS: [&str; 8] = [
+    "--noheadings",
+    "--nosuffix",
+    "--units",
+    "b",
+    "--separator",
+    ",",
+    "-o",
+    "vg_name,lv_name,lv_attr,lv_size,data_percent",
+];
+
+/// One `lvs` capacity report scoped to `pools` (`vg/thin_pool`, in order).
+fn lvs(pools: &[&str], stdout: &str) -> Invocation {
+    Invocation::ok("lvs", &[&LVS_ARGS[..], pools].concat(), stdout)
+}
+
+fn thin_row(vg: &str, thin_pool: &str, size: u64, percent: &str) -> String {
+    format!("  {vg},{thin_pool},twi-aotz--,{size},{percent}\n")
+}
+
 fn vm_provisioning(config: &DrbdLvmConfig) -> [Invocation; 3] {
     [
         Invocation::ok(
@@ -152,7 +172,13 @@ fn deterministic_thin_placement_and_unique_bindings_survive_restart() {
     let mut config = config(dir.path());
     config.max_port = 7702;
     config.thin_pools.reverse();
+    let both = ["vg_nvme1/thin1", "vg_nvme0/thin0"];
     let runner = FakeCommandRunner::new([
+        lvs(
+            &both,
+            &(thin_row("vg_nvme1", "thin1", 1 << 40, "50.00")
+                + &thin_row("vg_nvme0", "thin0", 1 << 40, "10.00")),
+        ),
         Invocation::ok(
             "lvcreate",
             &["-V", "1048577B", "-T", "vg_nvme0/thin0", "-n", "ws-a"],
@@ -170,6 +196,11 @@ fn deterministic_thin_placement_and_unique_bindings_survive_restart() {
             "drbdadm",
             &drbdadm_args(&config.res_dir.join("arca-a.res"), &["up", "arca-a"]),
             "",
+        ),
+        lvs(
+            &both,
+            &(thin_row("vg_nvme1", "thin1", 1 << 40, "50.00")
+                + &thin_row("vg_nvme0", "thin0", 1 << 39, "10.00")),
         ),
         Invocation::ok(
             "lvcreate",
@@ -264,7 +295,7 @@ fn deterministic_thin_placement_and_unique_bindings_survive_restart() {
     assert_eq!(rendered.matches("disk none;").count(), 1);
     let calls = runner.calls();
     let config_path = fs::canonicalize(config.res_dir.join("arca-a.res")).unwrap();
-    assert_eq!(&calls[1].1[..2], &["-c", config_path.to_str().unwrap()]);
+    assert_eq!(&calls[2].1[..2], &["-c", config_path.to_str().unwrap()]);
     drop(backend);
     let backend = vm_backend(config, runner.clone(), transport);
     assert_eq!(backend.volume_binding(&volume("c")).unwrap().minor, 12);
@@ -349,6 +380,11 @@ fn uncertain_cleanup_keeps_the_binding_reserved_and_refuses_access() {
     let dir = TempDir::new();
     let config = config(dir.path());
     let runner = FakeCommandRunner::new([
+        lvs(
+            &["vg_nvme0/thin0", "vg_nvme1/thin1"],
+            &(thin_row("vg_nvme0", "thin0", 1 << 40, "0.00")
+                + &thin_row("vg_nvme1", "thin1", 1 << 40, "0.01")),
+        ),
         Invocation::ok(
             "lvcreate",
             &["-V", "1048577B", "-T", "vg_nvme0/thin0", "-n", "ws-vm"],
@@ -412,7 +448,16 @@ fn diskless_tiebreaker_runs_only_drbd_up_and_cannot_promote_or_snapshot() {
     )
     .unwrap();
     let id = volume("vm");
-    backend.create_volume(&id, &spec(None)).unwrap();
+    // A diskless node has no local pools to measure, so placement needs a hint.
+    assert!(matches!(
+        backend.create_volume(&id, &spec(None)),
+        Err(StorageError::InvalidInput(
+            "diskless DRBD node needs an LVM thin pool hint"
+        ))
+    ));
+    backend
+        .create_volume(&id, &spec(Some("vg_nvme0/thin0")))
+        .unwrap();
     assert!(
         fs::read_to_string(config.res_dir.join("arca-vm.res"))
             .unwrap()
@@ -634,8 +679,11 @@ fn fencing_requires_both_hook_and_kernel_and_health_includes_tiebreaker() {
 fn resource_config_renders_both_fencing_modes() {
     let dir = TempDir::new();
     let mut config = config(dir.path());
+    let pools = config.thin_pools.clone();
     let binding = config
-        .allocate(&Registry::new(), &volume("vm"), &spec(Some("vg_nvme0")))
+        .allocate(&Registry::new(), &volume("vm"), || {
+            placement::choose_pool(&pools, &spec(Some("vg_nvme0")), None)
+        })
         .unwrap();
     let golden = "resource arca-vm {
   protocol C;
@@ -1097,6 +1145,447 @@ fn check_bootstrap_retry(fail_health: bool) {
             .unwrap()
             .last_observed_epoch,
         2
+    );
+    runner.assert_complete();
+}
+
+fn nvme(index: u8) -> NvmeThinPool {
+    NvmeThinPool {
+        vg: format!("vg_nvme{index}"),
+        thin_pool: format!("thin{index}"),
+    }
+}
+
+/// lvcreate, create-md and up for volume `id` placed on `pool` (`vg/thin_pool`).
+fn provisioning(config: &DrbdLvmConfig, id: &str, pool: &str) -> [Invocation; 3] {
+    let resource = format!("arca-{id}");
+    let path = config.res_dir.join(format!("{resource}.res"));
+    let lv = format!("ws-{id}");
+    [
+        Invocation::ok("lvcreate", &["-V", "1048577B", "-T", pool, "-n", &lv], ""),
+        Invocation::ok(
+            "drbdadm",
+            &drbdadm_args(&path, &["create-md", "--force", &resource]),
+            "",
+        ),
+        Invocation::ok("drbdadm", &drbdadm_args(&path, &["up", &resource]), ""),
+    ]
+}
+
+fn persisted_pools(config: &DrbdLvmConfig) -> Vec<NvmeThinPool> {
+    serde_json::from_slice(&fs::read(config.state_dir.join("drbd-pools.json")).unwrap()).unwrap()
+}
+
+fn open_backend(
+    config: DrbdLvmConfig,
+    runner: Arc<FakeCommandRunner>,
+) -> Result<DrbdLvmBackend, StorageError> {
+    DrbdLvmBackend::new(
+        config,
+        memory_authority(2),
+        runner,
+        FakeNetlinkTransport::new(KernelState::default()),
+        Arc::new(FakeFence::default()),
+    )
+}
+
+#[test]
+fn hot_added_pool_persists_and_its_volumes_survive_restart() {
+    let dir = TempDir::new();
+    let config = config(dir.path());
+    let mut script = vec![lvs(
+        &["vg_nvme2/thin2"],
+        &thin_row("vg_nvme2", "thin2", 1 << 41, "0.00"),
+    )];
+    script.extend(provisioning(&config, "vm", "vg_nvme2/thin2"));
+    let runner = FakeCommandRunner::new(script);
+    let backend = open_backend(config.clone(), runner.clone()).unwrap();
+    assert!(persisted_pools(&config).is_empty());
+    backend.add_thin_pool(nvme(2)).unwrap();
+    assert_eq!(persisted_pools(&config), [nvme(2)]);
+    assert_eq!(backend.thin_pools().unwrap(), [nvme(0), nvme(1), nvme(2)]);
+    let id = volume("vm");
+    backend
+        .create_volume(&id, &spec(Some("vg_nvme2/thin2")))
+        .unwrap();
+    assert!(
+        fs::read_to_string(config.res_dir.join("arca-vm.res"))
+            .unwrap()
+            .contains("disk /dev/vg_nvme2/ws-vm;")
+    );
+    drop(backend);
+
+    let backend = open_backend(config.clone(), runner.clone()).unwrap();
+    assert_eq!(backend.thin_pools().unwrap(), [nvme(0), nvme(1), nvme(2)]);
+    let binding = backend.volume_binding(&id).unwrap();
+    assert_eq!(
+        (
+            binding.vg.as_str(),
+            binding.thin_pool.as_str(),
+            binding.minor
+        ),
+        ("vg_nvme2", "thin2", 10)
+    );
+    runner.assert_complete();
+}
+
+#[test]
+fn hot_add_refuses_bad_names_known_groups_and_unreported_pools_without_persisting() {
+    let dir = TempDir::new();
+    let config = config(dir.path());
+    let runner = FakeCommandRunner::new([
+        Invocation::failed("lvs", &[&LVS_ARGS[..], &["vg_nvme3/thin3"]].concat()),
+        lvs(&["vg_nvme3/thin3"], ""),
+        lvs(
+            &["vg_nvme3/thin3"],
+            "  vg_nvme3,thin3,-wi-a-----,1099511627776,\n",
+        ),
+        lvs(
+            &["vg_nvme3/thin3"],
+            &thin_row("vg_nvme4", "thin4", 1 << 40, "0.00"),
+        ),
+        lvs(
+            &["vg_nvme2/thin2"],
+            &thin_row("vg_nvme2", "thin2", 1 << 40, "0.00"),
+        ),
+    ]);
+    let backend = open_backend(config.clone(), runner.clone()).unwrap();
+    for (vg, thin_pool) in [
+        ("..", "thin3"),
+        ("-vg", "thin3"),
+        ("vg/nvme3", "thin3"),
+        ("vg_nvme3", ""),
+        ("vg_nvme3", "-thin"),
+        ("vg_nvme3", "pool_tmeta"),
+        ("vg_nvme3", "thin;3"),
+        (&*"v".repeat(64), "thin3"),
+    ] {
+        let pool = NvmeThinPool {
+            vg: vg.into(),
+            thin_pool: thin_pool.into(),
+        };
+        assert!(
+            matches!(
+                backend.add_thin_pool(pool),
+                Err(StorageError::InvalidInput("per-NVMe LVM thin pool"))
+            ),
+            "{vg}/{thin_pool}"
+        );
+    }
+    for known in [
+        nvme(0),
+        NvmeThinPool {
+            vg: "vg_nvme1".into(),
+            thin_pool: "other".into(),
+        },
+    ] {
+        assert!(matches!(
+            backend.add_thin_pool(known),
+            Err(StorageError::InvalidInput(
+                "LVM volume group already has a registered thin pool"
+            ))
+        ));
+    }
+    assert!(runner.calls().is_empty());
+    assert!(matches!(
+        backend.add_thin_pool(nvme(3)),
+        Err(StorageError::CommandFailed { .. })
+    ));
+    for _ in 0..3 {
+        assert!(matches!(
+            backend.add_thin_pool(nvme(3)),
+            Err(StorageError::InvalidResponse(_))
+        ));
+    }
+    assert!(persisted_pools(&config).is_empty());
+    assert_eq!(backend.thin_pools().unwrap(), [nvme(0), nvme(1)]);
+
+    backend.add_thin_pool(nvme(2)).unwrap();
+    for duplicate in [
+        nvme(2),
+        NvmeThinPool {
+            vg: "vg_nvme2".into(),
+            thin_pool: "thin9".into(),
+        },
+    ] {
+        assert!(matches!(
+            backend.add_thin_pool(duplicate),
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+    assert_eq!(persisted_pools(&config), [nvme(2)]);
+    runner.assert_complete();
+}
+
+#[test]
+fn diskless_node_records_hot_added_pools_without_measuring() {
+    let dir = TempDir::new();
+    let config = config(dir.path());
+    let runner = FakeCommandRunner::new([]);
+    let backend = DrbdLvmBackend::new(
+        config.clone(),
+        memory_authority(4),
+        runner.clone(),
+        FakeNetlinkTransport::new(KernelState::default()),
+        Arc::new(FakeFence::default()),
+    )
+    .unwrap();
+    backend.add_thin_pool(nvme(2)).unwrap();
+    assert_eq!(persisted_pools(&config), [nvme(2)]);
+    assert!(runner.calls().is_empty());
+}
+
+#[test]
+fn configured_and_persisted_pools_merge_once_and_conflicts_fail_closed() {
+    let dir = TempDir::new();
+    let mut config = config(dir.path());
+    let runner = FakeCommandRunner::new([lvs(
+        &["vg_nvme2/thin2"],
+        &thin_row("vg_nvme2", "thin2", 1 << 40, "0.00"),
+    )]);
+    open_backend(config.clone(), runner.clone())
+        .unwrap()
+        .add_thin_pool(nvme(2))
+        .unwrap();
+
+    // The operator later writes the same pool into the static configuration.
+    config.thin_pools.push(nvme(2));
+    let backend = open_backend(config.clone(), runner.clone()).unwrap();
+    assert_eq!(backend.thin_pools().unwrap(), [nvme(0), nvme(1), nvme(2)]);
+    assert!(matches!(
+        backend.add_thin_pool(nvme(2)),
+        Err(StorageError::InvalidInput(_))
+    ));
+    drop(backend);
+
+    config.thin_pools[2].thin_pool = "thin9".into();
+    assert!(matches!(
+        open_backend(config.clone(), runner.clone()),
+        Err(StorageError::Persistence(
+            "hot-added LVM thin pool conflicts with a configured pool"
+        ))
+    ));
+    config.thin_pools.pop();
+    let state = config.state_dir.join("drbd-pools.json");
+    for (contents, invalid) in [
+        (
+            r#"[{"vg":"vg_nvme2","thin_pool":"thin2"},{"vg":"vg_nvme2","thin_pool":"thin3"}]"#,
+            "duplicate",
+        ),
+        (r#"[{"vg":"..","thin_pool":"thin2"}]"#, "name"),
+        (
+            r#"[{"vg":"vg_nvme2","thin_pool":"thin2","raid":1}]"#,
+            "field",
+        ),
+    ] {
+        fs::write(&state, contents).unwrap();
+        assert!(
+            open_backend(config.clone(), runner.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+    runner.assert_complete();
+}
+
+#[test]
+fn unhinted_placement_prefers_most_free_bytes_then_smallest_group() {
+    let dir = TempDir::new();
+    let config = config(dir.path());
+    let all = ["vg_nvme0/thin0", "vg_nvme1/thin1", "vg_nvme2/thin2"];
+    let mut script = vec![lvs(
+        &["vg_nvme2/thin2"],
+        &thin_row("vg_nvme2", "thin2", 1 << 40, "0.00"),
+    )];
+    // A new empty NVMe beats a fuller, larger older one.
+    script.push(lvs(
+        &all,
+        &(thin_row("vg_nvme0", "thin0", 1 << 41, "75.00")
+            + &thin_row("vg_nvme1", "thin1", 1 << 40, "40.00")
+            + &thin_row("vg_nvme2", "thin2", 1 << 40, "0.00")),
+    ));
+    script.extend(provisioning(&config, "a", "vg_nvme2/thin2"));
+    // Equal free bytes go to the smallest volume group, whatever the row order.
+    script.push(lvs(
+        &all,
+        &(thin_row("vg_nvme2", "thin2", 1 << 40, "50.00")
+            + &thin_row("vg_nvme1", "thin1", 1 << 40, "25.00")
+            + &thin_row("vg_nvme0", "thin0", 1 << 41, "62.50")),
+    ));
+    script.extend(provisioning(&config, "b", "vg_nvme0/thin0"));
+    let runner = FakeCommandRunner::new(script);
+    let backend = open_backend(config, runner.clone()).unwrap();
+    backend.add_thin_pool(nvme(2)).unwrap();
+    for (id, vg) in [("a", "vg_nvme2"), ("b", "vg_nvme0")] {
+        backend.create_volume(&volume(id), &spec(None)).unwrap();
+        assert_eq!(backend.volume_binding(&volume(id)).unwrap().vg, vg);
+    }
+    runner.assert_complete();
+}
+
+#[test]
+fn unhinted_placement_fails_closed_on_full_pools_and_bad_reports() {
+    let dir = TempDir::new();
+    let config = config(dir.path());
+    let both = ["vg_nvme0/thin0", "vg_nvme1/thin1"];
+    let row0 = thin_row("vg_nvme0", "thin0", 1 << 40, "0.00");
+    let row1 = thin_row("vg_nvme1", "thin1", 1 << 40, "0.00");
+    let malformed = [
+        String::new(),
+        row0.clone(),
+        row0.clone() + &row0 + &row1,
+        row0.clone() + &row1 + &thin_row("vg_nvme2", "thin2", 1 << 40, "0.00"),
+        row0.replace("twi-aotz--", "Vwi-aotz--") + &row1,
+        row0.replace(",0.00", ",") + &row1,
+        row0.replace(",0.00", ",NaN") + &row1,
+        row0.replace(",0.00", ",-1.00") + &row1,
+        row0.replace(",0.00", ",100.01") + &row1,
+        row0.replace("1099511627776", "-1") + &row1,
+        row0.replace("1099511627776", "1.5") + &row1,
+        row0.replace(",0.00", ",0.00,extra") + &row1,
+        row0.replace(",", ";") + &row1,
+    ];
+    let mut script = vec![lvs(
+        &both,
+        &(thin_row("vg_nvme0", "thin0", 2_097_152, "50.00")
+            + &thin_row("vg_nvme1", "thin1", 1_048_576, "0.00")),
+    )];
+    script.extend(malformed.iter().map(|report| lvs(&both, report)));
+    script.push(Invocation::failed("lvs", &[&LVS_ARGS[..], &both].concat()));
+    let runner = FakeCommandRunner::new(script);
+    let backend = open_backend(config, runner.clone()).unwrap();
+    let id = volume("vm");
+    assert!(matches!(
+        backend.create_volume(&id, &spec(None)),
+        Err(StorageError::InsufficientSpace {
+            requested: 1_048_577,
+            largest_free: 1_048_576,
+        })
+    ));
+    for report in &malformed {
+        assert!(
+            matches!(
+                backend.create_volume(&id, &spec(None)),
+                Err(StorageError::InvalidResponse(_))
+            ),
+            "{report:?}"
+        );
+    }
+    assert!(matches!(
+        backend.create_volume(&id, &spec(None)),
+        Err(StorageError::CommandFailed { .. })
+    ));
+    assert!(matches!(
+        backend.volume_binding(&id),
+        Err(StorageError::UnknownVolume(_))
+    ));
+    assert!(runner.calls().iter().all(|(program, _)| program == "lvs"));
+    runner.assert_complete();
+}
+
+#[test]
+fn pool_hints_name_configured_or_hot_added_pools_only() {
+    let dir = TempDir::new();
+    let config = config(dir.path());
+    let mut script = vec![lvs(
+        &["vg_nvme2/thin2"],
+        &thin_row("vg_nvme2", "thin2", 1 << 40, "0.00"),
+    )];
+    script.extend(provisioning(&config, "a", "vg_nvme1/thin1"));
+    script.extend(provisioning(&config, "b", "vg_nvme2/thin2"));
+    script.extend(provisioning(&config, "c", "vg_nvme2/thin2"));
+    let runner = FakeCommandRunner::new(script);
+    let backend = open_backend(config, runner.clone()).unwrap();
+    assert!(matches!(
+        backend.create_volume(&volume("a"), &spec(Some("vg_nvme2"))),
+        Err(StorageError::InvalidInput("unknown LVM thin pool hint"))
+    ));
+    backend.add_thin_pool(nvme(2)).unwrap();
+    for (id, hint) in [
+        ("a", "vg_nvme1"),
+        ("b", "vg_nvme2"),
+        ("c", "vg_nvme2/thin2"),
+    ] {
+        backend
+            .create_volume(&volume(id), &spec(Some(hint)))
+            .unwrap();
+    }
+    for hint in ["vg_nvme9", "vg_nvme2/thin9", "thin2", "vg_nvme2/"] {
+        assert!(matches!(
+            backend.create_volume(&volume("d"), &spec(Some(hint))),
+            Err(StorageError::InvalidInput("unknown LVM thin pool hint"))
+        ));
+    }
+    runner.assert_complete();
+}
+
+#[test]
+fn hot_adding_pools_never_moves_existing_bindings() {
+    let dir = TempDir::new();
+    let config = config(dir.path());
+    let mut script = Vec::new();
+    script.extend(provisioning(&config, "a", "vg_nvme0/thin0"));
+    script.extend(provisioning(&config, "b", "vg_nvme1/thin1"));
+    for index in [2, 3] {
+        let path = format!("vg_nvme{index}/thin{index}");
+        script.push(lvs(
+            &[path.as_str()],
+            &thin_row(
+                &format!("vg_nvme{index}"),
+                &format!("thin{index}"),
+                1 << 42,
+                "0.00",
+            ),
+        ));
+    }
+    script.push(lvs(
+        &[
+            "vg_nvme0/thin0",
+            "vg_nvme1/thin1",
+            "vg_nvme2/thin2",
+            "vg_nvme3/thin3",
+        ],
+        &(thin_row("vg_nvme0", "thin0", 1 << 40, "90.00")
+            + &thin_row("vg_nvme1", "thin1", 1 << 40, "90.00")
+            + &thin_row("vg_nvme2", "thin2", 1 << 42, "0.00")
+            + &thin_row("vg_nvme3", "thin3", 1 << 42, "0.00")),
+    ));
+    script.extend(provisioning(&config, "c", "vg_nvme2/thin2"));
+    let runner = FakeCommandRunner::new(script);
+    let backend = open_backend(config.clone(), runner.clone()).unwrap();
+    backend
+        .create_volume(&volume("a"), &spec(Some("vg_nvme0")))
+        .unwrap();
+    backend
+        .create_volume(&volume("b"), &spec(Some("vg_nvme1")))
+        .unwrap();
+    let snapshot = |backend: &DrbdLvmBackend| {
+        ["a", "b"].map(|id| {
+            (
+                backend.volume_binding(&volume(id)).unwrap(),
+                fs::read(config.res_dir.join(format!("arca-{id}.res"))).unwrap(),
+            )
+        })
+    };
+    let before = snapshot(&backend);
+    backend.add_thin_pool(nvme(2)).unwrap();
+    backend.add_thin_pool(nvme(3)).unwrap();
+    assert_eq!(snapshot(&backend), before);
+    backend.create_volume(&volume("c"), &spec(None)).unwrap();
+    assert_eq!(backend.volume_binding(&volume("c")).unwrap().vg, "vg_nvme2");
+    assert_eq!(snapshot(&backend), before);
+    drop(backend);
+    let backend = open_backend(config.clone(), runner.clone()).unwrap();
+    assert_eq!(snapshot(&backend), before);
+    let [(a, _), (b, _)] = before;
+    assert_eq!(
+        [
+            (a.vg, a.thin_pool, a.minor, a.port),
+            (b.vg, b.thin_pool, b.minor, b.port)
+        ],
+        [
+            ("vg_nvme0".into(), "thin0".into(), 10, 7700),
+            ("vg_nvme1".into(), "thin1".into(), 11, 7701),
+        ]
     );
     runner.assert_complete();
 }
