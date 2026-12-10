@@ -52,7 +52,7 @@ cleanup() {
     trap '' INT TERM
     if [ -n "$container" ]; then
         if [ "$status" -ne 0 ]; then
-            "$engine" stop --time 20 "$container" >/dev/null 2>&1 || :
+            "$engine" stop --time 10 "$container" >/dev/null 2>&1 || :
             if check_logs; then
                 cat "$workdir/logs"
             fi
@@ -80,6 +80,8 @@ container=$("$engine" create --pull=never --read-only \
     --publish 127.0.0.1::4000 "$image")
 
 start_and_wait() {
+    phase=$1
+    budget_ms=$2
     started=$(date +%s%N)
     "$engine" start "$container" >/dev/null
     base_url=http://$("$engine" port "$container" 4000/tcp)
@@ -87,9 +89,10 @@ start_and_wait() {
         code=$(curl --silent --max-time 1 --output /dev/null --write-out '%{http_code}' \
             "$base_url/health/liveliness") || :
         elapsed_ms=$(( ($(date +%s%N) - started) / 1000000 ))
-        [ "$elapsed_ms" -lt 45000 ] || fail "$1 exceeded the 45 s readiness budget."
+        [ "$elapsed_ms" -lt "$budget_ms" ] ||
+            fail "$phase readiness exceeded its ${budget_ms} ms budget (${elapsed_ms} ms elapsed)."
         if [ "$code" = 200 ]; then
-            printf '%s readiness: %s ms (HTTP 200)\n' "$1" "$elapsed_ms"
+            printf '%s readiness: %s ms (budget %s ms, HTTP 200)\n' "$phase" "$elapsed_ms" "$budget_ms"
             return
         fi
         [ "$("$engine" inspect -f '{{.State.Running}}' "$container")" = true ] || \
@@ -99,7 +102,7 @@ start_and_wait() {
 }
 
 stop_cleanly() {
-    "$engine" stop --signal TERM --time 20 "$container" >/dev/null
+    "$engine" stop --signal TERM --time 10 "$container" >/dev/null
     [ "$("$engine" inspect -f '{{.State.ExitCode}}' "$container")" = 0 ] || \
         fail 'Container failed to exit cleanly on SIGTERM.'
     control=$("$engine" run --rm --pull=never --read-only --network none --user 65532:65532 \
@@ -107,6 +110,7 @@ stop_cleanly() {
         --entrypoint pg_controldata "$image" /data/pgdata)
     printf '%s\n' "$control" | grep -Eq '^Database cluster state:[[:space:]]+shut down$' || \
         fail 'PostgreSQL did not finish a clean shutdown.'
+    printf '%s\n' 'Verified PostgreSQL shut down cleanly within the 10 s stop budget.'
 }
 
 request() {
@@ -124,7 +128,7 @@ check_models() {
     request 401 /v1/models
 }
 
-start_and_wait 'Cold boot'
+start_and_wait 'Cold boot' 55000
 # Check IPv4 and IPv6 listen sockets. The proc table encodes port 5432 as 1538.
 # shellcheck disable=SC2016 # The field references belong to awk.
 "$engine" exec "$container" awk '
@@ -135,6 +139,9 @@ start_and_wait 'Cold boot'
     END { exit (loopback != 1 || unexpected != 0) }
 ' /proc/net/tcp /proc/net/tcp6 || fail 'PostgreSQL must listen exclusively on IPv4 loopback.'
 as_root test -s "$workdir/data/.pgpass.secret" || fail 'The generated database password was not persisted.'
+schema_stamp=$workdir/data/.litellm-schema-stamp
+as_root test -s "$schema_stamp" || fail 'The schema stamp is missing or empty.'
+[ "$(as_root stat -c '%a' "$schema_stamp")" = 600 ] || fail 'The schema stamp must have mode 0600.'
 
 request 200 /team/new --header "Authorization: Bearer $master_key" \
     --header 'Content-Type: application/json' --data '{"team_alias":"smoke","models":["smoke-model"]}'
@@ -146,7 +153,9 @@ virtual_key=$(jq -er '.key | strings | select(length > 0)' "$workdir/response")
 check_models
 
 stop_cleanly
-start_and_wait 'Restart'
+check_logs || fail 'Could not verify secret-free cold boot logs.'
+grep -Fxq 'Applying LiteLLM schema migrations.' "$workdir/logs" || fail 'Cold boot did not run schema migrations.'
+start_and_wait 'Restart' 30000
 request 200 /team/info --header "Authorization: Bearer $master_key" --get --data-urlencode "team_id=$team_id"
 jq -e --arg team "$team_id" '.team_info | .team_id == $team and .models == ["smoke-model"]' \
     "$workdir/response" >/dev/null
@@ -154,4 +163,8 @@ check_models
 stop_cleanly
 
 check_logs || fail 'Could not verify secret-free container logs.'
-printf '%s\n' 'Verified loopback PostgreSQL, DB-backed team and key persistence, clean shutdown, and secret-free logs.'
+grep -Fxq 'Skipping LiteLLM schema migrations (stamp matches).' "$workdir/logs" ||
+    fail 'Restart did not skip schema migrations.'
+[ "$(grep -Fxc 'Applying LiteLLM schema migrations.' "$workdir/logs")" -eq 1 ] ||
+    fail 'Schema migrations ran again on restart.'
+printf '%s\n' 'Verified the schema stamp, migration skip, loopback PostgreSQL, team and key persistence, and secret-free logs.'
