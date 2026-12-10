@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.121.0 (2026-12-10)
+
+- feat(images): add standalone LiteLLM + loopback Postgres Firecracker App image (#527)
+
 ## 0.120.0 (2026-12-09)
 
 - fix(workloads): accept Firecracker create grants and add public egress (#525)
