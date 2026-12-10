@@ -13,4 +13,6 @@ Mount these files at `/run/arca-secrets` with read access for UID `65532`.
 
 Register model deployments through the LiteLLM admin API. The database holds model, team, and virtual key state. Keep `/data` and the original credential files together when moving or restoring a deployment. Give each running guest its own volume. Stop the guest with `SIGTERM` and allow the proxy and database to finish shutting down before detaching `/data`.
 
+Startup uses the upstream `ProxyExtrasDBManager.setup_database` to migrate the schema and records success in `/data/.litellm-schema-stamp` so subsequent boots can skip migrations for that version. The upstream `build_request_log_indexes` runs in the background and writes `/data/.litellm-indexes-stamp` on success, so an interrupted build is retried on the next boot. The smoke test uses the same 10-second stop budget as Firecracker's `TimeoutStopSec=10s`.
+
 API docs default to disabled. Set `NO_DOCS=false` to enable them. The image workflow publishes by commit SHA and records the signed index digest and its Cosign verification command in the job summary.
