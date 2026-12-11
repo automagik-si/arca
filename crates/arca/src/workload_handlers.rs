@@ -407,25 +407,41 @@ fn routes_left_off(
 }
 
 /// An update whose route suppression marker could not be written (`why`) before its rename, so the app was never
-/// suppressed in memory and its routes are still live, and whose cleanup of the marker could not be confirmed
-/// (`cleanup`): the old record and version are as they were. Journalled as a change, as a marker left on disk would keep
-/// the routes off after a restart.
-fn routes_left_live(
+/// suppressed in memory, and whose cleanup of the marker could not be confirmed (`cleanup`): the old record and version
+/// are as they were. `routes_live` is whether the router holds any of the app's routes after the sync that followed, and
+/// `stopped` whether the app's record is stopped, which the router never routes. Journalled as a change, as a marker
+/// left on disk would keep the routes off after a restart.
+fn routes_left_as_they_were(
     journal: &service_update::Journal,
     why: &str,
     name: &str,
     cleanup: &str,
+    routes_live: bool,
+    stopped: bool,
 ) -> CallError {
     journal.step("suppress", false, json!({ "why": why }));
     journal.step(
         "end",
         false,
-        json!({ "rolledBack": false, "recordRestored": true, "routesRestored": false, "routesLive": true, "changedAnything": true }),
+        json!({ "rolledBack": false, "recordRestored": true, "routesRestored": false, "routesLive": routes_live, "changedAnything": true }),
     );
+    let state = if routes_live {
+        format!(
+            "the app was not stopped, and its routes are still live, but the removal of its route suppression marker could not be confirmed on disk ({cleanup}), so a restart may keep them off; instance_start confirms the record and turns them on"
+        )
+    } else if stopped {
+        format!(
+            "the app remains stopped and its routes are off, but the removal of its route suppression marker could not be confirmed on disk ({cleanup}); instance_start confirms the record and turns them on"
+        )
+    } else {
+        format!(
+            "the app was not stopped and has no live routes registered, but the removal of its route suppression marker could not be confirmed on disk ({cleanup}), so a restart may keep future routes off; instance_start confirms the record"
+        )
+    };
     CallError::Refused {
         code: "rollback_failed".into(),
         message: format!(
-            "update service {name}: {why}. The old record and version are untouched: the app was not stopped, and its routes are still live, but the removal of its route suppression marker could not be confirmed on disk ({cleanup}), so a restart may keep them off; instance_start confirms the record and turns them on. service_status shows what is there"
+            "update service {name}: {why}. The old record and version are untouched: {state}. service_status shows what is there"
         ),
     }
 }
@@ -1224,7 +1240,8 @@ impl ServiceHandler {
         // here on keeps them off until a record of the app is confirmed. Without the marker nothing is changed.
         if let Err(why) = node.suppress_routes(&id) {
             // The marker may be on disk and the app suppressed in memory, once its rename has happened: a cleanup that
-            // fails then leaves its routes off. Before the rename the app was never suppressed, and its routes stay live.
+            // fails then leaves its routes off. Before the rename the app was never suppressed, and its routes stay as the sync
+            // left them: live for a running app, off for a stopped one.
             let suppressed_now = node.is_suppressed(&id);
             let cleanup = if was_suppressed {
                 Ok(())
@@ -1234,7 +1251,14 @@ impl ServiceHandler {
             node.sync();
             if let Err(cleanup) = cleanup {
                 if !suppressed_now {
-                    return Err(routes_left_live(&journal, &why, &name, &cleanup));
+                    return Err(routes_left_as_they_were(
+                        &journal,
+                        &why,
+                        &name,
+                        &cleanup,
+                        node.has_live_routes(cfg),
+                        !cfg.start,
+                    ));
                 }
                 return Err(routes_left_off(
                     &journal,
@@ -5295,6 +5319,60 @@ mod tests {
         assert!(!rig.marked(&id));
         rig.node.sync();
         assert!(rig.routed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_app_whose_marker_was_never_written_and_whose_cleanup_fails_is_said_to_stay_off()
+     {
+        use crate::workloads::{SuppressFault, UnsuppressFault, suppress_fault, unsuppress_fault};
+
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let id = before.entry_id();
+        assert!(!before.workload_routes.is_empty());
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The marker cannot be written, so it is never renamed into place; and its cleanup cannot be confirmed.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        suppress_fault(0, SuppressFault::Write);
+                        unsuppress_fault(UnsuppressFault::Remove);
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed", "{message}");
+        // The stopped app was never routed: the message says so, never that its routes are live.
+        assert!(
+            !message.contains("still live")
+                && !message.contains("Nothing was changed")
+                && message.contains("remains stopped and its routes are off")
+                && message.contains("could not be confirmed")
+                && message.contains("instance_start")
+                && message.contains("service_status"),
+            "{message}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.helper.app_starts().is_empty());
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "routesRestored": false, "routesLive": false, "changedAnything": true})
+        );
+        assert!(!rig.node.is_suppressed(&id));
+        assert!(!rig.node.has_live_routes(&before));
+        assert!(!rig.routed());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

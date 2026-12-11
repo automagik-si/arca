@@ -484,6 +484,15 @@ impl Workloads {
             .contains(id)
     }
 
+    /// Whether the last [`Workloads::sync`] registered any of `service`'s routes with the router.
+    pub(crate) fn has_live_routes(&self, service: &ServiceConfig) -> bool {
+        let registered = self.registered.lock().expect("router registration lock");
+        service
+            .workload_routes
+            .keys()
+            .any(|host| registered.contains(host))
+    }
+
     /// The state directory, where the update journal lives.
     pub(crate) fn state_dir(&self) -> &Path {
         &self.state
