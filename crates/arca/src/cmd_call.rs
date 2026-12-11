@@ -99,14 +99,31 @@ impl Addressed {
     }
 }
 
-/// The longest a request may take on the socket, in either direction.
+/// The socket timeout for initialization and ordinary calls.
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Long lifecycle calls can take as long as a daemon update step.
+const LONG_TIMEOUT: Duration = crate::handlers::STEP_DEADLINE;
 /// The prefix every token carries.
 const TOKEN_PREFIX: &str = "arca_";
 /// The length of a token's secret: 32 bytes in unpadded base64url.
 const TOKEN_SECRET_LEN: usize = 43;
 /// The name of the `approval` argument, which may be passed only in the arguments file.
 const APPROVAL_KEY: &str = "approval";
+
+fn timeout_for_verb(verb: &str) -> Duration {
+    match verb {
+        "instance_start"
+        | "instance_restart"
+        | "service_create"
+        | "service_update"
+        | "service_reconfigure"
+        | "os_update"
+        | "instance_move"
+        | "workspace_import"
+        | "instance_import" => LONG_TIMEOUT,
+        _ => TIMEOUT,
+    }
+}
 
 pub fn call(args: &[String]) -> Result<Option<Value>, Failure> {
     let (prefix_peer, args) = match args {
@@ -289,7 +306,7 @@ pub(crate) fn run_call(
             "clientInfo": { "name": "arca", "version": env!("CARGO_PKG_VERSION") },
         },
     });
-    let (status, _) = post(socket, peer, token, &initialize, node)?;
+    let (status, _) = post(socket, peer, token, &initialize, node, TIMEOUT)?;
     accepted(status, verb, node)?;
     let request = json!({
         "jsonrpc": "2.0",
@@ -297,7 +314,7 @@ pub(crate) fn run_call(
         "method": "tools/call",
         "params": { "name": verb, "arguments": arguments },
     });
-    let (status, body) = post(socket, peer, token, &request, node)?;
+    let (status, body) = post(socket, peer, token, &request, node, timeout_for_verb(verb))?;
     accepted(status, verb, node)?;
     let reply: Value = serde_json::from_slice(&body)
         .map_err(|_| Failure::Runtime("the node's reply is not JSON".to_string()))?;
@@ -372,6 +389,7 @@ fn post(
     token: &str,
     body: &Value,
     node: &Addressed,
+    timeout: Duration,
 ) -> Result<(u16, Vec<u8>), Failure> {
     let unreachable = || Failure::Runtime("the node's socket does not answer".to_string());
     let mut stream = UnixStream::connect(socket).map_err(|_| {
@@ -388,8 +406,8 @@ fn post(
         }
     })?;
     stream
-        .set_read_timeout(Some(TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|_| unreachable())?;
     if let Some(peer) = peer {
         let request = format!("{}\n", json!({"dial": peer}));
@@ -454,4 +472,33 @@ pub(crate) fn split_reply(reply: &[u8]) -> Result<(u16, Vec<u8>), Failure> {
         return Err(malformed());
     }
     Ok((status, reply[end + 4..].to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_calls_wait_for_the_daemon_step_deadline() {
+        for verb in [
+            "instance_start",
+            "instance_restart",
+            "service_create",
+            "service_update",
+            "service_reconfigure",
+            "os_update",
+            "instance_move",
+            "workspace_import",
+            "instance_import",
+        ] {
+            assert_eq!(timeout_for_verb(verb), Duration::from_secs(600), "{verb}");
+        }
+    }
+
+    #[test]
+    fn ordinary_calls_keep_the_socket_timeout() {
+        for verb in ["status", "instance_stop", "service_list", "workspace_list"] {
+            assert_eq!(timeout_for_verb(verb), Duration::from_secs(60), "{verb}");
+        }
+    }
 }

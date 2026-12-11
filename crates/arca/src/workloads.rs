@@ -27,6 +27,8 @@ use crate::service::{self, Runtime, ServiceConfig};
 const CONTROL: Duration = Duration::from_secs(15);
 /// How long a request's wake of an idle app may take, image fetch and boot together, so a client never waits longer.
 pub(crate) const ACTIVATION: Duration = Duration::from_secs(60);
+/// How long an explicit app start has for boot and health checks after the image is ready.
+pub(crate) const EXPLICIT_BOOT: Duration = Duration::from_secs(180);
 /// How long an explicit start (instance_start, service_update) may spend fetching and building a cold image. Its boot
 /// and health check get their own time after that, so a large image on a slow link does not eat the boot's.
 pub(crate) const IMAGE_BUILD: Duration = Duration::from_secs(300);
@@ -722,6 +724,8 @@ impl Workloads {
         };
         // The boot's countdown starts once the image is ready.
         let deadline = budget.boot();
+        #[cfg(test)]
+        tests::BOOT_DEADLINE.set(Some(deadline));
         let secrets = read_secrets(
             &self.state,
             &config.entry_id(),
@@ -823,7 +827,7 @@ impl Workloads {
     }
 
     pub(crate) fn start_app(&self, config: ServiceConfig) -> Result<IpAddr, String> {
-        self.start_app_with_timeout(config, ACTIVATION)
+        self.start_app_with_timeout(config, EXPLICIT_BOOT)
     }
 
     /// Starts and pins the app: its image has [`IMAGE_BUILD`], then its boot and health check have `boot`.
@@ -1330,6 +1334,10 @@ mod tests {
         image::{BuiltImage, ImageFormat},
     };
     use serde_json::{Value, json};
+
+    thread_local! {
+        pub(super) static BOOT_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
 
     fn pool_settings(subnet: &str) -> Settings {
         serde_json::from_value(json!({
@@ -1920,6 +1928,32 @@ mod tests {
         assert!(tokio::time::Instant::now() < deadline + Duration::from_millis(500));
         assert!(node.app_address(&id).is_none());
         assert_eq!(helper.app_starts().len(), 1);
+
+        BOOT_DEADLINE.take();
+        let asked = Instant::now();
+        tokio::task::block_in_place(|| node.start_app(config.clone())).unwrap();
+        let boot_deadline = BOOT_DEADLINE.take().unwrap();
+        assert_eq!(EXPLICIT_BOOT, Duration::from_secs(180));
+        assert!(boot_deadline >= asked + EXPLICIT_BOOT);
+        assert!(boot_deadline <= Instant::now() + EXPLICIT_BOOT);
+
+        tokio::task::block_in_place(|| node.stop_app(&id)).unwrap();
+        let route = crate::route::WorkloadRoute {
+            port: route.target_port,
+            path_prefix: route.path_prefix,
+            reach: crate::route::Reach::Private,
+        }
+        .entry(&route.host, &config, &route.pool_id);
+        assert_eq!(ACTIVATION, Duration::from_secs(60));
+        assert_eq!(route.activation_deadline, ACTIVATION);
+        let deadline = tokio::time::Instant::now() + route.activation_deadline;
+        let activator = Activate(Arc::downgrade(&node));
+        let instance = activator.activate(&route, deadline).await.unwrap();
+        assert_eq!(BOOT_DEADLINE.take(), Some(deadline.into_std()));
+        activator
+            .drain_and_release(&route, &instance, false)
+            .await
+            .unwrap();
         drop(node);
         std::fs::remove_dir_all(state).unwrap();
     }

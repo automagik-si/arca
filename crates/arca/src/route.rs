@@ -1509,7 +1509,7 @@ impl WorkloadRoute {
             pool_id: pool.into(),
             target_port: self.port,
             edge_only: self.reach != Reach::Private,
-            activation_deadline: Duration::from_secs(60),
+            activation_deadline: crate::workloads::ACTIVATION,
             idle_timeout: Duration::from_secs(30),
             max_queue_depth: 32,
             max_concurrent: if service.function.is_some() { 1 } else { 32 },
