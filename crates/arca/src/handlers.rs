@@ -1853,6 +1853,18 @@ impl ToolHandler for ActionPropose {
                         .node
                         .as_ref()
                         .is_some_and(|node| node.workloads.is_some()) => {}
+                // An update of a Firecracker workload goes on to `check_proposal`, which refuses a function and what
+                // only an Incus container takes; an update of anything else needs Incus.
+                ActionKind::ServiceUpdate
+                    if self
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.workloads.is_some())
+                        && service_update::firecracker_target(
+                            lock(&self.kernel)?.entries(),
+                            &payload,
+                        )
+                        .is_some() => {}
                 action
                     if action.is_lifecycle()
                         && workload_handlers::power_target(&*lock(&self.kernel)?, &payload)
@@ -3320,6 +3332,9 @@ fn action_approval_failure(error: ActionApprovalError) -> CallError {
         // Said before the approval is checked: the owner's approval is not spent on it.
         ActionApprovalError::Unbound(template) => service_refused(format!(
             "this card was shown before this node bound a create to the content of its template ({template}), so it cannot be approved. Nothing was created and the approval was not used; propose it again"
+        )),
+        ActionApprovalError::Stale(why) => service_refused(format!(
+            "{why}. Nothing was changed and the approval was not used; propose it again"
         )),
         ActionApprovalError::Store(_) => internal(),
     }

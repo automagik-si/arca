@@ -235,6 +235,34 @@ fn the_ssh_path_still_verifies_beside_the_passkeys_and_both_are_counted() {
 }
 
 #[test]
+fn check_passkey_refuses_an_ssh_approval_before_its_signature_and_spends_nothing() {
+    let scratch = Scratch::new("pk-required");
+    let (owner, key) = (SkKey::from_seed(1), SoftPasskey::from_seed(1));
+    let mut v = verifier(&scratch, &[&owner], &lines_for(&[&key]));
+    let s = statement(NONCE);
+    let ssh = approval_of(&s, &owner.sign(ARCA_NAMESPACE, s.as_bytes()));
+    // The policy needs the passkey for this call, whatever its action: the owner's SSH key is refused, its nonce unspent.
+    assert_eq!(
+        v.check_passkey(ArcaAction::Delete, &target(), &args(), &ssh, NOW)
+            .map(|spent| spent.key),
+        Err(Malformed(
+            "this action requires the owner's passkey proof".into()
+        ))
+    );
+    assert!(!v.nonce_spent(NONCE));
+    // The same statement signed with the owner's SSH key still passes the ordinary check, and a passkey passes both.
+    check(&mut v, &ssh).expect("the SSH approval verifies without the passkey policy");
+    v.check_passkey(
+        ArcaAction::Delete,
+        &target(),
+        &args(),
+        &genuine(&key, &statement(NONCE_B)),
+        NOW,
+    )
+    .expect("the passkey approval verifies under the passkey policy");
+}
+
+#[test]
 fn without_a_passkey_a_passkey_proof_is_refused_no_verifier_and_never_reaches_ssh() {
     let scratch = Scratch::new("pk-dispatch");
     let mut v = verifier(&scratch, &[&SkKey::from_seed(1)], "");

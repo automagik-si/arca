@@ -122,7 +122,40 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
         approval: &str,
         now_ms: u64,
     ) -> Result<Spent, ApprovalRefusal> {
-        let (parsed, key) = self.checked(action, target, args, approval, now_ms, false)?;
+        self.check_proved(
+            action,
+            target,
+            args,
+            approval,
+            now_ms,
+            action.passkey_only(),
+        )
+    }
+
+    /// [`ApprovalVerifier::check`] for a call whose policy needs the owner's passkey whatever `action` is: an approval
+    /// signed with an SSH key is refused before its signature is read, and nothing is spent. The caller says when, from
+    /// what the call does (a Firecracker app's move to another image is one).
+    pub fn check_passkey(
+        &mut self,
+        action: ArcaAction,
+        target: &str,
+        args: &Value,
+        approval: &str,
+        now_ms: u64,
+    ) -> Result<Spent, ApprovalRefusal> {
+        self.check_proved(action, target, args, approval, now_ms, true)
+    }
+
+    fn check_proved(
+        &mut self,
+        action: ArcaAction,
+        target: &str,
+        args: &Value,
+        approval: &str,
+        now_ms: u64,
+        passkey: bool,
+    ) -> Result<Spent, ApprovalRefusal> {
+        let (parsed, key) = self.checked(action, target, args, approval, now_ms, false, passkey)?;
         self.nonces.spend(&parsed.nonce, now_ms)?;
         Ok(Spent {
             nonce: parsed.nonce,
@@ -142,7 +175,15 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
         approval: &str,
         now_ms: u64,
     ) -> Result<Spent, ApprovalRefusal> {
-        let (parsed, key) = self.checked(action, target, args, approval, now_ms, true)?;
+        let (parsed, key) = self.checked(
+            action,
+            target,
+            args,
+            approval,
+            now_ms,
+            true,
+            action.passkey_only(),
+        )?;
         Ok(Spent {
             nonce: parsed.nonce,
             key,
@@ -155,7 +196,8 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
     }
 
     /// The shared checks of `check` and `preview`, ending with the nonce's read; `peek` keeps the signature check free of
-    /// side effects.
+    /// side effects, and `passkey` refuses any proof but the owner's passkey.
+    #[allow(clippy::too_many_arguments)]
     fn checked(
         &self,
         action: ArcaAction,
@@ -164,6 +206,7 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
         approval: &str,
         now_ms: u64,
         peek: bool,
+        passkey: bool,
     ) -> Result<(crate::statement::OwnerApproval, String), ApprovalRefusal> {
         // No approval can name a target the grammar refuses, so such a call is refused as the wrong target.
         if !valid_target(target) {
@@ -174,7 +217,7 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
         })?;
         let (statement, signature) = split_approval(approval)?;
         let parsed = parse_statement(&statement)?;
-        if action.passkey_only() && signature.first() != Some(&PASSKEY_PROOF_OPEN) {
+        if passkey && signature.first() != Some(&PASSKEY_PROOF_OPEN) {
             return Err(ApprovalRefusal::Malformed(
                 "this action requires the owner's passkey proof".into(),
             ));

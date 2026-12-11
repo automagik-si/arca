@@ -689,6 +689,19 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             );
             assert_eq!(shown[4], ("Tenant", "abcdefgh"));
             assert_eq!(shown.len(), 5);
+            // A proposal bound to one Firecracker app names that app and the image it moves to.
+            let mut bound = prepared.clone();
+            bound["workload"] =
+                json!({"id": "svc-nats-1", "image": "registry.example.com/nats:2.10"});
+            let rows = action.details(&bound);
+            let bound_rows: Vec<(&str, &str)> = rows
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(bound_rows[0], ("Name", "nats"));
+            assert_eq!(bound_rows[1], ("Workload", "svc-nats-1"));
+            assert_eq!(bound_rows[2], ("Image", "registry.example.com/nats:2.10"));
+            assert_eq!(&bound_rows[3..], &shown[1..], "{bound_rows:?}");
             let vm = action.details(&json!({
                 "name": "workspace", "settings": {"members":true},
                 "changes":{"settings":{"members":{"old":false,"new":true}}}
@@ -717,7 +730,8 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                         "withTemplate",
                         "settings",
                         "changes",
-                        "tenant"
+                        "tenant",
+                        "workload"
                     ]
                     .contains(&field.as_str())),
                 "the schema has a field the card does not show"

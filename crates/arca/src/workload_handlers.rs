@@ -10,6 +10,22 @@ fn names(args: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// The node's own record a call names, if any. A call that names a tenant reaches that tenant's services only, never a
+/// node-owned workload of the same name: it goes on to the Incus handlers, as `action_propose` resolves its card
+/// (`service_update::firecracker_target`).
+fn node_target<'a>(
+    records: &'a [(arca_kernel::desired::Entry, ServiceConfig)],
+    args: &Value,
+) -> Option<&'a (arca_kernel::desired::Entry, ServiceConfig)> {
+    if args.get("tenant").is_some() {
+        return None;
+    }
+    let name = names(args)?;
+    records
+        .iter()
+        .find(|(_, cfg)| cfg.name == name && cfg.tenant.is_none())
+}
+
 fn selected(cfg: &NodeConfig, args: &Value) -> Result<Option<TemplateContent>, CallError> {
     let requested = args["runtime"].as_str();
     if args.get("runtime").is_some() && !matches!(requested, Some("incus" | "firecracker")) {
@@ -127,7 +143,109 @@ pub(super) fn function_allowed(cfg: &NodeConfig, args: &Value) -> Result<(), Cal
     Ok(())
 }
 
+/// The `service_update` options that only an Incus container takes.
+const INCUS_UPDATE_ONLY: [&str; 8] = [
+    "eraseData",
+    "withTemplate",
+    "changes",
+    "noNewPrivileges",
+    "follow",
+    "updateNow",
+    "settings",
+    "fingerprint",
+];
+
+/// What a `service_update` of the Firecracker workload `cfg` moves it to: the template's own image at the call's
+/// digest, and the source its record keeps. The proposal and the approved call both work it out here, so the owner's
+/// card binds exactly the image the run starts. A function, an option only an Incus container takes, a timeout out of
+/// bounds, a missing digest, or a digest that is not another build of the template's image is refused.
+pub(super) fn app_update_target(
+    node: &NodeConfig,
+    cfg: &ServiceConfig,
+    args: &Value,
+) -> Result<(String, Value), CallError> {
+    let name = &cfg.name;
+    if cfg.function.is_some() {
+        return Err(service_refused(format!(
+            "update service {name}: a Firecracker function is not updated in place; remove it and create it again with function_create and the new digest. Nothing was changed"
+        )));
+    }
+    if cfg.workload_app.is_none() {
+        return Err(service_refused(format!(
+            "update service {name}: the Firecracker workload is not an app. Nothing was changed"
+        )));
+    }
+    if let Some(key) = INCUS_UPDATE_ONLY
+        .iter()
+        .find(|key| args.get(**key).is_some())
+    {
+        return Err(CallError::Invalid(format!(
+            "{key}: only an Incus container update takes it; a Firecracker app update takes name, digest and timeoutSeconds"
+        )));
+    }
+    service_update::health_seconds(args)?;
+    let digest = args.get("digest").ok_or_else(|| {
+        CallError::Invalid(
+            "digest: a Firecracker app update names the sha256: digest of the template's image it moves to".into(),
+        )
+    })?;
+    app_image_at(&node.state_dir.join("templates"), cfg, digest)
+}
+
+/// The image the Firecracker app `cfg` moves to at `digest`, read from its template in `templates` now, with the source
+/// its record keeps. The proposal, the approval and the run each resolve it here.
+pub(super) fn app_image_at(
+    templates: &std::path::Path,
+    cfg: &ServiceConfig,
+    digest: &Value,
+) -> Result<(String, Value), CallError> {
+    let content =
+        service::load_template_content(templates, &cfg.template).map_err(service_template_error)?;
+    let at = service_update::template_at(&content.template, Some(digest))?;
+    content.workload_app(&at).map_err(service_template_error)?;
+    let image = service::template_image(&at);
+    if !service::image_by_digest(&image) {
+        return Err(service_refused(format!(
+            "update service {}: the template's image is not pinned by digest. Nothing was changed",
+            cfg.name
+        )));
+    }
+    let source = service::source(&at).map_err(service_template_error)?;
+    Ok((image, source))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's faults for this thread's [`put`]s, taken in order. `(after, kept)`: `after` more puts succeed, then the
+    /// next one fails. A `kept` fault lets the kernel keep the record and then fails, as a reconcile or save failure
+    /// after the signed document is kept does; the other fails before the kernel is asked.
+    static PUT_FAULTS: std::cell::RefCell<std::collections::VecDeque<(u32, bool)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Arms `faults` for this thread's next [`put`]s, after any armed already.
+#[cfg(test)]
+fn put_faults(faults: &[(u32, bool)]) {
+    PUT_FAULTS.with(|armed| armed.borrow_mut().extend(faults));
+}
+
 fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), CallError> {
+    #[cfg(test)]
+    let fault = PUT_FAULTS.with(|armed| {
+        let mut armed = armed.borrow_mut();
+        let (after, kept) = armed.front_mut()?;
+        if *after > 0 {
+            *after -= 1;
+            return None;
+        }
+        let kept = *kept;
+        armed.pop_front();
+        Some(kept)
+    });
+    #[cfg(test)]
+    if fault == Some(false) {
+        return Err(internal());
+    }
     let id = config.entry_id();
     let entry = service_entry(
         &id,
@@ -137,8 +255,285 @@ fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), Call
     let outcomes = kernel
         .propose(vec![crate::desired_store::EntryChange::Put(entry)], now)
         .map_err(|_| internal())?;
+    #[cfg(test)]
+    if fault == Some(true) {
+        return Err(service_refused("the workload record did not reconcile"));
+    }
     if service_wiring::failed_for(&outcomes, &[id.as_str()]) {
         return Err(service_refused("the workload record did not reconcile"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set, every check on this thread of whether the desired state on disk is the kernel's says it is not, as a
+    /// failed read of the document does.
+    static DISK_DIFFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When set, this thread's next update says so on the first sender once it holds the write gate, has its routes
+    /// kept off and its old version stopped, then waits for the second to send or hang up before it starts the new one.
+    static SWAP_PAUSE: std::cell::RefCell<Option<SwapPause>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When set, this thread's next start, stop or removal of an app says so on the first sender once it holds the
+    /// app's claim, before the write gate, then waits for the second to send or hang up.
+    static CLAIMED_PAUSE: std::cell::RefCell<Option<SwapPause>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Waits at a [`CLAIMED_PAUSE`] armed on this thread, if any.
+#[cfg(test)]
+fn claimed_pause() {
+    if let Some((reached, go)) = CLAIMED_PAUSE.with(|pause| pause.borrow_mut().take()) {
+        let _ = reached.send(());
+        let _ = go.recv();
+    }
+}
+
+/// The two ends of a [`SWAP_PAUSE`]: the update says it is reached on the first, and goes on once the second hears.
+#[cfg(test)]
+type SwapPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+/// Whether the desired state on disk may not be the kernel's, a read error included.
+fn disk_differs(kernel: &Kernel) -> bool {
+    #[cfg(test)]
+    if DISK_DIFFERS.with(std::cell::Cell::get) {
+        return true;
+    }
+    kernel.desired_disk_differs()
+}
+
+/// [`put`], then [`confirm_settled`].
+fn put_settled(
+    kernel: &mut Kernel,
+    node: &Workloads,
+    config: &ServiceConfig,
+    now: u64,
+    settle: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), CallError> {
+    put(kernel, config, now)?;
+    confirm_settled(kernel, node, config, settle)
+}
+
+/// [`confirm_record`], then the app's route suppression marker is removed so its routes follow its record again: an
+/// update keeps them off from before it changes anything until a write of the record is confirmed. A marker that cannot
+/// be removed is an error too, and leaves the routes off.
+fn confirm_settled(
+    kernel: &Kernel,
+    node: &Workloads,
+    config: &ServiceConfig,
+    settle: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), CallError> {
+    confirm_record(kernel, settle)?;
+    node.unsuppress_routes(&config.entry_id())
+        .map_err(service_refused)
+}
+
+/// Once the kernel holds a record and its document is on disk, `settle` journals it. A record not confirmed on disk, or
+/// a `settle` that fails, is an error; neither touches the app's route suppression marker.
+fn confirm_record(
+    kernel: &Kernel,
+    settle: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), CallError> {
+    if disk_differs(kernel) {
+        return Err(service_refused(
+            "the workload record could not be confirmed on disk",
+        ));
+    }
+    settle().map_err(|_| service_refused("the update journal could not be written"))
+}
+
+/// [`put_settled`] for a start, stop or removal `verb`, run under the app's update claim ([`claim_app`]): once its
+/// record is confirmed, an app whose routes are kept off, or whose update journal is not settled, gets an `end` line
+/// saying so. That line is for readers of the journal and is written if it can be: the routes follow the marker, so a
+/// journal that cannot be written, or holds a line that cannot be read, never holds up the app's recovery.
+fn put_recovered(
+    kernel: &mut Kernel,
+    node: &Workloads,
+    config: &ServiceConfig,
+    verb: &str,
+    now: u64,
+) -> Result<(), CallError> {
+    let id = config.entry_id();
+    let state = node.state_dir();
+    let settle = node.is_suppressed(&id)
+        || service_update::journal_read(state)
+            .is_none_or(|text| service_update::journal_text_unsettled(&text, &id, &config.name));
+    put_settled(kernel, node, config, now, || {
+        if settle {
+            let written = service_update::Journal {
+                path: state.join(service_update::SERVICE_UPDATES_FILE),
+                id: format!("{id}-{now}-{verb}"),
+                service: config.name.clone(),
+                entry: Some(id.clone()),
+                clock: Arc::new(move || now),
+            }
+            .line("end", true, json!({ "settledBy": verb }));
+            if let Err(error) = written {
+                eprintln!("arca: the service update journal could not be written: {error}");
+            }
+        }
+        Ok(())
+    })
+}
+
+/// An update whose `step` failed for `why` before it changed the app (`done` says so), and whose removal of the route
+/// suppression marker it had written failed for `cleanup`: the old record and version are as they were, but the routes
+/// stay off, whoever syncs and across a restart, until a confirmed start removes the marker. Journalled as a change.
+fn routes_left_off(
+    journal: &service_update::Journal,
+    step: &str,
+    why: &str,
+    done: &str,
+    cleanup: &str,
+) -> CallError {
+    journal.step(step, false, json!({ "why": why }));
+    journal.step(
+        "end",
+        false,
+        json!({ "rolledBack": false, "recordRestored": true, "routesRestored": false, "changedAnything": true }),
+    );
+    CallError::Refused {
+        code: "rollback_failed".into(),
+        message: format!(
+            "{done}, but its routes could not be turned on again ({cleanup}); instance_start turns them on. service_status shows what is there"
+        ),
+    }
+}
+
+/// An update whose route suppression marker could not be written (`why`) before its rename, so the app was never
+/// suppressed in memory, and whose cleanup of the marker could not be confirmed (`cleanup`): the old record and version
+/// are as they were. `routes_live` is whether the router holds any of the app's routes after the sync that followed, and
+/// `stopped` whether the app's record is stopped, which the router never routes. Journalled as a change, as a marker
+/// left on disk would keep the routes off after a restart.
+fn routes_left_as_they_were(
+    journal: &service_update::Journal,
+    why: &str,
+    name: &str,
+    cleanup: &str,
+    routes_live: bool,
+    stopped: bool,
+) -> CallError {
+    journal.step("suppress", false, json!({ "why": why }));
+    journal.step(
+        "end",
+        false,
+        json!({ "rolledBack": false, "recordRestored": true, "routesRestored": false, "routesLive": routes_live, "changedAnything": true }),
+    );
+    let state = if routes_live {
+        format!(
+            "the app was not stopped, and its routes are still live, but the removal of its route suppression marker could not be confirmed on disk ({cleanup}), so a restart may keep them off; instance_start confirms the record and turns them on"
+        )
+    } else if stopped {
+        format!(
+            "the app remains stopped and its routes are off, but the removal of its route suppression marker could not be confirmed on disk ({cleanup}); instance_start confirms the record and turns them on"
+        )
+    } else {
+        format!(
+            "the app was not stopped and has no live routes registered, but the removal of its route suppression marker could not be confirmed on disk ({cleanup}), so a restart may keep future routes off; instance_start confirms the record"
+        )
+    };
+    CallError::Refused {
+        code: "rollback_failed".into(),
+        message: format!(
+            "update service {name}: {why}. The old record and version are untouched: {state}. service_status shows what is there"
+        ),
+    }
+}
+
+/// The app `id`'s confirmed, settled record (`done` says which) whose route suppression marker could not be removed
+/// (`why`): the removal may have unlinked it already, so it is written again, and the routes stay off across a restart
+/// until a confirmed start or a later update removes it. A marker that cannot be written again is said: the routes are
+/// off now, but a restart may let them back for the confirmed record, unless the app is `stopped`, which a restart never
+/// routes.
+fn keep_routes_off(
+    node: &Workloads,
+    journal: &service_update::Journal,
+    id: &str,
+    why: &str,
+    done: &str,
+    stopped: bool,
+) -> CallError {
+    let restored = node.suppress_routes(id);
+    node.sync();
+    match restored {
+        Ok(()) => {
+            journal.step(
+                "routes",
+                false,
+                json!({ "why": why, "suppressedOnDisk": true }),
+            );
+            service_refused(format!(
+                "{done}, but its routes could not be turned on again ({why}). They stay off, across a restart too, until instance_start confirms the record, or a later service_update settles; service_status shows what is there"
+            ))
+        }
+        Err(restore) => {
+            journal.step(
+                "routes",
+                false,
+                json!({ "why": why, "suppressedOnDisk": false, "restoreWhy": restore }),
+            );
+            if stopped {
+                // A restart never routes a stopped app, marker or not.
+                return service_refused(format!(
+                    "{done}, but its routes could not be turned on again ({why}), and their suppression could not be written on disk again ({restore}). The record stays stopped, so a restart does not expose its routes; instance_start confirms it. service_status shows what is there"
+                ));
+            }
+            service_refused(format!(
+                "{done}, but its routes could not be turned on again ({why}), and their suppression could not be written on disk again ({restore}). They are off now, but a restart may turn them on for the confirmed record; instance_start confirms it. service_status shows what is there"
+            ))
+        }
+    }
+}
+
+/// The update claim of the app `config` on `node`, so a start, stop or removal never changes the app, nor lets its
+/// routes back, while an update of it fetches, swaps or rolls back. Refused, with nothing changed, while one runs.
+fn claim_app(node: &Workloads, config: &ServiceConfig) -> Result<service_update::Claim, CallError> {
+    service_update::Claim::take(&service_update::claim_key_at(
+        node.state_dir(),
+        &config.entry_id(),
+    ))
+    .ok_or_else(|| {
+        service_refused(format!(
+            "another update of service {} is running: try again once it ends. Nothing was changed",
+            config.name
+        ))
+    })
+}
+
+fn json_of(config: &ServiceConfig) -> Result<Value, CallError> {
+    serde_json::to_value(config).map_err(|_| internal())
+}
+
+/// The state a Firecracker app keeps through an update, read under the write gate.
+enum Mode {
+    /// Started explicitly, with its old image built before anything was stopped, for a rollback that asks no registry.
+    Pinned(Option<crate::workloads::Prepared>),
+    /// Running for a request, or not running: idle, so its next request wakes it.
+    Idle,
+}
+
+/// Checks the app and image an approved card bound (`workload`, which `action_propose` fills in) against the app the
+/// call reaches now, `cfg`, moving to `image`: a card for an app removed and made again under the same name, or for an
+/// image the template no longer names, is refused. A call with no card binds nothing.
+fn bound_to(args: &Value, cfg: &ServiceConfig, image: &str) -> Result<(), String> {
+    let Some(bound) = args.get("workload") else {
+        return Ok(());
+    };
+    if cfg.id.is_none() || bound["id"].as_str() != cfg.id.as_deref() {
+        return Err(
+            "the card was proposed for a Firecracker app that was removed; another app has its name now. Nothing was changed and the approval was not used".into(),
+        );
+    }
+    if bound["image"].as_str() != Some(image) {
+        return Err(
+            "the template names another image than the card bound. Nothing was changed and the approval was not used; propose the update again".into(),
+        );
     }
     Ok(())
 }
@@ -250,27 +645,37 @@ pub(crate) fn power(
     caller: &Caller,
     now: u64,
 ) -> Result<Option<Value>, CallError> {
-    if power_target(&*lock(kernel)?, args).is_none() {
+    let Some((node, cfg)) = power_target(&*lock(kernel)?, args) else {
         return Ok(None);
-    }
+    };
     let verb = action.as_str();
     caller_allowed(verb, args, caller)?;
+    // The app's claim first, then the write gate, in the order an update takes them: a call that arrives while an update
+    // of the app fetches, swaps or rolls back is refused at once, never run once the update lets go.
+    // The entry key is reused by an app made again under the name; its stable id is not.
+    let claimed = (cfg.entry_id(), cfg.id.clone());
+    let _claim = claim_app(&node, &cfg)?;
+    #[cfg(test)]
+    claimed_pause();
     let writes = write_gate(kernel);
     let _write = writes.lock().map_err(|_| internal())?;
     let (node, mut cfg) = power_target(&*lock(kernel)?, args)
-        .ok_or_else(|| service_refused("the app runtime changed during the request"))?;
+        .filter(|(_, cfg)| cfg.entry_id() == claimed.0 && cfg.id == claimed.1)
+        .ok_or_else(|| {
+            service_refused("the app changed during the request. Nothing was changed")
+        })?;
     let kind = verb.strip_prefix("instance_").expect("instance action");
     if action != ActionKind::InstanceStart {
         gate(&mut *lock(kernel)?, verb, args)?;
         cfg.start = false;
-        put(&mut *lock(kernel)?, &cfg, now)?;
+        put_recovered(&mut *lock(kernel)?, &node, &cfg, verb, now)?;
         node.sync();
         node.stop_app(&cfg.entry_id()).map_err(service_refused)?;
     }
     if action != ActionKind::InstanceStop {
         node.start_app(cfg.clone()).map_err(service_refused)?;
         cfg.start = true;
-        put(&mut *lock(kernel)?, &cfg, now)?;
+        put_recovered(&mut *lock(kernel)?, &node, &cfg, verb, now)?;
         node.sync();
     }
     Ok(Some(json!({
@@ -342,11 +747,7 @@ impl ServiceHandler {
             (kernel.workloads.clone(), kernel.entries().to_vec())
         };
         let records = service_entries(&entries);
-        let target = names(args).and_then(|name| {
-            records
-                .iter()
-                .find(|(_, cfg)| cfg.name == name && cfg.tenant.is_none())
-        });
+        let target = node_target(&records, args);
         let runtime = target.is_some_and(|(_, cfg)| !cfg.runtime.is_incus());
         let host = args["hostname"].as_str().map(str::to_ascii_lowercase);
         let has_route = host.as_ref().is_some_and(|host| {
@@ -386,19 +787,40 @@ impl ServiceHandler {
         let node = node
             .ok_or_else(|| service_refused("the node has no Firecracker workload configuration"))?;
         let now = (self.clock)();
+        // A removal binds the workload it looked up, app or function, before the write gate, and a removal of an app
+        // takes the app's claim there, in the order an update takes them: one that arrives while an update of the app
+        // swaps or rolls back is refused at once, never run once the update lets go.
+        let early_claim = match target {
+            Some((entry, cfg)) if self.verb == "service_remove" && !cfg.runtime.is_incus() => {
+                let claim = match cfg.function {
+                    None => Some(claim_app(&node, cfg)?),
+                    Some(_) => None,
+                };
+                Some((
+                    entry.id.clone(),
+                    cfg.id.clone(),
+                    cfg.function.is_some(),
+                    claim,
+                ))
+            }
+            _ => None,
+        };
+        #[cfg(test)]
+        if early_claim.is_some() {
+            claimed_pause();
+        }
         // Serialize record mutations, including route ownership, against the Incus handlers.
-        let _write = if arca_api::verb(self.verb).is_some_and(|verb| verb.writes) {
+        // An update takes the gate itself once its image is ready: a slow fetch never holds up other writes.
+        let _write = if self.verb != "service_update"
+            && arca_api::verb(self.verb).is_some_and(|verb| verb.writes)
+        {
             Some(self.writes.lock().map_err(|_| internal())?)
         } else {
             None
         };
         let latest = lock(&self.kernel)?.entries().to_vec();
         let records = service_entries(&latest);
-        let target = names(args).and_then(|name| {
-            records
-                .iter()
-                .find(|(_, cfg)| cfg.name == name && cfg.tenant.is_none())
-        });
+        let target = node_target(&records, args);
         if runtime
             && target.is_some_and(|(_, cfg)| cfg.runtime.is_incus())
             && !matches!(
@@ -567,6 +989,24 @@ impl ServiceHandler {
             "service_remove" | "function_remove" => {
                 let (entry, cfg) = target.ok_or_else(|| service_not_found("unknown workload"))?;
                 let mut cfg = cfg.clone();
+                // Checked before the grant is spent: a workload removed and made again under the name, as an app or a
+                // function, keeps the entry key, never the stable id. An app's removal holds the claim it took when it
+                // looked the app up.
+                let _claim = match early_claim {
+                    Some((claimed, claimed_id, was_function, claim))
+                        if claimed == entry.id
+                            && claimed_id == cfg.id
+                            && was_function == cfg.function.is_some() =>
+                    {
+                        claim
+                    }
+                    None if self.verb == "function_remove" => None,
+                    _ => {
+                        return Err(service_refused(
+                            "the workload changed during the request. Nothing was changed",
+                        ));
+                    }
+                };
                 if (self.verb == "function_remove") != cfg.function.is_some() {
                     return Err(service_refused("the workload has a different role"));
                 }
@@ -592,7 +1032,7 @@ impl ServiceHandler {
                     }
                 } else {
                     cfg.start = false;
-                    put(&mut *lock(&self.kernel)?, &cfg, now)?;
+                    put_recovered(&mut *lock(&self.kernel)?, &node, &cfg, self.verb, now)?;
                     node.sync();
                     node.stop_app(&entry.id.0).map_err(service_refused)?;
                     for host in cfg.workload_routes.keys().cloned().collect::<Vec<_>>() {
@@ -611,6 +1051,7 @@ impl ServiceHandler {
                 json!({"removed":true})
             }
             "service_reconfigure" => self.switch_runtime(&node, target, args, now)?,
+            "service_update" => self.update_workload_app(&node, target, args, now)?,
             _ => {
                 return Err(service_refused(
                     "this verb is unavailable for Firecracker workloads",
@@ -656,6 +1097,591 @@ impl ServiceHandler {
         cfg.workload_app = Some(app);
         put(&mut kernel, &cfg, now)?;
         Ok(cfg)
+    }
+
+    /// `service_update` of a Firecracker app: moves it to the call's digest in place. Only the image and the source
+    /// change in its record; its id (and with it the data volume), secrets, routes, limits, ports and health stay.
+    ///
+    /// One update of a service runs at a time, and everything below, the same-digest answer included, reads the record
+    /// the last update settled, never one an update in flight parked. The card binds the app by stable ID and the image
+    /// it starts (`workload`): an app removed and made again under the name, or a template that now names another image,
+    /// is refused before the owner's grant is spent.
+    ///
+    /// The new image is fetched and built while the old version still runs, and so is the old image of an app that runs
+    /// pinned, so neither the new start nor a rollback asks the registry again once the old version is stopped: an image
+    /// that cannot be had changes nothing. The record is then parked, the old version stopped, and the new one started
+    /// from its built root and health-checked within the call's timeout. The app keeps the state it had:
+    ///
+    /// - stopped (`start` false): the record moves and nothing boots;
+    /// - pinned (started explicitly): the new version runs pinned, and a rollback starts the old one pinned;
+    /// - idle or woken by a request (not pinned): the new version boots once for its health check and is stopped again,
+    ///   so the app is idle and its next request wakes the new version; a rollback leaves the old version idle.
+    ///
+    /// If the new version does not come up, the old record is put back and the app returned to its old state, and the
+    /// answer says it was rolled back. Every step is journalled in the update journal, which holds no secret.
+    fn update_workload_app(
+        &self,
+        node: &Workloads,
+        target: Option<&(arca_kernel::desired::Entry, ServiceConfig)>,
+        args: &Value,
+        now: u64,
+    ) -> Result<Value, CallError> {
+        let (entry, seen) = target.ok_or_else(|| service_not_found("unknown workload"))?;
+        let name = seen.name.clone();
+        app_update_target(&self.cfg, seen, args)?;
+        let seconds = service_update::health_seconds(args)?;
+        let digest = args["digest"].as_str().ok_or_else(internal)?.to_string();
+        let said = |why: &str| service_refused(format!("update service {name}: {why}"));
+        let _claim = service_update::Claim::take(&service_update::claim_key(&self.cfg, &entry.id))
+            .ok_or_else(|| {
+                said("another update of this service is running. Nothing was changed")
+            })?;
+        // Kept off before this update began: only a confirmed record lets them back, never this update's rollback.
+        let was_suppressed = node.is_suppressed(&entry.id.0);
+        // The record as the last update left it, read under the claim.
+        let settled = self
+            .held(&entry.id)?
+            .filter(|held| !held.runtime.is_incus())
+            .ok_or_else(|| said("the Firecracker app is gone. Nothing was changed"))?;
+        let cfg = &settled;
+        let (image, source) = app_update_target(&self.cfg, cfg, args)?;
+        bound_to(args, cfg, &image).map_err(|why| said(&why))?;
+        if cfg
+            .workload_app
+            .as_ref()
+            .is_some_and(|app| app.image == image)
+        {
+            if was_suppressed || service_update::journal_unsettled(&self.cfg, &entry.id, &name) {
+                return Err(said(
+                    "an earlier update of this service did not settle, so it is not known to run this digest. Nothing was changed; service_status shows what runs",
+                ));
+            }
+            // Nothing moves. An approved card's grant is spent all the same, as an Incus update spends it.
+            if let Some(grant) = args["approval"].as_str() {
+                let _ = lock(&self.kernel)?.consume_action_grant(self.verb, args, grant);
+            }
+            return Ok(json!({
+                "updated": false, "service": name, "digest": digest,
+                "message": "the service already runs this digest; nothing was changed",
+            }));
+        }
+        // Only a card moves the app, and a card always binds it (`workload`): a call that binds nothing is not
+        // approved, whatever grant it carries, and spends none.
+        if args.get("workload").is_none() {
+            return Err(import_not_approved());
+        }
+        gate(&mut *lock(&self.kernel)?, self.verb, args)?;
+        let id = cfg.entry_id();
+        let journal = service_update::Journal {
+            path: self
+                .cfg
+                .state_dir
+                .join(service_update::SERVICE_UPDATES_FILE),
+            id: format!("{id}-{now}"),
+            service: name.clone(),
+            entry: Some(id.clone()),
+            clock: self.clock.clone(),
+        };
+        let from = cfg.workload_app.as_ref().map(|app| app.image.clone());
+        let pinned = cfg.start && node.app_pinned(&id);
+        journal
+            .line(
+                "begin",
+                true,
+                json!({"runtime": "firecracker", "from": from, "to": digest, "timeoutSeconds": seconds, "pinned": pinned}),
+            )
+            .map_err(|_| said("the update journal could not be written. Nothing was changed"))?;
+        let unchanged = |step: &str, why: String| {
+            journal.step(step, false, json!({ "why": why }));
+            journal.step(
+                "end",
+                false,
+                json!({ "rolledBack": false, "changedAnything": false }),
+            );
+        };
+        // Both images are built while the old version still runs: a failure here stops nothing, and once the old
+        // version is stopped neither start asks the registry again.
+        let fresh = match node.prepare_app_image(&image, crate::workloads::IMAGE_BUILD) {
+            Ok(prepared) => prepared,
+            Err(why) => {
+                unchanged("pull", why.clone());
+                return Err(said(&format!(
+                    "the new image could not be fetched and built ({why}). Nothing was changed: the app was not stopped"
+                )));
+            }
+        };
+        journal.step("pull", true, json!({ "image": image }));
+        let old = match (pinned, &from) {
+            (true, Some(old)) => match node.prepare_app_image(old, crate::workloads::IMAGE_BUILD) {
+                Ok(prepared) => {
+                    journal.step("pull", true, json!({ "image": old, "old": true }));
+                    Some(prepared)
+                }
+                Err(why) => {
+                    unchanged("pull", why.clone());
+                    return Err(said(&format!(
+                        "the running version's image could not be readied for a rollback ({why}). Nothing was changed: the app was not stopped"
+                    )));
+                }
+            },
+            _ => None,
+        };
+        let _write = self.writes.lock().map_err(|_| internal())?;
+        let current = self.held(&entry.id)?;
+        if current.as_ref().map(json_of).transpose()? != Some(json_of(cfg)?)
+            || pinned != (cfg.start && node.app_pinned(&id))
+        {
+            unchanged("record", "the service changed during the update".into());
+            return Err(said(
+                "the service changed while its image was fetched: call service_update again. Nothing was changed",
+            ));
+        }
+        // Write-ahead: the app's routes are kept off, on disk, before anything changes, so a restart at any point from
+        // here on keeps them off until a record of the app is confirmed. Without the marker nothing is changed.
+        if let Err(why) = node.suppress_routes(&id) {
+            // The marker may be on disk and the app suppressed in memory, once its rename has happened: a cleanup that
+            // fails then leaves its routes off. Before the rename the app was never suppressed, and its routes stay as the sync
+            // left them: live for a running app with a registered route, off for a stopped one.
+            let suppressed_now = node.is_suppressed(&id);
+            let cleanup = if was_suppressed {
+                Ok(())
+            } else {
+                node.unsuppress_routes(&id)
+            };
+            node.sync();
+            if let Err(cleanup) = cleanup {
+                if !suppressed_now {
+                    return Err(routes_left_as_they_were(
+                        &journal,
+                        &why,
+                        &name,
+                        &cleanup,
+                        node.has_live_routes(cfg),
+                        !cfg.start,
+                    ));
+                }
+                return Err(routes_left_off(
+                    &journal,
+                    "suppress",
+                    &why,
+                    &format!(
+                        "update service {name}: {why}. The old record and version are untouched: the app was not stopped"
+                    ),
+                    &cleanup,
+                ));
+            }
+            unchanged("suppress", why.clone());
+            return Err(said(&format!(
+                "{why}. Nothing was changed: the app was not stopped"
+            )));
+        }
+        let mut updated = cfg.clone();
+        updated.workload_app.as_mut().ok_or_else(internal)?.image = image;
+        updated.source = source;
+        // The record moves first, parked: no request wakes the old version once it is stopped, nor the new one before
+        // its own start below. A stopped app stays parked, and that is all its update does.
+        let mut parked = updated.clone();
+        parked.start = false;
+        // Bound first: the kernel's lock is let go before a failure is looked into.
+        let parking = put(&mut *lock(&self.kernel)?, &parked, now);
+        if let Err(error) = parking {
+            return Err(self.parking_failed(node, cfg, &journal, error, was_suppressed, now));
+        }
+        node.sync();
+        journal.step("record", true, json!({}));
+        let mode = match (cfg.start, pinned) {
+            (false, _) => {
+                // The parked record is the app's record: once it is confirmed on disk and the update journalled
+                // settled, the marker goes. Otherwise the app stays stopped with its routes kept off, and says so.
+                let settled = confirm_record(&*lock(&self.kernel)?, || {
+                    journal.line("end", true, json!({ "digest": digest, "restarted": false }))
+                });
+                if let Err(error) = settled {
+                    let why = match &error {
+                        CallError::Refused { message, .. } => message.clone(),
+                        _ => "the record could not be settled".to_string(),
+                    };
+                    journal.step(
+                        "end",
+                        false,
+                        json!({ "why": why, "rolledBack": false, "changedAnything": true, "unsettled": true }),
+                    );
+                    return Err(CallError::Refused {
+                        code: "unsettled".into(),
+                        message: format!(
+                            "update service {name} to {digest}: {why}. The app is stopped and its routes stay off until instance_start confirms its record; service_status shows what is there"
+                        ),
+                    });
+                }
+                // Confirmed and settled: never rolled back from here, whether or not its routes can be let back.
+                if let Err(why) = node.unsuppress_routes(&id) {
+                    return Err(keep_routes_off(
+                        node,
+                        &journal,
+                        &id,
+                        &why,
+                        &format!(
+                            "update service {name} to {digest}: the stopped app's record is confirmed on disk"
+                        ),
+                        true,
+                    ));
+                }
+                node.sync();
+                return Ok(json!({
+                    "updated": true, "service": name, "digest": digest, "snapshot": null, "restarted": false,
+                    "message": format!("service {name} is stopped and starts {digest} when it is started"),
+                }));
+            }
+            (true, true) => Mode::Pinned(old),
+            (true, false) => Mode::Idle,
+        };
+        let failed = |step: &str, why: &str, mode: Mode| {
+            journal.step(step, false, json!({ "why": why }));
+            self.roll_back_app(
+                node,
+                cfg,
+                &journal,
+                &digest,
+                (step, why),
+                (mode, was_suppressed),
+                now,
+            )
+        };
+        // An idle app has nothing running; one a request woke is stopped like a pinned one.
+        if let Err(why) = node.stop_app(&id) {
+            return Err(failed("stop", &why, mode));
+        }
+        journal.step("stop", true, json!({}));
+        #[cfg(test)]
+        if let Some((reached, go)) = SWAP_PAUSE.with(|pause| pause.borrow_mut().take()) {
+            let _ = reached.send(());
+            let _ = go.recv();
+        }
+        if let Err(why) =
+            node.start_app_prepared(updated.clone(), fresh, Duration::from_secs(seconds))
+        {
+            return Err(failed("start", &why, mode));
+        }
+        journal.step("start", true, json!({}));
+        let restarted = matches!(mode, Mode::Pinned(_));
+        if !restarted {
+            // Health-checked: the app goes back to idle, and its next request wakes the new version.
+            if let Err(why) = node.stop_app(&id) {
+                return Err(failed("release", &why, mode));
+            }
+            journal.step("release", true, json!({}));
+        }
+        // Healthy: the record says it runs again, and once it is confirmed on disk and the update journalled settled,
+        // its routes are served by the new version. A record not confirmed, or an end not journalled, is rolled back;
+        // neither has touched the route suppression marker.
+        let confirmed = {
+            let mut kernel = lock(&self.kernel)?;
+            put(&mut kernel, &updated, now).and_then(|()| {
+                confirm_record(&kernel, || {
+                    journal.line(
+                        "end",
+                        true,
+                        json!({ "digest": digest, "restarted": restarted }),
+                    )
+                })
+            })
+        };
+        if confirmed.is_err() {
+            return Err(failed(
+                "record",
+                "the running record could not be written and confirmed",
+                mode,
+            ));
+        }
+        // The new version is confirmed and settled, so it is never rolled back from here: a marker whose removal fails,
+        // before or after its unlink, keeps the routes off until a confirmed start or a later update removes it.
+        if let Err(why) = node.unsuppress_routes(&id) {
+            return Err(keep_routes_off(
+                node,
+                &journal,
+                &id,
+                &why,
+                &format!(
+                    "update service {name} to {digest}: the new version answered its health check within {seconds} seconds and its record is confirmed on disk"
+                ),
+                false,
+            ));
+        }
+        node.sync();
+        let message = if restarted {
+            format!(
+                "service {name} runs {digest} and answered its health check within {seconds} seconds"
+            )
+        } else {
+            format!(
+                "service {name} answered its health check on {digest} within {seconds} seconds and is idle again: its next request wakes {digest}"
+            )
+        };
+        Ok(json!({
+            "updated": true, "service": name, "digest": digest, "snapshot": null, "restarted": restarted,
+            "message": message,
+        }))
+    }
+
+    /// The service record the kernel holds under `id` now.
+    fn held(&self, id: &EntryId) -> Result<Option<ServiceConfig>, CallError> {
+        Ok(service_entries(lock(&self.kernel)?.entries())
+            .into_iter()
+            .find(|(held, _)| held.id == *id)
+            .map(|(_, held)| held))
+    }
+
+    /// The parked record's write failed with `error`. A failure before the kernel took the record, and before its
+    /// document reached disk, changed nothing. One after it left the new digest parked while the old version still runs:
+    /// the record was signed and kept, then its reconcile or the save failed; or the record in memory is the old one but
+    /// the save failed after its rename, so the parked document is on disk and a restart would load it. The old record
+    /// is put back (written again, which replaces the file) and the routes synced, and the journal says so. A put-back
+    /// that cannot be confirmed on disk leaves the update unsettled.
+    fn parking_failed(
+        &self,
+        node: &Workloads,
+        old: &ServiceConfig,
+        journal: &service_update::Journal,
+        error: CallError,
+        was_suppressed: bool,
+        now: u64,
+    ) -> CallError {
+        let name = &old.name;
+        let id = EntryId(old.entry_id());
+        let (held, on_disk) = match lock(&self.kernel) {
+            Ok(kernel) => (
+                service_entries(kernel.entries())
+                    .into_iter()
+                    .find(|(held, _)| held.id == id)
+                    .map(|(_, held)| held),
+                disk_differs(&kernel),
+            ),
+            Err(_) => (None, true),
+        };
+        let untouched = held
+            .as_ref()
+            .is_some_and(|held| json_of(held).ok() == json_of(old).ok());
+        if untouched && !on_disk {
+            let cleanup = if was_suppressed {
+                Ok(())
+            } else {
+                node.unsuppress_routes(&id.0)
+            };
+            node.sync();
+            if let Err(cleanup) = cleanup {
+                return routes_left_off(
+                    journal,
+                    "record",
+                    "the record could not be written",
+                    &format!(
+                        "update service {name}: the record could not be written. The old record and version are untouched: the old version was never stopped"
+                    ),
+                    &cleanup,
+                );
+            }
+            journal.step(
+                "record",
+                false,
+                json!({ "why": "the record could not be written" }),
+            );
+            journal.step(
+                "end",
+                false,
+                json!({ "rolledBack": false, "changedAnything": false }),
+            );
+            return error;
+        }
+        journal.step(
+            "record",
+            false,
+            json!({ "why": if untouched {
+                "the save failed after the parked record reached disk"
+            } else {
+                "the record was kept, then its reconcile or save failed"
+            } }),
+        );
+        let restored = lock(&self.kernel)
+            .is_ok_and(|mut kernel| put(&mut kernel, old, now).is_ok() && !disk_differs(&kernel));
+        // A record not confirmed may be the parked one in memory or on disk: its routes stay off, whoever syncs, as they
+        // do for an app whose routes were kept off before this update.
+        let unsuppressed = (restored && !was_suppressed).then(|| node.unsuppress_routes(&id.0));
+        let routes_restored = matches!(unsuppressed, Some(Ok(())));
+        node.sync();
+        journal.step("put back", restored, json!({}));
+        let rolled_back = restored && !matches!(unsuppressed, Some(Err(_)));
+        journal.step(
+            "end",
+            false,
+            json!({ "rolledBack": rolled_back, "recordRestored": restored, "routesRestored": routes_restored, "changedAnything": true }),
+        );
+        if let Some(Err(why)) = unsuppressed {
+            return CallError::Refused {
+                code: "rollback_failed".into(),
+                message: format!(
+                    "update service {name}: the parked record was kept but did not apply. The old record was put back and the old version was never stopped, but its routes could not be turned on again ({why}); instance_start turns them on"
+                ),
+            };
+        }
+        if rolled_back {
+            return CallError::Refused {
+                code: "rolled_back".into(),
+                message: format!(
+                    "update service {name}: the parked record was kept but did not apply. The old record was put back; the old version was never stopped{}",
+                    if was_suppressed {
+                        ", and its routes are still off from an earlier update that did not settle: instance_start, or a service_update that succeeds, turns them on again"
+                    } else {
+                        ""
+                    }
+                ),
+            };
+        }
+        CallError::Refused {
+            code: "rollback_failed".into(),
+            message: format!(
+                "update service {name}: the parked record was kept but did not apply, and the old record could not be written again. service_status shows what is there"
+            ),
+        }
+    }
+
+    /// Puts the old version of an app back after the update's `step` failed for `why`: whatever runs is stopped, the
+    /// app returned to the state it had (`mode`) and the old record written again. A pinned app's old version is started
+    /// pinned from its image built before the update stopped anything, so the registry is not asked, and it is started
+    /// while the record is still parked: its routes come back with the old record, once the old version runs, so no
+    /// request wakes the app (and fetches its image) while it comes back. A pinned app whose old version does not run
+    /// again gets its old record back parked, so its routes stay off; one whose old record cannot be written again has
+    /// its restarted old version stopped, so the slot never serves the old image under the new record. An idle app is
+    /// left idle once the version its health check booted is confirmed stopped. Any teardown, start or write that fails
+    /// is a rollback that failed, and its journal stays unsettled. The app's routes stay suppressed from the start of the
+    /// rollback until its old record is confirmed back, so no sync, its own or another caller's, routes a request to a
+    /// new record the failed write may have left in memory. Answers the refusal that says how it went.
+    #[allow(clippy::too_many_arguments)]
+    fn roll_back_app(
+        &self,
+        node: &Workloads,
+        old: &ServiceConfig,
+        journal: &service_update::Journal,
+        digest: &str,
+        (step, why): (&str, &str),
+        (mode, was_suppressed): (Mode, bool),
+        now: u64,
+    ) -> CallError {
+        let name = &old.name;
+        let id = old.entry_id();
+        // The record in memory may be the new one, published with `start` before its write failed: the marker the
+        // update wrote before changing anything keeps its routes off, whoever syncs, until the old record is confirmed
+        // back. It is written again, so the rollback never relies on a marker a failed removal may have taken away.
+        let remarked = node.suppress_routes(&id).err();
+        let stopped = node.stop_app(&id);
+        journal.step(
+            "stop",
+            stopped.is_ok(),
+            json!({ "new": true, "why": stopped.as_ref().err() }),
+        );
+        let idle = matches!(mode, Mode::Idle);
+        let started = match (stopped, mode) {
+            (Err(again), _) => Err(format!(
+                "the version that ran could not be stopped ({again}); service_status shows whether it still runs"
+            )),
+            (Ok(()), Mode::Pinned(Some(prepared))) => {
+                let started = node
+                    .start_app_prepared(old.clone(), prepared, crate::workloads::ACTIVATION)
+                    .map(drop)
+                    .map_err(|again| {
+                        format!("the old version did not start again ({again}); instance_start starts it")
+                    });
+                journal.step("start", started.is_ok(), json!({ "old": true }));
+                started
+            }
+            (Ok(()), Mode::Pinned(None)) => Err(
+                "the old image was not readied, so the old version was not started; instance_start starts it"
+                    .to_string(),
+            ),
+            // An idle app's old record is all there is to put back: its next request wakes the old version.
+            (Ok(()), Mode::Idle) => Ok(()),
+        };
+        // Only now do the routes come back, with the old record. A pinned app whose old version is not running gets
+        // its old record parked instead: a route would wake it with an ordinary fetch of an image that did not come up.
+        let parked = !idle && started.is_err();
+        let mut back = old.clone();
+        back.start &= !parked;
+        let restored = lock(&self.kernel)
+            .is_ok_and(|mut kernel| put(&mut kernel, &back, now).is_ok() && !disk_differs(&kernel));
+        // The routes come back only with the old record confirmed and the old version as it was; never for an app
+        // whose routes were kept off before this update, which its rollback does not settle.
+        let unsuppressed =
+            (restored && started.is_ok() && !was_suppressed).then(|| node.unsuppress_routes(&id));
+        let routes_restored = matches!(unsuppressed, Some(Ok(())));
+        let mut lost = Vec::new();
+        if !restored {
+            lost.push("the old record could not be written again".to_string());
+        }
+        if let Some(Err(why)) = &unsuppressed {
+            lost.push(format!(
+                "the old record is back, but its routes could not be turned on again ({why}); instance_start turns them on"
+            ));
+        }
+        if let Some(why) = remarked.filter(|_| !routes_restored) {
+            lost.push(format!(
+                "the route suppression marker could not be written again ({why}), so a restart may route the app; instance_start settles it"
+            ));
+        }
+        let mut started = started;
+        if !restored && !idle && started.is_ok() {
+            // The old version runs pinned while the record may still name the new image: a later start would reuse
+            // that slot under it. It is stopped, so whatever starts the app next boots what its record names.
+            let down = node.stop_app(&id);
+            journal.step(
+                "stop",
+                down.is_ok(),
+                json!({ "old": true, "why": down.as_ref().err() }),
+            );
+            started = Err(match down {
+                Ok(()) => "the old version was started, then stopped again because its record could not be written; service_status shows what is there".to_string(),
+                Err(again) => format!("the old version was started but could not be stopped again ({again}); service_status shows whether it still runs"),
+            });
+        }
+        node.sync();
+        journal.step("put back", restored, json!({ "parked": parked }));
+        let rolled_back = restored && started.is_ok() && lost.is_empty();
+        journal.step(
+            "end",
+            false,
+            json!({ "rolledBack": rolled_back, "recordRestored": restored, "restored": started.is_ok(), "routesRestored": routes_restored, "changedAnything": true }),
+        );
+        if rolled_back {
+            // An app whose routes were off before this update keeps them off: its next request wakes nothing.
+            let state = match (idle, was_suppressed) {
+                (true, false) => {
+                    "the app is idle on the old version again and its next request wakes it"
+                }
+                (false, false) => "the old version is running again",
+                (true, true) => {
+                    "the app is idle on the old version again, with its routes still off from an earlier update that did not settle: instance_start, or a service_update that succeeds, turns them on again"
+                }
+                (false, true) => {
+                    "the old version is running again, with its routes still off from an earlier update that did not settle: instance_start, or a service_update that succeeds, turns them on again"
+                }
+            };
+            return CallError::Refused {
+                code: "rolled_back".into(),
+                message: format!(
+                    "update service {name} to {digest}: {step} failed: {why}. The update was rolled back: {state}"
+                ),
+            };
+        }
+        if let Err(again) = started {
+            lost.push(again);
+        }
+        if parked && restored {
+            lost.push("the old record is back, stopped, with its routes off".to_string());
+        }
+        CallError::Refused {
+            code: "rollback_failed".into(),
+            message: format!(
+                "update service {name} to {digest}: {step} failed: {why}. It was NOT rolled back: {}. service_status shows what is there",
+                lost.join("; ")
+            ),
+        }
     }
 
     fn switch_runtime(
@@ -1132,5 +2158,3272 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1.name, "workit");
         assert!(!entries[0].1.start);
+    }
+
+    const UPDATE_NOW: u64 = 1_793_361_600_000;
+    const OLD_DIGEST: &str =
+        "sha256:24b00d43f589bd7f2635a55b6c2a505c98dc9b723d7e62358119b260aff943b2";
+    const NEW_DIGEST: &str =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const SECRET_VALUE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn old_image() -> String {
+        format!("ghcr.io/automagik-si/workit@{OLD_DIGEST}")
+    }
+
+    fn new_image() -> String {
+        format!("ghcr.io/automagik-si/workit@{NEW_DIGEST}")
+    }
+
+    /// A node with one Firecracker app pool on the fake helper, images from a fixture, a passkey owner and the workit
+    /// template installed.
+    type FetchGate =
+        Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
+
+    struct UpdateRig {
+        _scratch: Scratch,
+        cfg: Arc<NodeConfig>,
+        kernel: Arc<Mutex<Kernel>>,
+        node: Arc<Workloads>,
+        helper: arca_mvm_engine::fake::FakeHelper,
+        handlers: Vec<(&'static str, Arc<dyn ToolHandler>)>,
+        key: test_passkey::SoftPasskey,
+        /// Every image reference the node asked the fixture for, in order.
+        pulled: Arc<Mutex<Vec<String>>>,
+        /// References the fixture refuses to fetch.
+        unreachable: Arc<Mutex<BTreeSet<String>>>,
+        /// When set, how many more fetches the fixture registry answers before it refuses every one.
+        calls_left: Arc<Mutex<Option<usize>>>,
+        /// When set, the next fetch says it is reached, then waits for the word to go on.
+        fetch_gate: FetchGate,
+        /// The fake Incus of a node that also runs Incus services and tenants ([`dual_rig`]).
+        incus: Option<arca_incus::FakeIncus>,
+    }
+
+    fn update_rig() -> UpdateRig {
+        rig_on(false)
+    }
+
+    /// The same node with Incus and tenants beside its Firecracker apps: its kernel reconciles through the fake Incus,
+    /// and every port of an Incus service answers its update's health check.
+    fn dual_rig() -> UpdateRig {
+        rig_on(true)
+    }
+
+    fn rig_on(with_incus: bool) -> UpdateRig {
+        // Short: the fake helper's sockets live under it, and a long TMPDIR must still leave them within SUN_LEN.
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("arca-au-{}", &fresh_nonce().unwrap()[..8])));
+        let dir = scratch.0.clone();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let templates = dir.join("templates");
+        fs::create_dir(&templates).unwrap();
+        fs::write(
+            templates.join("workit.json"),
+            include_str!("../../../templates/workit.json"),
+        )
+        .unwrap();
+        fs::set_permissions(&templates, fs::Permissions::from_mode(0o700)).unwrap();
+        let incus = with_incus.then(|| {
+            let fake = arca_incus::FakeIncus::start(
+                &dir,
+                arca_incus::FakeState {
+                    server: json!({}),
+                    projects: vec![],
+                    instances: vec![],
+                    networks: vec![],
+                    pools: vec![("pool1".into(), json!({}))],
+                },
+            )
+            .unwrap();
+            fake.add_profile(
+                "default",
+                json!({"name": "default", "config": {}, "devices": {"root": {"type": "disk", "pool": "pool1", "path": "/"}}}),
+            );
+            fake
+        });
+        rig_at(scratch, incus)
+    }
+
+    /// The node of a rig whose state directory is `scratch`'s, opened as a daemon opens it after a restart: its kernel
+    /// loads the desired state on disk, and its workloads start with nothing running.
+    fn rig_at(scratch: Scratch, incus: Option<arca_incus::FakeIncus>) -> UpdateRig {
+        use arca_mvm_engine::api::WorkloadRole;
+        use arca_mvm_engine::image::{BuiltImage, ImageConfig, ImageFormat};
+        use arca_mvm_engine::workload::Pool;
+
+        let dir = scratch.0.clone();
+        let with_incus = incus.is_some();
+        let mut node = json!({
+            "stateDir": dir, "kernel": {"projects": [], "droiddProjects": []},
+            "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
+        });
+        if let Some(fake) = &incus {
+            node["incus"] = json!({"socket": fake.socket()});
+            node["kernel"] = json!({
+                "projects": [arca_netproject::PROJECT], "droiddProjects": [], "serviceCidr": "192.0.2.0/24",
+                "tenants": {
+                    "capacity": {"instances": 40, "cpu": 32, "memory": "64GiB", "disk": "1TiB"},
+                    "maxTenants": 28,
+                    "defaultCaps": {"instances": 4, "containers": 4, "virtualMachines": 0, "cpu": 4,
+                                    "memory": "8GiB", "disk": "64GiB"},
+                    "createRate": {"count": 5, "perSeconds": 3600},
+                },
+            });
+        }
+        let cfg = Arc::new(serde_json::from_value::<NodeConfig>(node).unwrap());
+        let key = test_passkey::SoftPasskey::from_seed(7);
+        let lines = parse_passkeys(key.line(ARCA_NAMESPACE).as_bytes()).unwrap();
+        let verifier = ApprovalVerifier::new(
+            "node".into(),
+            OwnerKeys::new(
+                SshSigVerifier::new(vec![]),
+                PasskeyVerifier::new(
+                    lines,
+                    FileSignCounts::open(&dir.join("passkey-counts")).unwrap(),
+                ),
+            ),
+            FileNonces::open(&dir.join("nonces")).unwrap(),
+        );
+        let mut plugins = PluginSet::new();
+        if with_incus {
+            plugins.add::<arca_netproject::NetProject>().unwrap();
+        }
+        plugins.add::<service::Service>().unwrap();
+        if with_incus {
+            plugins.add::<arca_netproject::tenant::Tenant>().unwrap();
+        }
+        let tenants = arca_providers::incus::TenantProjects::default();
+        let (socket, secrets, admitted) = (
+            incus.as_ref().map(|fake| fake.socket().to_path_buf()),
+            dir.join("secrets"),
+            tenants.clone(),
+        );
+        let kernel = Arc::new(Mutex::new(
+            Kernel::open_with_tenants(
+                &dir,
+                NodeKey::load_or_create(&dir.join("node.key")).unwrap(),
+                plugins,
+                verifier,
+                "node".into(),
+                None,
+                move |retained| {
+                    let Some(socket) = socket else {
+                        return Ok(Box::new(NoIncusProvider) as Box<_>);
+                    };
+                    let family = arca_providers::incus::Family {
+                        projects: vec![arca_netproject::PROJECT.into()],
+                        scratch: false,
+                        droidd_projects: vec![],
+                        reserved_cidrs: vec![],
+                    };
+                    Ok(Box::new(
+                        arca_providers::incus::IncusProvider::new(
+                            socket, family, secrets, retained,
+                        )
+                        .unwrap()
+                        .with_tenants(admitted),
+                    ) as Box<_>)
+                },
+                tenants,
+                UPDATE_NOW,
+            )
+            .unwrap(),
+        ));
+        let helper = arca_mvm_engine::fake::FakeHelper::new(&dir.join("fc"));
+        let pool = Arc::new(
+            Pool::new(
+                "apps".into(),
+                serde_json::from_value(json!({
+                    "subnet": "10.218.0.0/28", "uidRange": 21, "dns": ["192.0.2.53"],
+                    "egress": ["192.0.2.53"], "kernel": "vmlinux", "supervisor": "workload.ext4",
+                    "scratch": "empty.ext4", "helper": ["true"], "maxInstances": 2
+                }))
+                .unwrap(),
+                WorkloadRole::App,
+                Arc::new(helper.clone()),
+            )
+            .unwrap(),
+        );
+        let pulled = Arc::new(Mutex::new(Vec::new()));
+        let unreachable = Arc::new(Mutex::new(BTreeSet::new()));
+        let calls_left = Arc::new(Mutex::new(None::<usize>));
+        let fetch_gate: FetchGate = Arc::default();
+        let images: crate::workloads::ImageSource = {
+            let (pulled, unreachable, calls, gate, store) = (
+                pulled.clone(),
+                unreachable.clone(),
+                calls_left.clone(),
+                fetch_gate.clone(),
+                dir.join("built"),
+            );
+            Arc::new(move |reference: String, _, _| {
+                let (pulled, unreachable, calls, gate, store) = (
+                    pulled.clone(),
+                    unreachable.clone(),
+                    calls.clone(),
+                    gate.clone(),
+                    store.clone(),
+                );
+                Box::pin(async move {
+                    pulled.lock().unwrap().push(reference.clone());
+                    // The node runs the fetch on its caller's thread, so waiting here holds that caller, nothing else.
+                    let held = gate.lock().unwrap().take();
+                    if let Some((reached, go)) = held {
+                        reached.send(()).unwrap();
+                        let _ = go.recv();
+                    }
+                    if let Some(left) = calls.lock().unwrap().as_mut() {
+                        if *left == 0 {
+                            return Err("fixture registry is down".to_string());
+                        }
+                        *left -= 1;
+                    }
+                    if unreachable.lock().unwrap().contains(&reference) {
+                        return Err("fixture registry refused the manifest".to_string());
+                    }
+                    let hex = reference.rsplit_once("@sha256:").unwrap().1.to_string();
+                    fs::create_dir_all(&store).unwrap();
+                    let path = store.join(format!("{hex}.v1.erofs"));
+                    fs::write(&path, "").unwrap();
+                    Ok((
+                        BuiltImage {
+                            path,
+                            format: ImageFormat::Erofs,
+                        },
+                        ImageConfig::default(),
+                    ))
+                })
+            })
+        };
+        let node = Workloads::with_test_pool(&kernel, pool, images, dir.clone());
+        kernel.lock().unwrap().workloads = Some(node.clone());
+        let handlers = if with_incus {
+            service_handlers_updating(
+                kernel.clone(),
+                Arc::new(|| UPDATE_NOW),
+                cfg.clone(),
+                None,
+                service_update::UpdateOptions {
+                    probe: Arc::new(|_, _, _, _, _| true),
+                    pace: Duration::from_millis(10),
+                },
+            )
+            .into_iter()
+            .chain(tenant_handlers(
+                kernel.clone(),
+                Arc::new(|| UPDATE_NOW),
+                cfg.clone(),
+            ))
+            .collect()
+        } else {
+            service_handlers(kernel.clone(), Arc::new(|| UPDATE_NOW), cfg.clone())
+                .into_iter()
+                .collect()
+        };
+        UpdateRig {
+            _scratch: scratch,
+            cfg,
+            kernel,
+            node,
+            helper,
+            handlers,
+            key,
+            pulled,
+            unreachable,
+            calls_left,
+            fetch_gate,
+            incus,
+        }
+    }
+
+    impl UpdateRig {
+        /// The same node after a daemon restart: everything in memory is let go, the state directory kept.
+        fn reopen(self) -> UpdateRig {
+            let UpdateRig {
+                _scratch: scratch,
+                incus,
+                kernel,
+                node,
+                handlers,
+                ..
+            } = self;
+            // The kernel holds the state directory's lock until the last of it is gone.
+            drop(handlers);
+            drop(node);
+            drop(kernel);
+            rig_at(scratch, incus)
+        }
+
+        fn handler(&self, verb: &str) -> Arc<dyn ToolHandler> {
+            self.handlers
+                .iter()
+                .find(|(name, _)| *name == verb)
+                .map(|(_, handler)| handler.clone())
+                .unwrap()
+        }
+
+        /// A workit app, as an approved create records it, with its master key set and one private route.
+        fn add_app(&self, start: bool) -> ServiceConfig {
+            let content =
+                service::load_template_content(&self.cfg.state_dir.join("templates"), "workit")
+                    .unwrap();
+            let mut cfg = base("workit", "workit", UPDATE_NOW).unwrap();
+            let template = &content.template;
+            cfg.ports.clone_from(&template.ports);
+            cfg.health.clone_from(&template.health);
+            cfg.data.clone_from(&template.data);
+            cfg.limits.clone_from(&template.limits);
+            cfg.source = service::source(template).unwrap();
+            cfg.workload_app = Some(content.workload_app(template).unwrap());
+            cfg.start = start;
+            let id = cfg.entry_id();
+            secret_dir(&self.cfg, &id).unwrap();
+            let path = service::secret_file(
+                &self.cfg.state_dir.join("secrets"),
+                &id,
+                "WK_MCP_MASTER_KEY",
+            )
+            .unwrap();
+            service::write_secret(&path, SECRET_VALUE).unwrap();
+            cfg.secret_refs.insert(
+                "WK_MCP_MASTER_KEY".into(),
+                service::secret_reference(&id, "WK_MCP_MASTER_KEY"),
+            );
+            cfg.workload_routes.insert(
+                "workit.example.com".into(),
+                WorkloadRoute {
+                    port: template.ports[0],
+                    path_prefix: "/".into(),
+                    reach: Reach::Private,
+                },
+            );
+            put(&mut self.kernel.lock().unwrap(), &cfg, UPDATE_NOW).unwrap();
+            self.node.sync();
+            cfg
+        }
+
+        fn record_of(&self, id: &str) -> ServiceConfig {
+            service_entries(self.kernel.lock().unwrap().entries())
+                .into_iter()
+                .find(|(entry, _)| entry.id.0 == id)
+                .map(|(_, cfg)| cfg)
+                .unwrap()
+        }
+
+        fn record(&self, name: &str) -> ServiceConfig {
+            service_entries(self.kernel.lock().unwrap().entries())
+                .into_iter()
+                .find(|(_, cfg)| cfg.name == name)
+                .map(|(_, cfg)| cfg)
+                .unwrap()
+        }
+
+        /// The answer of `action_propose` for a `service_update` of `args`, on this node: Firecracker workloads and no
+        /// Incus, as an Arca OS 2 node runs, or both on a [`dual_rig`].
+        fn propose(&self, args: &Value) -> Result<Value, CallError> {
+            let mut node = (*self.cfg).clone();
+            assert_eq!(node.incus.is_some(), self.incus.is_some());
+            node.workloads = Some(
+                serde_json::from_value(json!({"listen": "127.0.0.1:8088", "app": {"name": "apps", "settings": {
+                    "subnet": "10.218.0.0/28", "uidRange": 21, "dns": ["192.0.2.53"], "egress": ["192.0.2.53"],
+                    "kernel": "vmlinux", "supervisor": "workload.ext4", "scratch": "empty.ext4",
+                    "helper": ["true"], "maxInstances": 2
+                }}}))
+                .unwrap(),
+            );
+            let propose = plan_handlers_served(
+                self.kernel.clone(),
+                Arc::new(|| UPDATE_NOW),
+                None,
+                None,
+                None,
+                None,
+                ActionSlot::default(),
+                Some(Arc::new(node)),
+            )
+            .into_iter()
+            .find(|(name, _)| *name == "action_propose")
+            .map(|(_, handler)| handler)
+            .unwrap();
+            propose.call(json!({"action": "service_update", "args": args}), &doctor())
+        }
+
+        /// Proposes `args` through `action_propose`, has the owner approve that card with the passkey, and runs it as
+        /// the executor does.
+        fn approved_update(&self, args: &Value) -> Result<Value, CallError> {
+            let card = self.propose(args)?;
+            let approved = self.approve(&card)?;
+            self.run(&approved)
+        }
+
+        /// The owner's passkey approval of the `service_update` card `card`.
+        fn approve(&self, card: &Value) -> Result<crate::kernel::ApprovedAction, CallError> {
+            let approval = self.approval(card);
+            self.approve_with(card, &approval)
+        }
+
+        /// Submits the owner's signed `approval` of the card `card`.
+        fn approve_with(
+            &self,
+            card: &Value,
+            approval: &Value,
+        ) -> Result<crate::kernel::ApprovedAction, CallError> {
+            approve_action(
+                &mut self.kernel.lock().unwrap(),
+                &json!({"plan": card["id"], "approval": approval}),
+                UPDATE_NOW,
+            )
+        }
+
+        /// The owner's passkey signature over the `service_update` card `card`, with a fresh nonce.
+        fn approval(&self, card: &Value) -> Value {
+            assert_eq!(card["action"], "service_update");
+            let statement = action_statement(
+                "node",
+                card["id"].as_str().unwrap(),
+                "service_update",
+                card["argsDigest"].as_str().unwrap(),
+                UPDATE_NOW,
+                &fresh_nonce().unwrap(),
+            )
+            .unwrap();
+            let assertion = self.key.assert(&test_passkey::Assert::over(
+                ARCA_NAMESPACE,
+                statement.as_bytes(),
+            ));
+            json!(test_passkey::passkey_approval(&statement, &assertion))
+        }
+
+        /// Runs an approved card as the executor does.
+        fn run(&self, approved: &crate::kernel::ApprovedAction) -> Result<Value, CallError> {
+            let executor = ActionExecutor::new(self.handlers.iter().cloned());
+            tokio::task::block_in_place(|| {
+                executor.run_as(
+                    &approved.action,
+                    &approved.args,
+                    &approved.grant,
+                    APPROVED_CALLER,
+                )
+            })
+        }
+
+        /// The card's arguments as `action_propose` binds them for the app `cfg`: `args` and the app's stable ID with
+        /// the image it moves to.
+        fn bound(&self, args: &Value, cfg: &ServiceConfig, image: &str) -> Value {
+            let mut bound = args.clone();
+            bound["workload"] = json!({"id": cfg.id, "image": image});
+            bound
+        }
+
+        fn pinned(&self, cfg: &ServiceConfig) -> bool {
+            tokio::task::block_in_place(|| self.node.app_pinned(&cfg.entry_id()))
+        }
+
+        fn start(&self, cfg: &ServiceConfig) {
+            tokio::task::block_in_place(|| self.node.start_app(cfg.clone())).unwrap();
+        }
+
+        fn journal(&self) -> Vec<Value> {
+            let path = self
+                .cfg
+                .state_dir
+                .join(service_update::SERVICE_UPDATES_FILE);
+            fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn journal_text(&self) -> String {
+            fs::read_to_string(
+                self.cfg
+                    .state_dir
+                    .join(service_update::SERVICE_UPDATES_FILE),
+            )
+            .unwrap_or_default()
+        }
+    }
+
+    impl UpdateRig {
+        /// Whether a request for the workit app's host is routed: a probe that takes the route away, as a sync puts it
+        /// back.
+        fn routed(&self) -> bool {
+            self.node.router.unregister("workit.example.com")
+        }
+
+        /// Whether the app `id` has a route suppression marker on disk.
+        fn marked(&self, id: &str) -> bool {
+            self.cfg
+                .state_dir
+                .join(crate::workloads::SUPPRESSED_ROUTES_DIR)
+                .join(id)
+                .exists()
+        }
+
+        /// An `instance_start` of the app `cfg`, as the lifecycle handler runs it.
+        fn instance_start(&self, cfg: &ServiceConfig) -> Result<Option<Value>, CallError> {
+            tokio::task::block_in_place(|| {
+                power(
+                    &self.kernel,
+                    ActionKind::InstanceStart,
+                    &json!({"project": cfg.project, "instance": cfg.instance}),
+                    &doctor(),
+                    UPDATE_NOW,
+                )
+            })
+        }
+    }
+
+    fn steps(journal: &[Value]) -> Vec<(String, bool)> {
+        journal
+            .iter()
+            .map(|line| {
+                (
+                    line["step"].as_str().unwrap().to_string(),
+                    line["ok"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn doctor() -> Caller {
+        Caller {
+            token_id: "doctor".into(),
+            scope: Scope::Doctor,
+            tools: None,
+            limits: Default::default(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_running_app_moves_to_the_new_digest_and_keeps_its_volume_secrets_and_routes() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        assert!(rig.node.app_address(&before.entry_id()).is_some());
+        let answer = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(
+            answer,
+            json!({
+                "updated": true, "service": "workit", "digest": NEW_DIGEST, "snapshot": null,
+                "restarted": true,
+                "message": format!("service workit runs {NEW_DIGEST} and answered its health check within 120 seconds"),
+            })
+        );
+        arca_api::conforms(
+            &(arca_api::verb("service_update").unwrap().result)(),
+            &answer,
+        )
+        .unwrap();
+        let after = rig.record("workit");
+        assert_eq!(after.workload_app.as_ref().unwrap().image, new_image());
+        assert_eq!(
+            after.source["alias"],
+            format!("automagik-si/workit@{NEW_DIGEST}")
+        );
+        // Everything but the image and the source is the record it was: the id names the data volume.
+        let mut expected = before.clone();
+        expected.workload_app.as_mut().unwrap().image = new_image();
+        expected.source = after.source.clone();
+        assert_eq!(json!(after), json!(expected));
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.secret_refs, before.secret_refs);
+        assert_eq!(after.workload_routes, before.workload_routes);
+        let secret = service::secret_file(
+            &rig.cfg.state_dir.join("secrets"),
+            &after.entry_id(),
+            "WK_MCP_MASTER_KEY",
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(secret).unwrap(), SECRET_VALUE);
+        // Both images were built before anything was stopped, then the new version booted from its built root with the
+        // same secret: the registry was not asked again.
+        assert_eq!(
+            *rig.pulled.lock().unwrap(),
+            [old_image(), new_image(), old_image()]
+        );
+        let starts = rig.helper.app_starts();
+        assert_eq!(starts.len(), 2);
+        let (_, started) = starts.last().unwrap();
+        assert_eq!(started.secrets["WK_MCP_MASTER_KEY"], SECRET_VALUE);
+        assert_eq!(started.data_mount, "/data");
+        assert!(rig.node.app_address(&after.entry_id()).is_some());
+        // It was started explicitly, and runs pinned on the new version as it did on the old.
+        assert!(rig.pinned(&after));
+        assert!(rig.node.router.unregister("workit.example.com"));
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal),
+            [
+                ("begin".into(), true),
+                ("pull".into(), true),
+                ("pull".into(), true),
+                ("record".into(), true),
+                ("stop".into(), true),
+                ("start".into(), true),
+                ("end".into(), true),
+            ]
+        );
+        assert!(
+            journal
+                .iter()
+                .all(|line| line["entry"] == after.entry_id() && line["service"] == "workit")
+        );
+        assert!(!rig.journal_text().contains(SECRET_VALUE));
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(after.entry_id()),
+            "workit"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_app_moves_its_record_and_stays_stopped() {
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let answer = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(answer["updated"], true);
+        assert_eq!(answer["restarted"], false);
+        let after = rig.record("workit");
+        assert!(!after.start);
+        assert_eq!(after.workload_app.as_ref().unwrap().image, new_image());
+        assert_eq!(after.id, before.id);
+        assert!(rig.helper.app_starts().is_empty());
+        assert!(rig.node.app_address(&after.entry_id()).is_none());
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        assert_eq!(after.workload_routes, before.workload_routes);
+        assert_eq!(*rig.pulled.lock().unwrap(), [new_image()]);
+        assert_eq!(
+            steps(&rig.journal()),
+            [
+                ("begin".into(), true),
+                ("pull".into(), true),
+                ("record".into(), true),
+                ("end".into(), true),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_to_the_running_digest_changes_nothing() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let update = rig.handler("service_update");
+        // No card is needed when nothing would move.
+        let answer = tokio::task::block_in_place(|| {
+            update.call(json!({"name": "workit", "digest": OLD_DIGEST}), &doctor())
+        })
+        .unwrap();
+        assert_eq!(
+            answer,
+            json!({
+                "updated": false, "service": "workit", "digest": OLD_DIGEST,
+                "message": "the service already runs this digest; nothing was changed",
+            })
+        );
+        // An approved card for it changes nothing either.
+        let approved = rig
+            .approved_update(&json!({"name": "workit", "digest": OLD_DIGEST}))
+            .unwrap();
+        assert_eq!(approved["updated"], false);
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.pulled.lock().unwrap().is_empty());
+        assert!(rig.journal().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_version_that_does_not_start_is_rolled_back_to_the_old_one() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        rig.helper.fail_app_starts(1);
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST, "timeoutSeconds": 30}))
+            .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rolled_back");
+        assert!(message.contains("rolled back"), "{message}");
+        assert!(message.contains("app start failed"), "{message}");
+        assert!(!message.contains(SECRET_VALUE));
+        // The old record is back and the old version runs again, pinned as it was.
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.node.app_address(&before.entry_id()).is_some());
+        assert!(rig.pinned(&before));
+        assert!(rig.node.router.unregister("workit.example.com"));
+        assert_eq!(rig.helper.app_starts().len(), 2);
+        // Neither start asked the registry: both roots were built before the old version stopped.
+        assert_eq!(
+            *rig.pulled.lock().unwrap(),
+            [old_image(), new_image(), old_image()]
+        );
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal),
+            [
+                ("begin".into(), true),
+                ("pull".into(), true),
+                ("pull".into(), true),
+                ("record".into(), true),
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("stop".into(), true),
+                // The old version runs before its record, and with it its routes, comes back.
+                ("start".into(), true),
+                ("put back".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(journal[0]["detail"]["timeoutSeconds"], 30);
+        assert_eq!(journal[0]["detail"]["pinned"], true);
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": true, "recordRestored": true, "restored": true, "routesRestored": true, "changedAnything": true})
+        );
+        assert!(!rig.journal_text().contains(SECRET_VALUE));
+        // A clean rollback leaves the service settled.
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_that_cannot_be_fetched_stops_nothing() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let address = rig.node.app_address(&before.entry_id()).unwrap();
+        let jails = rig.helper.jails();
+        rig.unreachable.lock().unwrap().insert(new_image());
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { message, .. }
+                if message.contains("fixture registry refused the manifest")
+                    && message.contains("the app was not stopped")),
+            "{error:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert_eq!(rig.node.app_address(&before.entry_id()), Some(address));
+        assert_eq!(rig.helper.jails(), jails);
+        assert_eq!(rig.helper.app_starts().len(), 1);
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal),
+            [
+                ("begin".into(), true),
+                ("pull".into(), false),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal[2]["detail"],
+            json!({"rolledBack": false, "changedAnything": false})
+        );
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn firecracker_updates_refuse_functions_incus_options_bad_digests_and_no_card() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let update = rig.handler("service_update");
+        let call = |args: Value| tokio::task::block_in_place(|| update.call(args, &doctor()));
+
+        // Without the owner's card nothing moves, and nothing is fetched.
+        assert!(matches!(
+            call(json!({"name": "workit", "digest": NEW_DIGEST})).unwrap_err(),
+            CallError::Refused { code, .. } if code == "NotApproved"
+        ));
+        assert!(matches!(
+            call(json!({"name": "workit", "digest": NEW_DIGEST, "approval": "not-a-grant"})).unwrap_err(),
+            CallError::Refused { code, .. } if code == "NotApproved"
+        ));
+
+        // What only an Incus container update takes is refused by name, at the proposal and at the call.
+        for (key, value) in [
+            ("eraseData", json!(true)),
+            ("withTemplate", json!(true)),
+            ("changes", json!({})),
+            ("noNewPrivileges", json!(true)),
+            ("updateNow", json!(true)),
+            ("settings", json!({})),
+        ] {
+            let mut args = json!({"name": "workit", "digest": NEW_DIGEST});
+            args[key] = value;
+            assert!(
+                matches!(rig.propose(&args), Err(CallError::Invalid(message)) if message.starts_with(key)),
+                "{key} at the proposal"
+            );
+            let answer = call(args);
+            assert!(
+                matches!(&answer, Err(CallError::Invalid(message)) if message.starts_with(key)),
+                "{key} at the call: {answer:?}"
+            );
+        }
+        for (key, value) in [("follow", json!(true)), ("fingerprint", json!("abc"))] {
+            let args = json!({"name": "workit", key: value});
+            assert!(
+                matches!(rig.propose(&args), Err(CallError::Invalid(message)) if message.starts_with(key)),
+                "{key} at the proposal"
+            );
+            assert!(
+                matches!(call(args), Err(CallError::Invalid(message)) if message.contains(key))
+            );
+        }
+
+        // A digest is required, must be another build of the template's own image, and the timeout is bounded.
+        for args in [
+            json!({"name": "workit"}),
+            json!({"name": "workit", "digest": "sha256:ABC"}),
+            json!({"name": "workit", "digest": format!("ghcr.io/other/image@{NEW_DIGEST}")}),
+            json!({"name": "workit", "digest": NEW_DIGEST, "timeoutSeconds": 0}),
+            json!({"name": "workit", "digest": NEW_DIGEST, "timeoutSeconds": 901}),
+        ] {
+            assert!(
+                matches!(rig.propose(&args), Err(CallError::Invalid(_))),
+                "proposal {args}"
+            );
+            assert!(
+                matches!(call(args.clone()), Err(CallError::Invalid(_))),
+                "call {args}"
+            );
+        }
+        // The proposal binds the digest and the timeout exactly as given.
+        let args = json!({"name": "workit", "digest": NEW_DIGEST, "timeoutSeconds": 45});
+        assert_eq!(
+            rig.propose(&args).unwrap()["args"],
+            rig.bound(&args, &before, &new_image())
+        );
+        // What the proposal binds is never stated by a caller, for any service.
+        let mut stated = args.clone();
+        stated["workload"] = json!({"id": "svc-other", "image": new_image()});
+        assert_eq!(
+            rig.propose(&stated).unwrap()["args"],
+            rig.bound(&args, &before, &new_image())
+        );
+
+        // A Firecracker function is not updated in place.
+        let definition = crate::function::definition(
+            &crate::function::prepare(&json!({
+                "name": "job", "image": "ghcr.io/automagik-si/job", "digest": OLD_DIGEST,
+                "command": ["/bin/job"], "triggers": [{"timer": {"everySeconds": 60}}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut function = base(&definition.name, crate::function::TEMPLATE, UPDATE_NOW).unwrap();
+        function.limits = Some(definition.limits);
+        function.environment = definition.function.env.clone();
+        function.function = Some(definition.function);
+        function.source = crate::function::pinned_source(&function).unwrap();
+        put(&mut rig.kernel.lock().unwrap(), &function, UPDATE_NOW).unwrap();
+        let args = json!({"name": "job", "digest": NEW_DIGEST});
+        assert!(matches!(
+            rig.propose(&args),
+            Err(CallError::Refused { message, .. }) if message.contains("Firecracker function is not updated in place")
+        ));
+        assert!(matches!(
+            call(args),
+            Err(CallError::Refused { message, .. }) if message.contains("Firecracker function is not updated in place")
+        ));
+
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.pulled.lock().unwrap().is_empty());
+        assert!(rig.journal().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_without_incus_takes_an_update_proposal_for_a_firecracker_app_only() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let proposals = || rig.kernel.lock().unwrap().action_proposals().len();
+
+        // Anything that is not a Firecracker workload of the node's own needs Incus, and no card is recorded for it.
+        for args in [
+            json!({"name": "nothing-here", "digest": NEW_DIGEST}),
+            json!({"name": "workit", "tenant": "someone", "digest": NEW_DIGEST}),
+            json!({"name": "nothing-here", "follow": true}),
+            json!({"digest": NEW_DIGEST}),
+        ] {
+            assert!(
+                matches!(
+                    rig.propose(&args),
+                    Err(CallError::Refused { code, .. }) if code == SUBSTRATE_ABSENT
+                ),
+                "{args}"
+            );
+        }
+        // What only an Incus container takes is refused by name for the Firecracker app.
+        assert!(matches!(
+            rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST, "eraseData": true})),
+            Err(CallError::Invalid(message)) if message.starts_with("eraseData")
+        ));
+        assert_eq!(proposals(), 0);
+
+        // The Firecracker app's update is a card, and the owner's approval of it moves the app.
+        let card = rig
+            .propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(card["action"], "service_update");
+        assert_eq!(
+            card["args"],
+            rig.bound(
+                &json!({"name": "workit", "digest": NEW_DIGEST}),
+                &before,
+                &new_image()
+            )
+        );
+        assert_eq!(proposals(), 1);
+        let answer = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(answer["updated"], true);
+        let after = rig.record("workit");
+        assert_ne!(json!(after.workload_app), json!(before.workload_app));
+        assert!(
+            after
+                .workload_app
+                .as_ref()
+                .is_some_and(|app| app.image.ends_with(NEW_DIGEST))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_owners_passkey_approves_a_firecracker_update_and_only_its_grant_runs_it() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let args = json!({"name": "workit", "digest": NEW_DIGEST});
+        let card = rig.propose(&args).unwrap();
+        let id = card["id"].as_str().unwrap().to_string();
+        let created = {
+            let kernel = rig.kernel.lock().unwrap();
+            let proposal = kernel
+                .action_proposals()
+                .iter()
+                .find(|proposal| proposal.id == id)
+                .cloned()
+                .unwrap();
+            // The owner's signed-in session neither approves it nor holds it open: it keeps its passkey card.
+            assert!(!proposal.for_session());
+            proposal.created_ms
+        };
+        // Neither the admin token in the terminal nor the owner's signed-in session approves it.
+        for token in ["admin", "oauth:session (passkey p1)"] {
+            assert!(matches!(
+                rig.kernel
+                    .lock()
+                    .unwrap()
+                    .approve_action_in_terminal(&id, token, created, UPDATE_NOW),
+                Err(crate::kernel::ActionApprovalError::PasskeyOnly)
+            ));
+        }
+        // A grant armed without the passkey for exactly the card's arguments is never consumed: nothing moves.
+        let bound = card["args"].clone();
+        let mut call = bound.clone();
+        call["approval"] = json!(rig.kernel.lock().unwrap().arm_grant_for_test(
+            "service_update",
+            &bound,
+            false
+        ));
+        let update = rig.handler("service_update");
+        assert!(matches!(
+            tokio::task::block_in_place(|| update.call(call.clone(), &doctor())),
+            Err(CallError::Refused { code, .. }) if code == "NotApproved"
+        ));
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert_eq!(*rig.pulled.lock().unwrap(), [old_image()]);
+        assert!(rig.journal().is_empty());
+        // The same arguments with a grant the passkey armed move the app.
+        call["approval"] = json!(rig.kernel.lock().unwrap().arm_grant_for_test(
+            "service_update",
+            &bound,
+            true
+        ));
+        let answer = tokio::task::block_in_place(|| update.call(call, &doctor())).unwrap();
+        assert_eq!(answer["updated"], true);
+        // And the card the owner approves with the passkey runs as the executor runs it.
+        let back = json!({"name": "workit", "digest": OLD_DIGEST});
+        assert_eq!(rig.approved_update(&back).unwrap()["updated"], true);
+        assert_eq!(
+            rig.record("workit").workload_app.unwrap().image,
+            old_image()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn neither_the_swap_nor_its_rollback_asks_the_registry_once_both_images_are_built() {
+        // The registry answers the two builds made before anything is stopped, and refuses every call after them.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        *rig.calls_left.lock().unwrap() = Some(2);
+        let answer = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(answer["restarted"], true);
+        assert!(rig.node.app_address(&before.entry_id()).is_some());
+        assert!(rig.pinned(&before));
+        assert_eq!(
+            *rig.pulled.lock().unwrap(),
+            [old_image(), new_image(), old_image()]
+        );
+        assert_eq!(rig.helper.app_starts().len(), 2);
+
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        *rig.calls_left.lock().unwrap() = Some(2);
+        rig.helper.fail_app_starts(1);
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { code, .. } if code == "rolled_back"),
+            "{error:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.node.app_address(&before.entry_id()).is_some());
+        assert!(rig.pinned(&before));
+        // The old version came back from its built root while the registry was down.
+        assert_eq!(
+            *rig.pulled.lock().unwrap(),
+            [old_image(), new_image(), old_image()]
+        );
+        assert_eq!(rig.helper.app_starts().len(), 2);
+
+        // With the registry down before the old image is readied, the running app is never stopped.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let address = rig.node.app_address(&before.entry_id()).unwrap();
+        *rig.calls_left.lock().unwrap() = Some(1);
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { message, .. }
+                if message.contains("readied for a rollback") && message.contains("the app was not stopped")),
+            "{error:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert_eq!(rig.node.app_address(&before.entry_id()), Some(address));
+        assert_eq!(rig.helper.app_starts().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parked_record_kept_before_its_write_failed_is_put_back_and_journalled_as_a_change() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let address = rig.node.app_address(&before.entry_id()).unwrap();
+        put_faults(&[(0, true)]);
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rolled_back");
+        assert!(message.contains("old record was put back"), "{message}");
+        // The old record is back, its routes served, and the old version was never stopped.
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert_eq!(rig.node.app_address(&before.entry_id()), Some(address));
+        assert!(rig.node.router.unregister("workit.example.com"));
+        assert_eq!(rig.helper.app_starts().len(), 1);
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal),
+            [
+                ("begin".into(), true),
+                ("pull".into(), true),
+                ("pull".into(), true),
+                ("record".into(), false),
+                ("put back".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": true, "recordRestored": true, "routesRestored": true, "changedAnything": true})
+        );
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+
+        // A write refused before the kernel kept anything changed nothing, and says so.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        put_faults(&[(0, false)]);
+        rig.approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.node.app_address(&before.entry_id()).is_some());
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"],
+            json!({"rolledBack": false, "changedAnything": false})
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_or_request_woken_app_is_health_checked_and_left_idle_never_pinned() {
+        // Idle: nothing runs. The new version boots once for its health check and is stopped again.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let answer = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(answer["updated"], true);
+        assert_eq!(answer["restarted"], false);
+        assert!(answer["message"].as_str().unwrap().contains("idle"));
+        arca_api::conforms(
+            &(arca_api::verb("service_update").unwrap().result)(),
+            &answer,
+        )
+        .unwrap();
+        let after = rig.record("workit");
+        assert!(after.start);
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.workload_app.as_ref().unwrap().image, new_image());
+        assert_eq!(rig.helper.app_starts().len(), 1);
+        assert!(rig.node.app_address(&after.entry_id()).is_none());
+        assert!(!rig.pinned(&after));
+        // Its routes are registered again, so its next request wakes the new version.
+        assert!(rig.node.router.unregister("workit.example.com"));
+        // An idle app has no running version to roll back to, so its old image is not built.
+        assert_eq!(*rig.pulled.lock().unwrap(), [new_image()]);
+        assert_eq!(
+            steps(&rig.journal()),
+            [
+                ("begin".into(), true),
+                ("pull".into(), true),
+                ("record".into(), true),
+                ("stop".into(), true),
+                ("start".into(), true),
+                ("release".into(), true),
+                ("end".into(), true),
+            ]
+        );
+
+        // Idle, and the new version does not come up: the old record is back and the app idle on it.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.helper.fail_app_starts(1);
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { code, message }
+                if code == "rolled_back" && message.contains("idle on the old version")),
+            "{error:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.node.app_address(&before.entry_id()).is_none());
+        assert!(!rig.pinned(&before));
+        assert!(rig.helper.app_starts().is_empty());
+        assert!(rig.node.router.unregister("workit.example.com"));
+
+        // Woken by a request (running, not pinned): it is left idle on the new version, not pinned into a slot.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        tokio::task::block_in_place(|| rig.node.wake_for_request(before.clone())).unwrap();
+        assert!(rig.node.app_address(&before.entry_id()).is_some());
+        assert!(!rig.pinned(&before));
+        let answer = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(answer["restarted"], false);
+        let after = rig.record("workit");
+        assert!(after.start);
+        assert_eq!(after.workload_app.as_ref().unwrap().image, new_image());
+        assert!(rig.node.app_address(&after.entry_id()).is_none());
+        assert!(!rig.pinned(&after));
+        assert_eq!(rig.helper.app_starts().len(), 2);
+
+        // Woken by a request, and the new version fails: rolled back to the old record, idle, not pinned.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        tokio::task::block_in_place(|| rig.node.wake_for_request(before.clone())).unwrap();
+        rig.helper.fail_app_starts(1);
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { code, .. } if code == "rolled_back"),
+            "{error:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.node.app_address(&before.entry_id()).is_none());
+        assert!(!rig.pinned(&before));
+        assert_eq!(rig.helper.app_starts().len(), 1);
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+    }
+
+    /// Removes the workit app's record and makes another app under the same name, as a delete and create do.
+    fn replace_app(rig: &UpdateRig, old: &ServiceConfig) -> ServiceConfig {
+        rig.kernel
+            .lock()
+            .unwrap()
+            .propose(
+                vec![crate::desired_store::EntryChange::Remove(EntryId(
+                    old.entry_id(),
+                ))],
+                UPDATE_NOW,
+            )
+            .unwrap();
+        // The new app's secret is its own: the old one went with the removal.
+        fs::remove_file(
+            service::secret_file(
+                &rig.cfg.state_dir.join("secrets"),
+                &old.entry_id(),
+                "WK_MCP_MASTER_KEY",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let replacement = rig.add_app(true);
+        assert_ne!(replacement.id, old.id);
+        replacement
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_card_for_an_app_removed_and_made_again_under_its_name_is_refused() {
+        let args = json!({"name": "workit", "digest": NEW_DIGEST});
+        // Replaced while the card waits: the approval is refused before it is checked, and no nonce is spent.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let card = rig.propose(&args).unwrap();
+        assert_eq!(card["args"]["workload"]["id"], json!(before.id));
+        let replacement = replace_app(&rig, &before);
+        let error = rig.approve(&card).unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { message, .. } if message.contains("removed")),
+            "{error:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(replacement));
+
+        // Replaced after the approval: the run refuses it and changes nothing of the new app.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let approved = rig.approve(&rig.propose(&args).unwrap()).unwrap();
+        let replacement = replace_app(&rig, &before);
+        let error = rig.run(&approved).unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { message, .. } if message.contains("removed")),
+            "{error:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(replacement));
+        assert!(rig.pulled.lock().unwrap().is_empty());
+        assert!(rig.journal().is_empty());
+        assert!(rig.helper.app_starts().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_same_digest_call_waits_for_the_update_in_flight_and_keeps_its_grant() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": OLD_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // An update of the service is in flight: its record parked on the new digest, not yet settled.
+        let claim = service_update::Claim::take(&service_update::claim_key(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+        ))
+        .unwrap();
+        let mut parked = before.clone();
+        parked.workload_app.as_mut().unwrap().image = new_image();
+        parked.start = false;
+        put(&mut rig.kernel.lock().unwrap(), &parked, UPDATE_NOW).unwrap();
+        let update = rig.handler("service_update");
+        for args in [
+            json!({"name": "workit", "digest": NEW_DIGEST}),
+            json!({"name": "workit", "digest": OLD_DIGEST}),
+        ] {
+            assert!(matches!(
+                tokio::task::block_in_place(|| update.call(args, &doctor())),
+                Err(CallError::Refused { message, .. }) if message.contains("another update of this service is running")
+            ));
+        }
+        assert!(matches!(
+            rig.run(&approved),
+            Err(CallError::Refused { message, .. }) if message.contains("another update of this service is running")
+        ));
+        assert!(
+            rig.kernel
+                .lock()
+                .unwrap()
+                .action_grant_id(&approved.grant)
+                .is_some()
+        );
+        // The update settles back on the old digest; then the card's grant is spent on the settled record.
+        put(&mut rig.kernel.lock().unwrap(), &before, UPDATE_NOW).unwrap();
+        drop(claim);
+        assert_eq!(rig.run(&approved).unwrap()["updated"], false);
+        assert!(
+            rig.kernel
+                .lock()
+                .unwrap()
+                .action_grant_id(&approved.grant)
+                .is_none()
+        );
+        // An update that never settled leaves it unknown what runs: the same digest is not said to run.
+        service_update::Journal {
+            path: rig.cfg.state_dir.join(service_update::SERVICE_UPDATES_FILE),
+            id: "crashed".into(),
+            service: "workit".into(),
+            entry: Some(before.entry_id()),
+            clock: Arc::new(|| UPDATE_NOW),
+        }
+        .line("begin", true, json!({}))
+        .unwrap();
+        assert!(matches!(
+            tokio::task::block_in_place(|| update.call(json!({"name": "workit", "digest": OLD_DIGEST}), &doctor())),
+            Err(CallError::Refused { message, .. }) if message.contains("did not settle")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_proposal_with_incus_resolves_its_service_or_is_refused() {
+        let rig = update_rig();
+        rig.add_app(true);
+        let entries = rig.kernel.lock().unwrap().entries().to_vec();
+        // On a node with Incus, `check_proposal` is the whole proposal check: a name the node does not hold is refused.
+        for args in [
+            json!({"name": "nothing-here", "digest": NEW_DIGEST}),
+            json!({"name": "nothing-here", "follow": true}),
+            json!({"name": "nothing-here", "settings": {}}),
+        ] {
+            assert!(
+                matches!(
+                    service_update::check_proposal(&rig.cfg, &entries, &args),
+                    Err(CallError::Refused { code, .. }) if code == "not_found"
+                ),
+                "{args}"
+            );
+        }
+        // A tenant's name is resolved in that tenant: a node without tenants refuses it.
+        assert!(
+            service_update::check_proposal(
+                &rig.cfg,
+                &entries,
+                &json!({"name": "workit", "tenant": "someone", "digest": NEW_DIGEST})
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            service_update::check_proposal(&rig.cfg, &entries, &json!({"digest": NEW_DIGEST})),
+            Err(CallError::Invalid(_))
+        ));
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parked_record_left_on_disk_by_a_failed_directory_sync_is_put_back_or_left_unsettled()
+    {
+        let args = json!({"name": "workit", "digest": NEW_DIGEST});
+        // The parked document is renamed into place and the directory sync fails: the kernel still holds the old record
+        // in memory, but a restart would load the parked one. It is written over with the old record.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let address = rig.node.app_address(&before.entry_id()).unwrap();
+        let approved = rig.approve(&rig.propose(&args).unwrap()).unwrap();
+        crate::desired_store::AFTER_RENAME_FAULTS.with(|left| left.set(1));
+        let error = rig.run(&approved).unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rolled_back");
+        assert!(message.contains("old record was put back"), "{message}");
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(!rig.kernel.lock().unwrap().desired_disk_differs());
+        assert_eq!(rig.node.app_address(&before.entry_id()), Some(address));
+        assert!(rig.node.router.unregister("workit.example.com"));
+        assert_eq!(rig.helper.app_starts().len(), 1);
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal),
+            [
+                ("begin".into(), true),
+                ("pull".into(), true),
+                ("pull".into(), true),
+                ("record".into(), false),
+                ("put back".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": true, "recordRestored": true, "routesRestored": true, "changedAnything": true})
+        );
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+
+        // The put-back's own sync fails too: it is not confirmed on disk, so the update is left unsettled.
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let approved = rig.approve(&rig.propose(&args).unwrap()).unwrap();
+        crate::desired_store::AFTER_RENAME_FAULTS.with(|left| left.set(2));
+        let error = rig.run(&approved).unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { code, .. } if code == "rollback_failed"),
+            "{error:?}"
+        );
+        assert_eq!(
+            steps(&rig.journal())[3..],
+            [
+                ("record".into(), false),
+                ("put back".into(), false),
+                ("end".into(), false),
+            ]
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        // A later call for the old digest is not told the service runs it.
+        let update = rig.handler("service_update");
+        assert!(matches!(
+            tokio::task::block_in_place(|| update.call(json!({"name": "workit", "digest": OLD_DIGEST}), &doctor())),
+            Err(CallError::Refused { message, .. }) if message.contains("did not settle")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_rollback_whose_probe_cannot_be_stopped_fails_and_stays_unsettled() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let executor = ActionExecutor::new(rig.handlers.iter().cloned());
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                // Once the new version's VM is restored, its health check passes, then neither its release nor the
+                // rollback's stop can end that VM.
+                let (reached, go) = rig.helper.gate("jail-restore");
+                let run = scope.spawn(|| {
+                    executor.run_as(
+                        &approved.action,
+                        &approved.args,
+                        &approved.grant,
+                        APPROVED_CALLER,
+                    )
+                });
+                reached.recv().unwrap();
+                rig.helper.fail_ends(2);
+                drop(go);
+                run.join().unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(message.contains("could not be stopped"), "{message}");
+        // The old record is back all the same.
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal)[3..],
+            [
+                ("stop".into(), true),
+                ("start".into(), true),
+                ("release".into(), false),
+                ("stop".into(), false),
+                ("put back".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "restored": false, "routesRestored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        let update = rig.handler("service_update");
+        assert!(matches!(
+            tokio::task::block_in_place(|| update.call(json!({"name": "workit", "digest": OLD_DIGEST}), &doctor())),
+            Err(CallError::Refused { message, .. }) if message.contains("did not settle")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pinned_rollback_keeps_the_routes_parked_until_the_old_version_runs() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        rig.helper.fail_app_starts(1);
+        let executor = ActionExecutor::new(rig.handlers.iter().cloned());
+        let routed = || rig.node.router.unregister("workit.example.com");
+        let parked = || !rig.record("workit").start;
+        let answer = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                // Each VM restore pauses once it took effect: the first is the new version's, the second the old one's.
+                let (reached, go) = rig.helper.gate("jail-restore");
+                let run = scope.spawn(|| {
+                    executor.run_as(
+                        &approved.action,
+                        &approved.args,
+                        &approved.grant,
+                        APPROVED_CALLER,
+                    )
+                });
+                reached.recv().unwrap();
+                assert!(parked());
+                assert!(!routed());
+                let (reached_old, go_old) = rig.helper.gate("jail-restore");
+                drop(go);
+                reached_old.recv().unwrap();
+                // The old version is being started from its built root: its record is still parked and no route
+                // can wake it, so no request fetches its image meanwhile.
+                assert!(parked());
+                assert!(!routed());
+                drop(go_old);
+                run.join().unwrap()
+            })
+        });
+        assert!(
+            matches!(&answer, Err(CallError::Refused { code, .. }) if code == "rolled_back"),
+            "{answer:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.pinned(&before));
+        assert!(routed());
+        assert_eq!(
+            *rig.pulled.lock().unwrap(),
+            [old_image(), new_image(), old_image()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pinned_rollback_whose_old_record_cannot_be_written_stops_the_old_version_again() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        // The new version does not start; the rollback starts the old one, then its record's write is refused.
+        rig.helper.fail_app_starts(1);
+        put_faults(&[(1, false)]);
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(message.contains("stopped again"), "{message}");
+        // The record still names the new image, parked, and the old version is not left pinned under it.
+        let held = rig.record("workit");
+        assert!(!held.start);
+        assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+        assert!(rig.node.app_address(&before.entry_id()).is_none());
+        assert!(!rig.pinned(&before));
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal)[4..],
+            [
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("stop".into(), true),
+                ("start".into(), true),
+                ("stop".into(), true),
+                ("put back".into(), false),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": false, "restored": false, "routesRestored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        // A later start boots what the record names, the new image, in a fresh VM: the old one is not reused.
+        let booted = rig.helper.app_starts().len();
+        let pulls = rig.pulled.lock().unwrap().len();
+        let started = tokio::task::block_in_place(|| {
+            power(
+                &rig.kernel,
+                ActionKind::InstanceStart,
+                &json!({"project": before.project, "instance": before.instance}),
+                &doctor(),
+                UPDATE_NOW,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(started["status"], "running");
+        assert_eq!(rig.helper.app_starts().len(), booted + 1);
+        assert_eq!(rig.pulled.lock().unwrap()[pulls..], [new_image()]);
+        assert!(rig.record("workit").start);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pinned_rollback_whose_old_version_does_not_start_keeps_its_old_record_parked() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        // Neither the new version nor the old one, started again from its built root, comes up.
+        rig.helper.fail_app_starts(2);
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(message.contains("did not start again"), "{message}");
+        assert!(message.contains("routes off"), "{message}");
+        // The old digest is back on disk, parked: no route wakes it with an ordinary fetch.
+        let mut parked = before.clone();
+        parked.start = false;
+        assert_eq!(json!(rig.record("workit")), json!(parked));
+        assert!(!rig.kernel.lock().unwrap().desired_disk_differs());
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        assert!(rig.node.app_address(&before.entry_id()).is_none());
+        assert_eq!(
+            *rig.pulled.lock().unwrap(),
+            [old_image(), new_image(), old_image()]
+        );
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal)[4..],
+            [
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("put back".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal[journal.len() - 2]["detail"],
+            json!({"parked": true})
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "restored": false, "routesRestored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_rollback_whose_failed_probe_cannot_be_torn_down_fails_and_stays_unsettled() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let executor = ActionExecutor::new(rig.handlers.iter().cloned());
+        rig.helper.fail_app_starts(1);
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                // Once the idle app's probe VM is restored, its app start fails, its discard cannot end the VM, and
+                // neither can the rollback's retry of that slot.
+                let (reached, go) = rig.helper.gate("jail-restore");
+                let run = scope.spawn(|| {
+                    executor.run_as(
+                        &approved.action,
+                        &approved.args,
+                        &approved.grant,
+                        APPROVED_CALLER,
+                    )
+                });
+                reached.recv().unwrap();
+                rig.helper.fail_ends(2);
+                drop(go);
+                run.join().unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(
+            message.contains("left behind could not be torn down"),
+            "{message}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert_eq!(rig.helper.jails().len(), 1);
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal)[3..],
+            [
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("stop".into(), false),
+                ("put back".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "restored": false, "routesRestored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        let update = rig.handler("service_update");
+        assert!(matches!(
+            tokio::task::block_in_place(|| update.call(json!({"name": "workit", "digest": OLD_DIGEST}), &doctor())),
+            Err(CallError::Refused { message, .. }) if message.contains("did not settle")
+        ));
+        // Once the teardown works, a stop ends the slot the failed probe left behind.
+        tokio::task::block_in_place(|| rig.node.stop_app(&before.entry_id())).unwrap();
+        assert!(rig.helper.jails().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_rollback_whose_probe_restore_and_its_teardown_fail_stays_unsettled() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let executor = ActionExecutor::new(rig.handlers.iter().cloned());
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                // Once the idle app's probe jail is made, its snapshot load fails before there is any instance, and
+                // neither that activation's cleanup nor the rollback's retry can end the jail.
+                let (reached, go) = rig.helper.gate("jail-restore");
+                let run = scope.spawn(|| {
+                    executor.run_as(
+                        &approved.action,
+                        &approved.args,
+                        &approved.grant,
+                        APPROVED_CALLER,
+                    )
+                });
+                reached.recv().unwrap();
+                rig.helper.fail_restores(1);
+                rig.helper.fail_ends(2);
+                drop(go);
+                run.join().unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(
+            message.contains("left behind could not be torn down"),
+            "{message}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert_eq!(rig.helper.jails().len(), 1);
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal)[3..],
+            [
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("stop".into(), false),
+                ("put back".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "restored": false, "routesRestored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        // Once the teardown works, a stop ends the jail the failed restore left behind.
+        tokio::task::block_in_place(|| rig.node.stop_app(&before.entry_id())).unwrap();
+        assert!(rig.helper.jails().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_is_refused_while_a_run_a_failed_start_left_behind_cannot_be_ended() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        rig.start(&before);
+        tokio::task::block_in_place(|| rig.node.stop_app(&id)).unwrap();
+        let restores = || {
+            rig.helper
+                .commands()
+                .iter()
+                .filter(|command| {
+                    matches!(
+                        command,
+                        arca_mvm_engine::helper::Command::JailRestore { .. }
+                    )
+                })
+                .count()
+        };
+        // A start whose app does not come up and whose VM cannot be torn down leaves its run behind.
+        rig.helper.fail_app_starts(1);
+        rig.helper.fail_ends(1);
+        assert!(tokio::task::block_in_place(|| rig.node.start_app(before.clone())).is_err());
+        assert_eq!(rig.helper.jails().len(), 1);
+        let restored = restores();
+        // A retry while that run still cannot be ended boots nothing: another slot's failed boot would take the app's
+        // only reference to the first run, and a stop would then call the app stopped with that run still there.
+        rig.helper.fail_app_starts(1);
+        rig.helper.fail_ends(2);
+        let retry = tokio::task::block_in_place(|| rig.node.start_app(before.clone())).unwrap_err();
+        assert!(
+            retry.contains("left behind could not be torn down"),
+            "{retry}"
+        );
+        assert_eq!(restores(), restored);
+        assert_eq!(rig.helper.jails().len(), 1);
+        // The run is still the app's: a stop fails while its end does, and succeeds once the end works.
+        let stop = tokio::task::block_in_place(|| rig.node.stop_app(&id)).unwrap_err();
+        assert!(
+            stop.contains("left behind could not be torn down"),
+            "{stop}"
+        );
+        assert_eq!(rig.helper.jails().len(), 1);
+        rig.helper.disarm();
+        tokio::task::block_in_place(|| rig.node.stop_app(&id)).unwrap();
+        assert!(rig.helper.jails().is_empty());
+        // With nothing left behind, the app starts again. The app-start failure armed for the refused retry was never
+        // taken, since nothing booted: it is dropped here.
+        rig.helper.fail_app_starts(0);
+        rig.start(&before);
+        assert_eq!(rig.helper.jails().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rollback_whose_records_are_not_confirmed_keeps_the_routes_off_through_any_sync() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let executor = ActionExecutor::new(rig.handlers.iter().cloned());
+        let routed = || rig.node.router.unregister("workit.example.com");
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                // The new version comes up. Its healthy record's write publishes it, `start` and all, then fails; the
+                // pinned old version does not start again; and the write of the parked old record fails before the
+                // kernel takes it.
+                let (reached, go) = rig.helper.gate("jail-restore");
+                let run = scope.spawn(|| {
+                    put_faults(&[(1, true), (0, false)]);
+                    executor.run_as(
+                        &approved.action,
+                        &approved.args,
+                        &approved.grant,
+                        APPROVED_CALLER,
+                    )
+                });
+                reached.recv().unwrap();
+                let (reached_old, go_old) = rig.helper.gate("jail-restore");
+                drop(go);
+                reached_old.recv().unwrap();
+                rig.helper.fail_app_starts(1);
+                drop(go_old);
+                run.join().unwrap()
+            })
+        })
+        .unwrap_err();
+        drop(executor);
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(message.contains("did not start again"), "{message}");
+        // The kernel still holds the new record with `start`, but nothing routes a request to its image.
+        let held = rig.record("workit");
+        assert!(held.start);
+        assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+        assert!(rig.node.app_address(&before.entry_id()).is_none());
+        assert!(!routed());
+        // Nor does any other caller's sync.
+        rig.node.sync();
+        assert!(!routed());
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": false, "restored": false, "routesRestored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        // A restart reloads the new record, `start` and all, from disk; its routes stay off from the first sync on.
+        let rig = rig.reopen();
+        let held = rig.record("workit");
+        assert!(held.start);
+        assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+        rig.node.sync();
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        // A start whose record is confirmed brings the routes back with the version it runs, and journals it settled.
+        let started = tokio::task::block_in_place(|| {
+            power(
+                &rig.kernel,
+                ActionKind::InstanceStart,
+                &json!({"project": before.project, "instance": before.instance}),
+                &doctor(),
+                UPDATE_NOW,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(started["status"], "running");
+        assert!(rig.node.router.unregister("workit.example.com"));
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"],
+            json!({"settledBy": "instance_start"})
+        );
+        // So the next restart routes it again.
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(rig.node.router.unregister("workit.example.com"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recovery_update_whose_record_is_not_confirmed_on_disk_does_not_settle() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let id = before.entry_id();
+        // An earlier update never settled (Arca stopped in the middle of it), so the app's routes are kept off.
+        service_update::Journal {
+            path: rig.cfg.state_dir.join(service_update::SERVICE_UPDATES_FILE),
+            id: "crashed".into(),
+            service: "workit".into(),
+            entry: Some(id.clone()),
+            clock: Arc::new(|| UPDATE_NOW),
+        }
+        .line("begin", true, json!({}))
+        .unwrap();
+        rig.node.suppress_routes(&id).unwrap();
+        rig.node.sync();
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The new version comes up and its healthy record is written, but from then on the document on disk cannot be
+        // read back to confirm it, nor the old record the rollback writes.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        DISK_DIFFERS.with(|differs| differs.set(true));
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed", "{message}");
+        assert!(
+            message.contains("could not be written and confirmed"),
+            "{message}"
+        );
+        // No end says the update went well, the journal stays unsettled and the routes stay off, whoever syncs.
+        assert!(
+            rig.journal()
+                .iter()
+                .all(|line| line["step"] != "end" || line["ok"] == false),
+            "{}",
+            rig.journal_text()
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(id.clone()),
+            "workit"
+        ));
+        rig.node.sync();
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        // A call for the digest the record names now is refused as unsettled, not answered as nothing to do.
+        let held = rig.record("workit");
+        let image = &held.workload_app.as_ref().unwrap().image;
+        let digest = image.rsplit_once('@').unwrap().1.to_string();
+        let update = rig.handler("service_update");
+        let retried = tokio::task::block_in_place(|| {
+            update.call(json!({"name": "workit", "digest": digest}), &doctor())
+        });
+        assert!(
+            matches!(&retried, Err(CallError::Refused { message, .. }) if message.contains("did not settle")),
+            "{retried:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unsettled_app_stays_off_after_the_journal_rotates_twice_until_a_confirmed_start() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The idle app's new version answers its health check. Its healthy record's write publishes it, `start` and
+        // all, then fails; and the write of the old record fails before the kernel takes it.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        put_faults(&[(1, true), (0, false)]);
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { code, .. } if code == "rollback_failed"),
+            "{error:?}"
+        );
+        let held = rig.record("workit");
+        assert!(held.start);
+        assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+        assert!(rig.marked(&id));
+        // Another service's updates rotate the journal twice: nothing of this app's update is left in it.
+        let other = service_update::Journal {
+            path: rig.cfg.state_dir.join(service_update::SERVICE_UPDATES_FILE),
+            id: "other".into(),
+            service: "other".into(),
+            entry: Some("service-other".into()),
+            clock: Arc::new(|| UPDATE_NOW),
+        };
+        let filler = "x".repeat(1024 * 1024);
+        for _ in 0..20 {
+            other
+                .line("step", true, json!({ "filler": filler }))
+                .unwrap();
+        }
+        assert!(
+            !service_update::journal_read(&rig.cfg.state_dir)
+                .unwrap()
+                .contains(&id)
+        );
+        // A restart reloads the new record, `start` and all; its routes stay off.
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(!rig.routed());
+        assert!(rig.node.is_suppressed(&id));
+        // A start whose record is confirmed brings them back, for good.
+        let started = rig.instance_start(&before).unwrap().unwrap();
+        assert_eq!(started["status"], "running");
+        assert!(!rig.marked(&id));
+        assert!(rig.routed());
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(rig.routed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_update_of_an_app_whose_routes_are_off_leaves_them_off() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        // An earlier update left the app's routes off, then the node restarted: its record says start, nothing runs.
+        rig.node.suppress_routes(&id).unwrap();
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(!rig.routed());
+        assert!(!rig.pinned(&before));
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The new version does not boot: the idle rollback puts the old record back, confirmed.
+        rig.helper.fail_app_starts(1);
+        let error = rig.run(&approved).unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rolled_back", "{message}");
+        assert!(
+            message.starts_with(&format!(
+                "update service workit to {NEW_DIGEST}: start failed: "
+            )),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(
+                ". The update was rolled back: the app is idle on the old version again, with its routes still off \
+                 from an earlier update that did not settle: instance_start, or a service_update that succeeds, turns \
+                 them on again"
+            ),
+            "{message}"
+        );
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"]["routesRestored"],
+            false
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        // That settles nothing of what kept the routes off: they stay off, whoever syncs, and across a restart.
+        assert!(rig.marked(&id));
+        assert!(!rig.routed());
+        rig.node.sync();
+        assert!(!rig.routed());
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(!rig.routed());
+        assert!(rig.marked(&id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_while_an_update_fetches_is_refused_and_keeps_the_routes_off() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        rig.node.suppress_routes(&id).unwrap();
+        let rig = rig.reopen();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The update holds the app's claim while it fetches the new image, which then fails.
+        rig.unreachable.lock().unwrap().insert(new_image());
+        let (reached, on_reached) = std::sync::mpsc::channel();
+        let (go, on_go) = std::sync::mpsc::channel();
+        *rig.fetch_gate.lock().unwrap() = Some((reached, on_go));
+        let (started, updated) = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                let update = scope.spawn(|| rig.run(&approved));
+                on_reached.recv().unwrap();
+                let started = rig.instance_start(&before);
+                drop(go);
+                (started, update.join().unwrap())
+            })
+        });
+        assert!(
+            matches!(&started, Err(CallError::Refused { message, .. })
+                if message.contains("another update of service workit is running")),
+            "{started:?}"
+        );
+        assert!(
+            matches!(&updated, Err(CallError::Refused { message, .. })
+                if message.contains("could not be fetched")),
+            "{updated:?}"
+        );
+        assert!(rig.helper.app_starts().is_empty());
+        assert!(rig.marked(&id));
+        rig.node.sync();
+        assert!(!rig.routed());
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(!rig.routed());
+        assert!(rig.marked(&id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmed_start_beside_an_unreadable_journal_line_keeps_the_routes_across_a_restart()
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // The unreadable line ends the file with or without its newline: the start's `end` is a line of its own.
+        for torn in [&b"{not a journal line\n"[..], &b"{not a journal line"[..]] {
+            let rig = update_rig();
+            let before = rig.add_app(true);
+            let id = before.entry_id();
+            rig.node.suppress_routes(&id).unwrap();
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(rig.cfg.state_dir.join(service_update::SERVICE_UPDATES_FILE))
+                .unwrap()
+                .write_all(torn)
+                .unwrap();
+            let rig = rig.reopen();
+            rig.node.sync();
+            assert!(!rig.routed());
+            // A start confirms the record; the line the journal cannot parse does not hold it up, nor hide it later.
+            let started = rig.instance_start(&before).unwrap().unwrap();
+            assert_eq!(started["status"], "running");
+            assert!(!rig.marked(&id));
+            assert!(rig.routed());
+            let rig = rig.reopen();
+            rig.node.sync();
+            assert!(rig.routed());
+            assert!(!rig.node.is_suppressed(&id));
+            // The confirmed start settles the app: a call for the digest it runs is answered as nothing to do.
+            let update = rig.handler("service_update");
+            let answer = tokio::task::block_in_place(|| {
+                update.call(json!({"name": "workit", "digest": OLD_DIGEST}), &doctor())
+            })
+            .unwrap();
+            assert_eq!(answer["updated"], false, "{answer}");
+            assert_eq!(json!(rig.record("workit")), json!(before));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recovery_update_whose_marker_cannot_be_removed_keeps_its_confirmed_version() {
+        use crate::workloads::{SuppressFault, UnsuppressFault, suppress_fault, unsuppress_fault};
+
+        // The marker's removal fails before or after its unlink, and the marker is written again; or it is unlinked
+        // and cannot be written again.
+        for (fault, remark) in [
+            (UnsuppressFault::SyncAfterRemove, true),
+            (UnsuppressFault::Remove, true),
+            (UnsuppressFault::SyncAfterRemove, false),
+        ] {
+            let rig = update_rig();
+            let before = rig.add_app(true);
+            let id = before.entry_id();
+            // An earlier update left the idle app's routes off.
+            rig.node.suppress_routes(&id).unwrap();
+            let rig = rig.reopen();
+            rig.node.sync();
+            assert!(!rig.routed());
+            let approved = rig
+                .approve(
+                    &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                        .unwrap(),
+                )
+                .unwrap();
+            // The new version answers its health check and its record and journal end are confirmed; then the marker's
+            // removal fails, before or after its unlink.
+            let error = tokio::task::block_in_place(|| {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            unsuppress_fault(fault);
+                            if !remark {
+                                // The update's own marker is written; the one written again after the failure is not.
+                                suppress_fault(1, SuppressFault::Write);
+                            }
+                            rig.run(&approved)
+                        })
+                        .join()
+                        .unwrap()
+                })
+            })
+            .unwrap_err();
+            let CallError::Refused { code, message } = error else {
+                panic!("expected a refusal, got {error:?}");
+            };
+            assert_eq!(code, "refused", "{fault:?}: {message}");
+            assert!(
+                message.contains("is confirmed on disk") && message.contains("instance_start"),
+                "{fault:?}: {message}"
+            );
+            assert_eq!(
+                message.contains("across a restart"),
+                remark,
+                "{fault:?}: {message}"
+            );
+            assert_eq!(
+                message.contains("a restart may turn them on"),
+                !remark,
+                "{fault:?}: {message}"
+            );
+            // Not rolled back: the confirmed, healthy record stays, its routes off until a confirmed start.
+            let held = rig.record("workit");
+            assert!(held.start);
+            assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+            assert!(rig.node.is_suppressed(&id));
+            rig.node.sync();
+            assert!(!rig.routed());
+            let journal = rig.journal();
+            assert!(
+                journal
+                    .iter()
+                    .any(|line| line["step"] == "end" && line["ok"] == true),
+                "{}",
+                rig.journal_text()
+            );
+            let routes = journal.last().unwrap();
+            assert_eq!(routes["step"], "routes", "{}", rig.journal_text());
+            assert_eq!(routes["ok"], false);
+            assert_eq!(routes["detail"]["suppressedOnDisk"], remark);
+            assert_eq!(routes["detail"]["restoreWhy"].is_string(), !remark);
+            // A restart never brings the old version back, routed or not. A marker written again keeps the new
+            // version's routes off until a confirmed start, as the answer says; one that could not be is gone.
+            let rig = rig.reopen();
+            rig.node.sync();
+            let held = rig.record("workit");
+            assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+            assert_eq!(rig.marked(&id), remark, "{fault:?}");
+            assert_eq!(rig.routed(), !remark, "{fault:?}");
+            // A confirmed start lets the new version's routes back.
+            rig.instance_start(&held).unwrap().unwrap();
+            assert!(!rig.marked(&id));
+            assert!(rig.routed());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_app_whose_marker_cannot_be_removed_keeps_its_routes_off_across_a_restart() {
+        use crate::workloads::{UnsuppressFault, unsuppress_fault};
+
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let id = before.entry_id();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The parked record and the journal end are confirmed; then the marker is unlinked and its directory not synced.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        unsuppress_fault(UnsuppressFault::SyncAfterRemove);
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "refused", "{message}");
+        assert!(
+            message.contains("is confirmed on disk")
+                && message.contains("across a restart")
+                && message.contains("instance_start"),
+            "{message}"
+        );
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"]["suppressedOnDisk"],
+            true
+        );
+        let held = rig.record("workit");
+        assert!(!held.start);
+        assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+        // The marker is on disk again: a restart keeps the routes off until a confirmed start.
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(rig.marked(&id));
+        assert!(rig.node.is_suppressed(&id));
+        assert!(!rig.routed());
+        rig.instance_start(&held).unwrap().unwrap();
+        assert!(!rig.marked(&id));
+        assert!(rig.routed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lifecycle_calls_during_a_swap_are_refused_at_once_and_keep_their_grants() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let instance = json!({"project": before.project, "instance": before.instance});
+        let removal = json!({"name": "workit"});
+        let (stop_grant, remove_grant) = {
+            let mut kernel = rig.kernel.lock().unwrap();
+            (
+                kernel.arm_grant_for_test("instance_stop", &instance, true),
+                kernel.arm_grant_for_test("service_remove", &removal, true),
+            )
+        };
+        let mut stop = instance.clone();
+        stop["approval"] = json!(stop_grant);
+        let mut remove = removal.clone();
+        remove["approval"] = json!(remove_grant);
+        let remover = rig.handler("service_remove");
+        let busy = |answer: &Result<Option<Value>, CallError>| {
+            matches!(answer, Err(CallError::Refused { message, .. })
+                if message.contains("another update of service workit is running"))
+        };
+        let (reached, on_reached) = std::sync::mpsc::channel();
+        let (go, on_go) = std::sync::mpsc::channel::<()>();
+        let updated = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                // The update holds the write gate, has the routes off and the old version stopped, and waits.
+                let update = scope.spawn(|| {
+                    SWAP_PAUSE.with(|pause| *pause.borrow_mut() = Some((reached, on_go)));
+                    rig.run(&approved)
+                });
+                on_reached.recv().unwrap();
+                let (answers, heard) = std::sync::mpsc::channel();
+                type Call<'a> =
+                    Box<dyn Fn() -> Result<Option<Value>, CallError> + Send + Sync + 'a>;
+                let calls: [(&str, Call); 3] = [
+                    ("instance_start", Box::new(|| rig.instance_start(&before))),
+                    (
+                        "instance_stop",
+                        Box::new(|| {
+                            power(
+                                &rig.kernel,
+                                ActionKind::InstanceStop,
+                                &stop,
+                                &doctor(),
+                                UPDATE_NOW,
+                            )
+                        }),
+                    ),
+                    (
+                        "service_remove",
+                        Box::new(|| remover.call(remove.clone(), &doctor()).map(Some)),
+                    ),
+                ];
+                for (verb, call) in calls {
+                    let answers = answers.clone();
+                    scope.spawn(move || answers.send((verb, call())).unwrap());
+                }
+                // Each is refused while the swap still waits: none waits for the write gate.
+                for _ in 0..3 {
+                    let (verb, answer) = heard
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("a lifecycle call waited for the swap instead of being refused");
+                    assert!(busy(&answer), "{verb}: {answer:?}");
+                }
+                assert!(rig.marked(&id));
+                assert!(rig.node.is_suppressed(&id));
+                // Neither grant is spent while the swap still waits.
+                {
+                    let kernel = rig.kernel.lock().unwrap();
+                    assert!(kernel.action_grant_id(&stop_grant).is_some());
+                    assert!(kernel.action_grant_id(&remove_grant).is_some());
+                }
+                drop(go);
+                update.join().unwrap()
+            })
+        });
+        assert_eq!(updated.unwrap()["updated"], true);
+        let held = rig.record("workit");
+        assert!(held.start);
+        assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+        // Nor once it is done.
+        let mut kernel = rig.kernel.lock().unwrap();
+        assert!(kernel.consume_action_grant("instance_stop", &stop, &stop_grant));
+        assert!(kernel.consume_action_grant("service_remove", &remove, &remove_grant));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rollback_whose_routes_cannot_be_turned_on_again_is_not_said_rolled_back() {
+        use crate::workloads::{UnsuppressFault, unsuppress_fault};
+
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        assert!(rig.routed());
+        rig.node.sync();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The new version does not boot, and the rollback's removal of the marker fails.
+        rig.helper.fail_app_starts(1);
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        unsuppress_fault(UnsuppressFault::Remove);
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed", "{message}");
+        assert!(
+            message.contains("its routes could not be turned on again")
+                && message.contains("instance_start turns them on"),
+            "{message}"
+        );
+        assert!(!message.contains("next request wakes"), "{message}");
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"]["routesRestored"],
+            false
+        );
+        // The old record is back, and its routes stay off, whoever syncs, and across a restart.
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.marked(&id));
+        rig.node.sync();
+        assert!(!rig.routed());
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(!rig.routed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_app_whose_parked_record_is_not_confirmed_is_not_said_updated() {
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let id = before.entry_id();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The parked record is written, but the document on disk cannot be read back to confirm it.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        DISK_DIFFERS.with(|differs| differs.set(true));
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "unsettled", "{message}");
+        assert!(
+            message.contains("could not be confirmed on disk"),
+            "{message}"
+        );
+        assert!(
+            rig.journal()
+                .iter()
+                .all(|line| line["step"] != "end" || line["ok"] == false),
+            "{}",
+            rig.journal_text()
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(id.clone()),
+            "workit"
+        ));
+        assert!(rig.marked(&id));
+        assert!(rig.node.is_suppressed(&id));
+        let rig = rig.reopen();
+        assert!(rig.node.is_suppressed(&id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_card_whose_template_changed_image_repository_is_stale_and_spends_no_nonce() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let card = rig
+            .propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(card["args"]["workload"]["image"], json!(new_image()));
+        let approval = rig.approval(&card);
+        let template = rig.cfg.state_dir.join("templates").join("workit.json");
+        let original = fs::read_to_string(&template).unwrap();
+        let moved = original.replace(
+            "\"ghcr.io/automagik-si/workit\"",
+            "\"ghcr.io/automagik-si/workit-next\"",
+        );
+        assert_ne!(moved, original);
+        fs::write(&template, moved).unwrap();
+        let error = rig.approve_with(&card, &approval).unwrap_err();
+        assert!(
+            matches!(&error, CallError::Refused { message, .. } if message.contains("another image")),
+            "{error:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        // The refusal came before the signature was checked: with the template as it was, the same signed approval,
+        // nonce and all, still approves the card.
+        fs::write(&template, original).unwrap();
+        let approved = rig.approve_with(&card, &approval).unwrap();
+        assert_eq!(rig.run(&approved).unwrap()["updated"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tenant_update_reaches_the_tenant_service_not_the_node_app_of_its_name() {
+        let rig = dual_rig();
+        let fake = rig.incus.as_ref().unwrap();
+        let tenant = "aaaaaaaa";
+        let project = arca_kernel::ownership::tenant_project(tenant, false);
+        // A tenant, and in it an Incus container service made from an image by digest, with the node app's name.
+        let owner = Caller {
+            tools: Some(vec!["tenant_create".into()]),
+            ..doctor()
+        };
+        tokio::task::block_in_place(|| {
+            rig.handler("tenant_create")
+                .call(json!({"id": tenant}), &owner)
+        })
+        .unwrap();
+        fs::write(
+            rig.cfg.state_dir.join("templates").join("app.json"),
+            json!({
+                "name": "app", "kind": "oci", "image": "docker.io/library/app", "digest": OLD_DIGEST,
+                "ports": [8080], "env": {}, "publishable": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        tokio::task::block_in_place(|| {
+            rig.handler("service_create").call(
+                json!({"name": "workit", "template": "app", "tenant": tenant}),
+                &doctor(),
+            )
+        })
+        .unwrap();
+        let tenant_id = service::entry_id(Some(tenant), "workit");
+        let made = rig.record_of(&tenant_id);
+        assert!(
+            made.source.to_string().contains(OLD_DIGEST),
+            "{}",
+            made.source
+        );
+        // And the node's own Firecracker app of that name, running.
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let entries = rig.kernel.lock().unwrap().entries().to_vec();
+        assert_eq!(
+            service_entries(&entries)
+                .iter()
+                .filter(|(_, cfg)| cfg.name == "workit")
+                .count(),
+            2
+        );
+        let tenant_args =
+            json!({"name": "workit", "tenant": tenant, "digest": NEW_DIGEST, "timeoutSeconds": 1});
+        let node_args = json!({"name": "workit", "digest": NEW_DIGEST});
+        assert!(service_update::firecracker_target(&entries, &tenant_args).is_none());
+
+        // The tenant's card: proposed for the tenant's Incus service, it binds no Firecracker app.
+        let card = rig.propose(&tenant_args).unwrap();
+        assert_eq!(card["action"], "service_update");
+        assert!(card["args"].get("workload").is_none(), "{card}");
+        assert_eq!(card["args"]["tenant"], json!(tenant));
+        // The node's own card binds the node app.
+        let node_card = rig.propose(&node_args).unwrap();
+        assert_eq!(node_card["args"]["workload"]["id"], json!(before.id));
+
+        // The run: the owner approves the tenant's card and the tenant service moves to the new digest in Incus.
+        let asked = fake.requests().len();
+        let done = rig.run(&rig.approve(&card).unwrap()).unwrap();
+        assert_eq!(done["updated"], true, "{done}");
+        assert_eq!(done["digest"], NEW_DIGEST, "{done}");
+        assert!(fake.requests().len() > asked);
+        assert_eq!(
+            fake.rebuilds(&project, &made.instance),
+            vec!["registry".to_string()]
+        );
+        let moved = rig.record_of(&tenant_id);
+        assert!(
+            moved.source.to_string().contains(NEW_DIGEST),
+            "{}",
+            moved.source
+        );
+        assert!(
+            !moved.source.to_string().contains(OLD_DIGEST),
+            "{}",
+            moved.source
+        );
+        assert_eq!(moved.id, made.id);
+
+        // The node app is untouched: same record, still running pinned on the old image, nothing fetched for it, and
+        // no line of the update journal names it.
+        assert_eq!(json!(rig.record_of(&before.entry_id())), json!(before));
+        assert!(rig.pinned(&before));
+        assert_eq!(*rig.pulled.lock().unwrap(), [old_image()]);
+        assert_eq!(rig.helper.app_starts().len(), 1);
+        assert!(
+            rig.journal()
+                .iter()
+                .all(|line| line["entry"] != json!(before.entry_id())),
+            "{}",
+            rig.journal_text()
+        );
+
+        // The same name without a tenant reaches the node's Firecracker app, which needs its card, and not Incus.
+        let asked = fake.requests().len();
+        let update = rig.handler("service_update");
+        let answer = tokio::task::block_in_place(|| update.call(node_args, &doctor()));
+        assert!(
+            matches!(&answer, Err(CallError::Refused { code, .. }) if code == "NotApproved"),
+            "{answer:?}"
+        );
+        assert_eq!(fake.requests().len(), asked);
+        assert_eq!(json!(rig.record_of(&before.entry_id())), json!(before));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lifecycle_call_whose_app_is_made_again_under_its_name_is_refused_and_keeps_its_grant()
+     {
+        for verb in ["instance_stop", "service_remove"] {
+            let rig = update_rig();
+            let before = rig.add_app(true);
+            let bare = if verb == "instance_stop" {
+                json!({"project": before.project, "instance": before.instance})
+            } else {
+                json!({"name": "workit"})
+            };
+            let grant = rig
+                .kernel
+                .lock()
+                .unwrap()
+                .arm_grant_for_test(verb, &bare, true);
+            let mut args = bare.clone();
+            args["approval"] = json!(grant);
+            let remover = rig.handler("service_remove");
+            let (reached, on_reached) = std::sync::mpsc::channel();
+            let (go, on_go) = std::sync::mpsc::channel::<()>();
+            let (rig_ref, args_ref, remover_ref) = (&rig, &args, &remover);
+            // The call holds the app's claim and waits before the write gate, while the app is removed and made again
+            // under its name.
+            let (answer, replacement) = tokio::task::block_in_place(|| {
+                std::thread::scope(|scope| {
+                    let call = scope.spawn(move || {
+                        CLAIMED_PAUSE.with(|pause| *pause.borrow_mut() = Some((reached, on_go)));
+                        if verb == "instance_stop" {
+                            power(
+                                &rig_ref.kernel,
+                                ActionKind::InstanceStop,
+                                args_ref,
+                                &doctor(),
+                                UPDATE_NOW,
+                            )
+                        } else {
+                            remover_ref.call(args_ref.clone(), &doctor()).map(Some)
+                        }
+                    });
+                    on_reached.recv().unwrap();
+                    let replacement = replace_app(rig_ref, &before);
+                    drop(go);
+                    (call.join().unwrap(), replacement)
+                })
+            });
+            assert!(
+                matches!(&answer, Err(CallError::Refused { message, .. })
+                    if message.contains("changed during the request")),
+                "{verb}: {answer:?}"
+            );
+            // The replacement is untouched, and the grant meant for the app that was removed is not spent on it.
+            assert_eq!(json!(rig.record("workit")), json!(replacement), "{verb}");
+            assert!(
+                rig.kernel.lock().unwrap().action_grant_id(&grant).is_some(),
+                "{verb}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_marker_that_cannot_be_written_or_cleaned_up_is_said_to_keep_the_routes_off() {
+        use crate::workloads::{SuppressFault, UnsuppressFault, suppress_fault, unsuppress_fault};
+
+        for cleanup_fails in [false, true] {
+            let rig = update_rig();
+            let before = rig.add_app(true);
+            let id = before.entry_id();
+            rig.node.sync();
+            assert!(rig.routed());
+            rig.node.sync();
+            let approved = rig
+                .approve(
+                    &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                        .unwrap(),
+                )
+                .unwrap();
+            // The marker is renamed into place, then its directory cannot be synced; and its removal may fail too.
+            let error = tokio::task::block_in_place(|| {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            suppress_fault(0, SuppressFault::SyncAfterRename);
+                            if cleanup_fails {
+                                unsuppress_fault(UnsuppressFault::Remove);
+                            }
+                            rig.run(&approved)
+                        })
+                        .join()
+                        .unwrap()
+                })
+            })
+            .unwrap_err();
+            let CallError::Refused { code, message } = error else {
+                panic!("expected a refusal, got {error:?}");
+            };
+            assert_eq!(json!(rig.record("workit")), json!(before));
+            assert!(rig.helper.app_starts().is_empty());
+            let end = rig.journal().last().unwrap()["detail"].clone();
+            if !cleanup_fails {
+                assert_eq!(code, "refused", "{message}");
+                assert!(message.contains("Nothing was changed"), "{message}");
+                assert_eq!(end, json!({"rolledBack": false, "changedAnything": false}));
+                assert!(!rig.marked(&id));
+                rig.node.sync();
+                assert!(rig.routed());
+                continue;
+            }
+            assert_eq!(code, "rollback_failed", "{message}");
+            assert!(
+                message.contains("could not be turned on again")
+                    && message.contains("instance_start turns them on"),
+                "{message}"
+            );
+            assert!(!message.contains("Nothing was changed"), "{message}");
+            assert_eq!(
+                end,
+                json!({"rolledBack": false, "recordRestored": true, "routesRestored": false, "changedAnything": true})
+            );
+            assert!(service_update::journal_unsettled(
+                &rig.cfg,
+                &EntryId(id.clone()),
+                "workit"
+            ));
+            // The routes stay off, whoever syncs, and across a restart, until a confirmed start.
+            assert!(rig.marked(&id));
+            rig.node.sync();
+            assert!(!rig.routed());
+            let rig = rig.reopen();
+            rig.node.sync();
+            assert!(!rig.routed());
+            rig.instance_start(&before).unwrap().unwrap();
+            assert!(!rig.marked(&id));
+            assert!(rig.routed());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_record_write_refused_whose_marker_cannot_be_removed_is_said_to_keep_the_routes_off()
+    {
+        use crate::workloads::{UnsuppressFault, unsuppress_fault};
+
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        rig.node.sync();
+        assert!(rig.routed());
+        rig.node.sync();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The parked record's write is refused before the kernel takes it, and the marker cannot be removed.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        put_faults(&[(0, false)]);
+                        unsuppress_fault(UnsuppressFault::Remove);
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed", "{message}");
+        assert!(
+            message.contains("could not be turned on again")
+                && message.contains("instance_start turns them on"),
+            "{message}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.helper.app_starts().is_empty());
+        let journal = rig.journal();
+        assert!(
+            journal
+                .iter()
+                .any(|line| line["step"] == "record" && line["ok"] == false),
+            "{}",
+            rig.journal_text()
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "routesRestored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(id.clone()),
+            "workit"
+        ));
+        // The routes stay off, whoever syncs, and across a restart, until a confirmed start.
+        assert!(rig.marked(&id));
+        rig.node.sync();
+        assert!(!rig.routed());
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(!rig.routed());
+        rig.instance_start(&before).unwrap().unwrap();
+        assert!(!rig.marked(&id));
+        assert!(rig.routed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmed_start_that_rotates_a_journal_ending_mid_row_settles_the_app() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        let path = rig.cfg.state_dir.join(service_update::SERVICE_UPDATES_FILE);
+        // An update of the app began and never ended; another service's line takes the journal past its size; and
+        // Arca stopped in the middle of a row.
+        let journal = |update: &str, service: &str, entry: &str| service_update::Journal {
+            path: path.clone(),
+            id: update.into(),
+            service: service.into(),
+            entry: Some(entry.into()),
+            clock: Arc::new(|| UPDATE_NOW),
+        };
+        journal("u1", "workit", &id)
+            .line("begin", true, json!({}))
+            .unwrap();
+        journal("o1", "other", "service-other")
+            .line(
+                "step",
+                true,
+                json!({ "filler": "x".repeat(9 * 1024 * 1024) }),
+            )
+            .unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"update\": \"u2\", \"st")
+            .unwrap();
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(id.clone()),
+            "workit"
+        ));
+        // A confirmed start sets the journal aside and journals its end as the first row of a new one.
+        rig.instance_start(&before).unwrap().unwrap();
+        let mut aside = path.clone().into_os_string();
+        aside.push(".1");
+        assert!(fs::read_to_string(&aside).unwrap().ends_with("\"st"));
+        let first: Value =
+            serde_json::from_str(fs::read_to_string(&path).unwrap().lines().next().unwrap())
+                .unwrap();
+        assert_eq!(first["step"], "end");
+        assert_eq!(first["detail"]["settledBy"], "instance_start");
+        // The torn row stays alone on its line: the end after it settles the app, across a restart too.
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(id.clone()),
+            "workit"
+        ));
+        let rig = rig.reopen();
+        let update = rig.handler("service_update");
+        let answer = tokio::task::block_in_place(|| {
+            update.call(json!({"name": "workit", "digest": OLD_DIGEST}), &doctor())
+        })
+        .unwrap();
+        assert_eq!(answer["updated"], false, "{answer}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_whose_function_is_made_again_as_an_app_under_its_name_is_refused_and_keeps_its_grant()
+     {
+        let rig = update_rig();
+        // The name is a function's when the removal looks it up.
+        let definition = crate::function::definition(
+            &crate::function::prepare(&json!({
+                "name": "workit", "image": "ghcr.io/automagik-si/job", "digest": OLD_DIGEST,
+                "command": ["/bin/job"], "triggers": [{"timer": {"everySeconds": 60}}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut function = base(&definition.name, crate::function::TEMPLATE, UPDATE_NOW).unwrap();
+        function.limits = Some(definition.limits);
+        function.environment = definition.function.env.clone();
+        function.function = Some(definition.function);
+        function.source = crate::function::pinned_source(&function).unwrap();
+        put(&mut rig.kernel.lock().unwrap(), &function, UPDATE_NOW).unwrap();
+        let bare = json!({"name": "workit"});
+        let grant = rig
+            .kernel
+            .lock()
+            .unwrap()
+            .arm_grant_for_test("service_remove", &bare, true);
+        let mut args = bare.clone();
+        args["approval"] = json!(grant);
+        let remover = rig.handler("service_remove");
+        let (reached, on_reached) = std::sync::mpsc::channel();
+        let (go, on_go) = std::sync::mpsc::channel::<()>();
+        let (rig_ref, args_ref, remover_ref, function_ref) = (&rig, &args, &remover, &function);
+        // The call waits before the write gate, while the function is removed and an app is made under its name.
+        let (answer, replacement) = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                let call = scope.spawn(move || {
+                    CLAIMED_PAUSE.with(|pause| *pause.borrow_mut() = Some((reached, on_go)));
+                    remover_ref.call(args_ref.clone(), &doctor())
+                });
+                on_reached.recv().unwrap();
+                rig_ref
+                    .kernel
+                    .lock()
+                    .unwrap()
+                    .propose(
+                        vec![crate::desired_store::EntryChange::Remove(EntryId(
+                            function_ref.entry_id(),
+                        ))],
+                        UPDATE_NOW,
+                    )
+                    .unwrap();
+                let replacement = rig_ref.add_app(true);
+                drop(go);
+                (call.join().unwrap(), replacement)
+            })
+        });
+        assert!(
+            matches!(&answer, Err(CallError::Refused { message, .. })
+                if message.contains("changed during the request")),
+            "{answer:?}"
+        );
+        // The replacement app is untouched, and the grant meant for the function is not spent on it.
+        assert_eq!(json!(rig.record("workit")), json!(replacement));
+        assert!(rig.kernel.lock().unwrap().action_grant_id(&grant).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_marker_never_written_whose_cleanup_fails_is_said_to_leave_the_routes_live() {
+        use crate::workloads::{SuppressFault, UnsuppressFault, suppress_fault, unsuppress_fault};
+
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        rig.node.sync();
+        assert!(rig.routed());
+        rig.node.sync();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The marker cannot be written, so it is never renamed into place; and its cleanup cannot be confirmed.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        suppress_fault(0, SuppressFault::Write);
+                        unsuppress_fault(UnsuppressFault::Remove);
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed", "{message}");
+        // The routes were never off: the message says they are live, never that they could not be turned on again.
+        assert!(
+            !message.contains("could not be turned on again")
+                && !message.contains("Nothing was changed")
+                && message.contains("still live")
+                && message.contains("could not be confirmed"),
+            "{message}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.helper.app_starts().is_empty());
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "routesRestored": false, "routesLive": true, "changedAnything": true})
+        );
+        assert!(!rig.node.is_suppressed(&id));
+        assert!(!rig.marked(&id));
+        rig.node.sync();
+        assert!(rig.routed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_app_whose_marker_was_never_written_and_whose_cleanup_fails_is_said_to_stay_off()
+     {
+        use crate::workloads::{SuppressFault, UnsuppressFault, suppress_fault, unsuppress_fault};
+
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let id = before.entry_id();
+        assert!(!before.workload_routes.is_empty());
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The marker cannot be written, so it is never renamed into place; and its cleanup cannot be confirmed.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        suppress_fault(0, SuppressFault::Write);
+                        unsuppress_fault(UnsuppressFault::Remove);
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed", "{message}");
+        // The stopped app was never routed: the message says so, never that its routes are live.
+        assert!(
+            !message.contains("still live")
+                && !message.contains("Nothing was changed")
+                && message.contains("remains stopped and its routes are off")
+                && message.contains("could not be confirmed")
+                && message.contains("instance_start")
+                && message.contains("service_status"),
+            "{message}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.helper.app_starts().is_empty());
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "routesRestored": false, "routesLive": false, "changedAnything": true})
+        );
+        assert!(!rig.node.is_suppressed(&id));
+        assert!(!rig.node.has_live_routes(&before));
+        assert!(!rig.routed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_app_whose_marker_cannot_be_written_again_is_never_said_to_be_routed_by_a_restart()
+     {
+        use crate::workloads::{SuppressFault, UnsuppressFault, suppress_fault, unsuppress_fault};
+
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let id = before.entry_id();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The marker is unlinked and its directory not synced; then it cannot be written again.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        unsuppress_fault(UnsuppressFault::SyncAfterRemove);
+                        suppress_fault(1, SuppressFault::Write);
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "refused", "{message}");
+        assert!(
+            message.contains("is confirmed on disk")
+                && message.contains("stays stopped")
+                && message.contains("could not be written on disk again")
+                && !message.contains("may turn them on"),
+            "{message}"
+        );
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"]["suppressedOnDisk"],
+            false
+        );
+        let held = rig.record("workit");
+        assert!(!held.start);
+        // A restart keeps the stopped app's routes off without the marker.
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(!rig.marked(&id));
+        assert!(!rig.routed());
     }
 }

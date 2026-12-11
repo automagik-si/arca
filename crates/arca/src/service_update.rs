@@ -183,8 +183,13 @@ fn updating() -> &'static Mutex<BTreeSet<String>> {
     SET.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
-fn claim_key(cfg: &NodeConfig, id: &EntryId) -> String {
-    format!("{}\n{}", cfg.state_dir.display(), id.0)
+pub(super) fn claim_key(cfg: &NodeConfig, id: &EntryId) -> String {
+    claim_key_at(&cfg.state_dir, &id.0)
+}
+
+/// [`claim_key`] for the entry `id` of the node whose state directory is `state`.
+pub(super) fn claim_key_at(state: &std::path::Path, id: &str) -> String {
+    format!("{}\n{id}", state.display())
 }
 
 pub(crate) fn is_updating(cfg: &NodeConfig, id: &EntryId) -> bool {
@@ -203,27 +208,46 @@ pub(crate) fn is_updating(cfg: &NodeConfig, id: &EntryId) -> bool {
 /// `end` line (Arca stopped in the middle of it), when an `apply` or `restart` line failed without `restored: true`, or
 /// when its `end` failed saying the old version was not put back (`rolledBack: false` after changing something,
 /// `recordRestored: false`, `restored: false`, `unsettled: true`). A later update of the service that ends with `ok:
-/// true` started it on the config it applied, and settles everything before it.
+/// true` started it on the config it applied, and settles everything before it; so does the `end` an app's start, stop
+/// or removal journals once it has confirmed the app's record on disk (`settledBy`).
 ///
-/// No journal at all settles nothing to doubt: `false`. A journal that is not a private regular file, cannot be read,
-/// or holds a line that is not one of the journal's JSON lines proves nothing, so it is `true`.
+/// No journal at all settles nothing to doubt: `false`. A journal that is not a private regular file, or cannot be read,
+/// proves nothing, so it is `true`. A line that is not one of the journal's JSON lines proves nothing either: it is
+/// `true` unless a later `end` of this service with `ok: true` settles everything before it.
 pub(crate) fn journal_unsettled(cfg: &NodeConfig, entry: &EntryId, service: &str) -> bool {
-    let path = cfg.state_dir.join(SERVICE_UPDATES_FILE);
-    let mut aside = path.clone().into_os_string();
-    aside.push(".1");
-    let mut text = String::new();
-    for file in [PathBuf::from(aside), path] {
-        match journal_text(&file) {
-            Ok(Some(part)) => text.push_str(&part),
-            Ok(None) => {}
-            Err(()) => return true,
-        }
-    }
-    journal_text_unsettled(&text, &entry.0, service)
+    journal_read(&cfg.state_dir).is_none_or(|text| journal_text_unsettled(&text, &entry.0, service))
 }
 
-/// The journal file's text, `None` when there is none, `Err` when it is there and cannot be trusted or read.
-fn journal_text(path: &std::path::Path) -> Result<Option<String>, ()> {
+/// The update journal under the state directory `state`, `<file>.1` then the file, or `None` when a part of it cannot
+/// be trusted or read (see [`journal_unsettled`]). Each row is decoded on its own: a row that is not UTF-8, as one torn
+/// in the middle of a character is, becomes a row that is not one of the journal's JSON lines, so it proves nothing
+/// and never hides a later row, which may be the end that settles it.
+pub(crate) fn journal_read(state: &std::path::Path) -> Option<String> {
+    let path = state.join(SERVICE_UPDATES_FILE);
+    let mut aside = path.clone().into_os_string();
+    aside.push(".1");
+    let mut bytes = Vec::new();
+    for file in [PathBuf::from(aside), path] {
+        let part = journal_bytes(&file).ok()?.unwrap_or_default();
+        // A row torn at the end of the journal set aside stays alone on its line: never glued onto the next file's
+        // first row, which may be the end that settles it.
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") && !part.is_empty() {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(&part);
+    }
+    let rows: Vec<&str> = bytes
+        .split(|byte| *byte == b'\n')
+        .map(|row| std::str::from_utf8(row).unwrap_or(UNREADABLE_ROW))
+        .collect();
+    Some(rows.join("\n"))
+}
+
+/// What [`journal_read`] puts in place of a row that is not UTF-8: never one of the journal's JSON lines.
+const UNREADABLE_ROW: &str = "\u{FFFD}";
+
+/// The journal file's bytes, `None` when there is none, `Err` when it is there and cannot be trusted or read.
+fn journal_bytes(path: &std::path::Path) -> Result<Option<Vec<u8>>, ()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(()),
@@ -235,9 +259,9 @@ fn journal_text(path: &std::path::Path) -> Result<Option<String>, ()> {
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
         .map_err(|_| ())?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(|_| ())?;
-    Ok(Some(text))
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| ())?;
+    Ok(Some(bytes))
 }
 
 /// One journal line, as [`Journal::line`] writes it.
@@ -263,8 +287,11 @@ pub(crate) fn journal_text_unsettled(text: &str, entry: &str, service: &str) -> 
         if line.trim().is_empty() {
             continue;
         }
+        // A line that is not the journal's may have been this service's: it leaves the service unsettled until a later
+        // `end` of the service with `ok: true` settles everything before it.
         let Ok(line) = serde_json::from_str::<JournalLine>(line) else {
-            return true;
+            residue = true;
+            continue;
         };
         let ours = match &line.entry {
             Some(own) => own == entry,
@@ -577,10 +604,21 @@ impl Journal {
         }
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .mode(0o600)
             .open(&self.path)?;
-        let mut bytes = serde_json::to_vec(&row).map_err(std::io::Error::other)?;
+        // A torn last line (Arca stopped in the middle of a write) is ended first, so this line is one of its own.
+        let mut bytes = Vec::new();
+        let len = file.metadata()?.len();
+        if len > 0 {
+            let mut last = [0_u8];
+            std::os::unix::fs::FileExt::read_exact_at(&file, &mut last, len - 1)?;
+            if last != *b"\n" {
+                bytes.push(b'\n');
+            }
+        }
+        serde_json::to_writer(&mut bytes, &row).map_err(std::io::Error::other)?;
         bytes.push(b'\n');
         file.write_all(&bytes)?;
         file.sync_all()
@@ -739,6 +777,58 @@ fn same_digest_with_template(name: &str) -> CallError {
     ))
 }
 
+/// The Firecracker workload of the node's own (no tenant's) that a `service_update` of `payload` names, if any. A node
+/// without Incus takes a proposal only for such a target; `check_proposal` holds it to what a Firecracker app takes.
+pub(super) fn firecracker_target(entries: &[Entry], payload: &Value) -> Option<ServiceConfig> {
+    if payload.get("tenant").is_some() {
+        return None;
+    }
+    let name = payload["name"].as_str()?;
+    service_entries(entries)
+        .into_iter()
+        .find(|(_, config)| {
+            config.name == name && config.tenant.is_none() && !config.runtime.is_incus()
+        })
+        .map(|(_, config)| config)
+}
+
+/// Why an approved `service_update` card no longer names the app and image it was proposed for, if it does not: the
+/// Firecracker app it bound by stable ID was removed, or another app took its name, or the app's template (read from
+/// `state_dir` now) no longer names the image the card bound. `None` for every other proposal. Approval asks it before
+/// the owner's signature is checked, so a stale card spends no nonce.
+pub(crate) fn stale_binding(
+    action: ActionKind,
+    args: &Value,
+    entries: &[Entry],
+    state_dir: &std::path::Path,
+) -> Option<String> {
+    if action != ActionKind::ServiceUpdate {
+        return None;
+    }
+    let bound = args.get("workload")?;
+    let name = args["name"].as_str().unwrap_or_default();
+    match firecracker_target(entries, args) {
+        Some(config) if config.id.is_some() && config.id.as_deref() == bound["id"].as_str() => {
+            let image = super::workload_handlers::app_image_at(
+                &state_dir.join("templates"),
+                &config,
+                &args["digest"],
+            )
+            .ok()
+            .map(|(image, _)| image);
+            (image.as_deref() != bound["image"].as_str()).then(|| format!(
+                "update service {name}: the template names another image than the card bound. Propose the update again"
+            ))
+        }
+        Some(_) => Some(format!(
+            "update service {name}: the Firecracker app this card was proposed for was removed, and another app has its name now"
+        )),
+        None => Some(format!(
+            "update service {name}: the Firecracker app this card was proposed for is gone"
+        )),
+    }
+}
+
 /// What a proposal of `service_update` is held to when it is made, so the owner is never shown a card for an update
 /// the node would refuse: one that mixes `follow` with what it does not go with, or that would erase the service's
 /// data without `eraseData`. Answers the arguments to record. A card that states `eraseData` for a service that has
@@ -749,6 +839,34 @@ pub(super) fn check_proposal(
     entries: &[Entry],
     payload: &Value,
 ) -> Result<Value, CallError> {
+    // A Firecracker app moves to another build of its template's image: the card binds that digest, the app's stable
+    // ID and the image the run starts (`workload`), and nothing an Incus container update takes. A function is refused.
+    // The bound app makes the card the owner's passkey's alone.
+    if let Some(config) = firecracker_target(entries, payload) {
+        let (image, _) = super::workload_handlers::app_update_target(cfg, &config, payload)?;
+        let id = config.id.clone().ok_or_else(internal)?;
+        let mut bound = payload.clone();
+        bound["workload"] = json!({ "id": id, "image": image });
+        return Ok(bound);
+    }
+    if payload.get("workload").is_some() {
+        return Err(CallError::Invalid(
+            "workload: action_propose binds it for a Firecracker app of the node's own; it is never stated".into(),
+        ));
+    }
+    // The service must be one the call reaches: a name the node (or the named tenant) does not hold is refused now, so
+    // the owner is never shown a card the run would refuse.
+    let name = payload["name"]
+        .as_str()
+        .ok_or_else(|| CallError::Invalid("name is required".into()))?;
+    let scope = tenants::tenant_arg(cfg, payload, entries)?;
+    let scoped = tenants::scoped_entries(entries, scope.as_ref());
+    let Some((_, config)) = service_entries(&scoped)
+        .into_iter()
+        .find(|(_, config)| config.name == name)
+    else {
+        return Err(service_not_found(format!("service {name}: not found")));
+    };
     if payload.get("settings").is_some() {
         let mut bound = payload.clone();
         bound["changes"] = service_vm_settings::plan(cfg, entries, payload)?.changes;
@@ -767,17 +885,6 @@ pub(super) fn check_proposal(
     let with = with_template(payload)?;
     template_conflicts(payload, with)?;
     let erase = payload.get("eraseData").and_then(Value::as_bool) == Some(true);
-    let Some(name) = payload["name"].as_str() else {
-        return Ok(payload.clone());
-    };
-    let scope = tenants::tenant_arg(cfg, payload, entries)?;
-    let scoped = tenants::scoped_entries(entries, scope.as_ref());
-    let Some((_, config)) = service_entries(&scoped)
-        .into_iter()
-        .find(|(_, config)| config.name == name)
-    else {
-        return Ok(payload.clone());
-    };
     if config.adopted || config.function.is_some() || config.vm.is_some() {
         return Ok(payload.clone());
     }
@@ -1047,6 +1154,12 @@ impl ServiceHandler {
         approved: bool,
     ) -> Result<Value, CallError> {
         let name = service_name(args)?;
+        // Bound only to a Firecracker app's card: one that reaches this container path names an app that is gone.
+        if args.get("workload").is_some() {
+            return Err(refused(format!(
+                "update service {name}: the card names a Firecracker app that is no longer there. Nothing was changed"
+            )));
+        }
         if args.get("updateNow").is_some() {
             return self.update_workspace_now(&name, args, entries);
         }
@@ -2295,5 +2408,191 @@ mod health_tests {
             server.join().unwrap();
             assert_eq!(answered, healthy, "{status}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Journal, SERVICE_UPDATES_FILE, journal_read, journal_text_unsettled};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn journal(dir: &std::path::Path, update: &str, entry: &str) -> Journal {
+        Journal {
+            path: dir.join(SERVICE_UPDATES_FILE),
+            id: update.into(),
+            service: "web".into(),
+            entry: Some(entry.into()),
+            clock: Arc::new(|| 1),
+        }
+    }
+
+    #[test]
+    fn a_later_confirmed_end_settles_an_unreadable_line_even_one_with_no_newline() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "arca-su-{}",
+            crate::handlers::fresh_nonce().unwrap()[..8].to_owned()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let unsettled = |dir: &std::path::Path| {
+            journal_text_unsettled(&journal_read(dir).unwrap(), "service-web", "web")
+        };
+        for torn in [
+            "{\"update\": \"u1\", \"step\": \n",
+            "{\"update\": \"u1\", \"step\": ",
+        ] {
+            let path = dir.join(SERVICE_UPDATES_FILE);
+            let _ = std::fs::remove_file(&path);
+            std::io::Write::write_all(
+                &mut std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .unwrap(),
+                torn.as_bytes(),
+            )
+            .unwrap();
+            // A line that is not the journal's proves nothing, and neither does another service's settled end.
+            assert!(unsettled(&dir), "{torn:?}");
+            journal(&dir, "x1", "service-api")
+                .line("end", true, json!({ "settledBy": "instance_start" }))
+                .unwrap();
+            assert!(unsettled(&dir), "{torn:?}");
+            // Nor does an update of this service begun after it and not ended.
+            journal(&dir, "u2", "service-web")
+                .line("begin", true, json!({}))
+                .unwrap();
+            assert!(unsettled(&dir), "{torn:?}");
+            // This service's confirmed end after it, on a line of its own, settles everything before it.
+            journal(&dir, "u3", "service-web")
+                .line("end", true, json!({ "settledBy": "instance_start" }))
+                .unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            // The torn line stays alone on its line: nothing written after it is glued onto it.
+            assert_eq!(
+                text.lines().next(),
+                Some(torn.strip_suffix('\n').unwrap_or(torn)),
+                "{text}"
+            );
+            assert_eq!(text.lines().count(), 4, "{text}");
+            assert!(text.ends_with('\n'), "{text}");
+            assert!(!unsettled(&dir), "{text}");
+            // A torn line after that end leaves it unsettled again.
+            std::io::Write::write_all(
+                &mut std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap(),
+                b"{\"upd",
+            )
+            .unwrap();
+            assert!(unsettled(&dir), "{torn:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_torn_at_the_end_of_the_journal_set_aside_is_not_glued_onto_the_next_file() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "arca-su-{}",
+            crate::handlers::fresh_nonce().unwrap()[..8].to_owned()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(SERVICE_UPDATES_FILE);
+        // The journal set aside holds an update begun and a row torn without its newline; the file holds, as its first
+        // row, this service's confirmed end.
+        journal(&dir, "u1", "service-web")
+            .line("begin", true, json!({}))
+            .unwrap();
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            b"{\"update\": \"u2\", \"st",
+        )
+        .unwrap();
+        let mut aside = path.clone().into_os_string();
+        aside.push(".1");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        journal(&dir, "u3", "service-web")
+            .line("end", true, json!({ "settledBy": "instance_start" }))
+            .unwrap();
+        let text = journal_read(&dir).unwrap();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(
+            !journal_text_unsettled(&text, "service-web", "web"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_torn_inside_a_character_at_the_end_of_the_journal_set_aside_hides_no_later_end() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "arca-su-{}",
+            crate::handlers::fresh_nonce().unwrap()[..8].to_owned()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(SERVICE_UPDATES_FILE);
+        let unsettled = |dir: &std::path::Path| {
+            journal_read(dir).is_none_or(|text| journal_text_unsettled(&text, "service-web", "web"))
+        };
+        // The journal set aside holds an update begun and a row torn in the middle of a euro sign.
+        journal(&dir, "u1", "service-web")
+            .line("begin", true, json!({}))
+            .unwrap();
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            b"{\"update\": \"u2\", \"service\": \"web\", \"detail\": {\"why\": \"\xE2\x82",
+        )
+        .unwrap();
+        let mut aside = path.clone().into_os_string();
+        aside.push(".1");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        // Unsettled with nothing after it, and with another service's end after it.
+        assert!(unsettled(&dir));
+        journal(&dir, "x1", "service-api")
+            .line("end", true, json!({ "settledBy": "instance_start" }))
+            .unwrap();
+        assert!(unsettled(&dir));
+        // This service's confirmed end in the newer file settles it.
+        journal(&dir, "u3", "service-web")
+            .line("end", true, json!({ "settledBy": "instance_start" }))
+            .unwrap();
+        assert!(!unsettled(&dir));
+        // A torn character in a row after that end leaves it unsettled again.
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            b"{\"update\": \"u4\", \"why\": \"\xE2\x82\n",
+        )
+        .unwrap();
+        assert!(unsettled(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

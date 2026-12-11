@@ -83,6 +83,8 @@ struct ActionGrant {
     action: String,
     args_digest: String,
     token: String,
+    /// Whether the owner's passkey approved it, not an SSH key, the terminal or a signed-in session.
+    passkey: bool,
 }
 
 /// An action proposal whose owner approval verified and whose nonce was spent, ready to run once.
@@ -111,6 +113,9 @@ pub enum ActionApprovalError {
     /// The proposal is a create from the named template that does not bind the template's content: one recorded
     /// before the node did. It is refused before the approval is checked, so no approval is spent on it.
     Unbound(String),
+    /// What the proposal bound no longer holds (a Firecracker app removed and made again under its name): why. It is
+    /// refused before the approval is checked, so no approval is spent on it.
+    Stale(String),
     /// The proposals journal could not be read or made durable.
     Store(KernelError),
 }
@@ -256,6 +261,12 @@ impl Kernel {
     /// A reader that stays current while another caller holds the kernel lock.
     pub fn applied_seq_reader(&self) -> AppliedSeq {
         self.applied_seq.clone()
+    }
+
+    /// Whether the desired-state file on disk may hold another document than [`Self::entries`] reads: a write that
+    /// failed after its rename left its document there.
+    pub(crate) fn desired_disk_differs(&self) -> bool {
+        self.store.disk_differs()
     }
 
     /// The entries in the current desired-state document, in application order.
@@ -663,7 +674,16 @@ impl Kernel {
                 why: "the waiting proposal names an action the verifier does not know".to_string(),
             })
         })?;
-        if terminal.is_some() && statement_action.passkey_only() {
+        if let Some(why) = crate::handlers::service_update::stale_binding(
+            action,
+            &proposal.args,
+            self.entries(),
+            &self.state_dir,
+        ) {
+            return Err(ActionApprovalError::Stale(why));
+        }
+        let passkey = action.needs_passkey(&proposal.args);
+        if terminal.is_some() && passkey {
             return Err(ActionApprovalError::PasskeyOnly);
         }
         let grant = fresh_grant().ok_or_else(|| {
@@ -674,9 +694,14 @@ impl Kernel {
         })?;
         let payload = json!({ "action": proposal.action.clone(), "args": proposal.args.clone() });
         if let Some(approval) = approval {
-            self.verifier
-                .check(statement_action, id, &payload, approval, now_ms)
-                .map_err(ActionApprovalError::Approval)?;
+            if passkey {
+                self.verifier
+                    .check_passkey(statement_action, id, &payload, approval, now_ms)
+            } else {
+                self.verifier
+                    .check(statement_action, id, &payload, approval, now_ms)
+            }
+            .map_err(ActionApprovalError::Approval)?;
         }
         let by = terminal.map(|(token, _)| {
             if token.starts_with(arca_mcp::ISSUED_PREFIX) {
@@ -699,6 +724,7 @@ impl Kernel {
             action: action.as_str().to_string(),
             args_digest: digest,
             token: grant.clone(),
+            passkey: passkey && approval.is_some(),
         });
         Ok(ApprovedAction {
             id: proposal.id,
@@ -710,7 +736,8 @@ impl Kernel {
     }
 
     /// Consumes the one-shot grant that lets an approved action's own handler skip its inline approval. The handler's
-    /// arguments may still carry the grant under `approval`; that key is not part of the digest.
+    /// arguments may still carry the grant under `approval`; that key is not part of the digest. A call whose arguments
+    /// need the owner's passkey ([`ActionKind::needs_passkey`]) consumes only a grant the passkey armed.
     pub fn consume_action_grant(&mut self, action: &str, args: &Value, token: &str) -> bool {
         let mut bare = args.clone();
         if let Some(object) = bare.as_object_mut() {
@@ -719,13 +746,37 @@ impl Kernel {
         let Some(digest) = action_args_digest(action, &bare) else {
             return false;
         };
+        let passkey = ActionKind::from_name(action).is_some_and(|kind| kind.needs_passkey(&bare));
         let Some(index) = self.action_grants.iter().position(|grant| {
-            grant.token == token && grant.action == action && grant.args_digest == digest
+            grant.token == token
+                && grant.action == action
+                && grant.args_digest == digest
+                && (grant.passkey || !passkey)
         }) else {
             return false;
         };
         self.action_grants.remove(index);
         true
+    }
+
+    /// Arms a one-shot grant for `action` with `args` as an approval would, saying whether the owner's passkey approved
+    /// it, so a test can show what a grant armed another way may not do.
+    #[cfg(test)]
+    pub(crate) fn arm_grant_for_test(
+        &mut self,
+        action: &str,
+        args: &Value,
+        passkey: bool,
+    ) -> String {
+        let token = fresh_grant().expect("a grant");
+        self.action_grants.push(ActionGrant {
+            id: "act-test".into(),
+            action: action.into(),
+            args_digest: action_args_digest(action, args).expect("the digest"),
+            token: token.clone(),
+            passkey,
+        });
+        token
     }
 
     /// The approved proposal a live grant belongs to.

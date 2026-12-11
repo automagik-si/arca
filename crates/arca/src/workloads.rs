@@ -2,8 +2,10 @@
 //! runtime. Its image and command are bound by the create or runtime-change card.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -11,8 +13,8 @@ use std::time::{Duration, Instant};
 use arca_fc_agent::{AppStart, FunctionStart, Request, Response};
 use arca_mvm_engine::api::WorkloadRole;
 use arca_mvm_engine::helper::{ExecHelper, Subnet, pool_tag};
-use arca_mvm_engine::image::{ImageConfig, Platform};
-use arca_mvm_engine::workload::{Instance, Pool, Resources, Settings, remaining};
+use arca_mvm_engine::image::{BuiltImage, ImageConfig, Platform};
+use arca_mvm_engine::workload::{Instance, OrphanToken, Pool, Resources, Settings, remaining};
 use arca_router::{Activator, Operation, RouteEntry, Router, ServiceBackend};
 use axum::body::{Body, Bytes};
 use serde::Deserialize;
@@ -23,7 +25,62 @@ use crate::kernel::Kernel;
 use crate::service::{self, Runtime, ServiceConfig};
 
 const CONTROL: Duration = Duration::from_secs(15);
+/// How long a request's wake of an idle app may take, image fetch and boot together, so a client never waits longer.
 pub(crate) const ACTIVATION: Duration = Duration::from_secs(60);
+/// How long an explicit start (instance_start, service_update) may spend fetching and building a cold image. Its boot
+/// and health check get their own time after that, so a large image on a slow link does not eat the boot's.
+pub(crate) const IMAGE_BUILD: Duration = Duration::from_secs(300);
+
+/// An app's root image, fetched and built, with the OCI config its start reads.
+pub(crate) type Prepared = (BuiltImage, ImageConfig);
+type ImageBuild = Pin<Box<dyn Future<Output = Result<Prepared, String>> + Send>>;
+/// Where an app's root image comes from: the registry build, or a test's fixture.
+pub(crate) type ImageSource = Arc<dyn Fn(String, PathBuf, Instant) -> ImageBuild + Send + Sync>;
+
+fn registry_images() -> ImageSource {
+    Arc::new(|reference, dir, deadline| {
+        Box::pin(async move {
+            crate::oci_image::build_registry_workload(&reference, platform(), dir, deadline)
+                .await
+                .map_err(|err| err.0)
+        })
+    })
+}
+
+/// The time an app wake has. A request's wake shares one deadline between the image and the boot. An explicit start
+/// gives the image [`IMAGE_BUILD`], and only then starts the boot's own countdown.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Budget {
+    Shared(Instant),
+    Split { image: Instant, boot: Duration },
+}
+
+impl Budget {
+    /// An explicit start whose boot and health check have `boot` once the image is ready.
+    pub(crate) fn explicit(boot: Duration) -> Self {
+        Self::Split {
+            image: Instant::now() + IMAGE_BUILD,
+            boot,
+        }
+    }
+
+    pub(crate) fn image(self) -> Instant {
+        match self {
+            Self::Shared(deadline)
+            | Self::Split {
+                image: deadline, ..
+            } => deadline,
+        }
+    }
+
+    /// The boot's deadline, read once the image is ready.
+    pub(crate) fn boot(self) -> Instant {
+        match self {
+            Self::Shared(deadline) => deadline,
+            Self::Split { boot, .. } => Instant::now() + boot,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -128,8 +185,14 @@ pub(crate) struct Workloads {
     state: PathBuf,
     live: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Live>>>>,
     registered: Mutex<BTreeSet<String>>,
+    /// Apps whose routes stay off whatever their record says: an update of the app is under way, or one could not
+    /// confirm the record its rollback wrote, so the kernel may hold one that would wake an image that did not come up.
+    /// Each has a marker under `<state>/suppressed-routes`, written before the update changes anything, so a restart
+    /// keeps the routes off too; it is cleared once a later write of the record is confirmed.
+    suppressed: Mutex<BTreeSet<String>>,
     listen: SocketAddr,
     pub(crate) router: Router,
+    images: ImageSource,
 }
 
 #[derive(Default)]
@@ -138,9 +201,73 @@ struct Live {
     leases: usize,
     pinned: bool,
     retiring: bool,
+    /// The runs of boots that failed and whose teardown failed too: no handle was kept, so [`Workloads::stop_app`] ends
+    /// each before it says the app is stopped, and no boot of the app is admitted while one is left.
+    orphans: Vec<OrphanToken>,
 }
 
 struct Activate(Weak<Workloads>);
+
+/// The directory under the state directory that holds one marker per app whose routes are kept off.
+pub(crate) const SUPPRESSED_ROUTES_DIR: &str = "suppressed-routes";
+
+/// The app `id` as the name of its marker: one path component, never `.` or `..`, and never a name beginning with a
+/// dot, which marks a temporary file.
+fn marker_name(id: &str) -> Result<&str, String> {
+    if id.is_empty() || id.starts_with('.') || id.contains(['/', '\0']) || id.contains("..") {
+        return Err(format!("{id:?} cannot name a route suppression marker"));
+    }
+    Ok(id)
+}
+
+/// Syncs the directory `dir`, so the entries made or removed in it are on disk.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// A failure a test arms for this thread's next [`Workloads::unsuppress_routes`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsuppressFault {
+    /// The marker cannot be removed: it stays on disk.
+    Remove,
+    /// The marker is removed, then its directory cannot be synced: it is gone from the live filesystem, and may come
+    /// back after a crash.
+    SyncAfterRemove,
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNSUPPRESS_FAULT: std::cell::Cell<Option<UnsuppressFault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arms `fault` for this thread's next [`Workloads::unsuppress_routes`].
+#[cfg(test)]
+pub(crate) fn unsuppress_fault(fault: UnsuppressFault) {
+    UNSUPPRESS_FAULT.with(|armed| armed.set(Some(fault)));
+}
+
+/// A failure a test arms for one of this thread's [`Workloads::suppress_routes`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SuppressFault {
+    /// The marker cannot be written: nothing reaches its directory.
+    Write,
+    /// The marker is renamed into place, then its directory cannot be synced: it is on the live filesystem, and the
+    /// app suppressed in memory.
+    SyncAfterRename,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SUPPRESS_FAULT: std::cell::Cell<Option<(u32, SuppressFault)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arms `fault` for this thread's [`Workloads::suppress_routes`] after the next `after` succeed.
+#[cfg(test)]
+pub(crate) fn suppress_fault(after: u32, fault: SuppressFault) {
+    SUPPRESS_FAULT.with(|armed| armed.set(Some((after, fault))));
+}
 
 impl Workloads {
     pub(crate) fn open(
@@ -175,10 +302,13 @@ impl Workloads {
             state: cfg.state_dir.clone(),
             live: Mutex::default(),
             registered: Mutex::default(),
+            suppressed: Mutex::default(),
             listen: config.listen,
             router: Router::new(Arc::new(Activate(weak.clone())))
                 .with_edge_peers(config.edge_peers.clone()),
+            images: registry_images(),
         });
+        service.load_suppressed();
         service.sync();
         Ok(Some(service))
     }
@@ -199,9 +329,36 @@ impl Workloads {
             state,
             live: Mutex::default(),
             registered: Mutex::default(),
+            suppressed: Mutex::default(),
             listen,
             router,
+            images: registry_images(),
         })
+    }
+
+    /// A node whose app pool is `app` (a fake helper's) and whose images come from `images`, with the real activator.
+    #[cfg(test)]
+    pub(crate) fn with_test_pool(
+        kernel: &Arc<Mutex<Kernel>>,
+        app: Arc<Pool>,
+        images: ImageSource,
+        state: PathBuf,
+    ) -> Arc<Self> {
+        let node = Arc::new_cyclic(|weak| Self {
+            kernel: Arc::downgrade(kernel),
+            handle: Handle::current(),
+            app: Some(app),
+            function: None,
+            state,
+            live: Mutex::default(),
+            registered: Mutex::default(),
+            suppressed: Mutex::default(),
+            listen: "127.0.0.1:8088".parse().expect("test listen address"),
+            router: Router::new(Arc::new(Activate(weak.clone()))),
+            images,
+        });
+        node.load_suppressed();
+        node
     }
 
     pub(crate) fn supports(&self, function: bool) -> bool {
@@ -244,10 +401,12 @@ impl Workloads {
         };
         let Ok(kernel) = kernel.lock() else { return };
         let mut registered = self.registered.lock().expect("router registration lock");
+        let suppressed = self.suppressed.lock().expect("route suppression lock");
         let mut current = BTreeSet::new();
         for (_, service) in crate::handlers::service_entries(kernel.entries()) {
             if service.runtime != Runtime::Firecracker
                 || (service.function.is_none() && !service.start)
+                || suppressed.contains(&service.entry_id())
             {
                 continue;
             }
@@ -271,6 +430,173 @@ impl Workloads {
             self.router.unregister(id);
         }
         *registered = current;
+    }
+
+    /// At startup, before the first [`Workloads::sync`]: keeps off the routes of every app with a marker under
+    /// `<state>/suppressed-routes`. An update writes the app's marker before it changes anything and clears it only once
+    /// the app's record is confirmed on disk, as a confirmed start, stop or removal does; so a restart in the middle of
+    /// an update, or after a rollback that could not confirm its record, keeps off routes that could wake an image that
+    /// did not come up. The markers are apart from the update journal, so neither its rotation nor a line in it that
+    /// cannot be read changes which apps they hold. A directory that is there and cannot be read keeps every app's
+    /// routes off.
+    fn load_suppressed(&self) {
+        let dir = self.state.join(SUPPRESSED_ROUTES_DIR);
+        let mut suppressed = self.suppressed.lock().expect("route suppression lock");
+        let listed = match std::fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Ok(meta) if meta.is_dir() => std::fs::read_dir(&dir).and_then(|entries| {
+                entries
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<std::io::Result<Vec<_>>>()
+            }),
+            _ => Err(std::io::Error::other("not a directory")),
+        };
+        match listed {
+            Ok(names) => suppressed.extend(
+                names
+                    .iter()
+                    .filter_map(|name| name.to_str())
+                    .filter(|name| marker_name(name).is_ok())
+                    .map(String::from),
+            ),
+            Err(_) => {
+                let Some(kernel) = self.kernel.upgrade() else {
+                    return;
+                };
+                let Ok(kernel) = kernel.lock() else { return };
+                suppressed.extend(
+                    crate::handlers::service_entries(kernel.entries())
+                        .into_iter()
+                        .filter(|(_, service)| {
+                            service.runtime == Runtime::Firecracker && service.function.is_none()
+                        })
+                        .map(|(_, service)| service.entry_id()),
+                );
+            }
+        }
+    }
+
+    /// Whether the app `id`'s routes are kept off whatever its record says.
+    pub(crate) fn is_suppressed(&self, id: &str) -> bool {
+        self.suppressed
+            .lock()
+            .expect("route suppression lock")
+            .contains(id)
+    }
+
+    /// Whether the last [`Workloads::sync`] registered any of `service`'s routes with the router.
+    pub(crate) fn has_live_routes(&self, service: &ServiceConfig) -> bool {
+        let registered = self.registered.lock().expect("router registration lock");
+        service
+            .workload_routes
+            .keys()
+            .any(|host| registered.contains(host))
+    }
+
+    /// The state directory, where the update journal lives.
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state
+    }
+
+    /// Keeps the app `id`'s routes off, from the next [`Workloads::sync`] on and across restarts, whatever its record
+    /// says: its marker is written (to a temporary file, synced, renamed, and its directory synced) before the app is
+    /// suppressed in memory. An error means the marker may not be on disk; the app is suppressed in memory once the
+    /// marker's rename has happened, as it may then be on disk.
+    pub(crate) fn suppress_routes(&self, id: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let name = marker_name(id)?;
+        let failed = |error: std::io::Error| {
+            format!("the route suppression marker could not be written: {error}")
+        };
+        let dir = self.state.join(SUPPRESSED_ROUTES_DIR);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(failed)?;
+        #[cfg(test)]
+        let fault = SUPPRESS_FAULT.with(|armed| match armed.get() {
+            Some((0, fault)) => {
+                armed.set(None);
+                Some(fault)
+            }
+            Some((after, fault)) => {
+                armed.set(Some((after - 1, fault)));
+                None
+            }
+            None => None,
+        });
+        #[cfg(test)]
+        if fault == Some(SuppressFault::Write) {
+            return Err(failed(std::io::Error::other("injected write failure")));
+        }
+        let temporary = dir.join(format!(".{name}.tmp"));
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&temporary)
+            .and_then(|mut file| {
+                file.write_all(format!("{id}\n").as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&temporary, dir.join(name)));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(failed(error));
+        }
+        self.suppressed
+            .lock()
+            .expect("route suppression lock")
+            .insert(id.into());
+        #[cfg(test)]
+        if fault == Some(SuppressFault::SyncAfterRename) {
+            return Err(failed(std::io::Error::other("injected sync failure")));
+        }
+        sync_dir(&dir)
+            .and_then(|()| sync_dir(&self.state))
+            .map_err(failed)
+    }
+
+    /// Lets the app `id`'s routes follow its record again, from the next [`Workloads::sync`] on: its marker is removed
+    /// and its directory synced, and only then is the app let go in memory. An error leaves it suppressed.
+    pub(crate) fn unsuppress_routes(&self, id: &str) -> Result<(), String> {
+        let name = marker_name(id)?;
+        let failed = |error: std::io::Error| {
+            format!("the route suppression marker could not be removed: {error}")
+        };
+        let dir = self.state.join(SUPPRESSED_ROUTES_DIR);
+        #[cfg(test)]
+        let fault = UNSUPPRESS_FAULT.with(std::cell::Cell::take);
+        #[cfg(test)]
+        if fault == Some(UnsuppressFault::Remove) {
+            return Err(failed(std::io::Error::other("injected remove failure")));
+        }
+        match std::fs::remove_file(dir.join(name)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(failed(error));
+            }
+            _ => {}
+        }
+        #[cfg(test)]
+        if fault == Some(UnsuppressFault::SyncAfterRemove) {
+            return Err(failed(std::io::Error::other("injected sync failure")));
+        }
+        match sync_dir(&dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(failed(error));
+            }
+            _ => {}
+        }
+        self.suppressed
+            .lock()
+            .expect("route suppression lock")
+            .remove(id);
+        Ok(())
     }
 
     pub(crate) async fn serve(self: &Arc<Self>) -> std::io::Result<()> {
@@ -309,11 +635,66 @@ impl Workloads {
             .clone()
     }
 
+    /// Fetches and builds `reference`'s root by `deadline`.
+    async fn image(
+        &self,
+        reference: &str,
+        deadline: Instant,
+    ) -> Result<(BuiltImage, ImageConfig), String> {
+        let build = (self.images)(
+            reference.to_owned(),
+            self.state.join("workload-images"),
+            deadline,
+        );
+        tokio::time::timeout_at(deadline.into(), build)
+            .await
+            .map_err(|_| "the image build deadline expired".to_string())?
+    }
+
+    /// Fetches and builds an app's image ahead of a start, so an update learns that the image cannot be had before it
+    /// stops anything. The answer is what [`Workloads::start_app_prepared`] starts without asking the registry again.
+    pub(crate) fn prepare_app_image(
+        &self,
+        reference: &str,
+        within: Duration,
+    ) -> Result<Prepared, String> {
+        self.handle
+            .block_on(self.image(reference, Instant::now() + within))
+    }
+
+    /// Whether the app runs pinned: started explicitly (instance_start, or an update of a pinned app), so it keeps its
+    /// slot with no request. An app a request woke, or one that is not running, is not.
+    pub(crate) fn app_pinned(&self, id: &str) -> bool {
+        let live = self.live(id);
+        self.handle.block_on(async move {
+            let state = live.lock().await;
+            state.app.is_some() && state.pinned
+        })
+    }
+
+    /// Wakes the app as a request's activation does (not pinned), then gives the request's lease back as the router does
+    /// once the response ends and before its reaper retires the app: an app a request woke, running unpinned.
+    #[cfg(test)]
+    pub(crate) fn wake_for_request(&self, config: ServiceConfig) -> Result<IpAddr, String> {
+        let id = config.entry_id();
+        let ip = self.handle.block_on(self.wake_app(
+            config,
+            Budget::Shared(Instant::now() + ACTIVATION),
+            false,
+            None,
+        ))?;
+        let live = self.live(&id);
+        self.handle
+            .block_on(async move { live.lock().await.leases = 0 });
+        Ok(ip)
+    }
+
     async fn wake_app(
         &self,
         config: ServiceConfig,
-        deadline: Instant,
+        budget: Budget,
         pinned: bool,
+        prepared: Option<Prepared>,
     ) -> Result<IpAddr, String> {
         let live = self.live(&config.entry_id());
         let mut state = live.lock().await;
@@ -326,19 +707,21 @@ impl Workloads {
             state.leases += usize::from(!pinned);
             return Ok(ip);
         }
+        // A run an earlier boot left behind is ended first: a new boot never takes another slot while one is left.
+        self.end_orphans(&mut state)
+            .await
+            .map_err(|why| format!("{why}, so the app is not started"))?;
         let pool = self.app.clone().ok_or("the node has no app pool")?;
         let spec = config
             .workload_app
             .as_ref()
             .ok_or("the app has no approved workload settings")?;
-        let (image, oci) = crate::oci_image::build_registry_workload(
-            &spec.image,
-            platform(),
-            self.state.join("workload-images"),
-            deadline,
-        )
-        .await
-        .map_err(|err| err.0)?;
+        let (image, oci) = match prepared {
+            Some(prepared) => prepared,
+            None => self.image(&spec.image, budget.image()).await?,
+        };
+        // The boot's countdown starts once the image is ready.
+        let deadline = budget.boot();
         let secrets = read_secrets(
             &self.state,
             &config.entry_id(),
@@ -362,7 +745,7 @@ impl Workloads {
                     size.map(|bytes| (volume_name.as_str(), bytes)),
                     deadline,
                 )
-                .map_err(|err| err.0)?;
+                .map_err(|err| (err.error.0, err.orphan))?;
             let started = (|| {
                 let settings = app_settings(&config, oci, secrets, instance.address())?;
                 instance
@@ -383,13 +766,23 @@ impl Workloads {
                 }
             })();
             if let Err(err) = started {
-                let _ = pool.discard(instance);
-                return Err(err);
+                // A teardown that fails leaves the slot orphaned in the pool: the app keeps its number, so a stop
+                // retries it rather than finding no instance and calling the app stopped.
+                let run = instance.token();
+                let orphan = pool.discard(instance).is_err().then_some(run);
+                return Err((err, orphan));
             }
-            Ok::<_, String>(instance)
+            Ok::<_, (String, Option<OrphanToken>)>(instance)
         })
         .await
-        .map_err(|err| err.to_string())??;
+        .map_err(|err| err.to_string())?;
+        let slot = match slot {
+            Ok(slot) => slot,
+            Err((err, orphan)) => {
+                state.orphans.extend(orphan);
+                return Err(err);
+            }
+        };
         let ip = slot.address().into();
         state.app = Some(slot);
         state.pinned |= pinned;
@@ -430,15 +823,74 @@ impl Workloads {
     }
 
     pub(crate) fn start_app(&self, config: ServiceConfig) -> Result<IpAddr, String> {
+        self.start_app_with_timeout(config, ACTIVATION)
+    }
+
+    /// Starts and pins the app: its image has [`IMAGE_BUILD`], then its boot and health check have `boot`.
+    pub(crate) fn start_app_with_timeout(
+        &self,
+        config: ServiceConfig,
+        boot: Duration,
+    ) -> Result<IpAddr, String> {
         self.handle
-            .block_on(self.wake_app(config, Instant::now() + ACTIVATION, true))
+            .block_on(self.wake_app(config, Budget::explicit(boot), true, None))
+    }
+
+    /// Starts and pins the app from `prepared`, its image as [`Workloads::prepare_app_image`] built it: the registry is not
+    /// asked again, and the boot and health check have `boot`.
+    pub(crate) fn start_app_prepared(
+        &self,
+        config: ServiceConfig,
+        prepared: Prepared,
+        boot: Duration,
+    ) -> Result<IpAddr, String> {
+        self.handle
+            .block_on(self.wake_app(config, Budget::explicit(boot), true, Some(prepared)))
     }
 
     pub(crate) fn stop_app(&self, id: &str) -> Result<(), String> {
         self.handle.block_on(self.stop_app_after(id, CONTROL))
     }
 
+    /// Stops the app's instance, then ends every run failed boots of it left orphaned: an app is stopped only once all
+    /// are torn down.
     async fn stop_app_after(&self, id: &str, grace: Duration) -> Result<(), String> {
+        let stopped = self.stop_instance_after(id, grace).await;
+        let live = self.live(id);
+        let orphans = self.end_orphans(&mut *live.lock().await).await;
+        stopped.and(orphans)
+    }
+
+    /// Ends each run in `state.orphans`. A run ended is dropped from it, and so is one already ended by a later
+    /// activation's cleanup; one whose end fails again is kept, and the answer says so.
+    async fn end_orphans(&self, state: &mut Live) -> Result<(), String> {
+        if state.orphans.is_empty() {
+            return Ok(());
+        }
+        let pool = self.app.clone().ok_or("the node has no app pool")?;
+        let orphans = state.orphans.clone();
+        let (left, failed) = tokio::task::spawn_blocking(move || {
+            let (mut left, mut failed) = (Vec::new(), None);
+            for run in orphans {
+                if let Err(error) = pool.end_orphan(run) {
+                    failed.get_or_insert(error.0);
+                    left.push(run);
+                }
+            }
+            (left, failed)
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        state.orphans = left;
+        match failed {
+            None => Ok(()),
+            Some(error) => Err(format!(
+                "the instance a failed start left behind could not be torn down ({error})"
+            )),
+        }
+    }
+
+    async fn stop_instance_after(&self, id: &str, grace: Duration) -> Result<(), String> {
         self.release_app(id, false, false).await?;
         let until = tokio::time::Instant::now() + grace;
         let live = self.live(id);
@@ -543,7 +995,7 @@ impl Workloads {
             }
             let vm = pool
                 .activate(&image, WorkloadRole::Function, resources, None, deadline)
-                .map_err(|err| err.0)?;
+                .map_err(|err| err.error.0)?;
             let result = execute_function(
                 &vm, settings, payload, deadline, seconds, &cancelled, started,
             )
@@ -623,7 +1075,7 @@ impl Activator for Activate {
             match &route.backend {
                 ServiceBackend::App(id) => {
                     let app = node.record(id)?;
-                    node.wake_app(app, deadline.into_std(), false)
+                    node.wake_app(app, Budget::Shared(deadline.into_std()), false, None)
                         .await
                         .map(arca_router::Instance::App)
                 }
@@ -1147,17 +1599,20 @@ mod tests {
             state: state.clone(),
             live: Mutex::default(),
             registered: Mutex::default(),
+            suppressed: Mutex::default(),
             listen: address,
             router: Router::new(Arc::new(StreamingApp {
                 node: node.clone(),
                 address: address.ip(),
             })),
+            images: registry_images(),
         });
         *node.live("service-workit").lock().await = Live {
             app: Some(instance),
             leases: 1,
             pinned: true,
             retiring: false,
+            orphans: Vec::new(),
         };
         let route = RouteEntry {
             id: "workit.example.com".into(),
@@ -1269,8 +1724,10 @@ mod tests {
             state: state.clone(),
             live: Mutex::default(),
             registered: Mutex::default(),
+            suppressed: Mutex::default(),
             listen: "127.0.0.1:8088".parse().unwrap(),
             router: Router::new(Arc::new(Activate(weak.clone()))),
+            images: registry_images(),
         });
         let content = service::load_template_content(&templates(), "workit").unwrap();
         let mut config = template_record(&content);
@@ -1306,10 +1763,10 @@ mod tests {
         assert_eq!(started["status"], "running");
         assert!(node.live(&id).lock().await.pinned);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Budget::Shared(Instant::now() + Duration::from_secs(5));
         // An ordinary route lease leaves the pinned app running after release.
         assert_eq!(
-            node.wake_app(config.clone(), deadline, false)
+            node.wake_app(config.clone(), deadline, false, None)
                 .await
                 .unwrap(),
             IpAddr::V4(address)
@@ -1317,7 +1774,7 @@ mod tests {
         node.release_app(&id, true, false).await.unwrap();
         assert_eq!(node.app_address(&id), Some(address));
 
-        node.wake_app(config.clone(), deadline, false)
+        node.wake_app(config.clone(), deadline, false, None)
             .await
             .unwrap();
         node.release_app(&id, true, true).await.unwrap();
@@ -1331,9 +1788,139 @@ mod tests {
         // A subsequent activation must start from the image settings instead of returning the stale IP.
         config.workload_app = None;
         assert_eq!(
-            node.wake_app(config, deadline, false).await.unwrap_err(),
+            node.wake_app(config, deadline, false, None)
+                .await
+                .unwrap_err(),
             "the app has no approved workload settings"
         );
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_explicit_start_gives_a_cold_image_its_own_budget_and_a_request_wake_does_not() {
+        use crate::{
+            desired_store::EntryChange, handlers::NoIncusProvider, handlers::service_entry,
+        };
+        use arca_approval::{
+            ApprovalRefusal, ApprovalVerifier, FileNonces, OwnerKeys, PasskeyVerifier,
+            SshSigVerifier,
+        };
+        use arca_kernel::identity::NodeKey;
+        use arca_mvm_engine::image::{BuiltImage, ImageFormat};
+        use arca_reconcile::PluginSet;
+
+        // The fixture registry takes longer than the boot's own budget below.
+        const FETCH: Duration = Duration::from_millis(2000);
+        const BOOT: Duration = Duration::from_millis(1500);
+        // Short: the fake helper's sockets live under it.
+        let state = std::env::temp_dir().join(format!("arca-ib-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let helper = Arc::new(FakeHelper::new(&state.join("fc")));
+        let pool = Arc::new(
+            Pool::new(
+                "apps".into(),
+                pool_settings("10.218.0.0/28"),
+                WorkloadRole::App,
+                helper.clone(),
+            )
+            .unwrap(),
+        );
+        let mut plugins = PluginSet::new();
+        plugins.add::<service::Service>().unwrap();
+        let kernel = Arc::new(Mutex::new(
+            Kernel::open(
+                &state,
+                NodeKey::load_or_create(&state.join("key")).unwrap(),
+                plugins,
+                ApprovalVerifier::new(
+                    "node".into(),
+                    OwnerKeys::new(
+                        SshSigVerifier::new(vec![]),
+                        PasskeyVerifier::refusing(ApprovalRefusal::NoVerifier),
+                    ),
+                    FileNonces::open(&state.join("nonces")).unwrap(),
+                ),
+                "node".into(),
+                None,
+                |_| Ok(Box::new(NoIncusProvider)),
+                0,
+            )
+            .unwrap(),
+        ));
+        let deadlines = Arc::new(Mutex::new(Vec::new()));
+        let images: ImageSource = {
+            let (deadlines, store) = (deadlines.clone(), state.join("built"));
+            Arc::new(move |reference: String, _, deadline| {
+                let (deadlines, store) = (deadlines.clone(), store.clone());
+                Box::pin(async move {
+                    deadlines.lock().unwrap().push(deadline);
+                    tokio::time::sleep(FETCH).await;
+                    let hex = reference.rsplit_once("@sha256:").unwrap().1;
+                    std::fs::create_dir_all(&store).unwrap();
+                    let path = store.join(format!("{hex}.v1.erofs"));
+                    std::fs::write(&path, "").unwrap();
+                    Ok((
+                        BuiltImage {
+                            path,
+                            format: ImageFormat::Erofs,
+                        },
+                        ImageConfig::default(),
+                    ))
+                })
+            })
+        };
+        let node = Workloads::with_test_pool(&kernel, pool, images, state.clone());
+        let content = service::load_template_content(&templates(), "workit").unwrap();
+        let mut config = template_record(&content);
+        config.project = arca_netproject::PROJECT.into();
+        config.id = Some(service::fresh_id().unwrap());
+        config.start = true;
+        let app = config.workload_app.as_mut().unwrap();
+        app.secrets.clear();
+        app.optional_secrets.clear();
+        let id = config.entry_id();
+        {
+            let mut kernel = kernel.lock().unwrap();
+            let entry = service_entry(&id, "arca.service", serde_json::to_value(&config).unwrap());
+            kernel.propose(vec![EntryChange::Put(entry)], 0).unwrap();
+            kernel.workloads = Some(node.clone());
+        }
+
+        // An explicit start: the fetch has IMAGE_BUILD, and the boot's shorter budget starts once the image is ready.
+        let asked = Instant::now();
+        tokio::task::block_in_place(|| node.start_app_with_timeout(config.clone(), BOOT)).unwrap();
+        let image_deadline = deadlines.lock().unwrap()[0];
+        assert!(image_deadline >= asked + IMAGE_BUILD);
+        assert!(image_deadline <= Instant::now() + IMAGE_BUILD);
+        assert!(asked.elapsed() >= FETCH);
+        assert!(node.app_address(&id).is_some());
+        assert_eq!(helper.app_starts().len(), 1);
+
+        // A request's wake keeps one deadline for both, so the same slow fetch fails it within that deadline.
+        tokio::task::block_in_place(|| node.stop_app(&id)).unwrap();
+        let deadline = tokio::time::Instant::now() + BOOT;
+        let route = RouteEntry {
+            id: "workit.example.com".into(),
+            host: "workit.example.com".into(),
+            path_prefix: "/".into(),
+            backend: ServiceBackend::App(id.clone()),
+            pool_id: "apps".into(),
+            target_port: 8080,
+            edge_only: false,
+            activation_deadline: BOOT,
+            idle_timeout: Duration::from_secs(60),
+            max_queue_depth: 1,
+            max_concurrent: 1,
+        };
+        let woken = Activate(Arc::downgrade(&node))
+            .activate(&route, deadline)
+            .await;
+        assert_eq!(woken.err().unwrap(), "the image build deadline expired");
+        assert_eq!(deadlines.lock().unwrap()[1], deadline.into_std());
+        assert!(tokio::time::Instant::now() < deadline + Duration::from_millis(500));
+        assert!(node.app_address(&id).is_none());
+        assert_eq!(helper.app_starts().len(), 1);
+        drop(node);
         std::fs::remove_dir_all(state).unwrap();
     }
 

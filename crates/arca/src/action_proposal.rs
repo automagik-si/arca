@@ -345,6 +345,14 @@ impl ActionKind {
             .is_some_and(|action| action.passkey_only())
     }
 
+    /// Whether the owner must use the passkey card for this proposal of the action with `args`, including for an admin
+    /// token: every proposal of a passkey-only action, and a Firecracker app's move to another image, whose card binds the
+    /// app (`workload`, which only `action_propose` fills in). The grant such an approval arms is consumed only as a
+    /// passkey's.
+    pub fn needs_passkey(self, args: &Value) -> bool {
+        self.passkey_only() || (self == Self::ServiceUpdate && args.get("workload").is_some())
+    }
+
     /// Whether the card says what the action takes of the node: a create from a template does.
     pub fn says_uses(self) -> bool {
         matches!(
@@ -779,6 +787,19 @@ impl ActionKind {
             }
             Self::ServiceUpdate => {
                 let mut rows = vec![row("Name", text("name"))];
+                // The app this approval is bound to, and the image it moves to: the grant is spent only on that app.
+                if let Some(workload) = args.get("workload").and_then(Value::as_object) {
+                    if let Some(id) = workload.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                        rows.push(row("Workload", id));
+                    }
+                    if let Some(image) = workload
+                        .get("image")
+                        .and_then(Value::as_str)
+                        .filter(|image| !image.is_empty())
+                    {
+                        rows.push(row("Image", image));
+                    }
+                }
                 if let Some(follow) = args.get("follow").and_then(Value::as_bool) {
                     rows.push(row(
                         "Follow",
@@ -2274,7 +2295,7 @@ impl ActionProposal {
     /// it is neither asked there nor held open for it.
     pub fn for_session(&self) -> bool {
         ActionKind::from_name(&self.action)
-            .is_some_and(|kind| !kind.passkey_only() && !kind.erases(&self.args))
+            .is_some_and(|kind| !kind.needs_passkey(&self.args) && !kind.erases(&self.args))
     }
 
     /// Whether the owner's signed-in session still holds it open at `now`: one it may approve, less than
