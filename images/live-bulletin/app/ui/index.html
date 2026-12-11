@@ -418,6 +418,7 @@ main{max-width:1272px;margin:0 auto;padding:30px var(--gutter) 56px}
 var $ = function(s, r){ return (r || document).querySelector(s); };
 var ESC = {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"};
 function esc(v){ return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){ return ESC[c]; }); }
+function num(v, d){ var x = Number(v); return isFinite(x) && x > 0 ? x : d; }
 function md(v){ return esc(v).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>"); }
 function tone(t){ return /^(ink|stone|crimson|emerald|gold|amber)$/.test(t) ? t : "ink"; }
 function status(s){ return /^(pass|fail|pending|running|info|warn)$/.test(s) ? s : "info"; }
@@ -513,7 +514,7 @@ var R = {
   },
   duo: function(s){
     var cols = s.columns || [];
-    return '<div class="duo" style="--w1:' + ((cols[0] || {}).weight || 1) + 'fr;--w2:' + ((cols[1] || {}).weight || 1) + 'fr">' + cols.map(function(c){
+    return '<div class="duo" style="--w1:' + num((cols[0] || {}).weight, 1) + 'fr;--w2:' + num((cols[1] || {}).weight, 1) + 'fr">' + cols.map(function(c){
       return '<div class="col"><div class="band ' + (c.tone === "stone" ? "stone" : "") + '"><div class="k">' + esc(c.kicker) + '</div><div class="h">' + esc(c.title) + '</div></div><div class="items">' +
         (c.items || []).map(function(it){
           return '<div class="item ' + (it.must ? "must" : "") + '"><div class="ttl">' +
@@ -531,7 +532,7 @@ var R = {
       }).join("") + '</div>' + (s.final ? '<div class="final">' + md(s.final) + '</div>' : '') + '</div></div>';
   },
   tiles: function(s){
-    var n = s.columns || 3;
+    var n = Math.max(1, Math.min(6, parseInt(s.columns, 10) || 3));
     return '<div class="tiles" style="--n:' + n + '">' + (s.items || []).map(tileHTML).join("") + '</div>';
   },
   callout: function(s){

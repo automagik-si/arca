@@ -19,6 +19,7 @@ import random
 import re
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -265,6 +266,29 @@ class ImageIsGeneric(unittest.TestCase):
         self.assertIn("AO VIVO · SSE", html)
         self.assertIn("Imprimir / PDF", html)
         self.assertIn("@media print", html)
+
+    def test_ui_normalizes_tile_columns_and_duo_weights_before_rendering(self):
+        with open(os.path.join(APP, "ui", "index.html"), encoding="utf-8") as handle:
+            html = handle.read()
+        renderers = html.split("<script>", 1)[1].split("/* ---------- SVG charts", 1)[0]
+        malformed = '3"<> & invalid'
+        cases = [
+            ({"type": "tiles", "columns": malformed}, 'class="tiles" style="--n:3"'),
+            ({"type": "tiles", "columns": "-2"}, 'class="tiles" style="--n:1"'),
+            ({"type": "tiles", "columns": "20"}, 'class="tiles" style="--n:6"'),
+            ({"type": "duo", "columns": [{"weight": malformed}, {"weight": malformed}]},
+             'class="duo" style="--w1:1fr;--w2:1fr"'),
+            ({"type": "duo", "columns": [{"weight": "1.5"}, {"weight": "Infinity"}]},
+             'class="duo" style="--w1:1.5fr;--w2:1fr"'),
+        ]
+        result = subprocess.run(
+            ["node", "-e", renderers + "console.log(JSON.stringify(JSON.parse(process.argv[1]).map(sectionHTML)));})();",
+             json.dumps([section for section, _ in cases])],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        for (_, expected), rendered in zip(cases, json.loads(result.stdout), strict=True):
+            self.assertIn("<div " + expected + ">", rendered)
+            self.assertNotIn(malformed, rendered)
 
 
 # --------------------------------------------------------------------------
@@ -881,12 +905,21 @@ class EndToEnd(unittest.TestCase):
             self.assertNotIn(b"schema", body)
 
     def test_security_headers_are_on_every_response(self):
+        cookie = {"Cookie": self.app.session()}
+        status, _, html = request(self.app.httpd, "GET", "/", cookie)
+        self.assertEqual(status, 200)
+        with open(os.path.join(APP, "ui", "index.html"), "rb") as handle:
+            self.assertEqual(html, handle.read())
+        self.assertEqual(html.count(b"<script>"), 1)
+        start = html.index(b"<script>") + len(b"<script>")
+        script = html[start:html.index(b"</script>", start)]
+        digest = base64.b64encode(hashlib.sha256(script).digest()).decode("ascii")
         csp = (
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+            f"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{digest}'; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         )
-        for path in ("/healthz", "/api/snapshot", "/auth/logged-out", "/nope"):
-            headers = dict(request(self.app.httpd, "GET", path)[1])
+        for path in ("/", "/healthz", "/api/snapshot", "/auth/logged-out", "/nope"):
+            headers = dict(request(self.app.httpd, "GET", path, cookie if path == "/" else None)[1])
             self.assertEqual(headers.get("Content-Security-Policy"), csp, path)
             self.assertEqual(headers.get("X-Frame-Options"), "DENY")
             self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
@@ -1002,7 +1035,10 @@ class EndToEnd(unittest.TestCase):
 
     def test_logout_clears_the_session(self):
         cookie = self.app.session()
-        status, headers, _ = request(self.app.httpd, "POST", "/auth/logout", {"Cookie": cookie, "Content-Length": "0"})
+        status, headers, _ = request(
+            self.app.httpd, "POST", "/auth/logout",
+            {"Cookie": cookie, "Content-Length": "0", "Origin": self.app.config.public_base_url},
+        )
         self.assertEqual((status, dict(headers).get("Location")), (303, "/auth/logged-out"))
         self.assertEqual(set_cookies(headers)[server.SESSION_COOKIE][0], "")
         status, _, _ = request(
@@ -1044,6 +1080,40 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.app.httpd.hub.revision, before)
         with open(os.path.join(self.app.data_dir, "state.json"), "rb") as handle:
             self.assertNotIn(b"529.982", handle.read())
+
+    def test_sync_redacts_pii_keys_in_child_findings(self):
+        email = "user@example.com"
+        status, reply = self.app.sync({"schema": "bulletin.v1", email: "11 98765-4321"})
+        self.assertEqual(status, 422)
+        self.assertEqual(reply["findings"], [
+            {"path": "$.<key>", "kind": "email"},
+            {"path": "$.<key>", "kind": "phone"},
+        ])
+        self.assertNotIn(email, json.dumps(reply["findings"]))
+
+    def test_allow_listed_email_survives_server_restart(self):
+        app = ServerFixture(self.idp, extra_env={"PII_EMAIL_ALLOW_PATHS": "$.contact"})
+        self.addCleanup(app.close)
+        payload = {"schema": "bulletin.v1", "contact": "team@" + DOMAIN_A}
+        status, reply = app.sync(payload)
+        self.assertEqual(status, 200)
+        with mock.patch.object(server, "ThreadingHTTPServer", InProcessHTTPServer):
+            restarted = server.build_server(app.config)
+        self.assertEqual(restarted.hub.state, payload)
+        self.assertEqual(restarted.hub.revision, reply["revision"])
+
+    def test_non_finite_numbers_are_rejected_on_ingest_and_reload(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            hub = server.StateHub(data_dir)
+            for token in (b"NaN", b"Infinity", b"-Infinity", b"1e999", b"-1e999"):
+                with self.subTest(token=token):
+                    raw = b'{"schema":"bulletin.v1","value":' + token + b"}"
+                    before = self.app.httpd.hub.revision
+                    self.assertEqual(self.app.sync(None, raw=raw), (400, {"ok": False, "error": "invalid_json"}))
+                    self.assertEqual(self.app.httpd.hub.revision, before)
+                    with open(hub.path, "wb") as handle:
+                        handle.write(raw)
+                    self.assertIsNone(server.StateHub(data_dir).state)
 
     def test_sync_rejects_oversized_malformed_and_shapeless_bodies(self):
         # Declare a body one byte over the 4 MiB cap: the server must answer 413

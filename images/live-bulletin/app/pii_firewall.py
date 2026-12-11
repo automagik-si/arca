@@ -152,9 +152,10 @@ def scan(
                 if not isinstance(key, str):
                     findings.append(Finding(path, "unsupported_type"))
                     continue
-                for kind in _kinds_in_text(key, False, email_domains):
+                kinds = _kinds_in_text(key, False, email_domains)
+                for kind in kinds:
                     findings.append(Finding(path + ".<key>", kind))
-                stack.append((path + "." + key, child, depth + 1))
+                stack.append((path + "." + ("<key>" if kinds else key), child, depth + 1))
         elif isinstance(value, (list, tuple)):
             for index, child in enumerate(value):
                 stack.append(("%s[%d]" % (path, index), child, depth + 1))

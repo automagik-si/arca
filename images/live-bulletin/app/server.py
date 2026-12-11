@@ -26,6 +26,7 @@ import hmac
 import importlib.util
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -58,9 +59,13 @@ HEARTBEAT_SECONDS = 15
 LOGIN_TTL_SECONDS = 600
 MAX_SSE_CLIENTS = 256
 CSP = (
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{digest}'; "
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError("non-finite JSON number: " + value)
 
 
 def _b64(raw: bytes) -> str:
@@ -116,7 +121,7 @@ class Signer:
 class StateHub:
     """Holds the current state, persists it atomically and wakes SSE clients."""
 
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, email_allow_paths=(), allowed_domains=()):
         self.data_dir = data_dir
         self.path = os.path.join(data_dir, "state.json")
         self.condition = threading.Condition()
@@ -125,11 +130,13 @@ class StateHub:
         self.revision: Optional[str] = None
         self.synced_at: Optional[str] = None
         self.event = self._render_event()
-        self._load()
+        self._load(email_allow_paths, allowed_domains)
 
     @staticmethod
     def _canonical(payload: Dict[str, Any]) -> bytes:
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
 
     @staticmethod
     def _stamp(epoch: float) -> str:
@@ -140,22 +147,25 @@ class StateHub:
             {"revision": self.revision, "synced_at": self.synced_at, "state": self.state},
             separators=(",", ":"),
             ensure_ascii=True,
+            allow_nan=False,
         )
         return ("event: snapshot\nid: %s\ndata: %s\n\n" % (self.revision or "empty", body)).encode("ascii")
 
-    def _load(self) -> None:
+    def _load(self, email_allow_paths, allowed_domains) -> None:
         try:
             with open(self.path, "rb") as handle:
                 raw = handle.read(MAX_SYNC_BYTES + 1)
-            payload = json.loads(raw)
+            payload = json.loads(raw, parse_constant=_reject_constant)
             if not isinstance(payload, dict) or len(raw) > MAX_SYNC_BYTES:
                 return
-            pii_firewall.assert_clean(payload)
-        except (OSError, ValueError, pii_firewall.PIIRejected):
+            pii_firewall.assert_clean(payload, email_allow_paths, allowed_domains)
+            revision = hashlib.sha256(self._canonical(payload)).hexdigest()
+            synced_at = self._stamp(os.stat(self.path).st_mtime)
+        except (OSError, ValueError, RecursionError, pii_firewall.PIIRejected):
             return
         self.state = payload
-        self.revision = hashlib.sha256(self._canonical(payload)).hexdigest()
-        self.synced_at = self._stamp(os.stat(self.path).st_mtime)
+        self.revision = revision
+        self.synced_at = synced_at
         self.event = self._render_event()
 
     def writable(self) -> bool:
@@ -302,6 +312,7 @@ class Handler(BaseHTTPRequestHandler):
     config: Config
     hub: StateHub
     index_html: bytes
+    csp: str
     sse_slots: threading.BoundedSemaphore
 
     # ---- plumbing -------------------------------------------------------
@@ -327,7 +338,7 @@ class Handler(BaseHTTPRequestHandler):
         self._log(status)
 
     def _security_headers(self) -> None:
-        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Content-Security-Policy", self.csp)
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -337,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Strict-Transport-Security", "max-age=31536000")
 
     def _json(self, status: int, payload: Dict[str, Any], extra=None) -> None:
-        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
         self._send(status, body, "application/json; charset=utf-8", extra)
 
     def _page(self, status: int, kicker: str, heading: str, body: str, action: str = "", extra=None) -> None:
@@ -612,7 +623,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self._json(400, {"ok": False, "error": "incomplete_body"})
         try:
-            payload = json.loads(raw.decode("utf-8"))
+            payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
         except (ValueError, UnicodeDecodeError, RecursionError):
             return self._json(400, {"ok": False, "error": "invalid_json"})
         if not isinstance(payload, dict) or not isinstance(payload.get("schema"), str):
@@ -624,6 +635,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(422, {"ok": False, "error": "pii_firewall", "findings": findings})
         try:
             revision, changed = self.hub.replace(payload)
+        except ValueError:
+            return self._json(400, {"ok": False, "error": "invalid_json"})
         except OSError:
             return self._json(503, {"ok": False, "error": "storage_unavailable"})
         self._json(200, {"ok": True, "revision": revision, "changed": changed, "synced_at": self.hub.synced_at})
@@ -670,9 +683,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def build_server(config: Config) -> ThreadingHTTPServer:
-    hub = StateHub(config.data_dir)
+    hub = StateHub(config.data_dir, config.email_allow_paths, config.allowed_domains)
     with open(os.path.join(_HERE, "ui", "index.html"), "rb") as handle:
         index_html = handle.read()
+    script, = re.findall(rb"<script>(.*?)</script>", index_html, re.DOTALL)
+    digest = base64.b64encode(hashlib.sha256(script).digest()).decode("ascii")
     handler = type(
         "BoundHandler",
         (Handler,),
@@ -680,6 +695,7 @@ def build_server(config: Config) -> ThreadingHTTPServer:
             "config": config,
             "hub": hub,
             "index_html": index_html,
+            "csp": CSP.format(digest=digest),
             "sse_slots": threading.BoundedSemaphore(MAX_SSE_CLIENTS),
         },
     )
