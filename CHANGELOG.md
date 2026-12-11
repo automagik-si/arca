@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.125.0 (2026-12-11)
+
+- fix(workloads): cache Firecracker digests and extend lifecycle timeouts (#538)
+
 ## 0.124.0 (2026-12-11)
 
 - feat(workloads): support rollback-safe service_update on Firecracker apps
