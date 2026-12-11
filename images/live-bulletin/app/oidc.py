@@ -22,6 +22,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import threading
 import time
 import urllib.error
@@ -32,6 +33,7 @@ from typing import Any, Dict, Iterable, List, Optional
 DEFAULT_ISSUER = "https://id.automagik.si/api/auth"
 DEFAULT_CLAIM_NAMESPACE = "https://id.automagik.si/"
 DEFAULT_SIGN_IN_METHOD = "google"
+DEFAULT_LINKED_DOMAIN_MAX_AGE_SECONDS = 604800
 SCOPES = "openid profile"
 HTTP_TIMEOUT_SECONDS = 8
 MAX_RESPONSE_BYTES = 262_144
@@ -290,24 +292,46 @@ def authorize(
     allowed_domains: Iterable[str],
     claim_namespace: str = DEFAULT_CLAIM_NAMESPACE,
     required_sign_in_method: str = DEFAULT_SIGN_IN_METHOD,
+    linked_domain_max_age_seconds: int = DEFAULT_LINKED_DOMAIN_MAX_AGE_SECONDS,
+    now: Optional[float] = None,
 ) -> Dict[str, str]:
     """Apply the fail-closed claims gate. Return the viewer or raise AccessDenied."""
     allowed = frozenset(d.strip().lower() for d in allowed_domains if d and d.strip())
     if not allowed:
         raise AccessDenied("no allowed domain is configured")
     method = claims.get(claim_namespace + "sign_in_method")
-    if not isinstance(method, str) or method != required_sign_in_method:
-        raise AccessDenied("sign-in method is missing or not accepted")
-    domain = claims.get(claim_namespace + "verified_domain")
+    linked = method != required_sign_in_method
+    domain_claim = "verified_domain"
+    if linked:
+        if method != "passkey" or linked_domain_max_age_seconds <= 0:
+            raise AccessDenied("sign-in method is missing or not accepted")
+        amr = claims.get("amr")
+        if not isinstance(amr, list) or "webauthn" not in amr:
+            raise AccessDenied("passkey amr missing webauthn")
+        domain_claim = "linked_verified_domain"
+    domain = claims.get(claim_namespace + domain_claim)
+    domain_label = domain_claim.replace("_", " ")
     if not isinstance(domain, str) or not domain.strip():
-        raise AccessDenied("verified domain is missing")
+        raise AccessDenied(domain_label + " is missing")
     domain = domain.strip().lower()
     if domain not in allowed:
-        raise AccessDenied("verified domain is not allowed")
+        raise AccessDenied(domain_label + " is not allowed")
+    if linked:
+        verified_at = claims.get(claim_namespace + "linked_domain_verified_at")
+        current = time.time() if now is None else now
+        if (
+            not isinstance(verified_at, (int, float))
+            or isinstance(verified_at, bool)
+            or not 0 < verified_at <= current + CLOCK_LEEWAY_SECONDS
+            or not math.isfinite(verified_at)
+        ):
+            raise AccessDenied("linked domain verification timestamp is invalid")
+        if current - verified_at > linked_domain_max_age_seconds:
+            raise AccessDenied("linked domain verification has expired")
     if "email_verified" in claims and claims["email_verified"] is not True:
         raise AccessDenied("e-mail is not verified")
-    email = claims.get("email")
-    if email is not None:
+    if "email" in claims:
+        email = claims["email"]
         if not isinstance(email, str) or "@" not in email:
             raise AccessDenied("malformed e-mail claim")
         if email.rsplit("@", 1)[-1].lower() != domain:
@@ -424,21 +448,21 @@ class OIDCClient:
             self._jwks_at = time.monotonic()
         return keys
 
-    def authorization_url(self, state: str, nonce: str, code_verifier: str) -> str:
-        query = urllib.parse.urlencode(
-            {
-                "response_type": "code",
-                "client_id": self.client_id,
-                "redirect_uri": self.redirect_uri,
-                "scope": SCOPES,
-                "state": state,
-                "nonce": nonce,
-                "code_challenge": pkce_challenge(code_verifier),
-                "code_challenge_method": "S256",
-            }
-        )
+    def authorization_url(self, state: str, nonce: str, code_verifier: str, prompt: Optional[str] = None) -> str:
+        params = {
+            "response_type": "code",
+            "client_id": self.client_id,
+            "redirect_uri": self.redirect_uri,
+            "scope": SCOPES,
+            "state": state,
+            "nonce": nonce,
+            "code_challenge": pkce_challenge(code_verifier),
+            "code_challenge_method": "S256",
+        }
+        if prompt == "login":
+            params["prompt"] = "login"
         endpoint = self.metadata()["authorization_endpoint"]
-        return endpoint + ("&" if "?" in endpoint else "?") + query
+        return endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode(params)
 
     def exchange_code(self, code: str, code_verifier: str) -> str:
         """Exchange the authorization code. Return the raw id_token."""

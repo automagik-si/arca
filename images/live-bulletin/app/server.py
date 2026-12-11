@@ -12,9 +12,9 @@ Routes
   GET  /api/snapshot    current state plus the viewer      (session required)
   GET  /events          server-sent events                 (session required)
 
-Every route other than /healthz, /readyz and /auth/* fails closed. The page
-content comes only from /data/state.json, which /api/sync writes. This file
-holds no tenant data.
+Health probes, authentication endpoints and browser icons are public. The
+page content comes only from /data/state.json, which /api/sync writes. This
+file holds no tenant data.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
@@ -57,6 +58,8 @@ LOGIN_COOKIE = "__Host-boletim_login"
 MAX_SYNC_BYTES = 4 * 1024 * 1024
 HEARTBEAT_SECONDS = 15
 LOGIN_TTL_SECONDS = 600
+MAX_LOGIN_TICKETS = 6
+BROWSER_ICON = re.compile(r"^/apple-touch-icon(?:-[0-9]+x[0-9]+)?(?:-precomposed)?\.png$")
 MAX_SSE_CLIENTS = 256
 CSP = (
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{digest}'; "
@@ -94,18 +97,23 @@ class Signer:
         mac = hmac.new(self._key(purpose), body.encode("ascii"), hashlib.sha256).digest()
         return body + "." + _b64(mac)
 
-    def verify(self, purpose: str, token: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    def verify_payload(self, purpose: str, token: str) -> Optional[Dict[str, Any]]:
+        """Verify the signature and decode the payload before checking expiry."""
         if not token or token.count(".") != 1 or len(token) > 4096:
             return None
         body, mac = token.split(".")
         expected = hmac.new(self._key(purpose), body.encode("ascii", "replace"), hashlib.sha256).digest()
+        if not hmac.compare_digest(_b64(expected).encode("ascii"), mac.encode("ascii", "replace")):
+            return None
         try:
-            if not hmac.compare_digest(expected, _unb64(mac)):
-                return None
             payload = json.loads(_unb64(body))
         except (ValueError, UnicodeDecodeError):
             return None
-        if not isinstance(payload, dict):
+        return payload if isinstance(payload, dict) else None
+
+    def verify(self, purpose: str, token: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        payload = self.verify_payload(purpose, token)
+        if payload is None:
             return None
         expires = payload.get("exp")
         if not isinstance(expires, (int, float)) or isinstance(expires, bool):
@@ -245,9 +253,17 @@ class Config:
         self.oidc_client = None
         self.config_error = None
         if not self.preview:
-            self._configure_oidc(secrets)
+            max_age = env.get("OIDC_LINKED_DOMAIN_MAX_AGE_SECONDS", str(oidc.DEFAULT_LINKED_DOMAIN_MAX_AGE_SECONDS))
+            self._configure_oidc(secrets, max_age)
 
-    def _configure_oidc(self, secrets: Dict[str, str]) -> None:
+    def _configure_oidc(self, secrets: Dict[str, str], max_age: str) -> None:
+        try:
+            if not re.fullmatch(r"[0-9]+", max_age):
+                raise ValueError
+            self.linked_domain_max_age_seconds = int(max_age)
+        except ValueError:
+            self.config_error = "OIDC_LINKED_DOMAIN_MAX_AGE_SECONDS must be a non-negative integer"
+            return
         base = urllib.parse.urlsplit(self.public_base_url)
         loopback = base.hostname in ("127.0.0.1", "localhost")
         if not (base.scheme == "https" or (base.scheme == "http" and loopback and self.allow_loopback_http)):
@@ -327,7 +343,8 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, body: bytes, content_type: str, extra=None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        if status != 204:
+            self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self._security_headers()
         for name, value in extra or ():
@@ -383,7 +400,7 @@ class Handler(BaseHTTPRequestHandler):
     def _viewer(self) -> Optional[Dict[str, Any]]:
         if self.config.preview:
             return {"name": "Pré-visualização local", "domain": "local", "exp": time.time() + 31536000}
-        if self.config.signer is None:
+        if not self.config.auth_ready:
             return None
         session = self.config.signer.verify("session", self._cookies().get(SESSION_COOKIE, ""))
         if not session or session.get("domain") not in self.config.allowed_domains:
@@ -418,6 +435,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route_get(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
+        if path == "/favicon.ico":
+            return self._send(204, b"", "image/x-icon")
+        if BROWSER_ICON.fullmatch(path):
+            return self._send(204, b"", "image/png")
         if path == "/healthz":
             return self._json(200, {"ok": True})
         if path == "/readyz":
@@ -448,8 +469,6 @@ class Handler(BaseHTTPRequestHandler):
             )
         if path == "/events":
             return self._events(viewer)
-        if path == "/favicon.ico":
-            return self._send(204, b"", "image/x-icon")
         return self._json(404, {"ok": False, "error": "not_found"})
 
     def _route_post(self) -> None:
@@ -498,12 +517,49 @@ class Handler(BaseHTTPRequestHandler):
             return self._callback()
         return self._json(404, {"ok": False, "error": "not_found"})
 
+    def _read_login_tickets(self, now: float) -> Tuple[list[Dict[str, Any]], Optional[str]]:
+        cookie = self._cookies().get(LOGIN_COOKIE)
+        if cookie is None:
+            return [], "login ticket cookie is missing"
+        payload = self.config.signer.verify_payload("login", cookie)
+        tickets = payload.get("t") if payload is not None else None
+        invalid = "login ticket cookie is invalid"
+        if not isinstance(tickets, list) or len(tickets) > MAX_LOGIN_TICKETS:
+            return [], invalid
+        for ticket in tickets:
+            if not isinstance(ticket, dict):
+                return [], invalid
+            expires = ticket.get("e")
+            if type(expires) not in (int, float) or (type(expires) is float and not math.isfinite(expires)):
+                return [], invalid
+            for key in ("s", "n"):
+                value = ticket.get(key)
+                if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+                    return [], invalid
+        active = [ticket for ticket in tickets if ticket["e"] > now]
+        return (active, None) if active else ([], "login ticket is expired")
+
+    def _login_cookie(self, tickets: list[Dict[str, Any]]) -> Tuple[str, str]:
+        now = time.time()
+        active = [ticket for ticket in tickets if ticket["e"] > now][-MAX_LOGIN_TICKETS:]
+        if not active:
+            return self._set_cookie(LOGIN_COOKIE, "", 0)
+        value = self.config.signer.sign("login", {"t": active})
+        return self._set_cookie(LOGIN_COOKIE, value, LOGIN_TTL_SECONDS)
+
     def _login(self) -> None:
         signer, client = self.config.signer, self.config.oidc_client
+        try:
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(self.path).query, keep_blank_values=True, max_num_fields=12
+            )
+        except ValueError:
+            query = {}
+        prompt = "login" if query.get("prompt", [""])[0] == "login" else None
         state, nonce = _random_token(24), _random_token(24)
         verifier = signer.derive("pkce", state + "." + nonce)
         try:
-            location = client.authorization_url(state, nonce, verifier)
+            location = client.authorization_url(state, nonce, verifier, prompt=prompt)
         except oidc.OIDCError:
             return self._page(
                 503,
@@ -511,10 +567,12 @@ class Handler(BaseHTTPRequestHandler):
                 "Login indisponível",
                 "O provedor de identidade não respondeu. Tente de novo em instantes.",
             )
-        ticket = signer.sign("login", {"state": state, "nonce": nonce, "exp": time.time() + LOGIN_TTL_SECONDS})
-        self._redirect(location, [self._set_cookie(LOGIN_COOKIE, ticket, LOGIN_TTL_SECONDS)])
+        now = time.time()
+        tickets, _ = self._read_login_tickets(now)
+        tickets.append({"s": state, "n": nonce, "e": now + LOGIN_TTL_SECONDS})
+        self._redirect(location, [self._login_cookie(tickets)])
 
-    def _deny(self, status: int, reason: str) -> None:
+    def _deny(self, status: int, reason: str, tickets: Optional[list[Dict[str, Any]]] = None) -> None:
         sys.stderr.write("auth refused (%d): %s\n" % (status, reason))
         heading = "Acesso negado" if status == 403 else "Não foi possível entrar"
         body = (
@@ -522,49 +580,68 @@ class Handler(BaseHTTPRequestHandler):
             if status == 403
             else "A resposta do provedor de identidade não pôde ser validada. Comece o login de novo."
         )
+        cookies = [self._set_cookie(SESSION_COOKIE, "", 0)]
+        if tickets is not None:
+            cookies.append(self._login_cookie(tickets))
         self._page(
             status,
             self.config.app_title,
             heading,
             body,
-            '<a href="/auth/login">Tentar de novo</a>',
-            [self._set_cookie(LOGIN_COOKIE, "", 0), self._set_cookie(SESSION_COOKIE, "", 0)],
+            '<a href="/auth/login">Tentar de novo</a> '
+            '<a href="/auth/login?prompt=login">Entrar com Google Workspace</a>',
+            cookies,
         )
 
     def _callback(self) -> None:
         signer, client = self.config.signer, self.config.oidc_client
-        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=12)
+        try:
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=12)
+        except ValueError:
+            return self._deny(401, "callback query is invalid")
 
         def first(name: str) -> str:
             return (query.get(name) or [""])[0]
 
-        ticket = signer.verify("login", self._cookies().get(LOGIN_COOKIE, ""))
-        if ticket is None:
-            return self._deny(401, "login ticket is missing or expired")
-        if not hmac.compare_digest(first("state").encode("utf-8"), str(ticket.get("state", "")).encode("utf-8")):
-            return self._deny(401, "state mismatch")
+        tickets, reason = self._read_login_tickets(time.time())
+        if reason is not None:
+            return self._deny(401, reason)
+        incoming_state = first("state").encode("utf-8")
+        matched = None
+        remaining = []
+        for ticket in tickets:
+            if hmac.compare_digest(ticket["s"].encode("ascii"), incoming_state):
+                matched = ticket
+            else:
+                remaining.append(ticket)
+        if matched is None:
+            return self._deny(401, "login state did not match any active ticket")
         if first("error"):
-            return self._deny(401, "provider returned an error")
+            return self._deny(401, "provider returned an error", remaining)
         if first("iss") and first("iss").rstrip("/") != client.issuer:
-            return self._deny(401, "issuer parameter mismatch")
+            return self._deny(401, "issuer parameter mismatch", remaining)
         code = first("code")
         if not code or len(code) > 2048:
-            return self._deny(401, "authorization code is missing")
-        state, nonce = str(ticket["state"]), str(ticket.get("nonce", ""))
+            return self._deny(401, "authorization code is missing", remaining)
+        state, nonce = matched["s"], matched["n"]
         verifier = signer.derive("pkce", state + "." + nonce)
         try:
             id_token = client.exchange_code(code, verifier)
             claims = client.verify(id_token, nonce)
         except oidc.ProviderUnavailable as exc:
-            return self._deny(401, "provider unavailable: %s" % exc)
+            return self._deny(401, "provider unavailable: %s" % exc, remaining)
         except oidc.TokenInvalid as exc:
-            return self._deny(401, "id_token rejected: %s" % exc)
+            return self._deny(401, "id_token rejected: %s" % exc, remaining)
         try:
             viewer = oidc.authorize(
-                claims, self.config.allowed_domains, self.config.claim_namespace, self.config.sign_in_method
+                claims,
+                self.config.allowed_domains,
+                self.config.claim_namespace,
+                self.config.sign_in_method,
+                self.config.linked_domain_max_age_seconds,
             )
         except oidc.AccessDenied as exc:
-            return self._deny(403, str(exc))
+            return self._deny(403, str(exc), remaining)
         now = time.time()
         session = signer.sign(
             "session",
@@ -580,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
             "/",
             [
                 self._set_cookie(SESSION_COOKIE, session, self.config.session_ttl),
-                self._set_cookie(LOGIN_COOKIE, "", 0),
+                self._login_cookie(remaining),
             ],
         )
 
