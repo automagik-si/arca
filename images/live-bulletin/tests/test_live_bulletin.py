@@ -7,6 +7,7 @@ including streaming, without DNS, outbound connections or listening sockets.
 import argparse
 import ast
 import base64
+import concurrent.futures
 import contextlib
 import hashlib
 import hmac
@@ -468,6 +469,27 @@ class ClaimsGate(unittest.TestCase):
             oidc.authorize(base_claims(ISS, CID, "n"), frozenset(), NS, "google")
         self.assertEqual(oidc.parse_domains(" , "), frozenset())
 
+    def test_passkey_timestamp_boundaries(self):
+        now = 1_800_000_000
+        max_age = 120
+        oldest = now - max_age
+        latest = now + oidc.CLOCK_LEEWAY_SECONDS
+        claims = {
+            NS + "sign_in_method": "passkey",
+            NS + "linked_verified_domain": DOMAIN_A,
+            "amr": ["webauthn"],
+        }
+        for timestamp in (oldest, latest, now - 0.5):
+            with self.subTest(timestamp=timestamp):
+                claims[NS + "linked_domain_verified_at"] = timestamp
+                viewer = oidc.authorize(claims, self.allowed, NS, "google", max_age, now)
+                self.assertEqual(viewer["domain"], DOMAIN_A)
+        for timestamp, reason in ((oldest - 0.5, "has expired"), (latest + 0.5, "is invalid")):
+            with self.subTest(timestamp=timestamp):
+                claims[NS + "linked_domain_verified_at"] = timestamp
+                with self.assertRaisesRegex(oidc.AccessDenied, reason):
+                    oidc.authorize(claims, self.allowed, NS, "google", max_age, now)
+
     def test_scopes_and_defaults(self):
         self.assertEqual(oidc.SCOPES, "openid profile")
         self.assertEqual(oidc.DEFAULT_ISSUER, "https://id.automagik.si/api/auth")
@@ -762,6 +784,18 @@ def set_cookies(headers):
     return jar
 
 
+def cookie_headers(jar):
+    return {"Cookie": "; ".join(f"{name}={value}" for name, value in jar.items())}
+
+
+def apply_set_cookies(jar, headers):
+    for name, (value, raw) in set_cookies(headers).items():
+        if "; Max-Age=0;" in raw:
+            jar.pop(name, None)
+        else:
+            jar[name] = value
+
+
 class ServerFixture:
     """The real bulletin handler and state store with an offline transport."""
 
@@ -800,12 +834,11 @@ class ServerFixture:
     def close(self):
         self.tmp.cleanup()
 
-    def prepare_login(self, mint_token):
-        status, headers, _ = request(self.httpd, "GET", "/auth/login")
+    def prepare_login(self, mint_token, jar=None):
+        status, headers, _ = request(self.httpd, "GET", "/auth/login", cookie_headers(jar or {}))
         assert status == 302, status
         location = dict((k.lower(), v) for k, v in headers)["location"]
         query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(location).query))
-        ticket = set_cookies(headers)[server.LOGIN_COOKIE][0]
         code = "code-" + os.urandom(8).hex()
         self.idp.codes[code] = {
             "challenge": query["code_challenge"],
@@ -813,15 +846,18 @@ class ServerFixture:
             "nonce": query["nonce"],
             "mint": mint_token,
         }
-        return code, {"Cookie": "%s=%s" % (server.LOGIN_COOKIE, ticket)}, dict(query, _location=location)
+        return code, headers, dict(query, _location=location)
 
-    def login(self, mint_token, state_override=None, send_ticket=True):
+    def complete_login(self, code, state, jar=None):
+        callback = "/auth/callback?" + urllib.parse.urlencode({"code": code, "state": state})
+        return request(self.httpd, "GET", callback, cookie_headers(jar or {}))
+
+    def login(self, mint_token):
         """Run the full code flow. Returns (status, headers, body, authorize_query)."""
-        code, cookie, query = self.prepare_login(mint_token)
-        callback = "/auth/callback?" + urllib.parse.urlencode({"code": code, "state": state_override or query["state"]})
-        if not send_ticket:
-            cookie = {}
-        status, headers, body = request(self.httpd, "GET", callback, cookie)
+        code, headers, query = self.prepare_login(mint_token)
+        jar = {}
+        apply_set_cookies(jar, headers)
+        status, headers, body = self.complete_login(code, query["state"], jar)
         return status, headers, body, query
 
     def session(self, domain=DOMAIN_A):
@@ -865,12 +901,27 @@ class EndToEnd(unittest.TestCase):
     def claims(self, grant, **changes):
         claims = base_claims(self.idp.issuer, self.idp.client_id, grant["nonce"])
         for key, value in changes.items():
-            key = NS + key if key in ("sign_in_method", "verified_domain") else key
-            if value is None:
+            key = NS + key if key in (
+                "sign_in_method", "verified_domain", "linked_verified_domain", "linked_domain_verified_at"
+            ) else key
+            if value is None and key != "email":
                 claims.pop(key, None)
             else:
                 claims[key] = value
         return claims
+
+    def mint_google(self, grant):
+        return mint(self.claims(grant))
+
+    def mint_passkey(self, grant, **changes):
+        return mint(self.claims(grant, **{
+            "sign_in_method": "passkey",
+            "verified_domain": None,
+            "amr": ["webauthn"],
+            "linked_verified_domain": " " + DOMAIN_A.upper() + " ",
+            "linked_domain_verified_at": time.time() - 5,
+            **changes,
+        }))
 
     def assert_refused(self, expected_status, mint_token):
         status, headers, body, _ = self.app.login(mint_token)
@@ -908,6 +959,53 @@ class EndToEnd(unittest.TestCase):
             status, _, body = request(self.app.httpd, method, path)
             self.assertEqual(status, 401, "%s %s" % (method, path))
             self.assertNotIn(b"schema", body)
+
+    def test_browser_icons_are_empty_and_unauthenticated(self):
+        for path in (
+            "/favicon.ico", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png",
+            "/apple-touch-icon-120x120.png", "/apple-touch-icon-152x152.png",
+            "/apple-touch-icon-180x180.png", "/apple-touch-icon-144x144-precomposed.png?cache=1",
+        ):
+            for method in ("GET", "HEAD"):
+                with self.subTest(method=method, path=path):
+                    status, pairs, body = request(self.app.httpd, method, path)
+                    headers = dict(pairs)
+                    self.assertEqual((status, body), (204, b""))
+                    self.assertNotIn("Content-Length", headers)
+                    self.assertNotIn("Location", headers)
+                    self.assertNotIn("Set-Cookie", headers)
+                    self.assertEqual(headers.get("Cache-Control"), "no-store")
+                    self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+                    self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(headers.get("Referrer-Policy"), "no-referrer")
+                    self.assertIn("Content-Security-Policy", headers)
+        for path in ("/apple-touch-icon-custom.png", "/assets/favicon.ico", "/favicon.ico/extra"):
+            self.assertEqual(request(self.app.httpd, "GET", path)[0], 401)
+
+    def test_prefetch_and_prerender_do_not_write_cookies(self):
+        for method in ("GET", "HEAD"):
+            for path in ("/", "/auth/login", "/favicon.ico", "/apple-touch-icon.png"):
+                for purpose in ({"Sec-Purpose": "prefetch"}, {"Purpose": "prefetch"},
+                                {"Sec-Purpose": "PREFETCH;Prerender"}, {"Purpose": "prerender"}):
+                    with self.subTest(method=method, path=path, purpose=purpose):
+                        status, headers, body = request(self.app.httpd, method, path, purpose)
+                        self.assertEqual((status, body), (204, b""))
+                        self.assertEqual(set_cookies(headers), {})
+                        headers = dict(headers)
+                        self.assertEqual(headers["Cache-Control"], "no-store")
+                        self.assertIn("Content-Security-Policy", headers)
+                        self.assertEqual(headers["X-Frame-Options"], "DENY")
+        status, headers, _ = request(self.app.httpd, "GET", "/auth/login", {"Purpose": "not-prefetch"})
+        self.assertEqual(status, 302)
+        self.assertEqual(len(set_cookies(headers)), 1)
+
+    def test_robots_disallows_crawling(self):
+        for method, expected_body in (("GET", b"User-agent: *\nDisallow: /\n"), ("HEAD", b"")):
+            with self.subTest(method=method):
+                status, headers, body = request(self.app.httpd, method, "/robots.txt")
+                self.assertEqual((status, body), (200, expected_body))
+                self.assertEqual(set_cookies(headers), {})
+                self.assertEqual(dict(headers)["Content-Type"], "text/plain; charset=utf-8")
 
     def test_security_headers_are_on_every_response(self):
         cookie = {"Cookie": self.app.session()}
@@ -982,6 +1080,165 @@ class EndToEnd(unittest.TestCase):
             self.assertGreaterEqual(len(verifier), 43)
             self.assertEqual(b64u(hashlib.sha256(verifier.encode()).digest()), query["code_challenge"])
 
+    def test_login_only_forwards_the_first_prompt_when_it_is_login(self):
+        for suffix, expected in (
+            ("", None), ("?prompt=login", ["login"]), ("?prompt=evil", None),
+            ("?prompt=Login", None), ("?prompt=none&prompt=login", None), ("?prompt=&prompt=login", None),
+        ):
+            with self.subTest(suffix=suffix):
+                status, headers, _ = request(self.app.httpd, "GET", "/auth/login" + suffix)
+                self.assertEqual(status, 302)
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(dict(headers)["Location"]).query)
+                self.assertEqual(query.get("prompt"), expected)
+        client = self.app.config.oidc_client
+        url = client.authorization_url("state", "nonce", "verifier", prompt="none&scope=email")
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        self.assertNotIn("prompt", query)
+        self.assertEqual(query["scope"], ["openid profile"])
+
+    def assert_ticket_deleted(self, headers, name):
+        cookies = set_cookies(headers)
+        cookies.pop(server.SESSION_COOKIE, None)
+        self.assertEqual(cookies, {
+            name: ("", f"{name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"),
+        })
+
+    def test_logins_from_the_same_cookie_snapshot_complete_independently(self):
+        jar = {}
+        first_code, first_headers, first = self.app.prepare_login(self.mint_google, jar)
+        second_code, second_headers, second = self.app.prepare_login(self.mint_google, jar)
+        for headers in (first_headers, second_headers):
+            apply_set_cookies(jar, headers)
+        self.assertEqual(len(jar), 2)
+
+        for code, headers, query in ((first_code, first_headers, first), (second_code, second_headers, second)):
+            with self.subTest(state=query["state"]):
+                name = server.LOGIN_COOKIE + "_" + query["state"][:12]
+                value, raw = set_cookies(headers)[name]
+                self.assertRegex(name, r"^__Host-boletim_login_[A-Za-z0-9_-]{12}$")
+                self.assertTrue(value)
+                self.assertNotIn("Domain=", raw)
+                for attribute in ("Path=/", "HttpOnly", "Secure", "SameSite=Lax", "Max-Age=600"):
+                    self.assertIn(attribute, raw)
+                status, callback_headers, _ = self.app.complete_login(code, query["state"], jar)
+                self.assertEqual((status, dict(callback_headers).get("Location")), (302, "/"))
+                self.assert_ticket_deleted(callback_headers, name)
+                apply_set_cookies(jar, callback_headers)
+
+        before = len(self.idp.token_requests)
+        self.assertEqual(self.app.complete_login(first_code, first["state"], jar)[0], 401)
+        self.assertEqual(len(self.idp.token_requests), before)
+
+    def test_new_login_survives_a_pending_callback(self):
+        first_code, headers, first = self.app.prepare_login(self.mint_google)
+        jar = {}
+        apply_set_cookies(jar, headers)
+        first_name = next(iter(jar))
+        client = self.app.config.oidc_client
+        exchange = client.exchange_code
+        entered, release = threading.Event(), threading.Event()
+
+        def pause_exchange(code, verifier):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test did not release token exchange")
+            return exchange(code, verifier)
+
+        with mock.patch.object(client, "exchange_code", side_effect=pause_exchange), \
+                concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(self.app.complete_login, first_code, first["state"], jar.copy())
+            try:
+                self.assertTrue(entered.wait(5), "callback did not reach token exchange")
+                second_code, headers, second = self.app.prepare_login(self.mint_google, jar)
+                apply_set_cookies(jar, headers)
+            finally:
+                release.set()
+            status, headers, _ = pending.result(timeout=5)
+        self.assertEqual((status, dict(headers).get("Location")), (302, "/"))
+        apply_set_cookies(jar, headers)
+        status, second_headers, _ = self.app.complete_login(second_code, second["state"], jar)
+        self.assertEqual((status, dict(second_headers).get("Location")), (302, "/"))
+        self.assert_ticket_deleted(headers, first_name)
+
+    def test_seventh_login_evicts_only_the_oldest_ticket(self):
+        jar = {}
+        logins = []
+        for _ in range(7):
+            code, headers, query = self.app.prepare_login(self.mint_google, jar)
+            apply_set_cookies(jar, headers)
+            logins.append((code, query["state"]))
+        self.assertEqual(len(jar), 6)
+        self.assertLess(len(cookie_headers(jar)["Cookie"]), 1500)
+        code, state = logins.pop(0)
+        oldest = server.LOGIN_COOKIE + "_" + state[:12]
+        newest = server.LOGIN_COOKIE + "_" + logins[-1][1][:12]
+        cookies = set_cookies(headers)
+        self.assertEqual(set(cookies), {oldest, newest})
+        self.assertIn("Max-Age=0", cookies[oldest][1])
+        status, headers, _ = self.app.complete_login(code, state, jar)
+        self.assertEqual(status, 401)
+        self.assertEqual(set_cookies(headers), {})
+        for code, state in logins:
+            status, headers, _ = self.app.complete_login(code, state, jar)
+            self.assertEqual((status, dict(headers).get("Location")), (302, "/"))
+            apply_set_cookies(jar, headers)
+        self.assertEqual(set(jar), {server.SESSION_COOKIE})
+
+    def test_login_prunes_invalid_and_expired_cookies_from_its_snapshot(self):
+        old_code, _, old = self.app.prepare_login(self.mint_google)
+        fresh_code, fresh_headers, fresh = self.app.prepare_login(self.mint_google)
+        stale = {"state": old["state"], "nonce": old["nonce"], "exp": time.time() - 1}
+        stale_name = server.LOGIN_COOKIE + "_" + old["state"][:12]
+        bad_name = server.LOGIN_COOKIE + "_AAAAAAAAAAAA"
+        jar = {stale_name: self.app.config.signer.sign("login", stale), bad_name: "malformed-cookie"}
+        apply_set_cookies(jar, fresh_headers)
+        self.assertEqual(self.app.complete_login(old_code, old["state"], jar)[0], 401)
+
+        code, headers, query = self.app.prepare_login(self.mint_google, jar)
+        self.assertEqual({name for name, (value, _) in set_cookies(headers).items() if not value},
+                         {stale_name, bad_name})
+        apply_set_cookies(jar, headers)
+        self.assertEqual(len(jar), 2)
+        self.assertEqual(self.app.complete_login(fresh_code, fresh["state"], jar)[0], 302)
+        self.assertEqual(self.app.complete_login(code, query["state"], jar)[0], 302)
+
+    def test_legacy_flat_cookie_can_complete_alongside_a_new_login(self):
+        code, _, query = self.app.prepare_login(self.mint_google)
+        legacy = {"state": query["state"], "nonce": query["nonce"], "exp": time.time() + 600}
+        jar = {server.LOGIN_COOKIE: self.app.config.signer.sign("login", legacy)}
+        new_code, headers, new = self.app.prepare_login(self.mint_google, jar)
+        apply_set_cookies(jar, headers)
+        status, headers, _ = self.app.complete_login(code, query["state"], jar)
+        self.assertEqual((status, dict(headers).get("Location")), (302, "/"))
+        self.assert_ticket_deleted(headers, server.LOGIN_COOKIE)
+        apply_set_cookies(jar, headers)
+        self.assertEqual(self.app.complete_login(new_code, new["state"], jar)[0], 302)
+
+    def test_matched_denials_preserve_the_other_tab_and_clear_the_session(self):
+        for expected, denied_token in (
+            (401, lambda grant: mint(self.claims(grant), tamper="signature")),
+            (403, lambda grant: mint(self.claims(grant, sign_in_method="password"))),
+        ):
+            with self.subTest(status=expected):
+                first_code, headers, first = self.app.prepare_login(denied_token)
+                jar = {}
+                apply_set_cookies(jar, headers)
+                first_name = next(iter(jar))
+                second_code, headers, second = self.app.prepare_login(self.mint_google, jar)
+                apply_set_cookies(jar, headers)
+                jar[server.SESSION_COOKIE] = self.app.session().split("=", 1)[1]
+                status, headers, _ = self.app.complete_login(first_code, first["state"], jar)
+                self.assertEqual(status, expected)
+                cookies = set_cookies(headers)
+                self.assertEqual(cookies[server.SESSION_COOKIE][0], "")
+                self.assertIn("Max-Age=0", cookies[server.SESSION_COOKIE][1])
+                self.assert_ticket_deleted(headers, first_name)
+                apply_set_cookies(jar, headers)
+                before = len(self.idp.token_requests)
+                self.assertEqual(self.app.complete_login(first_code, first["state"], jar)[0], 401)
+                self.assertEqual(len(self.idp.token_requests), before)
+                self.assertEqual(self.app.complete_login(second_code, second["state"], jar)[0], 302)
+
     def test_tampered_token_signature_is_refused(self):
         self.assert_refused(401, lambda g: mint(self.claims(g), tamper="signature"))
         self.assert_refused(401, lambda g: mint(self.claims(g, verified_domain="outside.example"), tamper="payload"))
@@ -1001,6 +1258,8 @@ class EndToEnd(unittest.TestCase):
     def test_missing_sign_in_method_is_forbidden(self):
         page = self.assert_refused(403, lambda g: mint(self.claims(g, sign_in_method=None)))
         self.assertIn("Acesso negado", page)
+        self.assertIn('<a href="/auth/login">Tentar de novo</a>', page)
+        self.assertIn('<a href="/auth/login?prompt=login">Entrar com Google Workspace</a>', page)
 
     def test_non_google_sign_in_methods_are_forbidden(self):
         for method in ("password", "magic_link"):
@@ -1020,34 +1279,139 @@ class EndToEnd(unittest.TestCase):
         self.assert_refused(403, lambda g: mint(self.claims(g, email="pessoa@" + DOMAIN_A, email_verified=False)))
         self.assert_refused(403, lambda g: mint(self.claims(g, email="pessoa@outside.example", email_verified=True)))
 
-    def test_state_mismatch_missing_ticket_and_code_replay_are_refused(self):
-        def good(grant):
-            return mint(self.claims(grant))
+    def test_passkey_with_a_fresh_linked_domain_creates_a_session(self):
+        status, headers, _, _ = self.app.login(self.mint_passkey)
+        self.assertEqual((status, dict(headers).get("Location")), (302, "/"))
+        session = set_cookies(headers)[server.SESSION_COOKIE][0]
+        status, _, body = request(self.app.httpd, "GET", "/api/snapshot", {
+            "Cookie": "%s=%s" % (server.SESSION_COOKIE, session),
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["viewer"]["domain"], DOMAIN_A)
 
-        status, headers, _, _ = self.app.login(good, state_override="attacker-state")
-        self.assertEqual(status, 401)
-        self.assertEqual(set_cookies(headers).get(server.SESSION_COOKIE, ("", ""))[0], "")
-        status, headers, _, _ = self.app.login(good, send_ticket=False)
-        self.assertEqual(status, 401)
-        status, _, _ = request(self.app.httpd, "GET", "/auth/callback?code=x&state=y")
-        self.assertEqual(status, 401)
-        code, ticket, query = self.app.prepare_login(good)
-        callback = "/auth/callback?" + urllib.parse.urlencode({"code": code, "state": query["state"]})
-        self.assertEqual(request(self.app.httpd, "GET", callback, ticket)[0], 302)
-        status, headers, _ = request(self.app.httpd, "GET", callback, ticket)
+    def test_required_passkey_uses_linked_domain_evidence(self):
+        app = ServerFixture(self.idp, extra_env={"OIDC_REQUIRED_SIGN_IN_METHOD": "passkey"})
+        self.addCleanup(app.close)
+        with self.subTest(evidence="fresh linked domain"):
+            status, headers, _, _ = app.login(self.mint_passkey)
+            self.assertEqual((status, dict(headers).get("Location")), (302, "/"))
+            self.assertTrue(set_cookies(headers)[server.SESSION_COOKIE][0])
+        for mint_token, reason in (
+            (self.mint_google, "sign-in method is missing or not accepted"),
+            (lambda g: self.mint_passkey(g, verified_domain=DOMAIN_A, amr=None),
+             "passkey amr missing webauthn"),
+            (lambda g: self.mint_passkey(g, verified_domain=DOMAIN_A, linked_domain_verified_at=time.time() - 604801),
+             "linked domain verification has expired"),
+        ):
+            with self.subTest(reason=reason), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                status, headers, _, _ = app.login(mint_token)
+                self.assertEqual(status, 403)
+                self.assertEqual(set_cookies(headers)[server.SESSION_COOKIE][0], "")
+                self.assertIn(reason, stderr.getvalue())
+
+    def test_required_passkey_is_disabled_by_a_zero_linked_domain_max_age(self):
+        app = ServerFixture(self.idp, extra_env={
+            "OIDC_REQUIRED_SIGN_IN_METHOD": "passkey",
+            "OIDC_LINKED_DOMAIN_MAX_AGE_SECONDS": "0",
+        })
+        self.addCleanup(app.close)
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            status, headers, _, _ = app.login(lambda g: self.mint_passkey(g, verified_domain=DOMAIN_A))
+        self.assertEqual(status, 403)
+        self.assertEqual(set_cookies(headers)[server.SESSION_COOKIE][0], "")
+        self.assertIn("sign-in method is missing or not accepted", stderr.getvalue())
+
+    def test_passkey_denies_missing_or_invalid_evidence(self):
+        for label, changes, reason in (
+            ("missing amr", {"amr": None}, "passkey amr missing webauthn"),
+            ("string amr", {"amr": "webauthn"}, "passkey amr missing webauthn"),
+            ("empty amr", {"amr": []}, "passkey amr missing webauthn"),
+            ("password amr", {"amr": ["pwd"]}, "passkey amr missing webauthn"),
+            ("case mismatch", {"amr": ["WebAuthn"]}, "passkey amr missing webauthn"),
+            ("live domain only", {"linked_verified_domain": None, "verified_domain": DOMAIN_A},
+             "linked verified domain is missing"),
+            ("blank domain", {"linked_verified_domain": " "}, "linked verified domain is missing"),
+            ("non-string domain", {"linked_verified_domain": [DOMAIN_A]}, "linked verified domain is missing"),
+            ("unlisted domain", {"linked_verified_domain": "outside.example"}, "linked verified domain is not allowed"),
+            ("unverified email", {"email_verified": False}, "e-mail is not verified"),
+            ("null email", {"email": None}, "malformed e-mail claim"),
+            ("different email domain", {"email": "viewer@" + DOMAIN_B, "email_verified": True},
+             "e-mail domain differs from the verified domain"),
+        ):
+            with self.subTest(label=label):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assert_refused(403, lambda g: self.mint_passkey(g, **changes))
+                self.assertIn(reason, stderr.getvalue())
+
+    def test_passkey_denies_invalid_and_stale_timestamps(self):
+        now = time.time()
+        for label, timestamp in (
+            ("missing", None), ("boolean", True), ("NaN", float("nan")), ("infinite", float("inf")),
+            ("zero", 0), ("negative", -1), ("numeric string", str(now)), ("huge integer", 10 ** 400),
+            ("future", now + 120), ("stale", now - 604801),
+        ):
+            with self.subTest(label=label):
+                self.assert_refused(403, lambda g: self.mint_passkey(g, linked_domain_verified_at=timestamp))
+
+    def test_unused_state_reports_distinct_reasons_without_logging_cookie_or_code(self):
+        code, headers, query = self.app.prepare_login(self.mint_google)
+        active = {}
+        apply_set_cookies(active, headers)
+        signer = self.app.config.signer
+        expired = {"state": query["state"], "nonce": query["nonce"], "exp": time.time() - 1}
+        name, signed = next(iter(active.items()))
+        body, mac = signed.split(".")
+        different = "B" if mac[0] == "A" else "A"
+        invalid_mac = body + "." + different + mac[1:]
+        bad_tag = "B" if name.endswith("A") else "A"
+        invalid = {name[:-1] + bad_tag: signed}
+        for reason, jar in (
+            ("login ticket cookie is missing", {server.SESSION_COOKIE: "existing-session"}),
+            ("login ticket cookie is invalid", {name: "malformed-cookie"}),
+            ("login ticket cookie is invalid", {name: invalid_mac}),
+            ("login ticket cookie is invalid", {name: signed + "!!!!"}),
+            ("login ticket cookie is invalid", {name: signer.sign("login", {"exp": False})}),
+            ("login ticket cookie is invalid", invalid),
+            ("login ticket is expired", {**invalid, name: signer.sign("login", expired)}),
+            ("login state did not match any active ticket", active),
+        ):
+            with self.subTest(reason=reason):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    status, headers, body = self.app.complete_login(code, "other-state", jar)
+                self.assertEqual(status, 401)
+                self.assertEqual(set_cookies(headers), {})
+                self.assertEqual(stderr.getvalue().strip(), "auth refused (401): " + reason)
+                self.assertIn(b'<a href="/auth/login">Tentar de novo</a>', body)
+                self.assertIn(b'<a href="/auth/login?prompt=login">Entrar com Google Workspace</a>', body)
+        self.assertEqual(self.app.complete_login(code, query["state"], active)[0], 302)
+
+    def test_consumed_provider_code_is_refused_even_with_the_original_cookie(self):
+        code, headers, query = self.app.prepare_login(self.mint_google)
+        jar = {}
+        apply_set_cookies(jar, headers)
+        self.assertEqual(self.app.complete_login(code, query["state"], jar)[0], 302)
+        status, headers, _ = self.app.complete_login(code, query["state"], jar)
         self.assertEqual(status, 401)
         self.assertEqual(set_cookies(headers).get(server.SESSION_COOKIE, ("", ""))[0], "")
 
     def test_logout_clears_the_session(self):
-        cookie = self.app.session()
+        _, login_headers, query = self.app.prepare_login(self.mint_google)
+        jar = dict([self.app.session().split("=", 1)])
+        apply_set_cookies(jar, login_headers)
+        jar[server.LOGIN_COOKIE] = "legacy-ticket"
+        cookie = cookie_headers(jar)
         status, headers, _ = request(
             self.app.httpd, "POST", "/auth/logout",
-            {"Cookie": cookie, "Content-Length": "0", "Origin": self.app.config.public_base_url},
+            {**cookie, "Content-Length": "0", "Origin": self.app.config.public_base_url},
         )
         self.assertEqual((status, dict(headers).get("Location")), (303, "/auth/logged-out"))
         self.assertEqual(set_cookies(headers)[server.SESSION_COOKIE][0], "")
+        self.assertEqual(set_cookies(headers)[server.LOGIN_COOKIE][0], "")
+        self.assertEqual(set_cookies(headers)[server.LOGIN_COOKIE + "_" + query["state"][:12]][0], "")
         status, _, _ = request(
-            self.app.httpd, "POST", "/auth/logout", {"Cookie": cookie, "Content-Length": "0", "Origin": "https://evil.example"}
+            self.app.httpd, "POST", "/auth/logout", {**cookie, "Content-Length": "0", "Origin": "https://evil.example"}
         )
         self.assertEqual(status, 403)
 
@@ -1224,6 +1588,37 @@ class FailClosedConfiguration(unittest.TestCase):
         self.assertEqual(request(app.httpd, "GET", "/readyz")[0], 503)
         for path in ("/", "/api/snapshot", "/events", "/auth/login", "/auth/callback?code=a&state=b"):
             self.assertEqual(request(app.httpd, "GET", path)[0], 503, path)
+
+    def test_invalid_linked_domain_max_age_prevents_readiness(self):
+        for value in ("-1", "abc", "", "+1", "1_000", "1.5", " 60 "):
+            with self.subTest(value=value):
+                app = self.start(extra_env={"OIDC_LINKED_DOMAIN_MAX_AGE_SECONDS": value})
+                self.assertEqual(
+                    app.config.config_error, "OIDC_LINKED_DOMAIN_MAX_AGE_SECONDS must be a non-negative integer"
+                )
+                self.assertEqual(request(app.httpd, "GET", "/readyz")[0], 503)
+                self.assertEqual(request(app.httpd, "GET", "/auth/login")[0], 503)
+                session = app.config.signer.sign("session", {"domain": DOMAIN_A, "exp": time.time() + 60})
+                cookie = {"Cookie": "%s=%s" % (server.SESSION_COOKIE, session)}
+                self.assertEqual(request(app.httpd, "GET", "/api/snapshot", cookie)[0], 503)
+
+    def test_linked_domain_max_age_is_applied_without_affecting_google(self):
+        def passkey(grant):
+            return mint(base_claims(self.idp.issuer, self.idp.client_id, grant["nonce"], **{
+                NS + "sign_in_method": "passkey",
+                NS + "verified_domain": None,
+                NS + "linked_verified_domain": DOMAIN_A,
+                NS + "linked_domain_verified_at": int(time.time()) - 20,
+                "amr": ["webauthn"],
+            }))
+
+        for max_age, expected in (("0", 403), ("10", 403), ("60", 302)):
+            with self.subTest(max_age=max_age):
+                app = self.start(extra_env={"OIDC_LINKED_DOMAIN_MAX_AGE_SECONDS": max_age})
+                self.assertEqual(request(app.httpd, "GET", "/readyz")[0], 200)
+                self.assertEqual(app.login(passkey)[0], expected)
+                google = {"Cookie": app.session()}
+                self.assertEqual(request(app.httpd, "GET", "/api/snapshot", google)[0], 200)
 
     def test_missing_secrets_mean_not_ready_and_no_names_in_the_answer(self):
         app = self.start(secrets=["OIDC_CLIENT_ID", "INGEST_TOKEN"])
