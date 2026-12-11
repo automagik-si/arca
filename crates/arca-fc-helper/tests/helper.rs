@@ -457,6 +457,39 @@ fn class_key_tracks_image_contents_not_mtime() {
 }
 
 #[test]
+fn key_falls_back_when_the_digest_cache_is_unusable() {
+    let lab = Lab::user();
+    fs::write(lab.dir.join("images/vmlinux"), b"kernel").unwrap();
+    fs::write(lab.dir.join("images/root.ext4"), b"image").unwrap();
+    let key = || {
+        let output = lab.helper(&["key", "pool", "vmlinux", "root.ext4", "2", "4096", BOOT]);
+        assert!(output.status.success(), "{output:?}");
+        text(&output)
+    };
+    let expected = key();
+    let cache = lab.store().join(".snapshot-digests-v1");
+    fs::write(&cache, b"invalid cache").unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(key(), expected);
+
+    const OVERSIZED: u64 = 2 * 1024 * 1024;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&cache)
+        .unwrap()
+        .set_len(OVERSIZED)
+        .unwrap();
+    assert_eq!(key(), expected);
+
+    let target = lab.dir.join("outside-store");
+    fs::write(&target, b"target bytes").unwrap();
+    fs::remove_file(&cache).unwrap();
+    std::os::unix::fs::symlink(&target, &cache).unwrap();
+    assert_eq!(key(), expected);
+    assert_eq!(fs::read(&target).unwrap(), b"target bytes");
+}
+
+#[test]
 fn folders_another_user_may_write_are_refused() {
     let lab = Lab::user();
     assert!(lab.helper(&["list", "acme"]).status.success());

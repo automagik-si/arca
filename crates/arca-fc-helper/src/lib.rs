@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+mod digest_cache;
 mod workload;
 pub mod workspace;
 pub use workload::{WORKLOAD_DATA_DISK, WorkloadData, WorkloadImage, WorkloadImageFormat};
@@ -898,26 +899,6 @@ fn with_input(program: &str, args: &[&str], input: &str) -> Result<(), String> {
     }
 }
 
-fn stamp(path: &Path) -> Result<String, String> {
-    let error_at = |error: io::Error| format!("{}: {error}", path.display());
-    let mut file = fs::File::open(path).map_err(error_at)?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => hash.update(&buffer[..count]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error_at(error)),
-        }
-    }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
 /// What a class's snapshot is made from and restored on: a change to any of it makes a new snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyInputs {
@@ -1002,10 +983,15 @@ pub fn key_inputs(
     mib: u64,
     boot: &str,
 ) -> Result<KeyInputs, String> {
+    let mut cache = digest_cache::DigestCache::open(&settings.store);
+    let firecracker = cache.stamp(&settings.firecracker)?;
+    let kernel = cache.stamp(&settings.images.join(kernel))?;
+    let rootfs = cache.stamp(&settings.images.join(rootfs))?;
+    cache.save();
     Ok(KeyInputs {
-        firecracker: stamp(&settings.firecracker)?,
-        kernel: stamp(&settings.images.join(kernel))?,
-        rootfs: stamp(&settings.images.join(rootfs))?,
+        firecracker,
+        kernel,
+        rootfs,
         cpus,
         mib,
         host_kernel: fs::read_to_string("/proc/sys/kernel/osrelease")
