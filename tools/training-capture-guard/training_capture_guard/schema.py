@@ -5,12 +5,14 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import chain
 
 from . import Rejected
 from .detectors import detect
 
 HEX64 = re.compile(r"[0-9a-f]{64}")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+PARTICIPANT = r"participant_[1-9][0-9]{0,2}"
 
 
 def canonical(value):
@@ -65,6 +67,26 @@ class Text:
     value: str
     locked: str = ""
     replacement: str = ""
+    placeholders: list = field(default_factory=list)
+
+    def mask(self, edits):
+        spans = iter(self.placeholders)
+        span = next(spans, None)
+        parts, inserted = [], []
+        cursor = offset = 0
+        # The final empty edit copies the suffix and its unchanged spans.
+        for start, end, replacement in chain(edits, [(len(self.value), len(self.value), "")]):
+            while span is not None and span[0] < start:
+                if cursor <= span[0] and span[1] <= start:
+                    inserted.append((span[0] + offset, span[1] + offset))
+                span = next(spans, None)
+            parts.extend((self.value[cursor:start], replacement))
+            if replacement:
+                inserted.append((start + offset, start + offset + len(replacement)))
+            offset += len(replacement) - (end - start)
+            cursor = end
+        self.value = "".join(parts)
+        self.placeholders = inserted
 
 
 @dataclass(frozen=True)
@@ -217,7 +239,7 @@ class Capture:
                         raise Rejected("multimodal_part") from None
                     raise
                 if rule is REQUEST.fields["messages"][0] and key == "name" and content:
-                    if self.cleaned and not re.fullmatch(r"participant_[1-9][0-9]*", content):
+                    if self.cleaned and not re.fullmatch(PARTICIPANT, content):
                         raise Rejected("invalid_value")
                     if not self.cleaned:
                         output[key].replacement = self.participants.setdefault(

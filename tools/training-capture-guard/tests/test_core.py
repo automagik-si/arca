@@ -2,6 +2,7 @@ import hashlib
 import json
 import random
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -20,6 +21,12 @@ from training_capture_guard.schema import canonical
 
 EMAIL = "sample@example.invalid"
 PRIVATE = "Synthetic Subject"
+PLACEHOLDER_LOOKALIKES = (
+    "[CPF_" + "529" "982" "24725]",
+    "[CREDIT_CARD_" + "4111" + "1111" * 3 + "]",
+    "participant_" + "119" "1234" "5678",
+    "[EMAIL_" + "529" "982" "24725]",
+)
 PROMPT_SHA = "75a171e845bfa0fa5b623aa225bf0a64a5a2d9da913cd718371a6effb917d31e"
 
 
@@ -152,6 +159,11 @@ class NormalizationTests(unittest.TestCase):
 
 
 class DetectorTests(unittest.TestCase):
+    def test_long_non_email_run(self):
+        start = time.perf_counter()
+        self.assertEqual(detect("aX_0-" * 12_000), set())
+        self.assertLess(time.perf_counter() - start, 0.5)
+
     def test_identifier_checksums_and_formats(self):
         cases = {
             "cpf": ["000.000.000-00", "".join(map(str, range(1, 10))) + "09"],
@@ -247,6 +259,15 @@ class GuardTests(unittest.TestCase):
         backend = StubZeloBackend({PRIVATE: "MASK\nperson_name: " + PRIVATE,
                                   "[PERSON_NAME_1]": "MASK\nperson_name: [PERSON_NAME_1]"})
         self.assertIn("[PERSON_NAME_1]", canonical(guarded(raw(PRIVATE), backend)))
+
+    def test_model_can_mask_raw_placeholder_lookalike(self):
+        backend = StubZeloBackend({
+            "Prelude [PERSON_NAME_12]": "MASK\nperson_name: [PERSON_NAME_12]",
+            "Prelude [PERSON_NAME_1]": "MASK\nperson_name: Prelude\nperson_name: [PERSON_NAME_1]",
+            "[PERSON_NAME_2] [PERSON_NAME_1]": "MASK\nperson_name: [PERSON_NAME_1]\nperson_name: [PERSON_NAME_2]",
+        })
+        result = guarded(raw("Prelude [PERSON_NAME_12]"), backend)
+        self.assertEqual(result["request"]["messages"][0]["content"], "[PERSON_NAME_2] [PERSON_NAME_1]")
 
     def test_empty_coverage(self):
         with self.assertRaisesRegex(Rejected, "^no_zelo_coverage$"):

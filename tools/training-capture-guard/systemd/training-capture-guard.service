@@ -17,11 +17,16 @@ MemorySwapMax=0
 OOMScoreAdjust=900
 OOMPolicy=stop
 Restart=no
+TimeoutStartSec=7500
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+# Drop-ins can add BindReadOnlyPaths= for a read-only model store.
+ProtectHome=tmpfs
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=256M
+TemporaryFileSystem=/var/tmp:rw,nosuid,nodev,noexec,size=64M
+InaccessiblePaths=/dev/shm
 LimitCORE=0
 ReadOnlyPaths=%S/training-capture/raw
 ReadWritePaths=%S/training-capture/cleaned %S/training-capture/quarantine

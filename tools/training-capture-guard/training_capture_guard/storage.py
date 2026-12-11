@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import Rejected
+from .schema import HEX64
 
 OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 MAX_RECORD_BYTES = 16 * 1024 * 1024
@@ -108,6 +109,14 @@ def days(parent):
                 yield name
         except ValueError:
             continue
+
+
+def records(parent, device, suffix):
+    for day in days(parent):
+        with directory(day, parent, device) as child:
+            for name in sorted(os.listdir(child)):
+                if name.endswith(suffix) and HEX64.fullmatch(record_id := name.removesuffix(suffix)):
+                    yield day, record_id, child
 
 
 def remove(parent, name):

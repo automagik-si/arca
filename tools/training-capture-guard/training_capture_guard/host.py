@@ -84,7 +84,16 @@ class HostSafetyPolicy:
                 or not 0 < self.max_wall_seconds < math.inf or not 0 < self.health_max_age_seconds < math.inf):
             raise ValueError("invalid_limits")
 
-    def stop_reason(self, metrics, start, baseline, scanned, *, preflight=False):
+    @staticmethod
+    def wall_stop_reason(metrics, deadline):
+        try:
+            if metrics.monotonic() >= deadline:
+                return "stopped_wall_cap"
+        except (OSError, ValueError, TypeError, IndexError):
+            return "stopped_metrics_unavailable"
+        return None
+
+    def stop_reason(self, metrics, deadline, baseline, *, preflight=False):
         try:
             if metrics.mem_available() < (36 if preflight else 30) * GIB:
                 return "deferred_low_mem" if preflight else "stopped_low_mem"
@@ -98,10 +107,6 @@ class HostSafetyPolicy:
                     return "stopped_unhealthy"
             if metrics.oom_kill() != baseline:
                 return "stopped_oom"
-            if scanned >= self.max_records_per_run:
-                return "stopped_record_cap"
-            if metrics.monotonic() - start >= self.max_wall_seconds:
-                return "stopped_wall_cap"
         except (OSError, ValueError, TypeError, IndexError):
             return "stopped_metrics_unavailable"
-        return None
+        return self.wall_stop_reason(metrics, deadline)

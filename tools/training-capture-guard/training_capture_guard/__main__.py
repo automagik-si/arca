@@ -31,7 +31,10 @@ def _options(argv):
     backend = parser.add_mutually_exclusive_group()
     backend.add_argument("--stub-ok", action="store_true")
     backend.add_argument("--backend", help="trusted local module:factory")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.stub_ok and not (args.test_no_luks or args.dry_run):
+        parser.error("stub_requires_test_or_dry_run")
+    return args
 
 
 def _run(argv):

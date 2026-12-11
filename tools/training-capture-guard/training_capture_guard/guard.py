@@ -2,9 +2,11 @@
 
 import hashlib
 import re
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import groupby
 from pathlib import Path
 from unicodedata import unidata_version
 
@@ -13,12 +15,12 @@ from .backend import (ZELO_GUARD_TYPES, ZELO_SYSTEM_PROMPT, TruncatedGeneration,
                       build_user_prompt, parse_zelo_strict)
 from .detectors import RULES, detect
 from .normalize import VIEWS, chunk_ranges, clusters, norm, rebase, retry_ranges
-from .schema import CAPTURE, HEX64, Capture, Text, canonical, embedded_json, render, strict_json
+from .schema import CAPTURE, HEX64, PARTICIPANT, Capture, Text, canonical, embedded_json, render, strict_json
 
 SCHEMA_VERSION = "tc.cleaned.v1"
 TYPES = (*ZELO_GUARD_TYPES, *sorted({kind for kind, _, _ in RULES} - set(ZELO_GUARD_TYPES)))
 PRECEDENCE = {kind: index for index, kind in enumerate(TYPES)}
-PLACEHOLDER = re.compile(r"\[(?:" + "|".join(TYPES).upper() + r")_[1-9][0-9]*\]|\bparticipant_[1-9][0-9]*\b")
+PLACEHOLDER = re.compile(r"\[(?:" + "|".join(TYPES).upper() + r")_[1-9][0-9]{0,2}\]|\b" + PARTICIPANT + r"\b")
 
 
 def digest(data):
@@ -45,6 +47,7 @@ def policy(backend):
 class Unit:
     direction: str
     parts: list
+    cleaned: bool = False
     text: str = field(init=False)
     regions: list = field(init=False)
     breaks: tuple = field(init=False)
@@ -66,10 +69,15 @@ class Unit:
             raise Rejected("item_too_large")
         self.breaks = tuple(end for _, end, _ in self.regions[:-1])
         self.views = [norm(self.text, view, self.breaks) for view in VIEWS]
-        self.placeholders = [match.span() for match in PLACEHOLDER.finditer(self.text)]
+        if self.cleaned:
+            self.placeholders = [match.span() for match in PLACEHOLDER.finditer(self.text)]
+        else:
+            self.placeholders = [(offset + a, offset + b) for offset, _, part in self.regions
+                                 if isinstance(part, Text) for a, b in part.placeholders]
 
     def protected(self, start, end):
-        return any(a <= start < end <= b for a, b in self.placeholders)
+        index = bisect_right(self.placeholders, start, key=lambda span: span[0]) - 1
+        return index >= 0 and end <= self.placeholders[index][1]
 
     def target(self, start, end):
         for a, b, part in self.regions:
@@ -81,7 +89,7 @@ class Unit:
 
 
 def _units(capture):
-    return [Unit(direction, parts) for direction, parts in capture.units]
+    return [Unit(direction, parts, cleaned=capture.cleaned) for direction, parts in capture.units]
 
 
 def _needles(text, breaks=()):
@@ -106,17 +114,21 @@ def _matches(needles, views, boundary=True):
             yield starts[at], ends[end - 1]
 
 
-def _evaluate(backend, unit, start, end, boundaries, retry=True):
+def _evaluate(backend, unit, start, end, boundaries, checkpoint, retry=True):
+    if checkpoint:
+        checkpoint()
     try:
         answer = backend.evaluate(ZELO_SYSTEM_PROMPT, build_user_prompt(unit.text[start:end], unit.direction))
     except TruncatedGeneration:
         if not retry:
             raise Rejected("truncated_generation") from None
         for a, b in retry_ranges(start, end, boundaries):
-            yield from _evaluate(backend, unit, a, b, boundaries, False)
+            yield from _evaluate(backend, unit, a, b, boundaries, checkpoint, False)
         return
     except Exception:
         raise Rejected("backend_error") from None
+    if checkpoint:
+        checkpoint()
     verdict, spans = parse_zelo_strict(answer)
     if verdict in ("BLOCK", "ESCALATE"):
         raise Rejected("verdict_block" if verdict == "BLOCK" else "verdict_escalate")
@@ -164,24 +176,24 @@ def _sweep(units, registry=()):
             raise Rejected("residual_after_verify")
 
 
-def _inspect_embedded(value, registry=(), *, before_masking=False):
+def _inspect_embedded(value, registry=(), *, before_masking=False, cleaned=False):
     """Sweep JSON hidden in plain text too, including escaped keys and string values."""
     if isinstance(value, Text):
         decoded = embedded_json(value.value)
         if decoded is not None:
             parts = []
             Capture().tree(decoded, 0, parts)
-            unit = Unit("outbound", parts)
+            unit = Unit("outbound", parts, cleaned=cleaned)
             if before_masking:
                 detect(unit.text, unit.breaks, unit.views)
             else:
                 _sweep([unit], registry)
     elif isinstance(value, dict):
         for child in value.values():
-            _inspect_embedded(child, registry, before_masking=before_masking)
+            _inspect_embedded(child, registry, before_masking=before_masking, cleaned=cleaned)
     elif isinstance(value, list):
         for child in value:
-            _inspect_embedded(child, registry, before_masking=before_masking)
+            _inspect_embedded(child, registry, before_masking=before_masking, cleaned=cleaned)
 
 
 def prepare_record(record):
@@ -193,7 +205,7 @@ def prepare_record(record):
     return capture, payload, units, detections
 
 
-def guard_record(record, backend, provenance, raw_sha256, *, prepared=None):
+def guard_record(record, backend, provenance, raw_sha256, *, prepared=None, checkpoint=None):
     capture, payload, units, detections = prepared or prepare_record(record)
     request_hash = payload_digest(record["request"]["messages"])
     registry, regex_registry, placeholders = {}, {}, {}
@@ -201,6 +213,8 @@ def guard_record(record, backend, provenance, raw_sha256, *, prepared=None):
     last_seen, calls = {}, 0
     for attempt in range(3):
         if attempt:
+            if checkpoint:
+                checkpoint(between_passes=True)
             units = _units(capture)
             detections = [detect(unit.text, unit.breaks, unit.views) for unit in units]
         reports = [[] for _ in units]
@@ -212,7 +226,7 @@ def guard_record(record, backend, provenance, raw_sha256, *, prepared=None):
                 calls += 1
                 if calls > 2000:
                     raise Rejected("record_too_large")
-                reports[index].extend(_evaluate(backend, unit, start, end, boundaries))
+                reports[index].extend(_evaluate(backend, unit, start, end, boundaries, checkpoint))
             last_seen[index] = unit.text
             if len({(needle, kind) for _, _, needle, kind in reports[index]}) > 64:
                 raise Rejected("over_mask_anomaly")
@@ -254,11 +268,12 @@ def guard_record(record, backend, provenance, raw_sha256, *, prepared=None):
                 masked[kind] += 1
                 if is_fallback:
                     fallback[kind] += 1
-            for part, start, end, replacement in reversed(replacements):
-                part.value = part.value[:start] + replacement + part.value[end:]
+            for part, edits in groupby(replacements, key=lambda edit: edit[0]):
+                part.mask((start, end, replacement) for _, start, end, replacement in edits)
             for part in unit.parts:
                 if isinstance(part, Text) and part.replacement:
                     part.value, part.replacement = part.replacement, ""
+                    part.placeholders = [(0, len(part.value))]
                     changed = True
             changed |= bool(edits)
         if not changed:
@@ -267,6 +282,8 @@ def guard_record(record, backend, provenance, raw_sha256, *, prepared=None):
         raise Rejected("no_fixpoint")
     if not last_seen:
         raise Rejected("no_zelo_coverage")
+    if checkpoint:
+        checkpoint()
     residuals = registry.keys() | regex_registry.keys()
     _sweep(units, residuals)
     _inspect_embedded(payload, residuals)
@@ -316,7 +333,7 @@ def verify_payload(blob, accepted_policy_digests, record_id=None):
     capture = Capture(cleaned=True)
     payload = capture.walk(record, CAPTURE)
     _sweep(_units(capture))
-    _inspect_embedded(payload)
+    _inspect_embedded(payload, cleaned=True)
     return metadata
 
 
