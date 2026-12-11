@@ -741,7 +741,12 @@ class MockIdP:
 def request(httpd, method, path, headers=None, body=None):
     conn = httpd.connection()
     try:
-        conn.request(method, path, body=body, headers=headers or {})
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+        except (BrokenPipeError, ConnectionResetError):
+            if body is None:
+                raise
+            # An early response can still be readable after the body write fails.
         response = conn.getresponse()
         return response.status, response.getheaders(), response.read()
     finally:
