@@ -3333,6 +3333,9 @@ fn action_approval_failure(error: ActionApprovalError) -> CallError {
         ActionApprovalError::Unbound(template) => service_refused(format!(
             "this card was shown before this node bound a create to the content of its template ({template}), so it cannot be approved. Nothing was created and the approval was not used; propose it again"
         )),
+        ActionApprovalError::Stale(why) => service_refused(format!(
+            "{why}. Nothing was changed and the approval was not used; propose it again"
+        )),
         ActionApprovalError::Store(_) => internal(),
     }
 }

@@ -345,6 +345,14 @@ impl ActionKind {
             .is_some_and(|action| action.passkey_only())
     }
 
+    /// Whether the owner must use the passkey card for this proposal of the action with `args`, including for an admin
+    /// token: every proposal of a passkey-only action, and a Firecracker app's move to another image, whose card binds the
+    /// app (`workload`, which only `action_propose` fills in). The grant such an approval arms is consumed only as a
+    /// passkey's.
+    pub fn needs_passkey(self, args: &Value) -> bool {
+        self.passkey_only() || (self == Self::ServiceUpdate && args.get("workload").is_some())
+    }
+
     /// Whether the card says what the action takes of the node: a create from a template does.
     pub fn says_uses(self) -> bool {
         matches!(
@@ -2274,7 +2282,7 @@ impl ActionProposal {
     /// it is neither asked there nor held open for it.
     pub fn for_session(&self) -> bool {
         ActionKind::from_name(&self.action)
-            .is_some_and(|kind| !kind.passkey_only() && !kind.erases(&self.args))
+            .is_some_and(|kind| !kind.needs_passkey(&self.args) && !kind.erases(&self.args))
     }
 
     /// Whether the owner's signed-in session still holds it open at `now`: one it may approve, less than

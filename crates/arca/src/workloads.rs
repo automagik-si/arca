@@ -31,7 +31,9 @@ pub(crate) const ACTIVATION: Duration = Duration::from_secs(60);
 /// and health check get their own time after that, so a large image on a slow link does not eat the boot's.
 pub(crate) const IMAGE_BUILD: Duration = Duration::from_secs(300);
 
-type ImageBuild = Pin<Box<dyn Future<Output = Result<(BuiltImage, ImageConfig), String>> + Send>>;
+/// An app's root image, fetched and built, with the OCI config its start reads.
+pub(crate) type Prepared = (BuiltImage, ImageConfig);
+type ImageBuild = Pin<Box<dyn Future<Output = Result<Prepared, String>> + Send>>;
 /// Where an app's root image comes from: the registry build, or a test's fixture.
 pub(crate) type ImageSource = Arc<dyn Fn(String, PathBuf, Instant) -> ImageBuild + Send + Sync>;
 
@@ -406,15 +408,41 @@ impl Workloads {
     }
 
     /// Fetches and builds an app's image ahead of a start, so an update learns that the image cannot be had before it
-    /// stops anything. The built root stays in the image store, where the start finds it.
+    /// stops anything. The answer is what [`Workloads::start_app_prepared`] starts without asking the registry again.
     pub(crate) fn prepare_app_image(
         &self,
         reference: &str,
         within: Duration,
-    ) -> Result<(), String> {
+    ) -> Result<Prepared, String> {
         self.handle
             .block_on(self.image(reference, Instant::now() + within))
-            .map(drop)
+    }
+
+    /// Whether the app runs pinned: started explicitly (instance_start, or an update of a pinned app), so it keeps its
+    /// slot with no request. An app a request woke, or one that is not running, is not.
+    pub(crate) fn app_pinned(&self, id: &str) -> bool {
+        let live = self.live(id);
+        self.handle.block_on(async move {
+            let state = live.lock().await;
+            state.app.is_some() && state.pinned
+        })
+    }
+
+    /// Wakes the app as a request's activation does (not pinned), then gives the request's lease back as the router does
+    /// once the response ends and before its reaper retires the app: an app a request woke, running unpinned.
+    #[cfg(test)]
+    pub(crate) fn wake_for_request(&self, config: ServiceConfig) -> Result<IpAddr, String> {
+        let id = config.entry_id();
+        let ip = self.handle.block_on(self.wake_app(
+            config,
+            Budget::Shared(Instant::now() + ACTIVATION),
+            false,
+            None,
+        ))?;
+        let live = self.live(&id);
+        self.handle
+            .block_on(async move { live.lock().await.leases = 0 });
+        Ok(ip)
     }
 
     async fn wake_app(
@@ -422,6 +450,7 @@ impl Workloads {
         config: ServiceConfig,
         budget: Budget,
         pinned: bool,
+        prepared: Option<Prepared>,
     ) -> Result<IpAddr, String> {
         let live = self.live(&config.entry_id());
         let mut state = live.lock().await;
@@ -439,7 +468,10 @@ impl Workloads {
             .workload_app
             .as_ref()
             .ok_or("the app has no approved workload settings")?;
-        let (image, oci) = self.image(&spec.image, budget.image()).await?;
+        let (image, oci) = match prepared {
+            Some(prepared) => prepared,
+            None => self.image(&spec.image, budget.image()).await?,
+        };
         // The boot's countdown starts once the image is ready.
         let deadline = budget.boot();
         let secrets = read_secrets(
@@ -543,7 +575,19 @@ impl Workloads {
         boot: Duration,
     ) -> Result<IpAddr, String> {
         self.handle
-            .block_on(self.wake_app(config, Budget::explicit(boot), true))
+            .block_on(self.wake_app(config, Budget::explicit(boot), true, None))
+    }
+
+    /// Starts and pins the app from `prepared`, its image as [`Workloads::prepare_app_image`] built it: the registry is not
+    /// asked again, and the boot and health check have `boot`.
+    pub(crate) fn start_app_prepared(
+        &self,
+        config: ServiceConfig,
+        prepared: Prepared,
+        boot: Duration,
+    ) -> Result<IpAddr, String> {
+        self.handle
+            .block_on(self.wake_app(config, Budget::explicit(boot), true, Some(prepared)))
     }
 
     pub(crate) fn stop_app(&self, id: &str) -> Result<(), String> {
@@ -735,7 +779,7 @@ impl Activator for Activate {
             match &route.backend {
                 ServiceBackend::App(id) => {
                     let app = node.record(id)?;
-                    node.wake_app(app, Budget::Shared(deadline.into_std()), false)
+                    node.wake_app(app, Budget::Shared(deadline.into_std()), false, None)
                         .await
                         .map(arca_router::Instance::App)
                 }
@@ -1423,7 +1467,7 @@ mod tests {
         let deadline = Budget::Shared(Instant::now() + Duration::from_secs(5));
         // An ordinary route lease leaves the pinned app running after release.
         assert_eq!(
-            node.wake_app(config.clone(), deadline, false)
+            node.wake_app(config.clone(), deadline, false, None)
                 .await
                 .unwrap(),
             IpAddr::V4(address)
@@ -1431,7 +1475,7 @@ mod tests {
         node.release_app(&id, true, false).await.unwrap();
         assert_eq!(node.app_address(&id), Some(address));
 
-        node.wake_app(config.clone(), deadline, false)
+        node.wake_app(config.clone(), deadline, false, None)
             .await
             .unwrap();
         node.release_app(&id, true, true).await.unwrap();
@@ -1445,7 +1489,9 @@ mod tests {
         // A subsequent activation must start from the image settings instead of returning the stale IP.
         config.workload_app = None;
         assert_eq!(
-            node.wake_app(config, deadline, false).await.unwrap_err(),
+            node.wake_app(config, deadline, false, None)
+                .await
+                .unwrap_err(),
             "the app has no approved workload settings"
         );
         std::fs::remove_dir_all(state).unwrap();

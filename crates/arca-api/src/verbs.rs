@@ -8090,6 +8090,16 @@ fn service_update_params_base() -> Value {
                 "type": "boolean",
                 "const": true
             },
+            "workload": {
+                "additionalProperties": false,
+                "description": "For a Firecracker app, action_propose fills this in: the app's stable ID and the image the update starts, so the owner's card binds that app and that image and only the owner's passkey approves it. A caller never states it. A card for an app removed and made again under the same name is refused.",
+                "properties": {
+                    "id": {"maxLength": 128, "minLength": 1, "type": "string"},
+                    "image": {"maxLength": 512, "minLength": 1, "type": "string"}
+                },
+                "required": ["id", "image"],
+                "type": "object"
+            },
             "withTemplate": {
                 "description": "Say true to apply these settings from the CURRENT template during the rebuild (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
                 "type": "boolean"

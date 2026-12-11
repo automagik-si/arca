@@ -754,6 +754,25 @@ pub(super) fn firecracker_target(entries: &[Entry], payload: &Value) -> Option<S
         .map(|(_, config)| config)
 }
 
+/// Why an approved `service_update` card no longer names the app it was proposed for, if it does not: the Firecracker app
+/// it bound by stable ID was removed, or another app took its name. `None` for every other proposal.
+pub(crate) fn stale_binding(action: ActionKind, args: &Value, entries: &[Entry]) -> Option<String> {
+    if action != ActionKind::ServiceUpdate {
+        return None;
+    }
+    let bound = args.get("workload")?;
+    let name = args["name"].as_str().unwrap_or_default();
+    match firecracker_target(entries, args) {
+        Some(config) if config.id.is_some() && config.id.as_deref() == bound["id"].as_str() => None,
+        Some(_) => Some(format!(
+            "update service {name}: the Firecracker app this card was proposed for was removed, and another app has its name now"
+        )),
+        None => Some(format!(
+            "update service {name}: the Firecracker app this card was proposed for is gone"
+        )),
+    }
+}
+
 /// What a proposal of `service_update` is held to when it is made, so the owner is never shown a card for an update
 /// the node would refuse: one that mixes `follow` with what it does not go with, or that would erase the service's
 /// data without `eraseData`. Answers the arguments to record. A card that states `eraseData` for a service that has
@@ -764,12 +783,34 @@ pub(super) fn check_proposal(
     entries: &[Entry],
     payload: &Value,
 ) -> Result<Value, CallError> {
-    // A Firecracker app moves to another build of its template's image: the card binds that digest, and nothing an
-    // Incus container update takes. A function is refused.
+    // A Firecracker app moves to another build of its template's image: the card binds that digest, the app's stable
+    // ID and the image the run starts (`workload`), and nothing an Incus container update takes. A function is refused.
+    // The bound app makes the card the owner's passkey's alone.
     if let Some(config) = firecracker_target(entries, payload) {
-        super::workload_handlers::app_update_target(cfg, &config, payload)?;
-        return Ok(payload.clone());
+        let (image, _) = super::workload_handlers::app_update_target(cfg, &config, payload)?;
+        let id = config.id.clone().ok_or_else(internal)?;
+        let mut bound = payload.clone();
+        bound["workload"] = json!({ "id": id, "image": image });
+        return Ok(bound);
     }
+    if payload.get("workload").is_some() {
+        return Err(CallError::Invalid(
+            "workload: action_propose binds it for a Firecracker app of the node's own; it is never stated".into(),
+        ));
+    }
+    // The service must be one the call reaches: a name the node (or the named tenant) does not hold is refused now, so
+    // the owner is never shown a card the run would refuse.
+    let name = payload["name"]
+        .as_str()
+        .ok_or_else(|| CallError::Invalid("name is required".into()))?;
+    let scope = tenants::tenant_arg(cfg, payload, entries)?;
+    let scoped = tenants::scoped_entries(entries, scope.as_ref());
+    let Some((_, config)) = service_entries(&scoped)
+        .into_iter()
+        .find(|(_, config)| config.name == name)
+    else {
+        return Err(service_not_found(format!("service {name}: not found")));
+    };
     if payload.get("settings").is_some() {
         let mut bound = payload.clone();
         bound["changes"] = service_vm_settings::plan(cfg, entries, payload)?.changes;
@@ -788,17 +829,6 @@ pub(super) fn check_proposal(
     let with = with_template(payload)?;
     template_conflicts(payload, with)?;
     let erase = payload.get("eraseData").and_then(Value::as_bool) == Some(true);
-    let Some(name) = payload["name"].as_str() else {
-        return Ok(payload.clone());
-    };
-    let scope = tenants::tenant_arg(cfg, payload, entries)?;
-    let scoped = tenants::scoped_entries(entries, scope.as_ref());
-    let Some((_, config)) = service_entries(&scoped)
-        .into_iter()
-        .find(|(_, config)| config.name == name)
-    else {
-        return Ok(payload.clone());
-    };
     if config.adopted || config.function.is_some() || config.vm.is_some() {
         return Ok(payload.clone());
     }
@@ -1068,6 +1098,12 @@ impl ServiceHandler {
         approved: bool,
     ) -> Result<Value, CallError> {
         let name = service_name(args)?;
+        // Bound only to a Firecracker app's card: one that reaches this container path names an app that is gone.
+        if args.get("workload").is_some() {
+            return Err(refused(format!(
+                "update service {name}: the card names a Firecracker app that is no longer there. Nothing was changed"
+            )));
+        }
         if args.get("updateNow").is_some() {
             return self.update_workspace_now(&name, args, entries);
         }
