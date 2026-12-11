@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.124.0 (2026-12-11)
+
+- feat(workloads): support rollback-safe service_update on Firecracker apps
+
 ## 0.123.0 (2026-12-11)
 
 - feat(storage): add dynamic NVMe thin-pool hot-add and free-space placement (#535)
