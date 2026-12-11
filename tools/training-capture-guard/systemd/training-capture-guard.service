@@ -1,0 +1,32 @@
+[Unit]
+Description=Offline training capture privacy guard
+ConditionPathIsMountPoint=%S/training-capture
+
+[Service]
+Type=oneshot
+User=training-capture
+Group=training-capture
+UMask=0077
+# Configure a trusted local backend in a service override before enabling the timer.
+ExecStart=/usr/bin/python3.12 -I -B -m training_capture_guard --storage-dir %S/training-capture
+CPUQuota=800%
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=14G
+MemorySwapMax=0
+OOMScoreAdjust=900
+OOMPolicy=stop
+Restart=no
+TimeoutStartSec=7500
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Drop-ins can add BindReadOnlyPaths= for a read-only model store.
+ProtectHome=tmpfs
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=256M
+TemporaryFileSystem=/var/tmp:rw,nosuid,nodev,noexec,size=64M
+InaccessiblePaths=/dev/shm
+LimitCORE=0
+ReadOnlyPaths=%S/training-capture/raw
+ReadWritePaths=%S/training-capture/cleaned %S/training-capture/quarantine
