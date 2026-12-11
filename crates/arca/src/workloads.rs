@@ -185,9 +185,10 @@ pub(crate) struct Workloads {
     state: PathBuf,
     live: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Live>>>>,
     registered: Mutex<BTreeSet<String>>,
-    /// Apps whose routes stay off whatever their record says: a rollback could not confirm the record it wrote, so the
-    /// kernel may still hold one that would wake an image that did not come up. Cleared once a later write of the
-    /// record is confirmed.
+    /// Apps whose routes stay off whatever their record says: an update of the app is under way, or one could not
+    /// confirm the record its rollback wrote, so the kernel may hold one that would wake an image that did not come up.
+    /// Each has a marker under `<state>/suppressed-routes`, written before the update changes anything, so a restart
+    /// keeps the routes off too; it is cleared once a later write of the record is confirmed.
     suppressed: Mutex<BTreeSet<String>>,
     listen: SocketAddr,
     pub(crate) router: Router,
@@ -206,6 +207,23 @@ struct Live {
 }
 
 struct Activate(Weak<Workloads>);
+
+/// The directory under the state directory that holds one marker per app whose routes are kept off.
+pub(crate) const SUPPRESSED_ROUTES_DIR: &str = "suppressed-routes";
+
+/// The app `id` as the name of its marker: one path component, never `.` or `..`, and never a name beginning with a
+/// dot, which marks a temporary file.
+fn marker_name(id: &str) -> Result<&str, String> {
+    if id.is_empty() || id.starts_with('.') || id.contains(['/', '\0']) || id.contains("..") {
+        return Err(format!("{id:?} cannot name a route suppression marker"));
+    }
+    Ok(id)
+}
+
+/// Syncs the directory `dir`, so the entries made or removed in it are on disk.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
 
 impl Workloads {
     pub(crate) fn open(
@@ -246,7 +264,7 @@ impl Workloads {
                 .with_edge_peers(config.edge_peers.clone()),
             images: registry_images(),
         });
-        service.suppress_unsettled();
+        service.load_suppressed();
         service.sync();
         Ok(Some(service))
     }
@@ -295,7 +313,7 @@ impl Workloads {
             router: Router::new(Arc::new(Activate(weak.clone()))),
             images,
         });
-        node.suppress_unsettled();
+        node.load_suppressed();
         node
     }
 
@@ -370,36 +388,52 @@ impl Workloads {
         *registered = current;
     }
 
-    /// At startup, before the first [`Workloads::sync`]: keeps off the routes of every app whose update journal is not
-    /// settled, or cannot be read. A rollback that could not confirm its record may have left on disk one that would
-    /// wake an image that did not come up, and a restart reloads it; a start, stop or removal that confirms the app's
-    /// record journals it settled, so the next restart routes it again.
-    fn suppress_unsettled(&self) {
-        let Some(kernel) = self.kernel.upgrade() else {
-            return;
-        };
-        let Ok(kernel) = kernel.lock() else { return };
-        let journal = crate::handlers::service_update::journal_read(&self.state);
+    /// At startup, before the first [`Workloads::sync`]: keeps off the routes of every app with a marker under
+    /// `<state>/suppressed-routes`. An update writes the app's marker before it changes anything and clears it only once
+    /// the app's record is confirmed on disk, as a confirmed start, stop or removal does; so a restart in the middle of
+    /// an update, or after a rollback that could not confirm its record, keeps off routes that could wake an image that
+    /// did not come up. The markers are apart from the update journal, so neither its rotation nor a line in it that
+    /// cannot be read changes which apps they hold. A directory that is there and cannot be read keeps every app's
+    /// routes off.
+    fn load_suppressed(&self) {
+        let dir = self.state.join(SUPPRESSED_ROUTES_DIR);
         let mut suppressed = self.suppressed.lock().expect("route suppression lock");
-        for (_, service) in crate::handlers::service_entries(kernel.entries()) {
-            let id = service.entry_id();
-            if service.runtime == Runtime::Firecracker
-                && service.function.is_none()
-                && journal.as_deref().is_none_or(|text| {
-                    crate::handlers::service_update::journal_text_unsettled(
-                        text,
-                        &id,
-                        &service.name,
-                    )
-                })
-            {
-                suppressed.insert(id);
+        let listed = match std::fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Ok(meta) if meta.is_dir() => std::fs::read_dir(&dir).and_then(|entries| {
+                entries
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<std::io::Result<Vec<_>>>()
+            }),
+            _ => Err(std::io::Error::other("not a directory")),
+        };
+        match listed {
+            Ok(names) => suppressed.extend(
+                names
+                    .iter()
+                    .filter_map(|name| name.to_str())
+                    .filter(|name| marker_name(name).is_ok())
+                    .map(String::from),
+            ),
+            Err(_) => {
+                let Some(kernel) = self.kernel.upgrade() else {
+                    return;
+                };
+                let Ok(kernel) = kernel.lock() else { return };
+                suppressed.extend(
+                    crate::handlers::service_entries(kernel.entries())
+                        .into_iter()
+                        .filter(|(_, service)| {
+                            service.runtime == Runtime::Firecracker && service.function.is_none()
+                        })
+                        .map(|(_, service)| service.entry_id()),
+                );
             }
         }
     }
 
     /// Whether the app `id`'s routes are kept off whatever its record says.
-    pub(crate) fn routes_suppressed(&self, id: &str) -> bool {
+    pub(crate) fn is_suppressed(&self, id: &str) -> bool {
         self.suppressed
             .lock()
             .expect("route suppression lock")
@@ -411,20 +445,75 @@ impl Workloads {
         &self.state
     }
 
-    /// Keeps the app `id`'s routes off, from the next [`Workloads::sync`] on, whatever its record says.
-    pub(crate) fn suppress_routes(&self, id: &str) {
+    /// Keeps the app `id`'s routes off, from the next [`Workloads::sync`] on and across restarts, whatever its record
+    /// says: its marker is written (to a temporary file, synced, renamed, and its directory synced) before the app is
+    /// suppressed in memory. An error means the marker may not be on disk; the app is suppressed in memory once the
+    /// marker's rename has happened, as it may then be on disk.
+    pub(crate) fn suppress_routes(&self, id: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let name = marker_name(id)?;
+        let failed = |error: std::io::Error| {
+            format!("the route suppression marker could not be written: {error}")
+        };
+        let dir = self.state.join(SUPPRESSED_ROUTES_DIR);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(failed)?;
+        let temporary = dir.join(format!(".{name}.tmp"));
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&temporary)
+            .and_then(|mut file| {
+                file.write_all(format!("{id}\n").as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&temporary, dir.join(name)));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(failed(error));
+        }
         self.suppressed
             .lock()
             .expect("route suppression lock")
             .insert(id.into());
+        sync_dir(&dir)
+            .and_then(|()| sync_dir(&self.state))
+            .map_err(failed)
     }
 
-    /// Lets the app `id`'s routes follow its record again, from the next [`Workloads::sync`] on.
-    pub(crate) fn unsuppress_routes(&self, id: &str) {
+    /// Lets the app `id`'s routes follow its record again, from the next [`Workloads::sync`] on: its marker is removed
+    /// and its directory synced, and only then is the app let go in memory. An error leaves it suppressed.
+    pub(crate) fn unsuppress_routes(&self, id: &str) -> Result<(), String> {
+        let name = marker_name(id)?;
+        let failed = |error: std::io::Error| {
+            format!("the route suppression marker could not be removed: {error}")
+        };
+        let dir = self.state.join(SUPPRESSED_ROUTES_DIR);
+        match std::fs::remove_file(dir.join(name)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(failed(error));
+            }
+            _ => {}
+        }
+        match sync_dir(&dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(failed(error));
+            }
+            _ => {}
+        }
         self.suppressed
             .lock()
             .expect("route suppression lock")
             .remove(id);
+        Ok(())
     }
 
     pub(crate) async fn serve(self: &Arc<Self>) -> std::io::Result<()> {
