@@ -225,6 +225,28 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// A failure a test arms for this thread's next [`Workloads::unsuppress_routes`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsuppressFault {
+    /// The marker cannot be removed: it stays on disk.
+    Remove,
+    /// The marker is removed, then its directory cannot be synced: it is gone from the live filesystem, and may come
+    /// back after a crash.
+    SyncAfterRemove,
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNSUPPRESS_FAULT: std::cell::Cell<Option<UnsuppressFault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arms `fault` for this thread's next [`Workloads::unsuppress_routes`].
+#[cfg(test)]
+pub(crate) fn unsuppress_fault(fault: UnsuppressFault) {
+    UNSUPPRESS_FAULT.with(|armed| armed.set(Some(fault)));
+}
+
 impl Workloads {
     pub(crate) fn open(
         cfg: &NodeConfig,
@@ -497,11 +519,21 @@ impl Workloads {
             format!("the route suppression marker could not be removed: {error}")
         };
         let dir = self.state.join(SUPPRESSED_ROUTES_DIR);
+        #[cfg(test)]
+        let fault = UNSUPPRESS_FAULT.with(std::cell::Cell::take);
+        #[cfg(test)]
+        if fault == Some(UnsuppressFault::Remove) {
+            return Err(failed(std::io::Error::other("injected remove failure")));
+        }
         match std::fs::remove_file(dir.join(name)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(failed(error));
             }
             _ => {}
+        }
+        #[cfg(test)]
+        if fault == Some(UnsuppressFault::SyncAfterRemove) {
+            return Err(failed(std::io::Error::other("injected sync failure")));
         }
         match sync_dir(&dir) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {

@@ -211,8 +211,9 @@ pub(crate) fn is_updating(cfg: &NodeConfig, id: &EntryId) -> bool {
 /// true` started it on the config it applied, and settles everything before it; so does the `end` an app's start, stop
 /// or removal journals once it has confirmed the app's record on disk (`settledBy`).
 ///
-/// No journal at all settles nothing to doubt: `false`. A journal that is not a private regular file, cannot be read,
-/// or holds a line that is not one of the journal's JSON lines proves nothing, so it is `true`.
+/// No journal at all settles nothing to doubt: `false`. A journal that is not a private regular file, or cannot be read,
+/// proves nothing, so it is `true`. A line that is not one of the journal's JSON lines proves nothing either: it is
+/// `true` unless a later `end` of this service with `ok: true` settles everything before it.
 pub(crate) fn journal_unsettled(cfg: &NodeConfig, entry: &EntryId, service: &str) -> bool {
     journal_read(&cfg.state_dir).is_none_or(|text| journal_text_unsettled(&text, &entry.0, service))
 }
@@ -271,8 +272,11 @@ pub(crate) fn journal_text_unsettled(text: &str, entry: &str, service: &str) -> 
         if line.trim().is_empty() {
             continue;
         }
+        // A line that is not the journal's may have been this service's: it leaves the service unsettled until a later
+        // `end` of the service with `ok: true` settles everything before it.
         let Ok(line) = serde_json::from_str::<JournalLine>(line) else {
-            return true;
+            residue = true;
+            continue;
         };
         let ours = match &line.entry {
             Some(own) => own == entry,
@@ -585,10 +589,21 @@ impl Journal {
         }
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .mode(0o600)
             .open(&self.path)?;
-        let mut bytes = serde_json::to_vec(&row).map_err(std::io::Error::other)?;
+        // A torn last line (Arca stopped in the middle of a write) is ended first, so this line is one of its own.
+        let mut bytes = Vec::new();
+        let len = file.metadata()?.len();
+        if len > 0 {
+            let mut last = [0_u8];
+            std::os::unix::fs::FileExt::read_exact_at(&file, &mut last, len - 1)?;
+            if last != *b"\n" {
+                bytes.push(b'\n');
+            }
+        }
+        serde_json::to_writer(&mut bytes, &row).map_err(std::io::Error::other)?;
         bytes.push(b'\n');
         file.write_all(&bytes)?;
         file.sync_all()
@@ -2378,5 +2393,89 @@ mod health_tests {
             server.join().unwrap();
             assert_eq!(answered, healthy, "{status}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Journal, SERVICE_UPDATES_FILE, journal_read, journal_text_unsettled};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn journal(dir: &std::path::Path, update: &str, entry: &str) -> Journal {
+        Journal {
+            path: dir.join(SERVICE_UPDATES_FILE),
+            id: update.into(),
+            service: "web".into(),
+            entry: Some(entry.into()),
+            clock: Arc::new(|| 1),
+        }
+    }
+
+    #[test]
+    fn a_later_confirmed_end_settles_an_unreadable_line_even_one_with_no_newline() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "arca-su-{}",
+            crate::handlers::fresh_nonce().unwrap()[..8].to_owned()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let unsettled = |dir: &std::path::Path| {
+            journal_text_unsettled(&journal_read(dir).unwrap(), "service-web", "web")
+        };
+        for torn in [
+            "{\"update\": \"u1\", \"step\": \n",
+            "{\"update\": \"u1\", \"step\": ",
+        ] {
+            let path = dir.join(SERVICE_UPDATES_FILE);
+            let _ = std::fs::remove_file(&path);
+            std::io::Write::write_all(
+                &mut std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .unwrap(),
+                torn.as_bytes(),
+            )
+            .unwrap();
+            // A line that is not the journal's proves nothing, and neither does another service's settled end.
+            assert!(unsettled(&dir), "{torn:?}");
+            journal(&dir, "x1", "service-api")
+                .line("end", true, json!({ "settledBy": "instance_start" }))
+                .unwrap();
+            assert!(unsettled(&dir), "{torn:?}");
+            // Nor does an update of this service begun after it and not ended.
+            journal(&dir, "u2", "service-web")
+                .line("begin", true, json!({}))
+                .unwrap();
+            assert!(unsettled(&dir), "{torn:?}");
+            // This service's confirmed end after it, on a line of its own, settles everything before it.
+            journal(&dir, "u3", "service-web")
+                .line("end", true, json!({ "settledBy": "instance_start" }))
+                .unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            // The torn line stays alone on its line: nothing written after it is glued onto it.
+            assert_eq!(
+                text.lines().next(),
+                Some(torn.strip_suffix('\n').unwrap_or(torn)),
+                "{text}"
+            );
+            assert_eq!(text.lines().count(), 4, "{text}");
+            assert!(text.ends_with('\n'), "{text}");
+            assert!(!unsettled(&dir), "{text}");
+            // A torn line after that end leaves it unsettled again.
+            std::io::Write::write_all(
+                &mut std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap(),
+                b"{\"upd",
+            )
+            .unwrap();
+            assert!(unsettled(&dir), "{torn:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
