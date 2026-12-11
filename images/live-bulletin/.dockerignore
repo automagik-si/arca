@@ -1,0 +1,5 @@
+# Only the application code may enter the build context.
+*
+!app/
+!app/**
+app/**/__pycache__
