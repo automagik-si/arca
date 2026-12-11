@@ -55,6 +55,8 @@ pii_firewall = _load("boletim_pii_firewall", "pii_firewall.py")
 
 SESSION_COOKIE = "__Host-boletim_session"
 LOGIN_COOKIE = "__Host-boletim_login"
+LOGIN_COOKIE_TAG_LENGTH = 12
+LOGIN_COOKIE_NAME = re.compile(re.escape(LOGIN_COOKIE) + r"_[A-Za-z0-9_-]{12}")
 MAX_SYNC_BYTES = 4 * 1024 * 1024
 HEARTBEAT_SECONDS = 15
 LOGIN_TTL_SECONDS = 600
@@ -439,6 +441,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(204, b"", "image/x-icon")
         if BROWSER_ICON.fullmatch(path):
             return self._send(204, b"", "image/png")
+        if path == "/robots.txt":
+            return self._send(200, b"User-agent: *\nDisallow: /\n", "text/plain; charset=utf-8")
+        if path in ("/", "/auth/login") and any(
+            token in ("prefetch", "prerender")
+            for name in ("Sec-Purpose", "Purpose")
+            for value in self.headers.get_all(name) or ()
+            for token in re.split(r"[\s,;]+", value.lower())
+        ):
+            return self._send(204, b"", "text/plain; charset=utf-8")
         if path == "/healthz":
             return self._json(200, {"ok": True})
         if path == "/readyz":
@@ -517,35 +528,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._callback()
         return self._json(404, {"ok": False, "error": "not_found"})
 
-    def _read_login_tickets(self, now: float) -> Tuple[list[Dict[str, Any]], Optional[str]]:
-        cookie = self._cookies().get(LOGIN_COOKIE)
-        if cookie is None:
-            return [], "login ticket cookie is missing"
-        payload = self.config.signer.verify_payload("login", cookie)
-        tickets = payload.get("t") if payload is not None else None
-        invalid = "login ticket cookie is invalid"
-        if not isinstance(tickets, list) or len(tickets) > MAX_LOGIN_TICKETS:
-            return [], invalid
-        for ticket in tickets:
-            if not isinstance(ticket, dict):
-                return [], invalid
-            expires = ticket.get("e")
-            if type(expires) not in (int, float) or (type(expires) is float and not math.isfinite(expires)):
-                return [], invalid
-            for key in ("s", "n"):
-                value = ticket.get(key)
-                if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
-                    return [], invalid
-        active = [ticket for ticket in tickets if ticket["e"] > now]
-        return (active, None) if active else ([], "login ticket is expired")
+    @staticmethod
+    def _login_cookie_name(state: str) -> str:
+        return LOGIN_COOKIE + "_" + state[:LOGIN_COOKIE_TAG_LENGTH]
 
-    def _login_cookie(self, tickets: list[Dict[str, Any]]) -> Tuple[str, str]:
-        now = time.time()
-        active = [ticket for ticket in tickets if ticket["e"] > now][-MAX_LOGIN_TICKETS:]
-        if not active:
-            return self._set_cookie(LOGIN_COOKIE, "", 0)
-        value = self.config.signer.sign("login", {"t": active})
-        return self._set_cookie(LOGIN_COOKIE, value, LOGIN_TTL_SECONDS)
+    def _login_cookies(self) -> Dict[str, str]:
+        return {
+            name: value for name, value in self._cookies().items()
+            if name == LOGIN_COOKIE or LOGIN_COOKIE_NAME.fullmatch(name)
+        }
+
+    def _read_login_ticket(self, name: str, value: str) -> Optional[Dict[str, Any]]:
+        ticket = self.config.signer.verify_payload("login", value)
+        if ticket is None:
+            return None
+        expires = ticket.get("exp")
+        if type(expires) not in (int, float) or (type(expires) is float and not math.isfinite(expires)):
+            return None
+        for key in ("state", "nonce"):
+            token = ticket.get(key)
+            if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", token):
+                return None
+        if name != LOGIN_COOKIE and name != self._login_cookie_name(ticket["state"]):
+            return None
+        return ticket
 
     def _login(self) -> None:
         signer, client = self.config.signer, self.config.oidc_client
@@ -568,11 +574,21 @@ class Handler(BaseHTTPRequestHandler):
                 "O provedor de identidade não respondeu. Tente de novo em instantes.",
             )
         now = time.time()
-        tickets, _ = self._read_login_tickets(now)
-        tickets.append({"s": state, "n": nonce, "e": now + LOGIN_TTL_SECONDS})
-        self._redirect(location, [self._login_cookie(tickets)])
+        active, discard = {}, []
+        for name, value in self._login_cookies().items():
+            ticket = self._read_login_ticket(name, value)
+            if ticket is None or ticket["exp"] <= now:
+                discard.append(name)
+            else:
+                active[name] = ticket["exp"]
+        oldest = sorted(active, key=active.__getitem__)
+        discard.extend(oldest[:max(0, len(active) - MAX_LOGIN_TICKETS + 1)])
+        cookies = [self._set_cookie(name, "", 0) for name in discard]
+        value = signer.sign("login", {"state": state, "nonce": nonce, "exp": now + LOGIN_TTL_SECONDS})
+        cookies.append(self._set_cookie(self._login_cookie_name(state), value, LOGIN_TTL_SECONDS))
+        self._redirect(location, cookies)
 
-    def _deny(self, status: int, reason: str, tickets: Optional[list[Dict[str, Any]]] = None) -> None:
+    def _deny(self, status: int, reason: str, login_cookie: Optional[str] = None) -> None:
         sys.stderr.write("auth refused (%d): %s\n" % (status, reason))
         heading = "Acesso negado" if status == 403 else "Não foi possível entrar"
         body = (
@@ -580,9 +596,9 @@ class Handler(BaseHTTPRequestHandler):
             if status == 403
             else "A resposta do provedor de identidade não pôde ser validada. Comece o login de novo."
         )
-        cookies = [self._set_cookie(SESSION_COOKIE, "", 0)]
-        if tickets is not None:
-            cookies.append(self._login_cookie(tickets))
+        cookies = []
+        if login_cookie is not None:
+            cookies = [self._set_cookie(SESSION_COOKIE, "", 0), self._set_cookie(login_cookie, "", 0)]
         self._page(
             status,
             self.config.app_title,
@@ -603,35 +619,46 @@ class Handler(BaseHTTPRequestHandler):
         def first(name: str) -> str:
             return (query.get(name) or [""])[0]
 
-        tickets, reason = self._read_login_tickets(time.time())
-        if reason is not None:
-            return self._deny(401, reason)
+        cookies = self._login_cookies()
+        if not cookies:
+            return self._deny(401, "login ticket cookie is missing")
+        now = time.time()
         incoming_state = first("state").encode("utf-8")
+        valid, active = False, False
         matched = None
-        remaining = []
-        for ticket in tickets:
-            if hmac.compare_digest(ticket["s"].encode("ascii"), incoming_state):
-                matched = ticket
-            else:
-                remaining.append(ticket)
+        for name, value in cookies.items():
+            ticket = self._read_login_ticket(name, value)
+            if ticket is None:
+                continue
+            valid = True
+            if ticket["exp"] <= now:
+                continue
+            active = True
+            if hmac.compare_digest(ticket["state"].encode("ascii"), incoming_state):
+                matched = name, ticket
+        if not valid:
+            return self._deny(401, "login ticket cookie is invalid")
+        if not active:
+            return self._deny(401, "login ticket is expired")
         if matched is None:
             return self._deny(401, "login state did not match any active ticket")
+        login_cookie, ticket = matched
         if first("error"):
-            return self._deny(401, "provider returned an error", remaining)
+            return self._deny(401, "provider returned an error", login_cookie)
         if first("iss") and first("iss").rstrip("/") != client.issuer:
-            return self._deny(401, "issuer parameter mismatch", remaining)
+            return self._deny(401, "issuer parameter mismatch", login_cookie)
         code = first("code")
         if not code or len(code) > 2048:
-            return self._deny(401, "authorization code is missing", remaining)
-        state, nonce = matched["s"], matched["n"]
+            return self._deny(401, "authorization code is missing", login_cookie)
+        state, nonce = ticket["state"], ticket["nonce"]
         verifier = signer.derive("pkce", state + "." + nonce)
         try:
             id_token = client.exchange_code(code, verifier)
             claims = client.verify(id_token, nonce)
         except oidc.ProviderUnavailable as exc:
-            return self._deny(401, "provider unavailable: %s" % exc, remaining)
+            return self._deny(401, "provider unavailable: %s" % exc, login_cookie)
         except oidc.TokenInvalid as exc:
-            return self._deny(401, "id_token rejected: %s" % exc, remaining)
+            return self._deny(401, "id_token rejected: %s" % exc, login_cookie)
         try:
             viewer = oidc.authorize(
                 claims,
@@ -641,7 +668,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.config.linked_domain_max_age_seconds,
             )
         except oidc.AccessDenied as exc:
-            return self._deny(403, str(exc), remaining)
+            return self._deny(403, str(exc), login_cookie)
         now = time.time()
         session = signer.sign(
             "session",
@@ -657,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
             "/",
             [
                 self._set_cookie(SESSION_COOKIE, session, self.config.session_ttl),
-                self._login_cookie(remaining),
+                self._set_cookie(login_cookie, "", 0),
             ],
         )
 
@@ -666,9 +693,11 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and not self.config.preview and origin.rstrip("/") != self.config.public_base_url:
             return self._json(403, {"ok": False, "error": "cross_origin"})
+        cookies = [self._set_cookie(SESSION_COOKIE, "", 0), self._set_cookie(LOGIN_COOKIE, "", 0)]
+        cookies.extend(self._set_cookie(name, "", 0) for name in self._login_cookies() if name != LOGIN_COOKIE)
         self._redirect(
             "/auth/logged-out",
-            [self._set_cookie(SESSION_COOKIE, "", 0), self._set_cookie(LOGIN_COOKIE, "", 0)],
+            cookies,
             status=303,
         )
 

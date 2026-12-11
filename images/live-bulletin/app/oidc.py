@@ -300,15 +300,17 @@ def authorize(
     if not allowed:
         raise AccessDenied("no allowed domain is configured")
     method = claims.get(claim_namespace + "sign_in_method")
-    linked = method != required_sign_in_method
+    linked = method == "passkey"
     domain_claim = "verified_domain"
     if linked:
-        if method != "passkey" or linked_domain_max_age_seconds <= 0:
+        if linked_domain_max_age_seconds <= 0:
             raise AccessDenied("sign-in method is missing or not accepted")
         amr = claims.get("amr")
         if not isinstance(amr, list) or "webauthn" not in amr:
             raise AccessDenied("passkey amr missing webauthn")
         domain_claim = "linked_verified_domain"
+    elif method != required_sign_in_method:
+        raise AccessDenied("sign-in method is missing or not accepted")
     domain = claims.get(claim_namespace + domain_claim)
     domain_label = domain_claim.replace("_", " ")
     if not isinstance(domain, str) or not domain.strip():
