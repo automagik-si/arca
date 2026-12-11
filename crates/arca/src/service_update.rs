@@ -219,26 +219,35 @@ pub(crate) fn journal_unsettled(cfg: &NodeConfig, entry: &EntryId, service: &str
 }
 
 /// The update journal under the state directory `state`, `<file>.1` then the file, or `None` when a part of it cannot
-/// be trusted or read (see [`journal_unsettled`]).
+/// be trusted or read (see [`journal_unsettled`]). Each row is decoded on its own: a row that is not UTF-8, as one torn
+/// in the middle of a character is, becomes a row that is not one of the journal's JSON lines, so it proves nothing
+/// and never hides a later row, which may be the end that settles it.
 pub(crate) fn journal_read(state: &std::path::Path) -> Option<String> {
     let path = state.join(SERVICE_UPDATES_FILE);
     let mut aside = path.clone().into_os_string();
     aside.push(".1");
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     for file in [PathBuf::from(aside), path] {
-        let part = journal_text(&file).ok()?.unwrap_or_default();
+        let part = journal_bytes(&file).ok()?.unwrap_or_default();
         // A row torn at the end of the journal set aside stays alone on its line: never glued onto the next file's
         // first row, which may be the end that settles it.
-        if !text.is_empty() && !text.ends_with('\n') && !part.is_empty() {
-            text.push('\n');
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") && !part.is_empty() {
+            bytes.push(b'\n');
         }
-        text.push_str(&part);
+        bytes.extend_from_slice(&part);
     }
-    Some(text)
+    let rows: Vec<&str> = bytes
+        .split(|byte| *byte == b'\n')
+        .map(|row| std::str::from_utf8(row).unwrap_or(UNREADABLE_ROW))
+        .collect();
+    Some(rows.join("\n"))
 }
 
-/// The journal file's text, `None` when there is none, `Err` when it is there and cannot be trusted or read.
-fn journal_text(path: &std::path::Path) -> Result<Option<String>, ()> {
+/// What [`journal_read`] puts in place of a row that is not UTF-8: never one of the journal's JSON lines.
+const UNREADABLE_ROW: &str = "\u{FFFD}";
+
+/// The journal file's bytes, `None` when there is none, `Err` when it is there and cannot be trusted or read.
+fn journal_bytes(path: &std::path::Path) -> Result<Option<Vec<u8>>, ()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(()),
@@ -250,9 +259,9 @@ fn journal_text(path: &std::path::Path) -> Result<Option<String>, ()> {
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
         .map_err(|_| ())?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(|_| ())?;
-    Ok(Some(text))
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| ())?;
+    Ok(Some(bytes))
 }
 
 /// One journal line, as [`Journal::line`] writes it.
@@ -2526,6 +2535,64 @@ mod tests {
             !journal_text_unsettled(&text, "service-web", "web"),
             "{text}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_torn_inside_a_character_at_the_end_of_the_journal_set_aside_hides_no_later_end() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "arca-su-{}",
+            crate::handlers::fresh_nonce().unwrap()[..8].to_owned()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(SERVICE_UPDATES_FILE);
+        let unsettled = |dir: &std::path::Path| {
+            journal_read(dir).is_none_or(|text| journal_text_unsettled(&text, "service-web", "web"))
+        };
+        // The journal set aside holds an update begun and a row torn in the middle of a euro sign.
+        journal(&dir, "u1", "service-web")
+            .line("begin", true, json!({}))
+            .unwrap();
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            b"{\"update\": \"u2\", \"service\": \"web\", \"detail\": {\"why\": \"\xE2\x82",
+        )
+        .unwrap();
+        let mut aside = path.clone().into_os_string();
+        aside.push(".1");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        // Unsettled with nothing after it, and with another service's end after it.
+        assert!(unsettled(&dir));
+        journal(&dir, "x1", "service-api")
+            .line("end", true, json!({ "settledBy": "instance_start" }))
+            .unwrap();
+        assert!(unsettled(&dir));
+        // This service's confirmed end in the newer file settles it.
+        journal(&dir, "u3", "service-web")
+            .line("end", true, json!({ "settledBy": "instance_start" }))
+            .unwrap();
+        assert!(!unsettled(&dir));
+        // A torn character in a row after that end leaves it unsettled again.
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            b"{\"update\": \"u4\", \"why\": \"\xE2\x82\n",
+        )
+        .unwrap();
+        assert!(unsettled(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

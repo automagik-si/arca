@@ -406,16 +406,42 @@ fn routes_left_off(
     }
 }
 
+/// An update whose route suppression marker could not be written (`why`) before its rename, so the app was never
+/// suppressed in memory and its routes are still live, and whose cleanup of the marker could not be confirmed
+/// (`cleanup`): the old record and version are as they were. Journalled as a change, as a marker left on disk would keep
+/// the routes off after a restart.
+fn routes_left_live(
+    journal: &service_update::Journal,
+    why: &str,
+    name: &str,
+    cleanup: &str,
+) -> CallError {
+    journal.step("suppress", false, json!({ "why": why }));
+    journal.step(
+        "end",
+        false,
+        json!({ "rolledBack": false, "recordRestored": true, "routesRestored": false, "routesLive": true, "changedAnything": true }),
+    );
+    CallError::Refused {
+        code: "rollback_failed".into(),
+        message: format!(
+            "update service {name}: {why}. The old record and version are untouched: the app was not stopped, and its routes are still live, but the removal of its route suppression marker could not be confirmed on disk ({cleanup}), so a restart may keep them off; instance_start confirms the record and turns them on. service_status shows what is there"
+        ),
+    }
+}
+
 /// The app `id`'s confirmed, settled record (`done` says which) whose route suppression marker could not be removed
 /// (`why`): the removal may have unlinked it already, so it is written again, and the routes stay off across a restart
 /// until a confirmed start or a later update removes it. A marker that cannot be written again is said: the routes are
-/// off now, but a restart may let them back for the confirmed record.
+/// off now, but a restart may let them back for the confirmed record, unless the app is `stopped`, which a restart never
+/// routes.
 fn keep_routes_off(
     node: &Workloads,
     journal: &service_update::Journal,
     id: &str,
     why: &str,
     done: &str,
+    stopped: bool,
 ) -> CallError {
     let restored = node.suppress_routes(id);
     node.sync();
@@ -436,6 +462,12 @@ fn keep_routes_off(
                 false,
                 json!({ "why": why, "suppressedOnDisk": false, "restoreWhy": restore }),
             );
+            if stopped {
+                // A restart never routes a stopped app, marker or not.
+                return service_refused(format!(
+                    "{done}, but its routes could not be turned on again ({why}), and their suppression could not be written on disk again ({restore}). The record stays stopped, so a restart does not expose its routes; instance_start confirms it. service_status shows what is there"
+                ));
+            }
             service_refused(format!(
                 "{done}, but its routes could not be turned on again ({why}), and their suppression could not be written on disk again ({restore}). They are off now, but a restart may turn them on for the confirmed record; instance_start confirms it. service_status shows what is there"
             ))
@@ -739,15 +771,21 @@ impl ServiceHandler {
         let node = node
             .ok_or_else(|| service_refused("the node has no Firecracker workload configuration"))?;
         let now = (self.clock)();
-        // A removal of an app takes the app's claim before the write gate, in the order an update takes them: one that
-        // arrives while an update of the app swaps or rolls back is refused at once, never run once the update lets go.
+        // A removal binds the workload it looked up, app or function, before the write gate, and a removal of an app
+        // takes the app's claim there, in the order an update takes them: one that arrives while an update of the app
+        // swaps or rolls back is refused at once, never run once the update lets go.
         let early_claim = match target {
-            Some((entry, cfg))
-                if self.verb == "service_remove"
-                    && !cfg.runtime.is_incus()
-                    && cfg.function.is_none() =>
-            {
-                Some((entry.id.clone(), cfg.id.clone(), claim_app(&node, cfg)?))
+            Some((entry, cfg)) if self.verb == "service_remove" && !cfg.runtime.is_incus() => {
+                let claim = match cfg.function {
+                    None => Some(claim_app(&node, cfg)?),
+                    Some(_) => None,
+                };
+                Some((
+                    entry.id.clone(),
+                    cfg.id.clone(),
+                    cfg.function.is_some(),
+                    claim,
+                ))
             }
             _ => None,
         };
@@ -935,6 +973,24 @@ impl ServiceHandler {
             "service_remove" | "function_remove" => {
                 let (entry, cfg) = target.ok_or_else(|| service_not_found("unknown workload"))?;
                 let mut cfg = cfg.clone();
+                // Checked before the grant is spent: a workload removed and made again under the name, as an app or a
+                // function, keeps the entry key, never the stable id. An app's removal holds the claim it took when it
+                // looked the app up.
+                let _claim = match early_claim {
+                    Some((claimed, claimed_id, was_function, claim))
+                        if claimed == entry.id
+                            && claimed_id == cfg.id
+                            && was_function == cfg.function.is_some() =>
+                    {
+                        claim
+                    }
+                    None if self.verb == "function_remove" => None,
+                    _ => {
+                        return Err(service_refused(
+                            "the workload changed during the request. Nothing was changed",
+                        ));
+                    }
+                };
                 if (self.verb == "function_remove") != cfg.function.is_some() {
                     return Err(service_refused("the workload has a different role"));
                 }
@@ -951,20 +1007,6 @@ impl ServiceHandler {
                         "remove the workload routes before removing the function",
                     ));
                 }
-                // Checked before the grant is spent: an app removed and made again under the name keeps the entry
-                // key, never the stable id.
-                let _claim = match early_claim {
-                    Some((claimed, claimed_id, _))
-                        if claimed != entry.id || claimed_id != cfg.id =>
-                    {
-                        return Err(service_refused(
-                            "the workload changed during the request. Nothing was changed",
-                        ));
-                    }
-                    Some((_, _, claim)) => Some(claim),
-                    None if cfg.function.is_none() => Some(claim_app(&node, &cfg)?),
-                    None => None,
-                };
                 gate(&mut *lock(&self.kernel)?, self.verb, args)?;
                 if cfg.function.is_some() {
                     let runner = self.runner()?;
@@ -1181,7 +1223,9 @@ impl ServiceHandler {
         // Write-ahead: the app's routes are kept off, on disk, before anything changes, so a restart at any point from
         // here on keeps them off until a record of the app is confirmed. Without the marker nothing is changed.
         if let Err(why) = node.suppress_routes(&id) {
-            // The marker may be on disk and the app suppressed in memory: a cleanup that fails leaves its routes off.
+            // The marker may be on disk and the app suppressed in memory, once its rename has happened: a cleanup that
+            // fails then leaves its routes off. Before the rename the app was never suppressed, and its routes stay live.
+            let suppressed_now = node.is_suppressed(&id);
             let cleanup = if was_suppressed {
                 Ok(())
             } else {
@@ -1189,6 +1233,9 @@ impl ServiceHandler {
             };
             node.sync();
             if let Err(cleanup) = cleanup {
+                if !suppressed_now {
+                    return Err(routes_left_live(&journal, &why, &name, &cleanup));
+                }
                 return Err(routes_left_off(
                     &journal,
                     "suppress",
@@ -1252,6 +1299,7 @@ impl ServiceHandler {
                         &format!(
                             "update service {name} to {digest}: the stopped app's record is confirmed on disk"
                         ),
+                        true,
                     ));
                 }
                 node.sync();
@@ -1332,6 +1380,7 @@ impl ServiceHandler {
                 &format!(
                     "update service {name} to {digest}: the new version answered its health check within {seconds} seconds and its record is confirmed on disk"
                 ),
+                false,
             ));
         }
         node.sync();
@@ -5127,5 +5176,176 @@ mod tests {
         })
         .unwrap();
         assert_eq!(answer["updated"], false, "{answer}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_whose_function_is_made_again_as_an_app_under_its_name_is_refused_and_keeps_its_grant()
+     {
+        let rig = update_rig();
+        // The name is a function's when the removal looks it up.
+        let definition = crate::function::definition(
+            &crate::function::prepare(&json!({
+                "name": "workit", "image": "ghcr.io/automagik-si/job", "digest": OLD_DIGEST,
+                "command": ["/bin/job"], "triggers": [{"timer": {"everySeconds": 60}}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut function = base(&definition.name, crate::function::TEMPLATE, UPDATE_NOW).unwrap();
+        function.limits = Some(definition.limits);
+        function.environment = definition.function.env.clone();
+        function.function = Some(definition.function);
+        function.source = crate::function::pinned_source(&function).unwrap();
+        put(&mut rig.kernel.lock().unwrap(), &function, UPDATE_NOW).unwrap();
+        let bare = json!({"name": "workit"});
+        let grant = rig
+            .kernel
+            .lock()
+            .unwrap()
+            .arm_grant_for_test("service_remove", &bare, true);
+        let mut args = bare.clone();
+        args["approval"] = json!(grant);
+        let remover = rig.handler("service_remove");
+        let (reached, on_reached) = std::sync::mpsc::channel();
+        let (go, on_go) = std::sync::mpsc::channel::<()>();
+        let (rig_ref, args_ref, remover_ref, function_ref) = (&rig, &args, &remover, &function);
+        // The call waits before the write gate, while the function is removed and an app is made under its name.
+        let (answer, replacement) = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                let call = scope.spawn(move || {
+                    CLAIMED_PAUSE.with(|pause| *pause.borrow_mut() = Some((reached, on_go)));
+                    remover_ref.call(args_ref.clone(), &doctor())
+                });
+                on_reached.recv().unwrap();
+                rig_ref
+                    .kernel
+                    .lock()
+                    .unwrap()
+                    .propose(
+                        vec![crate::desired_store::EntryChange::Remove(EntryId(
+                            function_ref.entry_id(),
+                        ))],
+                        UPDATE_NOW,
+                    )
+                    .unwrap();
+                let replacement = rig_ref.add_app(true);
+                drop(go);
+                (call.join().unwrap(), replacement)
+            })
+        });
+        assert!(
+            matches!(&answer, Err(CallError::Refused { message, .. })
+                if message.contains("changed during the request")),
+            "{answer:?}"
+        );
+        // The replacement app is untouched, and the grant meant for the function is not spent on it.
+        assert_eq!(json!(rig.record("workit")), json!(replacement));
+        assert!(rig.kernel.lock().unwrap().action_grant_id(&grant).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_marker_never_written_whose_cleanup_fails_is_said_to_leave_the_routes_live() {
+        use crate::workloads::{SuppressFault, UnsuppressFault, suppress_fault, unsuppress_fault};
+
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        rig.node.sync();
+        assert!(rig.routed());
+        rig.node.sync();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The marker cannot be written, so it is never renamed into place; and its cleanup cannot be confirmed.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        suppress_fault(0, SuppressFault::Write);
+                        unsuppress_fault(UnsuppressFault::Remove);
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed", "{message}");
+        // The routes were never off: the message says they are live, never that they could not be turned on again.
+        assert!(
+            !message.contains("could not be turned on again")
+                && !message.contains("Nothing was changed")
+                && message.contains("still live")
+                && message.contains("could not be confirmed"),
+            "{message}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.helper.app_starts().is_empty());
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "routesRestored": false, "routesLive": true, "changedAnything": true})
+        );
+        assert!(!rig.node.is_suppressed(&id));
+        assert!(!rig.marked(&id));
+        rig.node.sync();
+        assert!(rig.routed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_app_whose_marker_cannot_be_written_again_is_never_said_to_be_routed_by_a_restart()
+     {
+        use crate::workloads::{SuppressFault, UnsuppressFault, suppress_fault, unsuppress_fault};
+
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let id = before.entry_id();
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The marker is unlinked and its directory not synced; then it cannot be written again.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        unsuppress_fault(UnsuppressFault::SyncAfterRemove);
+                        suppress_fault(1, SuppressFault::Write);
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "refused", "{message}");
+        assert!(
+            message.contains("is confirmed on disk")
+                && message.contains("stays stopped")
+                && message.contains("could not be written on disk again")
+                && !message.contains("may turn them on"),
+            "{message}"
+        );
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"]["suppressedOnDisk"],
+            false
+        );
+        let held = rig.record("workit");
+        assert!(!held.start);
+        // A restart keeps the stopped app's routes off without the marker.
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(!rig.marked(&id));
+        assert!(!rig.routed());
     }
 }
