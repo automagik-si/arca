@@ -247,6 +247,28 @@ pub(crate) fn unsuppress_fault(fault: UnsuppressFault) {
     UNSUPPRESS_FAULT.with(|armed| armed.set(Some(fault)));
 }
 
+/// A failure a test arms for one of this thread's [`Workloads::suppress_routes`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SuppressFault {
+    /// The marker cannot be written: nothing reaches its directory.
+    Write,
+    /// The marker is renamed into place, then its directory cannot be synced: it is on the live filesystem, and the
+    /// app suppressed in memory.
+    SyncAfterRename,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SUPPRESS_FAULT: std::cell::Cell<Option<(u32, SuppressFault)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arms `fault` for this thread's [`Workloads::suppress_routes`] after the next `after` succeed.
+#[cfg(test)]
+pub(crate) fn suppress_fault(after: u32, fault: SuppressFault) {
+    SUPPRESS_FAULT.with(|armed| armed.set(Some((after, fault))));
+}
+
 impl Workloads {
     pub(crate) fn open(
         cfg: &NodeConfig,
@@ -485,6 +507,22 @@ impl Workloads {
             .mode(0o700)
             .create(&dir)
             .map_err(failed)?;
+        #[cfg(test)]
+        let fault = SUPPRESS_FAULT.with(|armed| match armed.get() {
+            Some((0, fault)) => {
+                armed.set(None);
+                Some(fault)
+            }
+            Some((after, fault)) => {
+                armed.set(Some((after - 1, fault)));
+                None
+            }
+            None => None,
+        });
+        #[cfg(test)]
+        if fault == Some(SuppressFault::Write) {
+            return Err(failed(std::io::Error::other("injected write failure")));
+        }
         let temporary = dir.join(format!(".{name}.tmp"));
         let written = std::fs::OpenOptions::new()
             .write(true)
@@ -506,6 +544,10 @@ impl Workloads {
             .lock()
             .expect("route suppression lock")
             .insert(id.into());
+        #[cfg(test)]
+        if fault == Some(SuppressFault::SyncAfterRename) {
+            return Err(failed(std::io::Error::other("injected sync failure")));
+        }
         sync_dir(&dir)
             .and_then(|()| sync_dir(&self.state))
             .map_err(failed)

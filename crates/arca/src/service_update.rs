@@ -226,7 +226,13 @@ pub(crate) fn journal_read(state: &std::path::Path) -> Option<String> {
     aside.push(".1");
     let mut text = String::new();
     for file in [PathBuf::from(aside), path] {
-        text.push_str(&journal_text(&file).ok()?.unwrap_or_default());
+        let part = journal_text(&file).ok()?.unwrap_or_default();
+        // A row torn at the end of the journal set aside stays alone on its line: never glued onto the next file's
+        // first row, which may be the end that settles it.
+        if !text.is_empty() && !text.ends_with('\n') && !part.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&part);
     }
     Some(text)
 }
@@ -2476,6 +2482,50 @@ mod tests {
             .unwrap();
             assert!(unsettled(&dir), "{torn:?}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_torn_at_the_end_of_the_journal_set_aside_is_not_glued_onto_the_next_file() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "arca-su-{}",
+            crate::handlers::fresh_nonce().unwrap()[..8].to_owned()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(SERVICE_UPDATES_FILE);
+        // The journal set aside holds an update begun and a row torn without its newline; the file holds, as its first
+        // row, this service's confirmed end.
+        journal(&dir, "u1", "service-web")
+            .line("begin", true, json!({}))
+            .unwrap();
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            b"{\"update\": \"u2\", \"st",
+        )
+        .unwrap();
+        let mut aside = path.clone().into_os_string();
+        aside.push(".1");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        journal(&dir, "u3", "service-web")
+            .line("end", true, json!({ "settledBy": "instance_start" }))
+            .unwrap();
+        let text = journal_read(&dir).unwrap();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(
+            !journal_text_unsettled(&text, "service-web", "web"),
+            "{text}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
