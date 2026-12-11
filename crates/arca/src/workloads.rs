@@ -196,6 +196,9 @@ struct Live {
     leases: usize,
     pinned: bool,
     retiring: bool,
+    /// The pool slot of a boot that failed and whose teardown failed too: no handle was kept, so [`Workloads::stop_app`]
+    /// ends this slot before it says the app is stopped.
+    orphan: Option<u32>,
 }
 
 struct Activate(Weak<Workloads>);
@@ -497,7 +500,7 @@ impl Workloads {
                     size.map(|bytes| (volume_name.as_str(), bytes)),
                     deadline,
                 )
-                .map_err(|err| err.0)?;
+                .map_err(|err| (err.0, None))?;
             let started = (|| {
                 let settings = app_settings(&config, oci, secrets, instance.address())?;
                 instance
@@ -518,13 +521,25 @@ impl Workloads {
                 }
             })();
             if let Err(err) = started {
-                let _ = pool.discard(instance);
-                return Err(err);
+                // A teardown that fails leaves the slot orphaned in the pool: the app keeps its number, so a stop
+                // retries it rather than finding no instance and calling the app stopped.
+                let slot = instance.slot();
+                let orphan = pool.discard(instance).is_err().then_some(slot);
+                return Err((err, orphan));
             }
-            Ok::<_, String>(instance)
+            Ok::<_, (String, Option<u32>)>(instance)
         })
         .await
-        .map_err(|err| err.to_string())??;
+        .map_err(|err| err.to_string())?;
+        let slot = match slot {
+            Ok(slot) => slot,
+            Err((err, orphan)) => {
+                if orphan.is_some() {
+                    state.orphan = orphan;
+                }
+                return Err(err);
+            }
+        };
         let ip = slot.address().into();
         state.app = Some(slot);
         state.pinned |= pinned;
@@ -594,7 +609,36 @@ impl Workloads {
         self.handle.block_on(self.stop_app_after(id, CONTROL))
     }
 
+    /// Stops the app's instance, then ends a slot a failed boot of it left orphaned: an app is stopped only once
+    /// both are torn down.
     async fn stop_app_after(&self, id: &str, grace: Duration) -> Result<(), String> {
+        let stopped = self.stop_instance_after(id, grace).await;
+        let orphan = self.end_orphan(id).await;
+        stopped.and(orphan)
+    }
+
+    async fn end_orphan(&self, id: &str) -> Result<(), String> {
+        let live = self.live(id);
+        let mut state = live.lock_owned().await;
+        let Some(slot) = state.orphan else {
+            return Ok(());
+        };
+        let pool = self.app.clone().ok_or("the node has no app pool")?;
+        tokio::task::spawn_blocking(move || match pool.end_orphan(slot) {
+            Ok(()) => {
+                state.orphan = None;
+                Ok(())
+            }
+            Err(error) => Err(format!(
+                "the instance a failed start left behind could not be torn down ({})",
+                error.0
+            )),
+        })
+        .await
+        .map_err(|err| err.to_string())?
+    }
+
+    async fn stop_instance_after(&self, id: &str, grace: Duration) -> Result<(), String> {
         self.release_app(id, false, false).await?;
         let until = tokio::time::Instant::now() + grace;
         let live = self.live(id);
@@ -1315,6 +1359,7 @@ mod tests {
             leases: 1,
             pinned: true,
             retiring: false,
+            orphan: None,
         };
         let route = RouteEntry {
             id: "workit.example.com".into(),

@@ -384,6 +384,19 @@ impl Pool {
         self.release_slot(instance.slot, &instance.name, true)
     }
 
+    /// Ends `slot` if a failed run left it orphaned when its [`Pool::discard`] failed. A slot that is no longer
+    /// orphaned was already ended, by a later activation's cleanup, and may serve another run now: it is left alone.
+    pub fn end_orphan(&self, slot: u32) -> Result<(), LaunchError> {
+        let mut slots = lock(&self.slots);
+        if !slots.orphaned.contains(&slot) {
+            return Ok(());
+        }
+        self.end(&self.slot_name(slot))?;
+        slots.orphaned.remove(&slot);
+        slots.used.remove(&slot);
+        Ok(())
+    }
+
     fn release_slot(
         &self,
         slot: u32,
@@ -417,6 +430,11 @@ impl Pool {
 impl Instance {
     pub fn address(&self) -> Ipv4Addr {
         self.address
+    }
+
+    /// The pool slot this instance runs in, which [`Pool::end_orphan`] takes once a [`Pool::discard`] of it failed.
+    pub fn slot(&self) -> u32 {
+        self.slot
     }
 
     pub fn call(

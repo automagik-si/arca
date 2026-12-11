@@ -219,11 +219,21 @@ thread_local! {
     /// A test's fault for this thread's next [`put`]: `Some(true)` lets the kernel keep the record and then fails, as a
     /// reconcile or save failure after the signed document is kept does; `Some(false)` fails before the kernel is asked.
     static PUT_FAULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// How many of this thread's [`put`]s succeed before [`PUT_FAULT`] is taken.
+    static PUT_FAULT_AFTER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), CallError> {
     #[cfg(test)]
-    let fault = PUT_FAULT.with(std::cell::Cell::take);
+    let fault = PUT_FAULT_AFTER.with(|after| {
+        let waiting = after.get();
+        after.set(waiting.saturating_sub(1));
+        if waiting > 0 {
+            None
+        } else {
+            PUT_FAULT.with(std::cell::Cell::take)
+        }
+    });
     #[cfg(test)]
     if fault == Some(false) {
         return Err(internal());
@@ -1091,9 +1101,11 @@ impl ServiceHandler {
     /// app returned to the state it had (`mode`) and the old record written again. A pinned app's old version is started
     /// pinned from its image built before the update stopped anything, so the registry is not asked, and it is started
     /// while the record is still parked: its routes come back with the old record, once the old version runs, so no
-    /// request wakes the app (and fetches its image) while it comes back. An idle app is left idle once the version its
-    /// health check booted is confirmed stopped. Any teardown or start that fails is a rollback that failed, and its
-    /// journal stays unsettled. Answers the refusal that says how it went.
+    /// request wakes the app (and fetches its image) while it comes back. A pinned app whose old version does not run
+    /// again gets its old record back parked, so its routes stay off; one whose old record cannot be written again has
+    /// its restarted old version stopped, so the slot never serves the old image under the new record. An idle app is
+    /// left idle once the version its health check booted is confirmed stopped. Any teardown, start or write that fails
+    /// is a rollback that failed, and its journal stays unsettled. Answers the refusal that says how it went.
     #[allow(clippy::too_many_arguments)]
     fn roll_back_app(
         &self,
@@ -1135,11 +1147,35 @@ impl ServiceHandler {
             // An idle app's old record is all there is to put back: its next request wakes the old version.
             (Ok(()), Mode::Idle) => Ok(()),
         };
-        // Only now do the routes come back, with the old record.
-        let record = lock(&self.kernel).and_then(|mut kernel| put(&mut kernel, old, now));
+        // Only now do the routes come back, with the old record. A pinned app whose old version is not running gets
+        // its old record parked instead: a route would wake it with an ordinary fetch of an image that did not come up.
+        let parked = !idle && started.is_err();
+        let mut back = old.clone();
+        back.start &= !parked;
+        let restored = lock(&self.kernel).is_ok_and(|mut kernel| {
+            put(&mut kernel, &back, now).is_ok() && !kernel.desired_disk_differs()
+        });
+        let mut lost = Vec::new();
+        if !restored {
+            lost.push("the old record could not be written again".to_string());
+        }
+        let mut started = started;
+        if !restored && !idle && started.is_ok() {
+            // The old version runs pinned while the record may still name the new image: a later start would reuse
+            // that slot under it. It is stopped, so whatever starts the app next boots what its record names.
+            let down = node.stop_app(&id);
+            journal.step(
+                "stop",
+                down.is_ok(),
+                json!({ "old": true, "why": down.as_ref().err() }),
+            );
+            started = Err(match down {
+                Ok(()) => "the old version was started, then stopped again because its record could not be written; service_status shows what is there".to_string(),
+                Err(again) => format!("the old version was started but could not be stopped again ({again}); service_status shows whether it still runs"),
+            });
+        }
         node.sync();
-        let restored = record.is_ok();
-        journal.step("put back", restored, json!({}));
+        journal.step("put back", restored, json!({ "parked": parked }));
         let rolled_back = restored && started.is_ok();
         journal.step(
             "end",
@@ -1159,12 +1195,11 @@ impl ServiceHandler {
                 ),
             };
         }
-        let mut lost = Vec::new();
-        if record.is_err() {
-            lost.push("the old record could not be written again".to_string());
-        }
         if let Err(again) = started {
             lost.push(again);
+        }
+        if parked && restored {
+            lost.push("the old record is back, stopped, with its routes off".to_string());
         }
         CallError::Refused {
             code: "rollback_failed".into(),
@@ -1674,7 +1709,7 @@ mod tests {
         kernel: Arc<Mutex<Kernel>>,
         node: Arc<Workloads>,
         helper: arca_mvm_engine::fake::FakeHelper,
-        handlers: ServiceHandlers,
+        handlers: Vec<(&'static str, Arc<dyn ToolHandler>)>,
         key: test_passkey::SoftPasskey,
         /// Every image reference the node asked the fixture for, in order.
         pulled: Arc<Mutex<Vec<String>>>,
@@ -1682,9 +1717,21 @@ mod tests {
         unreachable: Arc<Mutex<BTreeSet<String>>>,
         /// When set, how many more fetches the fixture registry answers before it refuses every one.
         calls_left: Arc<Mutex<Option<usize>>>,
+        /// The fake Incus of a node that also runs Incus services and tenants ([`dual_rig`]).
+        incus: Option<arca_incus::FakeIncus>,
     }
 
     fn update_rig() -> UpdateRig {
+        rig_on(false)
+    }
+
+    /// The same node with Incus and tenants beside its Firecracker apps: its kernel reconciles through the fake Incus,
+    /// and every port of an Incus service answers its update's health check.
+    fn dual_rig() -> UpdateRig {
+        rig_on(true)
+    }
+
+    fn rig_on(with_incus: bool) -> UpdateRig {
         use arca_mvm_engine::api::WorkloadRole;
         use arca_mvm_engine::image::{BuiltImage, ImageConfig, ImageFormat};
         use arca_mvm_engine::workload::Pool;
@@ -1702,13 +1749,42 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&templates, fs::Permissions::from_mode(0o700)).unwrap();
-        let cfg = Arc::new(
-            serde_json::from_value::<NodeConfig>(json!({
-                "stateDir": dir, "kernel": {"projects": [], "droiddProjects": []},
-                "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
-            }))
-            .unwrap(),
-        );
+        let incus = with_incus.then(|| {
+            let fake = arca_incus::FakeIncus::start(
+                &dir,
+                arca_incus::FakeState {
+                    server: json!({}),
+                    projects: vec![],
+                    instances: vec![],
+                    networks: vec![],
+                    pools: vec![("pool1".into(), json!({}))],
+                },
+            )
+            .unwrap();
+            fake.add_profile(
+                "default",
+                json!({"name": "default", "config": {}, "devices": {"root": {"type": "disk", "pool": "pool1", "path": "/"}}}),
+            );
+            fake
+        });
+        let mut node = json!({
+            "stateDir": dir, "kernel": {"projects": [], "droiddProjects": []},
+            "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
+        });
+        if let Some(fake) = &incus {
+            node["incus"] = json!({"socket": fake.socket()});
+            node["kernel"] = json!({
+                "projects": [arca_netproject::PROJECT], "droiddProjects": [], "serviceCidr": "192.0.2.0/24",
+                "tenants": {
+                    "capacity": {"instances": 40, "cpu": 32, "memory": "64GiB", "disk": "1TiB"},
+                    "maxTenants": 28,
+                    "defaultCaps": {"instances": 4, "containers": 4, "virtualMachines": 0, "cpu": 4,
+                                    "memory": "8GiB", "disk": "64GiB"},
+                    "createRate": {"count": 5, "perSeconds": 3600},
+                },
+            });
+        }
+        let cfg = Arc::new(serde_json::from_value::<NodeConfig>(node).unwrap());
         let key = test_passkey::SoftPasskey::from_seed(7);
         let lines = parse_passkeys(key.line(ARCA_NAMESPACE).as_bytes()).unwrap();
         let verifier = ApprovalVerifier::new(
@@ -1723,16 +1799,46 @@ mod tests {
             FileNonces::open(&dir.join("nonces")).unwrap(),
         );
         let mut plugins = PluginSet::new();
+        if with_incus {
+            plugins.add::<arca_netproject::NetProject>().unwrap();
+        }
         plugins.add::<service::Service>().unwrap();
+        if with_incus {
+            plugins.add::<arca_netproject::tenant::Tenant>().unwrap();
+        }
+        let tenants = arca_providers::incus::TenantProjects::default();
+        let (socket, secrets, admitted) = (
+            incus.as_ref().map(|fake| fake.socket().to_path_buf()),
+            dir.join("secrets"),
+            tenants.clone(),
+        );
         let kernel = Arc::new(Mutex::new(
-            Kernel::open(
+            Kernel::open_with_tenants(
                 &dir,
                 NodeKey::load_or_create(&dir.join("node.key")).unwrap(),
                 plugins,
                 verifier,
                 "node".into(),
                 None,
-                |_| Ok(Box::new(NoIncusProvider)),
+                move |retained| {
+                    let Some(socket) = socket else {
+                        return Ok(Box::new(NoIncusProvider) as Box<_>);
+                    };
+                    let family = arca_providers::incus::Family {
+                        projects: vec![arca_netproject::PROJECT.into()],
+                        scratch: false,
+                        droidd_projects: vec![],
+                        reserved_cidrs: vec![],
+                    };
+                    Ok(Box::new(
+                        arca_providers::incus::IncusProvider::new(
+                            socket, family, secrets, retained,
+                        )
+                        .unwrap()
+                        .with_tenants(admitted),
+                    ) as Box<_>)
+                },
+                tenants,
                 UPDATE_NOW,
             )
             .unwrap(),
@@ -1796,7 +1902,29 @@ mod tests {
         };
         let node = Workloads::with_test_pool(&kernel, pool, images, dir.clone());
         kernel.lock().unwrap().workloads = Some(node.clone());
-        let handlers = service_handlers(kernel.clone(), Arc::new(|| UPDATE_NOW), cfg.clone());
+        let handlers = if with_incus {
+            service_handlers_updating(
+                kernel.clone(),
+                Arc::new(|| UPDATE_NOW),
+                cfg.clone(),
+                None,
+                service_update::UpdateOptions {
+                    probe: Arc::new(|_, _, _, _, _| true),
+                    pace: Duration::from_millis(10),
+                },
+            )
+            .into_iter()
+            .chain(tenant_handlers(
+                kernel.clone(),
+                Arc::new(|| UPDATE_NOW),
+                cfg.clone(),
+            ))
+            .collect()
+        } else {
+            service_handlers(kernel.clone(), Arc::new(|| UPDATE_NOW), cfg.clone())
+                .into_iter()
+                .collect()
+        };
         UpdateRig {
             _scratch: scratch,
             cfg,
@@ -1808,6 +1936,7 @@ mod tests {
             pulled,
             unreachable,
             calls_left,
+            incus,
         }
     }
 
@@ -1877,10 +2006,10 @@ mod tests {
         }
 
         /// The answer of `action_propose` for a `service_update` of `args`, on this node: Firecracker workloads and no
-        /// Incus, as an Arca OS 2 node runs.
+        /// Incus, as an Arca OS 2 node runs, or both on a [`dual_rig`].
         fn propose(&self, args: &Value) -> Result<Value, CallError> {
             let mut node = (*self.cfg).clone();
-            assert!(node.incus.is_none());
+            assert_eq!(node.incus.is_some(), self.incus.is_some());
             node.workloads = Some(
                 serde_json::from_value(json!({"listen": "127.0.0.1:8088", "app": {"name": "apps", "settings": {
                     "subnet": "10.218.0.0/28", "uidRange": 21, "dns": ["192.0.2.53"], "egress": ["192.0.2.53"],
@@ -3066,6 +3195,198 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pinned_rollback_whose_old_record_cannot_be_written_stops_the_old_version_again() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        // The new version does not start; the rollback starts the old one, then its record's write is refused.
+        rig.helper.fail_app_starts(1);
+        PUT_FAULT_AFTER.with(|after| after.set(1));
+        PUT_FAULT.with(|fault| fault.set(Some(false)));
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(message.contains("stopped again"), "{message}");
+        // The record still names the new image, parked, and the old version is not left pinned under it.
+        let held = rig.record("workit");
+        assert!(!held.start);
+        assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+        assert!(rig.node.app_address(&before.entry_id()).is_none());
+        assert!(!rig.pinned(&before));
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal)[4..],
+            [
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("stop".into(), true),
+                ("start".into(), true),
+                ("stop".into(), true),
+                ("put back".into(), false),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": false, "restored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        // A later start boots what the record names, the new image, in a fresh VM: the old one is not reused.
+        let booted = rig.helper.app_starts().len();
+        let pulls = rig.pulled.lock().unwrap().len();
+        let started = tokio::task::block_in_place(|| {
+            power(
+                &rig.kernel,
+                ActionKind::InstanceStart,
+                &json!({"project": before.project, "instance": before.instance}),
+                &doctor(),
+                UPDATE_NOW,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(started["status"], "running");
+        assert_eq!(rig.helper.app_starts().len(), booted + 1);
+        assert_eq!(rig.pulled.lock().unwrap()[pulls..], [new_image()]);
+        assert!(rig.record("workit").start);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pinned_rollback_whose_old_version_does_not_start_keeps_its_old_record_parked() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        // Neither the new version nor the old one, started again from its built root, comes up.
+        rig.helper.fail_app_starts(2);
+        let error = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(message.contains("did not start again"), "{message}");
+        assert!(message.contains("routes off"), "{message}");
+        // The old digest is back on disk, parked: no route wakes it with an ordinary fetch.
+        let mut parked = before.clone();
+        parked.start = false;
+        assert_eq!(json!(rig.record("workit")), json!(parked));
+        assert!(!rig.kernel.lock().unwrap().desired_disk_differs());
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        assert!(rig.node.app_address(&before.entry_id()).is_none());
+        assert_eq!(
+            *rig.pulled.lock().unwrap(),
+            [old_image(), new_image(), old_image()]
+        );
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal)[4..],
+            [
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("put back".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal[journal.len() - 2]["detail"],
+            json!({"parked": true})
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "restored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_rollback_whose_failed_probe_cannot_be_torn_down_fails_and_stays_unsettled() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let executor = ActionExecutor::new(rig.handlers.iter().cloned());
+        rig.helper.fail_app_starts(1);
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                // Once the idle app's probe VM is restored, its app start fails, its discard cannot end the VM, and
+                // neither can the rollback's retry of that slot.
+                let (reached, go) = rig.helper.gate("jail-restore");
+                let run = scope.spawn(|| {
+                    executor.run_as(
+                        &approved.action,
+                        &approved.args,
+                        &approved.grant,
+                        APPROVED_CALLER,
+                    )
+                });
+                reached.recv().unwrap();
+                rig.helper.fail_ends(2);
+                drop(go);
+                run.join().unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(
+            message.contains("left behind could not be torn down"),
+            "{message}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert_eq!(rig.helper.jails().len(), 1);
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal)[3..],
+            [
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("stop".into(), false),
+                ("put back".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "restored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        let update = rig.handler("service_update");
+        assert!(matches!(
+            tokio::task::block_in_place(|| update.call(json!({"name": "workit", "digest": OLD_DIGEST}), &doctor())),
+            Err(CallError::Refused { message, .. }) if message.contains("did not settle")
+        ));
+        // Once the teardown works, a stop ends the slot the failed probe left behind.
+        tokio::task::block_in_place(|| rig.node.stop_app(&before.entry_id())).unwrap();
+        assert!(rig.helper.jails().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_card_whose_template_changed_image_repository_is_stale_and_spends_no_nonce() {
         let rig = update_rig();
         let before = rig.add_app(true);
@@ -3097,38 +3418,46 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tenant_update_reaches_the_tenant_service_not_the_node_app_of_its_name() {
-        use arca_incus::{FakeIncus, FakeState};
-        let rig = update_rig();
-        let before = rig.add_app(true);
+        let rig = dual_rig();
+        let fake = rig.incus.as_ref().unwrap();
         let tenant = "aaaaaaaa";
         let project = arca_kernel::ownership::tenant_project(tenant, false);
-        // A tenant, and in it an Incus service with the node app's name.
-        let _ = rig.kernel.lock().unwrap().propose(
-            vec![
-                crate::desired_store::EntryChange::Put(service_entry(
-                    &arca_kernel::ownership::tenant_entry(tenant),
-                    "arca.tenant",
-                    json!({
-                        "id": tenant, "project": project, "bridge": arca_netproject::BRIDGE,
-                        "cidr": "192.0.2.0/24", "block": "192.0.2.248/29", "pool": "default",
-                        "caps": {"instances": 4, "containers": 4, "virtualMachines": 1, "cpu": 4,
-                                 "memory": "8GiB", "disk": "64GiB"},
-                        "created": 1,
-                    }),
-                )),
-                crate::desired_store::EntryChange::Put(service_entry(
-                    &service::entry_id(Some(tenant), "workit"),
-                    "arca.service",
-                    json!({
-                        "name": "workit", "template": "workit", "instance": service::instance_name(Some(tenant), "workit"),
-                        "ipv4": "192.0.2.250", "ports": [], "created": 1, "source": {}, "pool": "default",
-                        "project": project, "bridge": arca_netproject::BRIDGE, "gateway": "192.0.2.1",
-                        "tenant": {"id": tenant, "block": "192.0.2.248/29"},
-                    }),
-                )),
-            ],
-            UPDATE_NOW,
+        // A tenant, and in it an Incus container service made from an image by digest, with the node app's name.
+        let owner = Caller {
+            tools: Some(vec!["tenant_create".into()]),
+            ..doctor()
+        };
+        tokio::task::block_in_place(|| {
+            rig.handler("tenant_create")
+                .call(json!({"id": tenant}), &owner)
+        })
+        .unwrap();
+        fs::write(
+            rig.cfg.state_dir.join("templates").join("app.json"),
+            json!({
+                "name": "app", "kind": "oci", "image": "docker.io/library/app", "digest": OLD_DIGEST,
+                "ports": [8080], "env": {}, "publishable": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        tokio::task::block_in_place(|| {
+            rig.handler("service_create").call(
+                json!({"name": "workit", "template": "app", "tenant": tenant}),
+                &doctor(),
+            )
+        })
+        .unwrap();
+        let tenant_id = service::entry_id(Some(tenant), "workit");
+        let made = rig.record_of(&tenant_id);
+        assert!(
+            made.source.to_string().contains(OLD_DIGEST),
+            "{}",
+            made.source
         );
+        // And the node's own Firecracker app of that name, running.
+        let before = rig.add_app(true);
+        rig.start(&before);
         let entries = rig.kernel.lock().unwrap().entries().to_vec();
         assert_eq!(
             service_entries(&entries)
@@ -3137,67 +3466,66 @@ mod tests {
                 .count(),
             2
         );
-        let fake = FakeIncus::start(
-            &rig.cfg.state_dir,
-            FakeState::load(std::path::Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../arca-incus/tests/fixtures/state.json"
-            )))
-            .unwrap(),
-        )
-        .unwrap();
-        // The same node, with Incus and tenants beside its Firecracker apps.
-        let dir = &rig.cfg.state_dir;
-        let mut dual = json!({
-            "stateDir": dir, "kernel": {"projects": [arca_netproject::PROJECT], "droiddProjects": []},
-            "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
-            "incus": {"socket": fake.socket()},
-        });
-        dual["kernel"]["serviceCidr"] = json!("192.0.2.0/24");
-        dual["kernel"]["tenants"] = json!({
-            "capacity": {"instances": 40, "cpu": 32, "memory": "64GiB", "disk": "1TiB"},
-            "maxTenants": 28,
-            "defaultCaps": {"instances": 4, "containers": 4, "virtualMachines": 1, "cpu": 4,
-                            "memory": "8GiB", "disk": "64GiB"},
-            "createRate": {"count": 5, "perSeconds": 3600},
-        });
-        let dual: NodeConfig = serde_json::from_value(dual).unwrap();
-        let tenant_args = json!({"name": "workit", "tenant": tenant, "digest": NEW_DIGEST});
+        let tenant_args =
+            json!({"name": "workit", "tenant": tenant, "digest": NEW_DIGEST, "timeoutSeconds": 1});
         let node_args = json!({"name": "workit", "digest": NEW_DIGEST});
-
-        // The proposal: the tenant's card binds no Firecracker app; the node's own binds the node app.
         assert!(service_update::firecracker_target(&entries, &tenant_args).is_none());
-        if let Ok(bound) = service_update::check_proposal(&dual, &entries, &tenant_args) {
-            assert!(bound.get("workload").is_none(), "{bound}");
-        }
-        let bound = service_update::check_proposal(&dual, &entries, &node_args).unwrap();
-        assert_eq!(bound["workload"]["id"], json!(before.id));
 
-        // The run: the tenant's call goes to the Incus handler, which asks Incus; the node app is not touched.
-        let handlers =
-            service_handlers(rig.kernel.clone(), Arc::new(|| UPDATE_NOW), Arc::new(dual));
-        let update = handlers
-            .iter()
-            .find(|(name, _)| *name == "service_update")
-            .map(|(_, handler)| handler.clone())
-            .unwrap();
-        let answer = tokio::task::block_in_place(|| update.call(tenant_args, &doctor()));
-        assert!(
-            !matches!(&answer, Err(CallError::Forbidden { .. })),
-            "{answer:?}"
+        // The tenant's card: proposed for the tenant's Incus service, it binds no Firecracker app.
+        let card = rig.propose(&tenant_args).unwrap();
+        assert_eq!(card["action"], "service_update");
+        assert!(card["args"].get("workload").is_none(), "{card}");
+        assert_eq!(card["args"]["tenant"], json!(tenant));
+        // The node's own card binds the node app.
+        let node_card = rig.propose(&node_args).unwrap();
+        assert_eq!(node_card["args"]["workload"]["id"], json!(before.id));
+
+        // The run: the owner approves the tenant's card and the tenant service moves to the new digest in Incus.
+        let asked = fake.requests().len();
+        let done = rig.run(&rig.approve(&card).unwrap()).unwrap();
+        assert_eq!(done["updated"], true, "{done}");
+        assert_eq!(done["digest"], NEW_DIGEST, "{done}");
+        assert!(fake.requests().len() > asked);
+        assert_eq!(
+            fake.rebuilds(&project, &made.instance),
+            vec!["registry".to_string()]
         );
-        assert!(!fake.requests().is_empty(), "{answer:?}");
+        let moved = rig.record_of(&tenant_id);
+        assert!(
+            moved.source.to_string().contains(NEW_DIGEST),
+            "{}",
+            moved.source
+        );
+        assert!(
+            !moved.source.to_string().contains(OLD_DIGEST),
+            "{}",
+            moved.source
+        );
+        assert_eq!(moved.id, made.id);
+
+        // The node app is untouched: same record, still running pinned on the old image, nothing fetched for it, and
+        // no line of the update journal names it.
         assert_eq!(json!(rig.record_of(&before.entry_id())), json!(before));
-        assert!(rig.pulled.lock().unwrap().is_empty());
-        assert!(rig.journal().is_empty());
+        assert!(rig.pinned(&before));
+        assert_eq!(*rig.pulled.lock().unwrap(), [old_image()]);
+        assert_eq!(rig.helper.app_starts().len(), 1);
+        assert!(
+            rig.journal()
+                .iter()
+                .all(|line| line["entry"] != json!(before.entry_id())),
+            "{}",
+            rig.journal_text()
+        );
 
         // The same name without a tenant reaches the node's Firecracker app, which needs its card, and not Incus.
         let asked = fake.requests().len();
+        let update = rig.handler("service_update");
         let answer = tokio::task::block_in_place(|| update.call(node_args, &doctor()));
         assert!(
             matches!(&answer, Err(CallError::Refused { code, .. }) if code == "NotApproved"),
             "{answer:?}"
         );
         assert_eq!(fake.requests().len(), asked);
+        assert_eq!(json!(rig.record_of(&before.entry_id())), json!(before));
     }
 }
