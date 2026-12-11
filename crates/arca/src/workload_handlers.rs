@@ -1416,9 +1416,9 @@ mod tests {
         use arca_mvm_engine::image::{BuiltImage, ImageConfig, ImageFormat};
         use arca_mvm_engine::workload::Pool;
 
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("arca-app-update-{}", fresh_nonce().unwrap())),
-        );
+        // Short: the fake helper's sockets live under it, and a long TMPDIR must still leave them within SUN_LEN.
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("arca-au-{}", &fresh_nonce().unwrap()[..8])));
         let dir = scratch.0.clone();
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let templates = dir.join("templates");
@@ -1579,25 +1579,48 @@ mod tests {
                 .unwrap()
         }
 
-        /// What `action_propose` makes of `args`: the node's own proposal check, then the kernel's proposal.
+        /// The answer of `action_propose` for a `service_update` of `args`, on this node: Firecracker workloads and no
+        /// Incus, as an Arca OS 2 node runs.
         fn propose(&self, args: &Value) -> Result<Value, CallError> {
-            let kernel = self.kernel.lock().unwrap();
-            service_update::check_proposal(&self.cfg, kernel.entries(), args)
+            let mut node = (*self.cfg).clone();
+            assert!(node.incus.is_none());
+            node.workloads = Some(
+                serde_json::from_value(json!({"listen": "127.0.0.1:8088", "app": {"name": "apps", "settings": {
+                    "subnet": "10.218.0.0/28", "uidRange": 21, "dns": ["192.0.2.53"], "egress": ["192.0.2.53"],
+                    "kernel": "vmlinux", "supervisor": "workload.ext4", "scratch": "empty.ext4",
+                    "helper": ["true"], "maxInstances": 2
+                }}}))
+                .unwrap(),
+            );
+            let propose = plan_handlers_served(
+                self.kernel.clone(),
+                Arc::new(|| UPDATE_NOW),
+                None,
+                None,
+                None,
+                None,
+                ActionSlot::default(),
+                Some(Arc::new(node)),
+            )
+            .into_iter()
+            .find(|(name, _)| *name == "action_propose")
+            .map(|(_, handler)| handler)
+            .unwrap();
+            propose.call(json!({"action": "service_update", "args": args}), &doctor())
         }
 
-        /// Proposes `args`, has the owner approve the card with the passkey, and runs it as the executor does.
+        /// Proposes `args` through `action_propose`, has the owner approve that card with the passkey, and runs it as
+        /// the executor does.
         fn approved_update(&self, args: &Value) -> Result<Value, CallError> {
-            let bound = self.propose(args)?;
+            let card = self.propose(args)?;
+            assert_eq!(card["action"], "service_update");
             let approved = {
                 let mut kernel = self.kernel.lock().unwrap();
-                let proposal = kernel
-                    .propose_action(ActionKind::ServiceUpdate, bound, UPDATE_NOW, None)
-                    .unwrap();
                 let statement = action_statement(
                     "node",
-                    &proposal.id,
+                    card["id"].as_str().unwrap(),
                     "service_update",
-                    &proposal.args_digest,
+                    card["argsDigest"].as_str().unwrap(),
                     UPDATE_NOW,
                     &fresh_nonce().unwrap(),
                 )
@@ -1609,7 +1632,7 @@ mod tests {
                 let approval = test_passkey::passkey_approval(&statement, &assertion);
                 approve_action(
                     &mut kernel,
-                    &json!({"plan": proposal.id, "approval": approval}),
+                    &json!({"plan": card["id"], "approval": approval}),
                     UPDATE_NOW,
                 )
                 .unwrap()
@@ -1923,7 +1946,9 @@ mod tests {
         for (key, value) in [
             ("eraseData", json!(true)),
             ("withTemplate", json!(true)),
+            ("changes", json!({})),
             ("noNewPrivileges", json!(true)),
+            ("updateNow", json!(true)),
             ("settings", json!({})),
         ] {
             let mut args = json!({"name": "workit", "digest": NEW_DIGEST});
@@ -1932,9 +1957,10 @@ mod tests {
                 matches!(rig.propose(&args), Err(CallError::Invalid(message)) if message.starts_with(key)),
                 "{key} at the proposal"
             );
+            let answer = call(args);
             assert!(
-                matches!(call(args), Err(CallError::Invalid(message)) if message.starts_with(key)),
-                "{key} at the call"
+                matches!(&answer, Err(CallError::Invalid(message)) if message.starts_with(key)),
+                "{key} at the call: {answer:?}"
             );
         }
         for (key, value) in [("follow", json!(true)), ("fingerprint", json!("abc"))] {
@@ -1967,7 +1993,7 @@ mod tests {
         }
         // The proposal binds the digest and the timeout exactly as given.
         let args = json!({"name": "workit", "digest": NEW_DIGEST, "timeoutSeconds": 45});
-        assert_eq!(rig.propose(&args).unwrap(), args);
+        assert_eq!(rig.propose(&args).unwrap()["args"], args);
 
         // A Firecracker function is not updated in place.
         let definition = crate::function::definition(
@@ -1997,5 +2023,57 @@ mod tests {
         assert_eq!(json!(rig.record("workit")), json!(before));
         assert!(rig.pulled.lock().unwrap().is_empty());
         assert!(rig.journal().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_without_incus_takes_an_update_proposal_for_a_firecracker_app_only() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let proposals = || rig.kernel.lock().unwrap().action_proposals().len();
+
+        // Anything that is not a Firecracker workload of the node's own needs Incus, and no card is recorded for it.
+        for args in [
+            json!({"name": "nothing-here", "digest": NEW_DIGEST}),
+            json!({"name": "workit", "tenant": "someone", "digest": NEW_DIGEST}),
+            json!({"name": "nothing-here", "follow": true}),
+            json!({"digest": NEW_DIGEST}),
+        ] {
+            assert!(
+                matches!(
+                    rig.propose(&args),
+                    Err(CallError::Refused { code, .. }) if code == SUBSTRATE_ABSENT
+                ),
+                "{args}"
+            );
+        }
+        // What only an Incus container takes is refused by name for the Firecracker app.
+        assert!(matches!(
+            rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST, "eraseData": true})),
+            Err(CallError::Invalid(message)) if message.starts_with("eraseData")
+        ));
+        assert_eq!(proposals(), 0);
+
+        // The Firecracker app's update is a card, and the owner's approval of it moves the app.
+        let card = rig
+            .propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(card["action"], "service_update");
+        assert_eq!(
+            card["args"],
+            json!({"name": "workit", "digest": NEW_DIGEST})
+        );
+        assert_eq!(proposals(), 1);
+        let answer = rig
+            .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
+            .unwrap();
+        assert_eq!(answer["updated"], true);
+        let after = rig.record("workit");
+        assert_ne!(json!(after.workload_app), json!(before.workload_app));
+        assert!(
+            after
+                .workload_app
+                .as_ref()
+                .is_some_and(|app| app.image.ends_with(NEW_DIGEST))
+        );
     }
 }

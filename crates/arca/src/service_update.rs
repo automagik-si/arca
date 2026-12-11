@@ -739,6 +739,21 @@ fn same_digest_with_template(name: &str) -> CallError {
     ))
 }
 
+/// The Firecracker workload of the node's own (no tenant's) that a `service_update` of `payload` names, if any. A node
+/// without Incus takes a proposal only for such a target; `check_proposal` holds it to what a Firecracker app takes.
+pub(super) fn firecracker_target(entries: &[Entry], payload: &Value) -> Option<ServiceConfig> {
+    if payload.get("tenant").is_some() {
+        return None;
+    }
+    let name = payload["name"].as_str()?;
+    service_entries(entries)
+        .into_iter()
+        .find(|(_, config)| {
+            config.name == name && config.tenant.is_none() && !config.runtime.is_incus()
+        })
+        .map(|(_, config)| config)
+}
+
 /// What a proposal of `service_update` is held to when it is made, so the owner is never shown a card for an update
 /// the node would refuse: one that mixes `follow` with what it does not go with, or that would erase the service's
 /// data without `eraseData`. Answers the arguments to record. A card that states `eraseData` for a service that has
@@ -751,12 +766,7 @@ pub(super) fn check_proposal(
 ) -> Result<Value, CallError> {
     // A Firecracker app moves to another build of its template's image: the card binds that digest, and nothing an
     // Incus container update takes. A function is refused.
-    if payload.get("tenant").is_none()
-        && let Some(name) = payload["name"].as_str()
-        && let Some((_, config)) = service_entries(entries).into_iter().find(|(_, config)| {
-            config.name == name && config.tenant.is_none() && !config.runtime.is_incus()
-        })
-    {
+    if let Some(config) = firecracker_target(entries, payload) {
         super::workload_handlers::app_update_target(cfg, &config, payload)?;
         return Ok(payload.clone());
     }

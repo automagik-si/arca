@@ -1853,6 +1853,18 @@ impl ToolHandler for ActionPropose {
                         .node
                         .as_ref()
                         .is_some_and(|node| node.workloads.is_some()) => {}
+                // An update of a Firecracker workload goes on to `check_proposal`, which refuses a function and what
+                // only an Incus container takes; an update of anything else needs Incus.
+                ActionKind::ServiceUpdate
+                    if self
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.workloads.is_some())
+                        && service_update::firecracker_target(
+                            lock(&self.kernel)?.entries(),
+                            &payload,
+                        )
+                        .is_some() => {}
                 action
                     if action.is_lifecycle()
                         && workload_handlers::power_target(&*lock(&self.kernel)?, &payload)
