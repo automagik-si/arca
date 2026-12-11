@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.127.0 (2026-12-11)
+
+- feat(images): add generic arca-live-bulletin OCI image and publish workflow (#542)
+
 ## 0.126.0 (2026-12-11)
 
 - feat(tools): add fail-closed offline PII guard core behind ZeloBackend (#540)
