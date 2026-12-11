@@ -1241,7 +1241,7 @@ impl ServiceHandler {
         if let Err(why) = node.suppress_routes(&id) {
             // The marker may be on disk and the app suppressed in memory, once its rename has happened: a cleanup that
             // fails then leaves its routes off. Before the rename the app was never suppressed, and its routes stay as the sync
-            // left them: live for a running app, off for a stopped one.
+            // left them: live for a running app with a registered route, off for a stopped one.
             let suppressed_now = node.is_suppressed(&id);
             let cleanup = if was_suppressed {
                 Ok(())

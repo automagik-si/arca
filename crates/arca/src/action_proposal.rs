@@ -787,6 +787,19 @@ impl ActionKind {
             }
             Self::ServiceUpdate => {
                 let mut rows = vec![row("Name", text("name"))];
+                // The app this approval is bound to, and the image it moves to: the grant is spent only on that app.
+                if let Some(workload) = args.get("workload").and_then(Value::as_object) {
+                    if let Some(id) = workload.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                        rows.push(row("Workload", id));
+                    }
+                    if let Some(image) = workload
+                        .get("image")
+                        .and_then(Value::as_str)
+                        .filter(|image| !image.is_empty())
+                    {
+                        rows.push(row("Image", image));
+                    }
+                }
                 if let Some(follow) = args.get("follow").and_then(Value::as_bool) {
                     rows.push(row(
                         "Follow",
