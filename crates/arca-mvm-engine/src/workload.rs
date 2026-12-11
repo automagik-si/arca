@@ -1,6 +1,6 @@
 //! Admission, secret-free class snapshots and identity for OCI workloads.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -56,14 +56,45 @@ pub struct Pool {
     build: Mutex<()>,
 }
 
+/// The pool's slots. Each allocation of a slot gets a generation of its own, so a run's [`OrphanToken`] names that run
+/// and never a later one that reuses the slot.
 #[derive(Default)]
 struct Slots {
-    used: BTreeSet<u32>,
-    orphaned: BTreeSet<u32>,
+    /// Allocated slots and the generation of the run holding each.
+    used: BTreeMap<u32, u64>,
+    /// Slots whose failed run could not be torn down, with that run's generation.
+    orphaned: BTreeMap<u32, u64>,
+    /// The last generation handed out.
+    generation: u64,
+}
+
+/// One run of a pool slot whose teardown failed: [`Pool::end_orphan`] takes it to end that run, and only that run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrphanToken {
+    slot: u32,
+    generation: u64,
+}
+
+/// An activation that failed. If the run it began could not be torn down either, `orphan` names it: the slot stays
+/// reserved until [`Pool::end_orphan`] ends it.
+#[derive(Debug)]
+pub struct ActivationError {
+    pub error: LaunchError,
+    pub orphan: Option<OrphanToken>,
+}
+
+impl From<LaunchError> for ActivationError {
+    fn from(error: LaunchError) -> Self {
+        Self {
+            error,
+            orphan: None,
+        }
+    }
 }
 
 pub struct Instance {
     slot: u32,
+    generation: u64,
     name: String,
     address: Ipv4Addr,
     vsock: std::path::PathBuf,
@@ -207,11 +238,11 @@ impl Pool {
         resources: Resources,
         volume: Option<(&str, u64)>,
         deadline: Instant,
-    ) -> Result<Instance, LaunchError> {
+    ) -> Result<Instance, ActivationError> {
         remaining(deadline)?;
-        let slot = {
+        let run = {
             let mut allocated = lock(&self.slots);
-            let orphaned: Vec<_> = allocated.orphaned.iter().copied().collect();
+            let orphaned: Vec<_> = allocated.orphaned.keys().copied().collect();
             for slot in orphaned {
                 if self.end(&self.slot_name(slot)).is_ok() {
                     allocated.orphaned.remove(&slot);
@@ -220,17 +251,21 @@ impl Pool {
             }
             remaining(deadline)?;
             let slot = (0..self.settings.max_instances)
-                .find(|slot| !allocated.used.contains(slot))
+                .find(|slot| !allocated.used.contains_key(slot))
                 .ok_or_else(|| LaunchError("the workload pool is full".into()))?;
-            allocated.used.insert(slot);
-            slot
+            allocated.generation += 1;
+            let generation = allocated.generation;
+            allocated.used.insert(slot, generation);
+            OrphanToken { slot, generation }
         };
-        let name = self.slot_name(slot);
-        let result = self.restore(image, role, resources, volume, slot, &name, deadline);
-        if result.is_err() {
-            let _ = self.release_slot(slot, &name, true);
-        }
-        result
+        let name = self.slot_name(run.slot);
+        self.restore(image, role, resources, volume, run, &name, deadline)
+            .map_err(|error| ActivationError {
+                error,
+                // A restore that failed after its jail was made leaves that jail if its end fails too: the caller
+                // gets the run, so it can end it later rather than lose it.
+                orphan: self.release_slot(run, &name, true).is_err().then_some(run),
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -240,7 +275,7 @@ impl Pool {
         role: WorkloadRole,
         resources: Resources,
         volume: Option<(&str, u64)>,
-        slot: u32,
+        OrphanToken { slot, generation }: OrphanToken,
         name: &str,
         deadline: Instant,
     ) -> Result<Instance, LaunchError> {
@@ -282,6 +317,7 @@ impl Pool {
         class::restore_workload(&root, &tap_name(&self.name, slot), &image)?;
         let instance = Instance {
             slot,
+            generation,
             name: name.into(),
             address: self.subnet.guest(slot),
             vsock: root.join(VSOCK_SOCKET),
@@ -376,39 +412,40 @@ impl Pool {
     }
 
     pub fn release(&self, instance: &Instance) -> Result<(), LaunchError> {
-        self.release_slot(instance.slot, &instance.name, false)
+        self.release_slot(instance.token(), &instance.name, false)
     }
 
     /// A failed one-shot run leaves its slot reserved until cleanup succeeds.
     pub fn discard(&self, instance: Instance) -> Result<(), LaunchError> {
-        self.release_slot(instance.slot, &instance.name, true)
+        self.release_slot(instance.token(), &instance.name, true)
     }
 
-    /// Ends `slot` if a failed run left it orphaned when its [`Pool::discard`] failed. A slot that is no longer
-    /// orphaned was already ended, by a later activation's cleanup, and may serve another run now: it is left alone.
-    pub fn end_orphan(&self, slot: u32) -> Result<(), LaunchError> {
+    /// Ends the run `orphan` names if its slot is still orphaned by that run, after its [`Pool::discard`] or its
+    /// activation's cleanup failed. A run already ended, by a later activation's cleanup, is done: its slot may serve
+    /// another run now, even one orphaned in turn, and that run is left alone.
+    pub fn end_orphan(&self, orphan: OrphanToken) -> Result<(), LaunchError> {
         let mut slots = lock(&self.slots);
-        if !slots.orphaned.contains(&slot) {
+        if slots.orphaned.get(&orphan.slot) != Some(&orphan.generation) {
             return Ok(());
         }
-        self.end(&self.slot_name(slot))?;
-        slots.orphaned.remove(&slot);
-        slots.used.remove(&slot);
+        self.end(&self.slot_name(orphan.slot))?;
+        slots.orphaned.remove(&orphan.slot);
+        slots.used.remove(&orphan.slot);
         Ok(())
     }
 
     fn release_slot(
         &self,
-        slot: u32,
+        run: OrphanToken,
         name: &str,
         orphan_if_failed: bool,
     ) -> Result<(), LaunchError> {
         let ending = self.end(name);
         let mut slots = lock(&self.slots);
         if ending.is_ok() {
-            slots.used.remove(&slot);
+            slots.used.remove(&run.slot);
         } else if orphan_if_failed {
-            slots.orphaned.insert(slot);
+            slots.orphaned.insert(run.slot, run.generation);
         }
         ending
     }
@@ -432,9 +469,12 @@ impl Instance {
         self.address
     }
 
-    /// The pool slot this instance runs in, which [`Pool::end_orphan`] takes once a [`Pool::discard`] of it failed.
-    pub fn slot(&self) -> u32 {
-        self.slot
+    /// This run of its pool slot, which [`Pool::end_orphan`] takes once a [`Pool::discard`] of it failed.
+    pub fn token(&self) -> OrphanToken {
+        OrphanToken {
+            slot: self.slot,
+            generation: self.generation,
+        }
     }
 
     pub fn call(
@@ -553,5 +593,78 @@ mod tests {
         }
         config["egress"] = json!([]);
         assert!(open(config, WorkloadRole::App).is_err());
+    }
+
+    /// An app pool on a fake helper in `dir`, and an image its activations restore.
+    fn fake_pool(dir: &std::path::Path) -> (Pool, Arc<crate::fake::FakeHelper>, BuiltImage) {
+        std::fs::create_dir_all(dir).unwrap();
+        let helper = Arc::new(crate::fake::FakeHelper::new(dir));
+        let settings: Settings = serde_json::from_value(settings()).unwrap();
+        let pool = Pool::new("apps".into(), settings, WorkloadRole::App, helper.clone()).unwrap();
+        let image = BuiltImage {
+            path: dir.join(format!("{}.v1.erofs", "a".repeat(64))),
+            format: crate::image::ImageFormat::Erofs,
+        };
+        std::fs::write(&image.path, "").unwrap();
+        (pool, helper, image)
+    }
+
+    fn activate(pool: &Pool, image: &BuiltImage) -> Result<Instance, ActivationError> {
+        pool.activate(
+            image,
+            WorkloadRole::App,
+            Resources::new(1, 128),
+            None,
+            Instant::now() + Duration::from_secs(5),
+        )
+    }
+
+    #[test]
+    fn a_stale_orphan_token_never_touches_the_run_that_reused_its_slot() {
+        let dir = std::env::temp_dir().join(format!("arca-orphan-reuse-{}", std::process::id()));
+        let (pool, helper, image) = fake_pool(&dir);
+        // App A's run cannot be torn down: its slot is orphaned.
+        let a = activate(&pool, &image).unwrap();
+        let token_a = a.token();
+        helper.fail_ends(1);
+        assert!(pool.discard(a).is_err());
+        // The next activation's sweep ends A's run and reuses its slot for app B, whose teardown fails too.
+        let b = activate(&pool, &image).unwrap();
+        let token_b = b.token();
+        assert_eq!(token_b.slot, token_a.slot);
+        assert_ne!(token_b, token_a);
+        helper.fail_ends(1);
+        assert!(pool.discard(b).is_err());
+        let left = helper.jails();
+        assert_eq!(left.len(), 1);
+        // A's run is gone, so its token is done: it neither fails on B's teardown nor ends B's run.
+        helper.fail_ends(1);
+        let ends = helper.commands().len();
+        pool.end_orphan(token_a).unwrap();
+        assert_eq!(helper.commands().len(), ends);
+        assert_eq!(helper.jails(), left);
+        helper.disarm();
+        pool.end_orphan(token_b).unwrap();
+        assert!(helper.jails().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_activation_whose_restore_and_cleanup_fail_hands_back_its_run() {
+        let dir = std::env::temp_dir().join(format!("arca-orphan-restore-{}", std::process::id()));
+        let (pool, helper, image) = fake_pool(&dir);
+        let warm = activate(&pool, &image).unwrap();
+        pool.release(&warm).unwrap();
+        // The snapshot load fails once the jail is made, and so does that jail's end.
+        helper.fail_restores(1);
+        helper.fail_ends(1);
+        let Err(failed) = activate(&pool, &image) else {
+            panic!("the activation succeeded");
+        };
+        let orphan = failed.orphan.expect("the run left behind is handed back");
+        assert_eq!(helper.jails().len(), 1);
+        pool.end_orphan(orphan).unwrap();
+        assert!(helper.jails().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -216,23 +216,31 @@ pub(super) fn app_image_at(
 
 #[cfg(test)]
 thread_local! {
-    /// A test's fault for this thread's next [`put`]: `Some(true)` lets the kernel keep the record and then fails, as a
-    /// reconcile or save failure after the signed document is kept does; `Some(false)` fails before the kernel is asked.
-    static PUT_FAULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// How many of this thread's [`put`]s succeed before [`PUT_FAULT`] is taken.
-    static PUT_FAULT_AFTER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// A test's faults for this thread's [`put`]s, taken in order. `(after, kept)`: `after` more puts succeed, then the
+    /// next one fails. A `kept` fault lets the kernel keep the record and then fails, as a reconcile or save failure
+    /// after the signed document is kept does; the other fails before the kernel is asked.
+    static PUT_FAULTS: std::cell::RefCell<std::collections::VecDeque<(u32, bool)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Arms `faults` for this thread's next [`put`]s, after any armed already.
+#[cfg(test)]
+fn put_faults(faults: &[(u32, bool)]) {
+    PUT_FAULTS.with(|armed| armed.borrow_mut().extend(faults));
 }
 
 fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), CallError> {
     #[cfg(test)]
-    let fault = PUT_FAULT_AFTER.with(|after| {
-        let waiting = after.get();
-        after.set(waiting.saturating_sub(1));
-        if waiting > 0 {
-            None
-        } else {
-            PUT_FAULT.with(std::cell::Cell::take)
+    let fault = PUT_FAULTS.with(|armed| {
+        let mut armed = armed.borrow_mut();
+        let (after, kept) = armed.front_mut()?;
+        if *after > 0 {
+            *after -= 1;
+            return None;
         }
+        let kept = *kept;
+        armed.pop_front();
+        Some(kept)
     });
     #[cfg(test)]
     if fault == Some(false) {
@@ -253,6 +261,21 @@ fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), Call
     }
     if service_wiring::failed_for(&outcomes, &[id.as_str()]) {
         return Err(service_refused("the workload record did not reconcile"));
+    }
+    Ok(())
+}
+
+/// [`put`], then, once the kernel holds `config` and its document is on disk, the app's routes follow its record again:
+/// a rollback that could not confirm the record it wrote kept them off until a write of it is confirmed.
+fn put_settled(
+    kernel: &mut Kernel,
+    node: &Workloads,
+    config: &ServiceConfig,
+    now: u64,
+) -> Result<(), CallError> {
+    put(kernel, config, now)?;
+    if !kernel.desired_disk_differs() {
+        node.unsuppress_routes(&config.entry_id());
     }
     Ok(())
 }
@@ -409,14 +432,14 @@ pub(crate) fn power(
     if action != ActionKind::InstanceStart {
         gate(&mut *lock(kernel)?, verb, args)?;
         cfg.start = false;
-        put(&mut *lock(kernel)?, &cfg, now)?;
+        put_settled(&mut *lock(kernel)?, &node, &cfg, now)?;
         node.sync();
         node.stop_app(&cfg.entry_id()).map_err(service_refused)?;
     }
     if action != ActionKind::InstanceStop {
         node.start_app(cfg.clone()).map_err(service_refused)?;
         cfg.start = true;
-        put(&mut *lock(kernel)?, &cfg, now)?;
+        put_settled(&mut *lock(kernel)?, &node, &cfg, now)?;
         node.sync();
     }
     Ok(Some(json!({
@@ -733,7 +756,7 @@ impl ServiceHandler {
                     }
                 } else {
                     cfg.start = false;
-                    put(&mut *lock(&self.kernel)?, &cfg, now)?;
+                    put_settled(&mut *lock(&self.kernel)?, &node, &cfg, now)?;
                     node.sync();
                     node.stop_app(&entry.id.0).map_err(service_refused)?;
                     for host in cfg.workload_routes.keys().cloned().collect::<Vec<_>>() {
@@ -984,7 +1007,7 @@ impl ServiceHandler {
             journal.step("release", true, json!({}));
         }
         // Healthy: the record says it runs again, and its routes are served by the new version.
-        if put(&mut *lock(&self.kernel)?, &updated, now).is_err() {
+        if put_settled(&mut *lock(&self.kernel)?, node, &updated, now).is_err() {
             return Err(failed(
                 "record",
                 "the running record could not be written",
@@ -1074,6 +1097,12 @@ impl ServiceHandler {
         let restored = lock(&self.kernel).is_ok_and(|mut kernel| {
             put(&mut kernel, old, now).is_ok() && !kernel.desired_disk_differs()
         });
+        // A record not confirmed may be the parked one in memory or on disk: its routes stay off, whoever syncs.
+        if restored {
+            node.unsuppress_routes(&id.0);
+        } else {
+            node.suppress_routes(&id.0);
+        }
         node.sync();
         journal.step("put back", restored, json!({}));
         journal.step(
@@ -1105,7 +1134,9 @@ impl ServiceHandler {
     /// again gets its old record back parked, so its routes stay off; one whose old record cannot be written again has
     /// its restarted old version stopped, so the slot never serves the old image under the new record. An idle app is
     /// left idle once the version its health check booted is confirmed stopped. Any teardown, start or write that fails
-    /// is a rollback that failed, and its journal stays unsettled. Answers the refusal that says how it went.
+    /// is a rollback that failed, and its journal stays unsettled. The app's routes stay suppressed from the start of the
+    /// rollback until its old record is confirmed back, so no sync, its own or another caller's, routes a request to a
+    /// new record the failed write may have left in memory. Answers the refusal that says how it went.
     #[allow(clippy::too_many_arguments)]
     fn roll_back_app(
         &self,
@@ -1119,6 +1150,9 @@ impl ServiceHandler {
     ) -> CallError {
         let name = &old.name;
         let id = old.entry_id();
+        // The record in memory may be the new one, published with `start` before its write failed: no sync, this
+        // rollback's or another caller's, routes a request to it until the old record is confirmed back.
+        node.suppress_routes(&id);
         let stopped = node.stop_app(&id);
         journal.step(
             "stop",
@@ -1155,6 +1189,9 @@ impl ServiceHandler {
         let restored = lock(&self.kernel).is_ok_and(|mut kernel| {
             put(&mut kernel, &back, now).is_ok() && !kernel.desired_disk_differs()
         });
+        if restored {
+            node.unsuppress_routes(&id);
+        }
         let mut lost = Vec::new();
         if !restored {
             lost.push("the old record could not be written again".to_string());
@@ -2688,7 +2725,7 @@ mod tests {
         let before = rig.add_app(true);
         rig.start(&before);
         let address = rig.node.app_address(&before.entry_id()).unwrap();
-        PUT_FAULT.with(|fault| fault.set(Some(true)));
+        put_faults(&[(0, true)]);
         let error = rig
             .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
             .unwrap_err();
@@ -2728,7 +2765,7 @@ mod tests {
         let rig = update_rig();
         let before = rig.add_app(true);
         rig.start(&before);
-        PUT_FAULT.with(|fault| fault.set(Some(false)));
+        put_faults(&[(0, false)]);
         rig.approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
             .unwrap_err();
         assert_eq!(json!(rig.record("workit")), json!(before));
@@ -3201,8 +3238,7 @@ mod tests {
         rig.start(&before);
         // The new version does not start; the rollback starts the old one, then its record's write is refused.
         rig.helper.fail_app_starts(1);
-        PUT_FAULT_AFTER.with(|after| after.set(1));
-        PUT_FAULT.with(|fault| fault.set(Some(false)));
+        put_faults(&[(1, false)]);
         let error = rig
             .approved_update(&json!({"name": "workit", "digest": NEW_DIGEST}))
             .unwrap_err();
@@ -3384,6 +3420,203 @@ mod tests {
         // Once the teardown works, a stop ends the slot the failed probe left behind.
         tokio::task::block_in_place(|| rig.node.stop_app(&before.entry_id())).unwrap();
         assert!(rig.helper.jails().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_rollback_whose_probe_restore_and_its_teardown_fail_stays_unsettled() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let executor = ActionExecutor::new(rig.handlers.iter().cloned());
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                // Once the idle app's probe jail is made, its snapshot load fails before there is any instance, and
+                // neither that activation's cleanup nor the rollback's retry can end the jail.
+                let (reached, go) = rig.helper.gate("jail-restore");
+                let run = scope.spawn(|| {
+                    executor.run_as(
+                        &approved.action,
+                        &approved.args,
+                        &approved.grant,
+                        APPROVED_CALLER,
+                    )
+                });
+                reached.recv().unwrap();
+                rig.helper.fail_restores(1);
+                rig.helper.fail_ends(2);
+                drop(go);
+                run.join().unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(
+            message.contains("left behind could not be torn down"),
+            "{message}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert_eq!(rig.helper.jails().len(), 1);
+        let journal = rig.journal();
+        assert_eq!(
+            steps(&journal)[3..],
+            [
+                ("stop".into(), true),
+                ("start".into(), false),
+                ("stop".into(), false),
+                ("put back".into(), true),
+                ("end".into(), false),
+            ]
+        );
+        assert_eq!(
+            journal.last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": true, "restored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        // Once the teardown works, a stop ends the jail the failed restore left behind.
+        tokio::task::block_in_place(|| rig.node.stop_app(&before.entry_id())).unwrap();
+        assert!(rig.helper.jails().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_is_refused_while_a_run_a_failed_start_left_behind_cannot_be_ended() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        let id = before.entry_id();
+        rig.start(&before);
+        tokio::task::block_in_place(|| rig.node.stop_app(&id)).unwrap();
+        let restores = || {
+            rig.helper
+                .commands()
+                .iter()
+                .filter(|command| {
+                    matches!(
+                        command,
+                        arca_mvm_engine::helper::Command::JailRestore { .. }
+                    )
+                })
+                .count()
+        };
+        // A start whose app does not come up and whose VM cannot be torn down leaves its run behind.
+        rig.helper.fail_app_starts(1);
+        rig.helper.fail_ends(1);
+        assert!(tokio::task::block_in_place(|| rig.node.start_app(before.clone())).is_err());
+        assert_eq!(rig.helper.jails().len(), 1);
+        let restored = restores();
+        // A retry while that run still cannot be ended boots nothing: another slot's failed boot would take the app's
+        // only reference to the first run, and a stop would then call the app stopped with that run still there.
+        rig.helper.fail_app_starts(1);
+        rig.helper.fail_ends(2);
+        let retry = tokio::task::block_in_place(|| rig.node.start_app(before.clone())).unwrap_err();
+        assert!(
+            retry.contains("left behind could not be torn down"),
+            "{retry}"
+        );
+        assert_eq!(restores(), restored);
+        assert_eq!(rig.helper.jails().len(), 1);
+        // The run is still the app's: a stop fails while its end does, and succeeds once the end works.
+        let stop = tokio::task::block_in_place(|| rig.node.stop_app(&id)).unwrap_err();
+        assert!(
+            stop.contains("left behind could not be torn down"),
+            "{stop}"
+        );
+        assert_eq!(rig.helper.jails().len(), 1);
+        rig.helper.disarm();
+        tokio::task::block_in_place(|| rig.node.stop_app(&id)).unwrap();
+        assert!(rig.helper.jails().is_empty());
+        // With nothing left behind, the app starts again. The app-start failure armed for the refused retry was never
+        // taken, since nothing booted: it is dropped here.
+        rig.helper.fail_app_starts(0);
+        rig.start(&before);
+        assert_eq!(rig.helper.jails().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rollback_whose_records_are_not_confirmed_keeps_the_routes_off_through_any_sync() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let executor = ActionExecutor::new(rig.handlers.iter().cloned());
+        let routed = || rig.node.router.unregister("workit.example.com");
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                // The new version comes up. Its healthy record's write publishes it, `start` and all, then fails; the
+                // pinned old version does not start again; and the write of the parked old record fails before the
+                // kernel takes it.
+                let (reached, go) = rig.helper.gate("jail-restore");
+                let run = scope.spawn(|| {
+                    put_faults(&[(1, true), (0, false)]);
+                    executor.run_as(
+                        &approved.action,
+                        &approved.args,
+                        &approved.grant,
+                        APPROVED_CALLER,
+                    )
+                });
+                reached.recv().unwrap();
+                let (reached_old, go_old) = rig.helper.gate("jail-restore");
+                drop(go);
+                reached_old.recv().unwrap();
+                rig.helper.fail_app_starts(1);
+                drop(go_old);
+                run.join().unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed");
+        assert!(message.contains("did not start again"), "{message}");
+        // The kernel still holds the new record with `start`, but nothing routes a request to its image.
+        let held = rig.record("workit");
+        assert!(held.start);
+        assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+        assert!(rig.node.app_address(&before.entry_id()).is_none());
+        assert!(!routed());
+        // Nor does any other caller's sync.
+        rig.node.sync();
+        assert!(!routed());
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"],
+            json!({"rolledBack": false, "recordRestored": false, "restored": false, "changedAnything": true})
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        // A start whose record is confirmed brings the routes back with the version it runs.
+        let started = tokio::task::block_in_place(|| {
+            power(
+                &rig.kernel,
+                ActionKind::InstanceStart,
+                &json!({"project": before.project, "instance": before.instance}),
+                &doctor(),
+                UPDATE_NOW,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(started["status"], "running");
+        assert!(routed());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

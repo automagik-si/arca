@@ -14,7 +14,7 @@ use arca_fc_agent::{AppStart, FunctionStart, Request, Response};
 use arca_mvm_engine::api::WorkloadRole;
 use arca_mvm_engine::helper::{ExecHelper, Subnet, pool_tag};
 use arca_mvm_engine::image::{BuiltImage, ImageConfig, Platform};
-use arca_mvm_engine::workload::{Instance, Pool, Resources, Settings, remaining};
+use arca_mvm_engine::workload::{Instance, OrphanToken, Pool, Resources, Settings, remaining};
 use arca_router::{Activator, Operation, RouteEntry, Router, ServiceBackend};
 use axum::body::{Body, Bytes};
 use serde::Deserialize;
@@ -185,6 +185,10 @@ pub(crate) struct Workloads {
     state: PathBuf,
     live: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Live>>>>,
     registered: Mutex<BTreeSet<String>>,
+    /// Apps whose routes stay off whatever their record says: a rollback could not confirm the record it wrote, so the
+    /// kernel may still hold one that would wake an image that did not come up. Cleared once a later write of the
+    /// record is confirmed.
+    suppressed: Mutex<BTreeSet<String>>,
     listen: SocketAddr,
     pub(crate) router: Router,
     images: ImageSource,
@@ -196,9 +200,9 @@ struct Live {
     leases: usize,
     pinned: bool,
     retiring: bool,
-    /// The pool slot of a boot that failed and whose teardown failed too: no handle was kept, so [`Workloads::stop_app`]
-    /// ends this slot before it says the app is stopped.
-    orphan: Option<u32>,
+    /// The runs of boots that failed and whose teardown failed too: no handle was kept, so [`Workloads::stop_app`] ends
+    /// each before it says the app is stopped, and no boot of the app is admitted while one is left.
+    orphans: Vec<OrphanToken>,
 }
 
 struct Activate(Weak<Workloads>);
@@ -236,6 +240,7 @@ impl Workloads {
             state: cfg.state_dir.clone(),
             live: Mutex::default(),
             registered: Mutex::default(),
+            suppressed: Mutex::default(),
             listen: config.listen,
             router: Router::new(Arc::new(Activate(weak.clone())))
                 .with_edge_peers(config.edge_peers.clone()),
@@ -261,6 +266,7 @@ impl Workloads {
             state,
             live: Mutex::default(),
             registered: Mutex::default(),
+            suppressed: Mutex::default(),
             listen,
             router,
             images: registry_images(),
@@ -283,6 +289,7 @@ impl Workloads {
             state,
             live: Mutex::default(),
             registered: Mutex::default(),
+            suppressed: Mutex::default(),
             listen: "127.0.0.1:8088".parse().expect("test listen address"),
             router: Router::new(Arc::new(Activate(weak.clone()))),
             images,
@@ -329,10 +336,12 @@ impl Workloads {
         };
         let Ok(kernel) = kernel.lock() else { return };
         let mut registered = self.registered.lock().expect("router registration lock");
+        let suppressed = self.suppressed.lock().expect("route suppression lock");
         let mut current = BTreeSet::new();
         for (_, service) in crate::handlers::service_entries(kernel.entries()) {
             if service.runtime != Runtime::Firecracker
                 || (service.function.is_none() && !service.start)
+                || suppressed.contains(&service.entry_id())
             {
                 continue;
             }
@@ -356,6 +365,22 @@ impl Workloads {
             self.router.unregister(id);
         }
         *registered = current;
+    }
+
+    /// Keeps the app `id`'s routes off, from the next [`Workloads::sync`] on, whatever its record says.
+    pub(crate) fn suppress_routes(&self, id: &str) {
+        self.suppressed
+            .lock()
+            .expect("route suppression lock")
+            .insert(id.into());
+    }
+
+    /// Lets the app `id`'s routes follow its record again, from the next [`Workloads::sync`] on.
+    pub(crate) fn unsuppress_routes(&self, id: &str) {
+        self.suppressed
+            .lock()
+            .expect("route suppression lock")
+            .remove(id);
     }
 
     pub(crate) async fn serve(self: &Arc<Self>) -> std::io::Result<()> {
@@ -466,6 +491,10 @@ impl Workloads {
             state.leases += usize::from(!pinned);
             return Ok(ip);
         }
+        // A run an earlier boot left behind is ended first: a new boot never takes another slot while one is left.
+        self.end_orphans(&mut state)
+            .await
+            .map_err(|why| format!("{why}, so the app is not started"))?;
         let pool = self.app.clone().ok_or("the node has no app pool")?;
         let spec = config
             .workload_app
@@ -500,7 +529,7 @@ impl Workloads {
                     size.map(|bytes| (volume_name.as_str(), bytes)),
                     deadline,
                 )
-                .map_err(|err| (err.0, None))?;
+                .map_err(|err| (err.error.0, err.orphan))?;
             let started = (|| {
                 let settings = app_settings(&config, oci, secrets, instance.address())?;
                 instance
@@ -523,20 +552,18 @@ impl Workloads {
             if let Err(err) = started {
                 // A teardown that fails leaves the slot orphaned in the pool: the app keeps its number, so a stop
                 // retries it rather than finding no instance and calling the app stopped.
-                let slot = instance.slot();
-                let orphan = pool.discard(instance).is_err().then_some(slot);
+                let run = instance.token();
+                let orphan = pool.discard(instance).is_err().then_some(run);
                 return Err((err, orphan));
             }
-            Ok::<_, (String, Option<u32>)>(instance)
+            Ok::<_, (String, Option<OrphanToken>)>(instance)
         })
         .await
         .map_err(|err| err.to_string())?;
         let slot = match slot {
             Ok(slot) => slot,
             Err((err, orphan)) => {
-                if orphan.is_some() {
-                    state.orphan = orphan;
-                }
+                state.orphans.extend(orphan);
                 return Err(err);
             }
         };
@@ -609,33 +636,42 @@ impl Workloads {
         self.handle.block_on(self.stop_app_after(id, CONTROL))
     }
 
-    /// Stops the app's instance, then ends a slot a failed boot of it left orphaned: an app is stopped only once
-    /// both are torn down.
+    /// Stops the app's instance, then ends every run failed boots of it left orphaned: an app is stopped only once all
+    /// are torn down.
     async fn stop_app_after(&self, id: &str, grace: Duration) -> Result<(), String> {
         let stopped = self.stop_instance_after(id, grace).await;
-        let orphan = self.end_orphan(id).await;
-        stopped.and(orphan)
+        let live = self.live(id);
+        let orphans = self.end_orphans(&mut *live.lock().await).await;
+        stopped.and(orphans)
     }
 
-    async fn end_orphan(&self, id: &str) -> Result<(), String> {
-        let live = self.live(id);
-        let mut state = live.lock_owned().await;
-        let Some(slot) = state.orphan else {
+    /// Ends each run in `state.orphans`. A run ended is dropped from it, and so is one already ended by a later
+    /// activation's cleanup; one whose end fails again is kept, and the answer says so.
+    async fn end_orphans(&self, state: &mut Live) -> Result<(), String> {
+        if state.orphans.is_empty() {
             return Ok(());
-        };
+        }
         let pool = self.app.clone().ok_or("the node has no app pool")?;
-        tokio::task::spawn_blocking(move || match pool.end_orphan(slot) {
-            Ok(()) => {
-                state.orphan = None;
-                Ok(())
+        let orphans = state.orphans.clone();
+        let (left, failed) = tokio::task::spawn_blocking(move || {
+            let (mut left, mut failed) = (Vec::new(), None);
+            for run in orphans {
+                if let Err(error) = pool.end_orphan(run) {
+                    failed.get_or_insert(error.0);
+                    left.push(run);
+                }
             }
-            Err(error) => Err(format!(
-                "the instance a failed start left behind could not be torn down ({})",
-                error.0
-            )),
+            (left, failed)
         })
         .await
-        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())?;
+        state.orphans = left;
+        match failed {
+            None => Ok(()),
+            Some(error) => Err(format!(
+                "the instance a failed start left behind could not be torn down ({error})"
+            )),
+        }
     }
 
     async fn stop_instance_after(&self, id: &str, grace: Duration) -> Result<(), String> {
@@ -743,7 +779,7 @@ impl Workloads {
             }
             let vm = pool
                 .activate(&image, WorkloadRole::Function, resources, None, deadline)
-                .map_err(|err| err.0)?;
+                .map_err(|err| err.error.0)?;
             let result = execute_function(
                 &vm, settings, payload, deadline, seconds, &cancelled, started,
             )
@@ -1347,6 +1383,7 @@ mod tests {
             state: state.clone(),
             live: Mutex::default(),
             registered: Mutex::default(),
+            suppressed: Mutex::default(),
             listen: address,
             router: Router::new(Arc::new(StreamingApp {
                 node: node.clone(),
@@ -1359,7 +1396,7 @@ mod tests {
             leases: 1,
             pinned: true,
             retiring: false,
-            orphan: None,
+            orphans: Vec::new(),
         };
         let route = RouteEntry {
             id: "workit.example.com".into(),
@@ -1471,6 +1508,7 @@ mod tests {
             state: state.clone(),
             live: Mutex::default(),
             registered: Mutex::default(),
+            suppressed: Mutex::default(),
             listen: "127.0.0.1:8088".parse().unwrap(),
             router: Router::new(Arc::new(Activate(weak.clone()))),
             images: registry_images(),
