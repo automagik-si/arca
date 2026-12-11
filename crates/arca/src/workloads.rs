@@ -246,6 +246,7 @@ impl Workloads {
                 .with_edge_peers(config.edge_peers.clone()),
             images: registry_images(),
         });
+        service.suppress_unsettled();
         service.sync();
         Ok(Some(service))
     }
@@ -281,7 +282,7 @@ impl Workloads {
         images: ImageSource,
         state: PathBuf,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|weak| Self {
+        let node = Arc::new_cyclic(|weak| Self {
             kernel: Arc::downgrade(kernel),
             handle: Handle::current(),
             app: Some(app),
@@ -293,7 +294,9 @@ impl Workloads {
             listen: "127.0.0.1:8088".parse().expect("test listen address"),
             router: Router::new(Arc::new(Activate(weak.clone()))),
             images,
-        })
+        });
+        node.suppress_unsettled();
+        node
     }
 
     pub(crate) fn supports(&self, function: bool) -> bool {
@@ -365,6 +368,47 @@ impl Workloads {
             self.router.unregister(id);
         }
         *registered = current;
+    }
+
+    /// At startup, before the first [`Workloads::sync`]: keeps off the routes of every app whose update journal is not
+    /// settled, or cannot be read. A rollback that could not confirm its record may have left on disk one that would
+    /// wake an image that did not come up, and a restart reloads it; a start, stop or removal that confirms the app's
+    /// record journals it settled, so the next restart routes it again.
+    fn suppress_unsettled(&self) {
+        let Some(kernel) = self.kernel.upgrade() else {
+            return;
+        };
+        let Ok(kernel) = kernel.lock() else { return };
+        let journal = crate::handlers::service_update::journal_read(&self.state);
+        let mut suppressed = self.suppressed.lock().expect("route suppression lock");
+        for (_, service) in crate::handlers::service_entries(kernel.entries()) {
+            let id = service.entry_id();
+            if service.runtime == Runtime::Firecracker
+                && service.function.is_none()
+                && journal.as_deref().is_none_or(|text| {
+                    crate::handlers::service_update::journal_text_unsettled(
+                        text,
+                        &id,
+                        &service.name,
+                    )
+                })
+            {
+                suppressed.insert(id);
+            }
+        }
+    }
+
+    /// Whether the app `id`'s routes are kept off whatever its record says.
+    pub(crate) fn routes_suppressed(&self, id: &str) -> bool {
+        self.suppressed
+            .lock()
+            .expect("route suppression lock")
+            .contains(id)
+    }
+
+    /// The state directory, where the update journal lives.
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state
     }
 
     /// Keeps the app `id`'s routes off, from the next [`Workloads::sync`] on, whatever its record says.

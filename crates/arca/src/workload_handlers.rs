@@ -265,19 +265,73 @@ fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), Call
     Ok(())
 }
 
-/// [`put`], then, once the kernel holds `config` and its document is on disk, the app's routes follow its record again:
-/// a rollback that could not confirm the record it wrote kept them off until a write of it is confirmed.
+#[cfg(test)]
+thread_local! {
+    /// While set, every check on this thread of whether the desired state on disk is the kernel's says it is not, as a
+    /// failed read of the document does.
+    static DISK_DIFFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the desired state on disk may not be the kernel's, a read error included.
+fn disk_differs(kernel: &Kernel) -> bool {
+    #[cfg(test)]
+    if DISK_DIFFERS.with(std::cell::Cell::get) {
+        return true;
+    }
+    kernel.desired_disk_differs()
+}
+
+/// [`put`], then, once the kernel holds `config` and its document is on disk, `settle` journals it and the app's routes
+/// follow its record again: a rollback that could not confirm the record it wrote kept them off until a write of it is
+/// confirmed. A record not confirmed on disk, or a `settle` that fails, is an error and leaves the routes as they were.
 fn put_settled(
     kernel: &mut Kernel,
     node: &Workloads,
     config: &ServiceConfig,
     now: u64,
+    settle: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<(), CallError> {
     put(kernel, config, now)?;
-    if !kernel.desired_disk_differs() {
-        node.unsuppress_routes(&config.entry_id());
+    if disk_differs(kernel) {
+        return Err(service_refused(
+            "the workload record could not be confirmed on disk",
+        ));
     }
+    settle().map_err(|_| service_refused("the update journal could not be written"))?;
+    node.unsuppress_routes(&config.entry_id());
     Ok(())
+}
+
+/// The `settle` of a [`put_settled`] by `verb`: an app whose routes are kept off, or whose update journal is not settled,
+/// gets an `end` line saying its record was confirmed, so a restart routes it again. None is written while an update of
+/// the app runs: its own end settles it.
+fn settle_journal(
+    node: &Workloads,
+    config: &ServiceConfig,
+    verb: &str,
+    now: u64,
+) -> std::io::Result<()> {
+    let id = config.entry_id();
+    let state = node.state_dir();
+    let unsettled = || {
+        service_update::journal_read(state)
+            .is_none_or(|text| service_update::journal_text_unsettled(&text, &id, &config.name))
+    };
+    if !node.routes_suppressed(&id) && !unsettled() {
+        return Ok(());
+    }
+    let Some(_claim) = service_update::Claim::take(&service_update::claim_key_at(state, &id))
+    else {
+        return Ok(());
+    };
+    service_update::Journal {
+        path: state.join(service_update::SERVICE_UPDATES_FILE),
+        id: format!("{id}-{now}-{verb}"),
+        service: config.name.clone(),
+        entry: Some(id.clone()),
+        clock: Arc::new(move || now),
+    }
+    .line("end", true, json!({ "settledBy": verb }))
 }
 
 fn json_of(config: &ServiceConfig) -> Result<Value, CallError> {
@@ -432,14 +486,18 @@ pub(crate) fn power(
     if action != ActionKind::InstanceStart {
         gate(&mut *lock(kernel)?, verb, args)?;
         cfg.start = false;
-        put_settled(&mut *lock(kernel)?, &node, &cfg, now)?;
+        put_settled(&mut *lock(kernel)?, &node, &cfg, now, || {
+            settle_journal(&node, &cfg, verb, now)
+        })?;
         node.sync();
         node.stop_app(&cfg.entry_id()).map_err(service_refused)?;
     }
     if action != ActionKind::InstanceStop {
         node.start_app(cfg.clone()).map_err(service_refused)?;
         cfg.start = true;
-        put_settled(&mut *lock(kernel)?, &node, &cfg, now)?;
+        put_settled(&mut *lock(kernel)?, &node, &cfg, now, || {
+            settle_journal(&node, &cfg, verb, now)
+        })?;
         node.sync();
     }
     Ok(Some(json!({
@@ -756,7 +814,9 @@ impl ServiceHandler {
                     }
                 } else {
                     cfg.start = false;
-                    put_settled(&mut *lock(&self.kernel)?, &node, &cfg, now)?;
+                    put_settled(&mut *lock(&self.kernel)?, &node, &cfg, now, || {
+                        settle_journal(&node, &cfg, self.verb, now)
+                    })?;
                     node.sync();
                     node.stop_app(&entry.id.0).map_err(service_refused)?;
                     for host in cfg.workload_routes.keys().cloned().collect::<Vec<_>>() {
@@ -1006,20 +1066,24 @@ impl ServiceHandler {
             }
             journal.step("release", true, json!({}));
         }
-        // Healthy: the record says it runs again, and its routes are served by the new version.
-        if put_settled(&mut *lock(&self.kernel)?, node, &updated, now).is_err() {
+        // Healthy: the record says it runs again, and once it is confirmed on disk and the update journalled settled,
+        // its routes are served by the new version. A record not confirmed, or an end not journalled, is rolled back.
+        if put_settled(&mut *lock(&self.kernel)?, node, &updated, now, || {
+            journal.line(
+                "end",
+                true,
+                json!({ "digest": digest, "restarted": restarted }),
+            )
+        })
+        .is_err()
+        {
             return Err(failed(
                 "record",
-                "the running record could not be written",
+                "the running record could not be written and confirmed",
                 mode,
             ));
         }
         node.sync();
-        journal.step(
-            "end",
-            true,
-            json!({ "digest": digest, "restarted": restarted }),
-        );
         let message = if restarted {
             format!(
                 "service {name} runs {digest} and answered its health check within {seconds} seconds"
@@ -1065,7 +1129,7 @@ impl ServiceHandler {
                     .into_iter()
                     .find(|(held, _)| held.id == id)
                     .map(|(_, held)| held),
-                kernel.desired_disk_differs(),
+                disk_differs(&kernel),
             ),
             Err(_) => (None, true),
         };
@@ -1094,9 +1158,8 @@ impl ServiceHandler {
                 "the record was kept, then its reconcile or save failed"
             } }),
         );
-        let restored = lock(&self.kernel).is_ok_and(|mut kernel| {
-            put(&mut kernel, old, now).is_ok() && !kernel.desired_disk_differs()
-        });
+        let restored = lock(&self.kernel)
+            .is_ok_and(|mut kernel| put(&mut kernel, old, now).is_ok() && !disk_differs(&kernel));
         // A record not confirmed may be the parked one in memory or on disk: its routes stay off, whoever syncs.
         if restored {
             node.unsuppress_routes(&id.0);
@@ -1186,9 +1249,8 @@ impl ServiceHandler {
         let parked = !idle && started.is_err();
         let mut back = old.clone();
         back.start &= !parked;
-        let restored = lock(&self.kernel).is_ok_and(|mut kernel| {
-            put(&mut kernel, &back, now).is_ok() && !kernel.desired_disk_differs()
-        });
+        let restored = lock(&self.kernel)
+            .is_ok_and(|mut kernel| put(&mut kernel, &back, now).is_ok() && !disk_differs(&kernel));
         if restored {
             node.unsuppress_routes(&id);
         }
@@ -1769,10 +1831,6 @@ mod tests {
     }
 
     fn rig_on(with_incus: bool) -> UpdateRig {
-        use arca_mvm_engine::api::WorkloadRole;
-        use arca_mvm_engine::image::{BuiltImage, ImageConfig, ImageFormat};
-        use arca_mvm_engine::workload::Pool;
-
         // Short: the fake helper's sockets live under it, and a long TMPDIR must still leave them within SUN_LEN.
         let scratch =
             Scratch(std::env::temp_dir().join(format!("arca-au-{}", &fresh_nonce().unwrap()[..8])));
@@ -1804,6 +1862,18 @@ mod tests {
             );
             fake
         });
+        rig_at(scratch, incus)
+    }
+
+    /// The node of a rig whose state directory is `scratch`'s, opened as a daemon opens it after a restart: its kernel
+    /// loads the desired state on disk, and its workloads start with nothing running.
+    fn rig_at(scratch: Scratch, incus: Option<arca_incus::FakeIncus>) -> UpdateRig {
+        use arca_mvm_engine::api::WorkloadRole;
+        use arca_mvm_engine::image::{BuiltImage, ImageConfig, ImageFormat};
+        use arca_mvm_engine::workload::Pool;
+
+        let dir = scratch.0.clone();
+        let with_incus = incus.is_some();
         let mut node = json!({
             "stateDir": dir, "kernel": {"projects": [], "droiddProjects": []},
             "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
@@ -1978,6 +2048,23 @@ mod tests {
     }
 
     impl UpdateRig {
+        /// The same node after a daemon restart: everything in memory is let go, the state directory kept.
+        fn reopen(self) -> UpdateRig {
+            let UpdateRig {
+                _scratch: scratch,
+                incus,
+                kernel,
+                node,
+                handlers,
+                ..
+            } = self;
+            // The kernel holds the state directory's lock until the last of it is gone.
+            drop(handlers);
+            drop(node);
+            drop(kernel);
+            rig_at(scratch, incus)
+        }
+
         fn handler(&self, verb: &str) -> Arc<dyn ToolHandler> {
             self.handlers
                 .iter()
@@ -3580,6 +3667,7 @@ mod tests {
             })
         })
         .unwrap_err();
+        drop(executor);
         let CallError::Refused { code, message } = error else {
             panic!("expected a refusal, got {error:?}");
         };
@@ -3603,7 +3691,19 @@ mod tests {
             &EntryId(before.entry_id()),
             "workit"
         ));
-        // A start whose record is confirmed brings the routes back with the version it runs.
+        // A restart reloads the new record, `start` and all, from disk; its routes stay off from the first sync on.
+        let rig = rig.reopen();
+        let held = rig.record("workit");
+        assert!(held.start);
+        assert_eq!(held.workload_app.as_ref().unwrap().image, new_image());
+        rig.node.sync();
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        // A start whose record is confirmed brings the routes back with the version it runs, and journals it settled.
         let started = tokio::task::block_in_place(|| {
             power(
                 &rig.kernel,
@@ -3616,7 +3716,96 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(started["status"], "running");
-        assert!(routed());
+        assert!(rig.node.router.unregister("workit.example.com"));
+        assert!(!service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(before.entry_id()),
+            "workit"
+        ));
+        assert_eq!(
+            rig.journal().last().unwrap()["detail"],
+            json!({"settledBy": "instance_start"})
+        );
+        // So the next restart routes it again.
+        let rig = rig.reopen();
+        rig.node.sync();
+        assert!(rig.node.router.unregister("workit.example.com"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recovery_update_whose_record_is_not_confirmed_on_disk_does_not_settle() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let id = before.entry_id();
+        // An earlier update never settled (Arca stopped in the middle of it), so the app's routes are kept off.
+        service_update::Journal {
+            path: rig.cfg.state_dir.join(service_update::SERVICE_UPDATES_FILE),
+            id: "crashed".into(),
+            service: "workit".into(),
+            entry: Some(id.clone()),
+            clock: Arc::new(|| UPDATE_NOW),
+        }
+        .line("begin", true, json!({}))
+        .unwrap();
+        rig.node.suppress_routes(&id);
+        rig.node.sync();
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        // The new version comes up and its healthy record is written, but from then on the document on disk cannot be
+        // read back to confirm it, nor the old record the rollback writes.
+        let error = tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        DISK_DIFFERS.with(|differs| differs.set(true));
+                        rig.run(&approved)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .unwrap_err();
+        let CallError::Refused { code, message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(code, "rollback_failed", "{message}");
+        assert!(
+            message.contains("could not be written and confirmed"),
+            "{message}"
+        );
+        // No end says the update went well, the journal stays unsettled and the routes stay off, whoever syncs.
+        assert!(
+            rig.journal()
+                .iter()
+                .all(|line| line["step"] != "end" || line["ok"] == false),
+            "{}",
+            rig.journal_text()
+        );
+        assert!(service_update::journal_unsettled(
+            &rig.cfg,
+            &EntryId(id.clone()),
+            "workit"
+        ));
+        rig.node.sync();
+        assert!(!rig.node.router.unregister("workit.example.com"));
+        // A call for the digest the record names now is refused as unsettled, not answered as nothing to do.
+        let held = rig.record("workit");
+        let image = &held.workload_app.as_ref().unwrap().image;
+        let digest = image.rsplit_once('@').unwrap().1.to_string();
+        let update = rig.handler("service_update");
+        let retried = tokio::task::block_in_place(|| {
+            update.call(json!({"name": "workit", "digest": digest}), &doctor())
+        });
+        assert!(
+            matches!(&retried, Err(CallError::Refused { message, .. }) if message.contains("did not settle")),
+            "{retried:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

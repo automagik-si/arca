@@ -184,7 +184,12 @@ fn updating() -> &'static Mutex<BTreeSet<String>> {
 }
 
 pub(super) fn claim_key(cfg: &NodeConfig, id: &EntryId) -> String {
-    format!("{}\n{}", cfg.state_dir.display(), id.0)
+    claim_key_at(&cfg.state_dir, &id.0)
+}
+
+/// [`claim_key`] for the entry `id` of the node whose state directory is `state`.
+pub(super) fn claim_key_at(state: &std::path::Path, id: &str) -> String {
+    format!("{}\n{id}", state.display())
 }
 
 pub(crate) fn is_updating(cfg: &NodeConfig, id: &EntryId) -> bool {
@@ -203,23 +208,26 @@ pub(crate) fn is_updating(cfg: &NodeConfig, id: &EntryId) -> bool {
 /// `end` line (Arca stopped in the middle of it), when an `apply` or `restart` line failed without `restored: true`, or
 /// when its `end` failed saying the old version was not put back (`rolledBack: false` after changing something,
 /// `recordRestored: false`, `restored: false`, `unsettled: true`). A later update of the service that ends with `ok:
-/// true` started it on the config it applied, and settles everything before it.
+/// true` started it on the config it applied, and settles everything before it; so does the `end` an app's start, stop
+/// or removal journals once it has confirmed the app's record on disk (`settledBy`).
 ///
 /// No journal at all settles nothing to doubt: `false`. A journal that is not a private regular file, cannot be read,
 /// or holds a line that is not one of the journal's JSON lines proves nothing, so it is `true`.
 pub(crate) fn journal_unsettled(cfg: &NodeConfig, entry: &EntryId, service: &str) -> bool {
-    let path = cfg.state_dir.join(SERVICE_UPDATES_FILE);
+    journal_read(&cfg.state_dir).is_none_or(|text| journal_text_unsettled(&text, &entry.0, service))
+}
+
+/// The update journal under the state directory `state`, `<file>.1` then the file, or `None` when a part of it cannot
+/// be trusted or read (see [`journal_unsettled`]).
+pub(crate) fn journal_read(state: &std::path::Path) -> Option<String> {
+    let path = state.join(SERVICE_UPDATES_FILE);
     let mut aside = path.clone().into_os_string();
     aside.push(".1");
     let mut text = String::new();
     for file in [PathBuf::from(aside), path] {
-        match journal_text(&file) {
-            Ok(Some(part)) => text.push_str(&part),
-            Ok(None) => {}
-            Err(()) => return true,
-        }
+        text.push_str(&journal_text(&file).ok()?.unwrap_or_default());
     }
-    journal_text_unsettled(&text, &entry.0, service)
+    Some(text)
 }
 
 /// The journal file's text, `None` when there is none, `Err` when it is there and cannot be trusted or read.
