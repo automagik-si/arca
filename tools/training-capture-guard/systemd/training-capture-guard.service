@@ -1,0 +1,27 @@
+[Unit]
+Description=Offline training capture privacy guard
+ConditionPathIsMountPoint=%S/training-capture
+
+[Service]
+Type=oneshot
+User=training-capture
+Group=training-capture
+UMask=0077
+# Configure a trusted local backend in a service override before enabling the timer.
+ExecStart=/usr/bin/python3.12 -I -B -m training_capture_guard --storage-dir %S/training-capture
+CPUQuota=800%
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=14G
+MemorySwapMax=0
+OOMScoreAdjust=900
+OOMPolicy=stop
+Restart=no
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+LimitCORE=0
+ReadOnlyPaths=%S/training-capture/raw
+ReadWritePaths=%S/training-capture/cleaned %S/training-capture/quarantine
