@@ -278,6 +278,13 @@ class BatchTests(unittest.TestCase):
         linkdir = self.root / "cleaned" / "linkdir"
         linkdir.symlink_to(path.parent, target_is_directory=True)
         self.assertFalse(self.verified(linkdir / path.name))
+        # The symlink parent changes the meaning of ".." before the final open.
+        sibling = self.root / "other" / "child"
+        sibling.mkdir(parents=True)
+        escape = path.parent / "escape"
+        escape.symlink_to(sibling, target_is_directory=True)
+        (sibling.parent / path.name).write_text(canonical(raw(PRIVATE)))
+        self.assertFalse(self.verified(escape / ".." / path.name))
         rootlink = self.root / "rootlink"
         rootlink.symlink_to(self.root / "cleaned", target_is_directory=True)
         self.assertFalse(verify_cleaned_record(rootlink / DAY / name, rootlink, {policy(self.backend)["policy_digest"]}))

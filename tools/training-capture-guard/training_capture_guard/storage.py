@@ -26,9 +26,15 @@ def directory(path, parent=None, device=None):
         os.close(fd)
 
 
+def _absolute(path):
+    if ".." in Path(path).parts:
+        raise Rejected("storage_boundary")
+    return Path(os.path.abspath(path))
+
+
 @contextmanager
 def open_root(path):
-    path = Path(os.path.abspath(path))
+    path = _absolute(path)
     fd = os.open(path.anchor, OPEN | os.O_DIRECTORY)
     try:
         for part in path.parts[1:]:
@@ -73,8 +79,8 @@ def read_file(parent, name, device, lock=False):
 
 
 def read_relative(path, root, *, encrypted=False):
-    candidate = Path(os.path.abspath(path))
-    root = Path(os.path.abspath(root))
+    candidate = _absolute(path)
+    root = _absolute(root)
     parts = candidate.relative_to(root).parts
     if not parts:
         raise Rejected("storage_boundary")
