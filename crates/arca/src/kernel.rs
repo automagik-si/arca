@@ -263,6 +263,12 @@ impl Kernel {
         self.applied_seq.clone()
     }
 
+    /// Whether the desired-state file on disk may hold another document than [`Self::entries`] reads: a write that
+    /// failed after its rename left its document there.
+    pub(crate) fn desired_disk_differs(&self) -> bool {
+        self.store.disk_differs()
+    }
+
     /// The entries in the current desired-state document, in application order.
     pub fn entries(&self) -> &[arca_kernel::desired::Entry] {
         self.store
@@ -668,9 +674,12 @@ impl Kernel {
                 why: "the waiting proposal names an action the verifier does not know".to_string(),
             })
         })?;
-        if let Some(why) =
-            crate::handlers::service_update::stale_binding(action, &proposal.args, self.entries())
-        {
+        if let Some(why) = crate::handlers::service_update::stale_binding(
+            action,
+            &proposal.args,
+            self.entries(),
+            &self.state_dir,
+        ) {
             return Err(ActionApprovalError::Stale(why));
         }
         let passkey = action.needs_passkey(&proposal.args);

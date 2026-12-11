@@ -81,6 +81,12 @@ struct RetainedRecord {
 
 type Retained = BTreeMap<EntryId, (PluginId, Digest)>;
 
+#[cfg(test)]
+thread_local! {
+    /// A test's fault: this thread's next this many writes fail after their rename, as a failed directory sync does.
+    pub(crate) static AFTER_RENAME_FAULTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The desired-state store for one node. It holds the node key that signs every document it writes.
 pub struct DesiredStore {
     dir: PathBuf,
@@ -346,8 +352,23 @@ impl DesiredStore {
         Ok(())
     }
 
-    /// Writes `state` to a new file, makes it durable, and renames it over the state file. A failure leaves the old file in
-    /// place.
+    /// Whether the state file on disk may hold another document than the one in memory: a write can fail after its
+    /// rename, when the parent directory is synced, and leave the new document in place. A file that cannot be read is
+    /// counted as one that differs.
+    pub(crate) fn disk_differs(&self) -> bool {
+        let Ok(state) = read_state(&self.dir.join(STATE_FILE)) else {
+            return true;
+        };
+        state
+            .current
+            .as_ref()
+            .map(|signed| signed.document.digest())
+            != self.current.as_ref().map(|signed| signed.document.digest())
+    }
+
+    /// Writes `state` to a new file, makes it durable, and renames it over the state file. A failure before the rename
+    /// leaves the old file in place; one after it (the directory sync) leaves the new one, which [`Self::disk_differs`]
+    /// tells.
     fn persist(&mut self, state: &StateFile) -> Result<(), KernelError> {
         let bytes = serde_json::to_vec(state).map_err(|_| KernelError::Io {
             path: STATE_FILE.to_string(),
@@ -371,6 +392,14 @@ impl DesiredStore {
         drop(file);
         let path = self.dir.join(STATE_FILE);
         fs::rename(&temp, &path).map_err(|error| io_error(&path, &error))?;
+        #[cfg(test)]
+        if AFTER_RENAME_FAULTS.with(|left| {
+            let failing = left.get() > 0;
+            left.set(left.get().saturating_sub(1));
+            failing
+        }) {
+            return Err(io_error(&self.dir, &io::Error::other("injected fault")));
+        }
         File::open(&self.dir)
             .and_then(|dir| dir.sync_all())
             .map_err(|error| io_error(&self.dir, &error))?;

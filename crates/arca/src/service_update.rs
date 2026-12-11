@@ -754,16 +754,34 @@ pub(super) fn firecracker_target(entries: &[Entry], payload: &Value) -> Option<S
         .map(|(_, config)| config)
 }
 
-/// Why an approved `service_update` card no longer names the app it was proposed for, if it does not: the Firecracker app
-/// it bound by stable ID was removed, or another app took its name. `None` for every other proposal.
-pub(crate) fn stale_binding(action: ActionKind, args: &Value, entries: &[Entry]) -> Option<String> {
+/// Why an approved `service_update` card no longer names the app and image it was proposed for, if it does not: the
+/// Firecracker app it bound by stable ID was removed, or another app took its name, or the app's template (read from
+/// `state_dir` now) no longer names the image the card bound. `None` for every other proposal. Approval asks it before
+/// the owner's signature is checked, so a stale card spends no nonce.
+pub(crate) fn stale_binding(
+    action: ActionKind,
+    args: &Value,
+    entries: &[Entry],
+    state_dir: &std::path::Path,
+) -> Option<String> {
     if action != ActionKind::ServiceUpdate {
         return None;
     }
     let bound = args.get("workload")?;
     let name = args["name"].as_str().unwrap_or_default();
     match firecracker_target(entries, args) {
-        Some(config) if config.id.is_some() && config.id.as_deref() == bound["id"].as_str() => None,
+        Some(config) if config.id.is_some() && config.id.as_deref() == bound["id"].as_str() => {
+            let image = super::workload_handlers::app_image_at(
+                &state_dir.join("templates"),
+                &config,
+                &args["digest"],
+            )
+            .ok()
+            .map(|(image, _)| image);
+            (image.as_deref() != bound["image"].as_str()).then(|| format!(
+                "update service {name}: the template names another image than the card bound. Propose the update again"
+            ))
+        }
         Some(_) => Some(format!(
             "update service {name}: the Firecracker app this card was proposed for was removed, and another app has its name now"
         )),
