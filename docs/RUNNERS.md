@@ -484,8 +484,9 @@ never one of them.
 It defaults to `"rbd"` when omitted. Set it to `"local"` on a standalone host to keep
 sparse 20 GiB workspace disks in the private `<store>/.workspace-data` directory.
 The store and the jails must share the same XFS filesystem so the helper can hard-link
-each workspace disk into its jail. Local workspaces use no RBD commands. The setting
-applies to new workspace disks and does not migrate existing images.
+each workspace disk into its jail. Local workspaces use no RBD commands. Each new
+workspace records its selected backend and continues to use it for boot and removal
+after the setting changes. Older workspace records default to RBD.
 
 On nodes without Incus, `node_metrics` asks each distinct configured Firecracker helper for its store. Root helpers,
 including those launched through `sudo -n`, always use `/etc/arca/firecracker.json`. Unprivileged helpers honor

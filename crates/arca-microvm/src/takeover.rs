@@ -83,7 +83,7 @@ impl TakeoverRollback {
         });
         Self {
             kill: kill.err(),
-            clean: command(WorkspaceCommand::Clean(id.into())).err(),
+            clean: command(WorkspaceCommand::Clean(id.into(), Default::default())).err(),
             demote: None,
         }
     }
@@ -354,10 +354,10 @@ mod tests {
                         running.set(false);
                         Ok(String::new())
                     }
-                    WorkspaceCommand::Clean(id) if running.get() => {
+                    WorkspaceCommand::Clean(id, _) if running.get() => {
                         Err(LaunchError(format!("workspace {id} is still running")))
                     }
-                    WorkspaceCommand::Clean(_) => Ok(String::new()),
+                    WorkspaceCommand::Clean(..) => Ok(String::new()),
                     _ => panic!("unexpected helper command: {command:?}"),
                 }
             },
@@ -370,7 +370,7 @@ mod tests {
             [
                 WorkspaceCommand::Kill("test-id".into()),
                 WorkspaceCommand::Wait("test-id".into()),
-                WorkspaceCommand::Clean("test-id".into()),
+                WorkspaceCommand::Clean("test-id".into(), Default::default()),
             ]
         );
     }

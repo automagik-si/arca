@@ -14,6 +14,7 @@ use arca_microvm::Workspace;
 use arca_netproject::tenant::{PolicyRule, Purpose};
 use arca_runners::firecracker::helper::{
     Command, ExecHelper, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork, WorkspaceRule,
+    WorkspaceStorage,
 };
 use arca_runners::launcher::LaunchError;
 use serde_json::{Value, json};
@@ -46,6 +47,7 @@ fn selected(
         })
         .map(|cfg| ServiceBackend::Firecracker {
             rootfs: cfg.rootfs.clone(),
+            storage: WorkspaceStorage::Rbd,
         })
 }
 
@@ -118,12 +120,17 @@ fn with<T>(
     action: impl FnOnce(Workspace<'_>) -> Result<T, LaunchError>,
 ) -> Result<T, CallError> {
     let (kernel, args) = runner(node)?;
+    let storage = match config.backend {
+        Some(ServiceBackend::Firecracker { storage, .. }) => storage,
+        None => WorkspaceStorage::Rbd,
+    };
     #[cfg(test)]
     if let Some(helper) = TEST_HELPER.with(|helper| helper.borrow().clone()) {
         return action(Workspace {
             helper: &helper,
             kernel,
             id: id(config)?,
+            storage,
         })
         .map_err(refused);
     }
@@ -132,6 +139,7 @@ fn with<T>(
         helper: &helper,
         kernel,
         id: id(config)?,
+        storage,
     })
     .map_err(refused)
 }
@@ -213,6 +221,22 @@ pub(crate) fn start_lock(node: &NodeConfig, config: &ServiceConfig) -> Result<Fi
         TryLockError::Error(error) => refused(error),
     })?;
     Ok(file)
+}
+
+pub(crate) fn bind_storage(node: &NodeConfig, config: &mut ServiceConfig) -> Result<(), CallError> {
+    if config.backend.is_some() {
+        let selected = with(node, config, |workspace| {
+            let answer = workspace
+                .helper
+                .run(&Command::Workspace(WorkspaceCommand::Storage))?;
+            serde_json::from_str(&answer)
+                .map_err(|error| LaunchError(format!("workspace storage selection: {error}")))
+        })?;
+        if let Some(ServiceBackend::Firecracker { storage, .. }) = &mut config.backend {
+            *storage = selected;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn create(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
@@ -435,7 +459,13 @@ impl Starting {
                 let mut current = record(kernel.entries(), &config.project, &config.instance)
                     .filter(|current| current.id == config.id)
                     .ok_or_else(unsaved)?;
-                current.backend = Some(ServiceBackend::Firecracker { rootfs });
+                let Some(ServiceBackend::Firecracker {
+                    rootfs: recorded, ..
+                }) = &mut current.backend
+                else {
+                    return Err(unsaved());
+                };
+                *recorded = rootfs;
                 let value = serde_json::to_value(&current).map_err(refused)?;
                 let entry = service_entry(&current.entry_id(), "arca.service", value);
                 kernel
@@ -457,7 +487,7 @@ pub(crate) fn start(
     lock: File,
 ) -> Result<Starting, CallError> {
     config.ensure_not_removing().map_err(refused)?;
-    let Some(ServiceBackend::Firecracker { rootfs }) = &config.backend else {
+    let Some(ServiceBackend::Firecracker { rootfs, .. }) = &config.backend else {
         return Err(refused("the service has no Firecracker root image"));
     };
     let settings = config
@@ -596,7 +626,8 @@ mod tests {
         assert_eq!(
             selected(Some(&cfg), Some("aaaaaaaa"), TEMPLATE, Some("cloud")),
             Some(ServiceBackend::Firecracker {
-                rootfs: cfg.rootfs.clone()
+                rootfs: cfg.rootfs.clone(),
+                storage: WorkspaceStorage::Rbd,
             })
         );
         assert_eq!(

@@ -1,6 +1,6 @@
 use super::*;
 use crate::workload::{lock_volume, open_volume_dir, remove_volume};
-use rustix::fs::{AtFlags, Gid, Mode, OFlags, Uid, fchmod, fchown, openat, unlinkat};
+use rustix::fs::{AtFlags, Gid, Mode, OFlags, Uid, fchmod, fchown, linkat, openat, unlinkat};
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 
@@ -22,6 +22,22 @@ fn private_dir(path: &Path) -> Result<bool, String> {
     }
 }
 
+pub(super) fn refuse_existing(settings: &Settings, id: &str) -> Result<(), String> {
+    match fs::symlink_metadata(directory(settings).join(format!("ws-{id}.img"))) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+        Ok(_) => Err("workspace has a local disk; refusing an RBD operation".into()),
+    }
+}
+
+// All disk operations for an ID hold the helper's workspace ownership lock.
+fn clear_staging(dir: &fs::File, id: &str) -> std::io::Result<()> {
+    match unlinkat(dir, format!(".ws-{id}.staging"), AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn create(settings: &Settings, id: &str) -> Result<(), String> {
     let path = directory(settings);
     match fs::DirBuilder::new().mode(0o700).create(&path) {
@@ -36,10 +52,12 @@ pub(super) fn create(settings: &Settings, id: &str) -> Result<(), String> {
     private_dir(&path)?;
     let dir = open_volume_dir(&path)?;
     let name = format!("ws-{id}.img");
+    let staging = format!(".ws-{id}.staging");
+    clear_staging(&dir, id).map_err(|error| error.to_string())?;
     let file = fs::File::from(
         openat(
             &dir,
-            name.as_str(),
+            staging.as_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )
@@ -49,12 +67,20 @@ pub(super) fn create(settings: &Settings, id: &str) -> Result<(), String> {
         fchmod(&file, Mode::RUSR | Mode::WUSR)?;
         file.set_len(SIZE)?;
         file.sync_all()?;
-        dir.sync_all()
+        linkat(
+            &dir,
+            staging.as_str(),
+            &dir,
+            name.as_str(),
+            AtFlags::empty(),
+        )?;
+        Ok::<_, std::io::Error>(())
     })();
-    if result.is_err() {
-        let _ = unlinkat(&dir, name.as_str(), AtFlags::empty());
-    }
-    result.map_err(|error| error.to_string())
+    let cleanup = clear_staging(&dir, id);
+    result
+        .and(cleanup)
+        .and_then(|()| dir.sync_all())
+        .map_err(|error| error.to_string())
 }
 
 pub(super) struct Disk {
@@ -74,12 +100,17 @@ impl Disk {
         }
         let name = format!("ws-{id}.img");
         let dir = open_volume_dir(&path)?;
-        Ok(
-            lock_volume(&dir, &name, required_mode)?.map(|(file, _)| Self {
-                file,
-                path: path.join(name),
-            }),
-        )
+        clear_staging(&dir, id).map_err(|error| error.to_string())?;
+        let Some((file, meta)) = lock_volume(&dir, &name, required_mode)? else {
+            return Ok(None);
+        };
+        if required_mode.is_some() && meta.len() != SIZE {
+            return Err("workspace disk must be 20 GiB".into());
+        }
+        Ok(Some(Self {
+            file,
+            path: path.join(name),
+        }))
     }
 
     pub(super) fn attach(&self, root: &Path, uid: u32, gid: u32) -> Result<(), String> {
@@ -106,6 +137,7 @@ impl Disk {
 pub(super) fn remove(settings: &Settings, id: &str) -> Result<(), String> {
     let dir = directory(settings);
     if private_dir(&dir)? {
+        clear_staging(&open_volume_dir(&dir)?, id).map_err(|error| error.to_string())?;
         remove_volume(
             &dir,
             &format!("ws-{id}.img"),
@@ -145,16 +177,86 @@ mod tests {
             ..settings
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
-        execute(&settings, &WorkspaceCommand::Create(id.into())).unwrap();
-        assert!(execute(&settings, &WorkspaceCommand::Create(id.into())).is_err());
         let volume_dir = directory(&settings);
         let filename = format!("ws-{id}.img");
         let volume = volume_dir.join(&filename);
+        let staged = volume_dir.join(format!(".ws-{id}.staging"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&volume_dir)
+            .unwrap();
+        // A killed creator can leave a private partial file. Nothing can boot it.
+        fs::File::create(&staged).unwrap();
+        assert!(!volume.exists());
+        execute(
+            &settings,
+            &WorkspaceCommand::Create(id.into(), WorkspaceStorage::Local),
+        )
+        .unwrap();
         let original = fs::metadata(&volume).unwrap();
+        assert!(!staged.exists());
+        assert!(
+            execute(
+                &settings,
+                &WorkspaceCommand::Create(id.into(), WorkspaceStorage::Local)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::metadata(&volume).unwrap().ino(), original.ino());
+        assert!(!staged.exists());
         assert_eq!(original.len(), SIZE);
         assert_eq!(original.blocks(), 0);
         assert_eq!(original.mode() & 0o7777, 0o600);
         assert_eq!(fs::metadata(&volume_dir).unwrap().mode() & 0o7777, 0o700);
+
+        // A helper exit after publication may leave both names. Boot cleans up the
+        // staging name and can open the completed final disk.
+        fs::hard_link(&volume, &staged).unwrap();
+        drop(Disk::open(&settings, id, Some(0o600)).unwrap().unwrap());
+        assert!(!staged.exists());
+        fs::File::options()
+            .write(true)
+            .open(&volume)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let boot = WorkspaceCommand::Boot {
+            id: id.into(),
+            storage: WorkspaceStorage::Local,
+            kernel: "vmlinux".into(),
+            rootfs: "workspace.ext4".into(),
+            network: WorkspaceNetwork {
+                address: "192.0.2.10".parse().unwrap(),
+                dns: "192.0.2.53".parse().unwrap(),
+                standalone: true,
+                routed_tcp_ports: vec![],
+                ingress: vec![],
+                egress: vec![],
+            },
+        };
+        assert_eq!(
+            execute(&settings, &boot).unwrap_err(),
+            "workspace disk must be 20 GiB"
+        );
+        fs::File::options()
+            .write(true)
+            .open(&volume)
+            .unwrap()
+            .set_len(SIZE)
+            .unwrap();
+        let settings = Settings {
+            workspace_storage: WorkspaceStorage::Rbd,
+            ..settings
+        };
+        assert!(
+            execute(
+                &settings,
+                &WorkspaceCommand::Remove(id.into(), WorkspaceStorage::Rbd)
+            )
+            .unwrap_err()
+            .contains("has a local disk")
+        );
+        assert_eq!(fs::metadata(&volume).unwrap().ino(), original.ino());
 
         let held = fs::File::open(&volume).unwrap();
         flock(&held, FlockOperation::LockShared).unwrap();
@@ -228,10 +330,23 @@ mod tests {
         remove(Ok(Some((other.dev(), other.ino())))).unwrap();
         assert!(!volume.exists());
         remove(Ok(None)).unwrap();
+        for _ in 0..2 {
+            execute(
+                &settings,
+                &WorkspaceCommand::Remove(id.into(), WorkspaceStorage::Local),
+            )
+            .unwrap();
+        }
 
         fs::remove_dir(volume_dir).unwrap();
         std::os::unix::fs::symlink(&root, directory(&settings)).unwrap();
-        assert!(execute(&settings, &WorkspaceCommand::Create(id.into())).is_err());
+        assert!(
+            execute(
+                &settings,
+                &WorkspaceCommand::Create(id.into(), WorkspaceStorage::Local)
+            )
+            .is_err()
+        );
         assert!(Disk::open(&settings, id, Some(0o600)).is_err());
     }
 }

@@ -1407,6 +1407,9 @@ async fn control_dial_defaults_to_mcp_and_only_accepts_the_two_alpns() {
         let (_, denied) = dial(r#"{"dial":"host","alpn":"arca/http/1","extra":true}"#).await;
         assert!(denied["error"].is_string());
         assert!(denied.get("ok").is_none());
+        let (_, denied) = dial(r#"{"dial":"host","alpn":null}"#).await;
+        assert!(denied["error"].is_string());
+        assert!(denied.get("ok").is_none());
         while let Some(result) = echoes.join_next().await {
             result.unwrap();
         }

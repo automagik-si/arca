@@ -9060,12 +9060,17 @@ impl ToolHandler for ServiceHandler {
             )));
         }
         if matches!(self.verb, "route_add" | "route_remove" | "route_list") {
-            if self.cfg.incus.is_none()
-                || (node_only_looks(&self.cfg) && args.get("tenant").is_some())
+            let scoped = args.get("tenant").is_some();
+            let listing = self.verb == "route_list";
+            if !listing && node_only_looks(&self.cfg) {
+                return Err(only_looks());
+            }
+            if (self.cfg.incus.is_none() && (scoped || listing))
+                || (node_only_looks(&self.cfg) && scoped)
             {
                 return self.standalone_routes(&args, caller);
             }
-            if args.get("tenant").is_some() {
+            if scoped {
                 return Err(service_refused(
                     "tenant routes require a standalone Firecracker node",
                 ));
@@ -10526,6 +10531,7 @@ impl ServiceHandler {
                         vm_service_config(&name, &content, args.get("settings"), place, pool, now)?;
                     config.destinations = destinations.clone();
                     config.backend = crate::workspace::select(&self.cfg, tenant_id, &config);
+                    crate::workspace::bind_storage(&self.cfg, &mut config)?;
                     let deploy =
                         tenants::open_deploy(&self.cfg, tenant.as_ref(), &args, caller, &id, now)?;
                     self.place_in_tenant(&mut config, tenant.as_ref(), &all_entries, deploy);

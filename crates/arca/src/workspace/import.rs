@@ -213,7 +213,7 @@ pub(crate) fn cutover(
     let configured_backend = || {
         let backend = select(node, Some(tenant), &config)
             .ok_or_else(|| refused("configure a Firecracker root image for this workspace"))?;
-        let ServiceBackend::Firecracker { rootfs } = &backend;
+        let ServiceBackend::Firecracker { rootfs, .. } = &backend;
         with(node, &config, |workspace| {
             let answer =
                 workspace

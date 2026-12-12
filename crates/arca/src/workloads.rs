@@ -223,6 +223,24 @@ struct Live {
 
 struct Activate(Weak<Workloads>);
 
+pub(crate) struct IngressAppLease {
+    node: Arc<Workloads>,
+    id: String,
+    pub(crate) address: std::net::Ipv4Addr,
+}
+
+impl Drop for IngressAppLease {
+    fn drop(&mut self) {
+        let node = self.node.clone();
+        let id = std::mem::take(&mut self.id);
+        self.node.handle.spawn(async move {
+            if let Err(error) = node.release_app(&id, true, false).await {
+                eprintln!("arca: could not release an HTTP ingress app: {error}");
+            }
+        });
+    }
+}
+
 /// The directory under the state directory that holds one marker per app whose routes are kept off.
 pub(crate) const SUPPRESSED_ROUTES_DIR: &str = "suppressed-routes";
 
@@ -724,7 +742,7 @@ impl Workloads {
         if !pinned {
             let current = self.record(&id)?;
             current.ensure_not_removing()?;
-            if current.id != config.id || !current.start {
+            if current.id != config.id || !current.start || self.is_suppressed(&id) {
                 return Err("the Firecracker app is stopped or draining".into());
             }
         }
@@ -956,6 +974,42 @@ impl Workloads {
             .expect("observed app lock")
             .get(id)
             .copied()
+    }
+
+    pub(crate) fn ingress_app_address(&self, id: &str) -> Option<std::net::Ipv4Addr> {
+        self.app_address(id).filter(|_| !self.is_suppressed(id))
+    }
+
+    pub(crate) async fn lease_ingress_app(
+        self: &Arc<Self>,
+        expected: &ServiceConfig,
+    ) -> Option<IngressAppLease> {
+        let node = self.clone();
+        let id = expected.entry_id();
+        let expected_id = expected.id.clone();
+        // Keep activation alive if the client disconnects, so a completed boot is
+        // registered and its lease released even when the result has no receiver.
+        tokio::spawn(async move {
+            let current = node.record(&id).ok()?;
+            if current.id != expected_id || !current.start || node.is_suppressed(&id) {
+                return None;
+            }
+            let IpAddr::V4(address) = node
+                .wake_app(
+                    current,
+                    Budget::Shared(Instant::now() + ACTIVATION),
+                    false,
+                    None,
+                )
+                .await
+                .ok()?
+            else {
+                unreachable!("Firecracker apps have IPv4 addresses");
+            };
+            Some(IngressAppLease { node, id, address })
+        })
+        .await
+        .ok()?
     }
 
     #[cfg(test)]

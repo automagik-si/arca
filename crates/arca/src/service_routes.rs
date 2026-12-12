@@ -9,6 +9,7 @@
 //! Route writes take a doctor token or run from a proposal the owner approved (`action_propose`).
 //! Configuring the tailnet listener takes a doctor token. `route_list` is a read.
 use super::*;
+use crate::desired_store::EntryChange;
 use crate::route::{self, CloudflareIngress, EdgeRecord, Reach, Route, TailnetEdge};
 use crate::service::{ServiceConfig, ServiceGrant};
 use arca_incus::exec::{ExecCommand, ServiceFile};
@@ -54,9 +55,6 @@ impl ServiceHandler {
         }
         super::workload_handlers::caller_allowed(self.verb, args, caller)?;
         let listing = self.verb == "route_list";
-        if !listing && node_only_looks(&self.cfg) {
-            return Err(only_looks());
-        }
         let _write = if listing {
             None
         } else {
@@ -88,15 +86,18 @@ impl ServiceHandler {
                     );
                 }
             }
+            let mut edge = Value::Null;
             if tenant.is_none()
                 && let Some(node) = &workloads
             {
-                routes.extend(super::workload_handlers::workload_route_rows(
-                    node, &records,
-                ));
+                let node_routes = super::workload_handlers::workload_route_rows(node, &records);
+                if !node_routes.is_empty() {
+                    edge = super::workload_handlers::edge_row(node);
+                }
+                routes.extend(node_routes);
             }
             routes.sort_by(|a, b| a["hostname"].as_str().cmp(&b["hostname"].as_str()));
-            return Ok(json!({"edge":null, "routes":routes}));
+            return Ok(json!({"edge":edge, "routes":routes}));
         }
 
         let tenant = tenant
@@ -173,21 +174,24 @@ impl ServiceHandler {
                 .and_then(|port| u16::try_from(port).ok())
                 .filter(|port| *port != 0)
                 .ok_or_else(|| CallError::Invalid("invalid route port".into()))?;
+            if before.backend.is_none() {
+                super::workload_handlers::require_app_route_port(before, port)?;
+            }
             if let Some(old) = previous.filter(|old| old.entry_id() != before.entry_id()) {
                 let mut after = old.clone();
                 after.workload_routes.remove(&host);
                 updates.push((old, after));
             }
-            let mut after = before.clone();
-            after.workload_routes.insert(
-                host.clone(),
-                crate::route::WorkloadRoute {
-                    port,
-                    path_prefix: "/".into(),
-                    reach: Reach::Private,
-                },
-            );
-            updates.push((before, after));
+            let route = crate::route::WorkloadRoute {
+                port,
+                path_prefix: "/".into(),
+                reach: Reach::Private,
+            };
+            if before.workload_routes.get(&host) != Some(&route) {
+                let mut after = before.clone();
+                after.workload_routes.insert(host.clone(), route);
+                updates.push((before, after));
+            }
             standalone_row(&host, before, port, workloads.as_deref())
         };
         self.save_standalone_routes(updates)?;
@@ -208,8 +212,8 @@ impl ServiceHandler {
             .iter()
             .map(|(_, cfg)| service_wiring::change(cfg))
             .collect::<Result<_, _>>()?;
-        // Serialize with boot and stop. Revoke the old workspace ports before publishing the
-        // replacement route. If an update fails before the document applies, restore its firewall.
+        // Serialize with boot and stop. Before publishing, keep only ports allowed by
+        // both versions. Open any new ports after confirming the signed document.
         let workspaces = updates
             .iter()
             .filter(|(_, cfg)| cfg.backend.is_some())
@@ -218,39 +222,90 @@ impl ServiceHandler {
             .iter()
             .map(|(cfg, _)| crate::workspace::start_lock(&self.cfg, cfg))
             .collect::<Result<Vec<_>, _>>()?;
-        let restore = |applied: usize| {
-            let mut result = Ok(());
-            for (old, _) in workspaces.iter().take(applied).rev() {
-                let restored = crate::workspace::sync_network(&self.cfg, old, None);
-                result = result.and(restored);
-            }
-            result
-        };
-        for (index, (_, new)) in workspaces.iter().enumerate() {
-            if let Err(error) = crate::workspace::sync_network(&self.cfg, new, None) {
-                restore(index)?;
-                return Err(error);
-            }
-        }
-        let mut kernel = lock(&self.kernel)?;
-        let before = kernel.applied_seq();
-        let result = kernel.propose(changes, (self.clock)());
-        let committed = kernel.applied_seq() != before;
-        drop(kernel);
-        if !committed {
-            restore(workspaces.len())?;
-        }
-        let outcomes =
-            result.map_err(|error| service_wiring::state_not_saved(self.verb, &error))?;
         let ids = updates
             .iter()
             .map(|(_, cfg)| cfg.entry_id())
             .collect::<Vec<_>>();
         let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
-        if service_wiring::failed_for(&outcomes, &ids) {
-            return Err(service_refused(
-                "the standalone route record did not reconcile",
-            ));
+        let unresolved = || {
+            service_refused(
+                "the standalone route change is unresolved; inspect the desired state and workspace firewall before retrying",
+            )
+        };
+        let prior = {
+            let kernel = lock(&self.kernel)?;
+            if kernel.desired_disk_differs() {
+                return Err(unresolved());
+            }
+            kernel.entries().to_vec()
+        };
+        let ports = |config: &ServiceConfig| {
+            config
+                .workload_routes
+                .values()
+                .map(|route| route.port)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let result = (|| {
+            for (old, new) in &workspaces {
+                let new_ports = ports(new);
+                if !ports(old).is_subset(&new_ports) {
+                    let mut restricted = (*old).clone();
+                    restricted
+                        .workload_routes
+                        .retain(|_, route| new_ports.contains(&route.port));
+                    crate::workspace::sync_network(&self.cfg, &restricted, None)?;
+                }
+            }
+            {
+                let mut kernel = lock(&self.kernel)?;
+                let outcomes = kernel
+                    .propose(changes, (self.clock)())
+                    .map_err(|error| service_wiring::state_not_saved(self.verb, &error))?;
+                if kernel.desired_disk_differs() || service_wiring::failed_for(&outcomes, &ids) {
+                    return Err(service_refused(
+                        "the standalone route record did not reconcile",
+                    ));
+                }
+            }
+            for (old, new) in &workspaces {
+                if !ports(new).is_subset(&ports(old)) {
+                    crate::workspace::sync_network(&self.cfg, new, None)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let confirmed = {
+                let mut kernel = lock(&self.kernel)?;
+                let restored = if kernel.entries() == prior {
+                    !kernel.desired_disk_differs() || kernel.restore_desired_disk().is_ok()
+                } else {
+                    let inverse = prior
+                        .into_iter()
+                        .filter(|entry| ids.contains(&entry.id.0.as_str()))
+                        .map(EntryChange::Put)
+                        .collect();
+                    kernel
+                        .propose(inverse, (self.clock)())
+                        .is_ok_and(|outcomes| !service_wiring::failed_for(&outcomes, &ids))
+                };
+                restored && !kernel.desired_disk_differs()
+            };
+            let mut network_restored = true;
+            for (old, _) in workspaces {
+                let mut restored = (*old).clone();
+                if !confirmed {
+                    restored.workload_routes.clear();
+                }
+                network_restored &=
+                    crate::workspace::sync_network(&self.cfg, &restored, None).is_ok();
+            }
+            return Err(if confirmed && network_restored {
+                error
+            } else {
+                unresolved()
+            });
         }
         Ok(())
     }

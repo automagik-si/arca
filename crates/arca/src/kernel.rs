@@ -271,6 +271,10 @@ impl Kernel {
         self.store.disk_differs()
     }
 
+    pub(crate) fn restore_desired_disk(&mut self) -> Result<(), KernelError> {
+        self.store.restore_current()
+    }
+
     /// The entries in the current desired-state document, in application order.
     pub fn entries(&self) -> &[arca_kernel::desired::Entry] {
         self.store

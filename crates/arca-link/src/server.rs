@@ -705,14 +705,17 @@ async fn control(
     #[serde(deny_unknown_fields)]
     struct Dial {
         dial: String,
-        #[serde(default)]
-        alpn: Option<String>,
+        #[serde(default = "default_dial_alpn")]
+        alpn: String,
+    }
+    fn default_dial_alpn() -> String {
+        "arca/mcp/1".into()
     }
     let operation = async {
         let text = read_line(&mut socket).await?;
         if let Ok(request) = serde_json::from_slice::<Dial>(&text) {
             let result: Result<_> = async {
-                let alpn = request.alpn.as_deref().unwrap_or("arca/mcp/1");
+                let alpn = request.alpn.as_str();
                 if !matches!(alpn, "arca/mcp/1" | "arca/http/1") {
                     return Err(Error::Config("unsupported dial ALPN"));
                 }

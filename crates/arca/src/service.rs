@@ -594,7 +594,11 @@ pub struct WorkloadApp {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ServiceBackend {
-    Firecracker { rootfs: String },
+    Firecracker {
+        rootfs: String,
+        #[serde(default)]
+        storage: arca_runners::firecracker::helper::WorkspaceStorage,
+    },
 }
 
 pub(crate) fn fresh_id() -> Result<String, getrandom::Error> {

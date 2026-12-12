@@ -15,7 +15,8 @@ const NAMESPACE: &str = "arca-workspaces";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCommand {
-    Create(String),
+    Storage,
+    Create(String, WorkspaceStorage),
     Import {
         id: String,
         source: String,
@@ -25,6 +26,7 @@ pub enum WorkspaceCommand {
     RootfsExists(String),
     Boot {
         id: String,
+        storage: WorkspaceStorage,
         kernel: String,
         rootfs: String,
         network: WorkspaceNetwork,
@@ -74,8 +76,8 @@ pub enum WorkspaceCommand {
     Network(String, WorkspaceNetwork),
     Wait(String),
     Kill(String),
-    Clean(String),
-    Remove(String),
+    Clean(String, WorkspaceStorage),
+    Remove(String, WorkspaceStorage),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +144,9 @@ impl WorkspaceCommand {
             Ok::<_, String>(text.to_owned())
         };
         Ok(match words {
-            ["create", name] => Self::Create(id(name)?),
+            ["storage"] => Self::Storage,
+            ["create", name] => Self::Create(id(name)?, WorkspaceStorage::Rbd),
+            ["create", name, "local"] => Self::Create(id(name)?, WorkspaceStorage::Local),
             ["import", name, source, ticket] => Self::Import {
                 id: id(name)?,
                 source: import::source_name(source)?,
@@ -150,12 +154,19 @@ impl WorkspaceCommand {
             },
             ["import-ready", name] => Self::ImportReady(id(name)?),
             ["rootfs-exists", rootfs] => Self::RootfsExists(file_ok(rootfs)?),
-            ["boot", name, kernel, rootfs, net] => Self::Boot {
-                id: id(name)?,
-                kernel: file_ok(kernel)?,
-                rootfs: file_ok(rootfs)?,
-                network: network(net)?,
-            },
+            ["boot", name, kernel, rootfs, net] | ["boot", name, kernel, rootfs, net, "local"] => {
+                Self::Boot {
+                    id: id(name)?,
+                    storage: if words.len() == 5 {
+                        WorkspaceStorage::Rbd
+                    } else {
+                        WorkspaceStorage::Local
+                    },
+                    kernel: file_ok(kernel)?,
+                    rootfs: file_ok(rootfs)?,
+                    network: network(net)?,
+                }
+            }
             ["boot-device", name, kernel, rootfs, disk, net] => Self::BootDevice {
                 id: id(name)?,
                 kernel: file_ok(kernel)?,
@@ -196,16 +207,25 @@ impl WorkspaceCommand {
             ["network", name, net] => Self::Network(id(name)?, network(net)?),
             ["wait", name] => Self::Wait(id(name)?),
             ["kill", name] => Self::Kill(id(name)?),
-            ["clean", name] => Self::Clean(id(name)?),
-            ["remove", name] => Self::Remove(id(name)?),
+            ["clean", name] => Self::Clean(id(name)?, WorkspaceStorage::Rbd),
+            ["clean", name, "local"] => Self::Clean(id(name)?, WorkspaceStorage::Local),
+            ["remove", name] => Self::Remove(id(name)?, WorkspaceStorage::Rbd),
+            ["remove", name, "local"] => Self::Remove(id(name)?, WorkspaceStorage::Local),
             _ => return Err("invalid workspace helper command".into()),
         })
     }
 
     pub(super) fn args(&self) -> Vec<String> {
         let args = |verb: &str, id: &String| vec![verb.into(), id.clone()];
+        let with_storage = |mut words: Vec<String>, storage: WorkspaceStorage| {
+            if storage == WorkspaceStorage::Local {
+                words.push("local".into());
+            }
+            words
+        };
         match self {
-            Self::Create(id) => args("create", id),
+            Self::Storage => vec!["storage".into()],
+            Self::Create(id, storage) => with_storage(args("create", id), *storage),
             Self::Import { id, source, ticket } => {
                 let mut words = args("import", id);
                 words.extend([source.clone(), ticket.clone()]);
@@ -215,13 +235,14 @@ impl WorkspaceCommand {
             Self::RootfsExists(rootfs) => args("rootfs-exists", rootfs),
             Self::Boot {
                 id,
+                storage,
                 kernel,
                 rootfs,
                 network,
             } => {
                 let mut words = args("boot", id);
                 words.extend([kernel.clone(), rootfs.clone(), json!(network).to_string()]);
-                words
+                with_storage(words, *storage)
             }
             Self::BootDevice {
                 id,
@@ -291,8 +312,8 @@ impl WorkspaceCommand {
             }
             Self::Wait(id) => args("wait", id),
             Self::Kill(id) => args("kill", id),
-            Self::Clean(id) => args("clean", id),
-            Self::Remove(id) => args("remove", id),
+            Self::Clean(id, storage) => with_storage(args("clean", id), *storage),
+            Self::Remove(id, storage) => with_storage(args("remove", id), *storage),
         }
     }
 }
@@ -789,6 +810,15 @@ impl DiskOwnership {
         }
     }
 
+    fn require_local(&self) -> Result<(), String> {
+        if self.owner()?.is_some() {
+            return Err(
+                "workspace has a block-device owner; refusing a local disk operation".into(),
+            );
+        }
+        Ok(())
+    }
+
     fn set(&self, owner: DiskOwner) -> Result<(), String> {
         use std::io::Write as _;
         let value = match owner {
@@ -818,12 +848,14 @@ impl DiskOwnership {
 fn boot(
     settings: &Settings,
     id: &str,
+    storage: WorkspaceStorage,
     kernel: &str,
     rootfs: &str,
     net: &WorkspaceNetwork,
 ) -> Result<String, String> {
     let ownership = DiskOwnership::lock(settings, id)?;
-    if settings.workspace_storage == WorkspaceStorage::Local {
+    if storage == WorkspaceStorage::Local {
+        ownership.require_local()?;
         let disk =
             local::Disk::open(settings, id, Some(0o600))?.ok_or("workspace disk is missing")?;
         let jail_name = name(id);
@@ -849,6 +881,7 @@ fn boot(
         }
         return Ok(json!({ "root": root }).to_string());
     }
+    local::refuse_existing(settings, id)?;
     let image = format!("ws-{id}");
     let jail_name = name(id);
     let (root, _lock) = new_jail(settings, MARK, &jail_name)?;
@@ -968,12 +1001,15 @@ fn clean_jail(
 pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result<String, String> {
     let cgroups = Path::new(CGROUPS);
     match command {
-        WorkspaceCommand::Create(id) => {
-            if settings.workspace_storage == WorkspaceStorage::Local {
-                let _ownership = DiskOwnership::lock(settings, id)?;
+        WorkspaceCommand::Storage => Ok(json!(settings.workspace_storage).to_string()),
+        WorkspaceCommand::Create(id, storage) => {
+            let ownership = DiskOwnership::lock(settings, id)?;
+            if *storage == WorkspaceStorage::Local {
+                ownership.require_local()?;
                 local::create(settings, id)?;
                 return Ok(String::new());
             }
+            local::refuse_existing(settings, id)?;
             let image = format!("ws-{id}");
             let mut args = rbd_args("create", &image).to_vec();
             args.extend(["--size", "20G", "--image-feature", "layering"]);
@@ -995,10 +1031,11 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
         }
         WorkspaceCommand::Boot {
             id,
+            storage,
             kernel,
             rootfs,
             network,
-        } => boot(settings, id, kernel, rootfs, network),
+        } => boot(settings, id, *storage, kernel, rootfs, network),
         WorkspaceCommand::BootDevice {
             id,
             kernel,
@@ -1057,11 +1094,12 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
         }
         WorkspaceCommand::Wait(id) => wait(cgroups, id, Instant::now() + Duration::from_secs(30)),
         WorkspaceCommand::Kill(id) => Ok(kill(settings, cgroups, id)?.to_string()),
-        WorkspaceCommand::Clean(id) | WorkspaceCommand::Remove(id) => {
+        WorkspaceCommand::Clean(id, storage) | WorkspaceCommand::Remove(id, storage) => {
             let ownership = DiskOwnership::lock(settings, id)?;
-            if settings.workspace_storage == WorkspaceStorage::Local {
+            if *storage == WorkspaceStorage::Local {
+                ownership.require_local()?;
                 clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
-                if matches!(command, WorkspaceCommand::Remove(_)) {
+                if matches!(command, WorkspaceCommand::Remove(..)) {
                     local::remove(settings, id)?;
                 } else if let Some(disk) = local::Disk::open(settings, id, None)? {
                     disk.restore()?;
@@ -1069,6 +1107,7 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
                 ownership.clear()?;
                 return Ok(String::new());
             }
+            local::refuse_existing(settings, id)?;
             let owner = ownership.owner()?;
             let legacy_jail =
                 owner.is_none() && fs::symlink_metadata(settings.jail(&name(id))).is_ok();
@@ -1083,7 +1122,7 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             if owner == Some(DiskOwner::Backend) {
                 return Ok(String::new());
             }
-            let remove = matches!(command, WorkspaceCommand::Remove(_));
+            let remove = matches!(command, WorkspaceCommand::Remove(..));
             if owner == Some(DiskOwner::Helper) || legacy_jail || remove {
                 let image = format!("ws-{id}");
                 unmap_disk(&image, mapped, |device| {
@@ -1551,8 +1590,10 @@ mod tests {
                 "/dev/rbd1"
             ]
         );
-        let command =
-            Command::Workspace(WorkspaceCommand::Clean(format!("svc_{}", "a".repeat(32))));
+        let command = Command::Workspace(WorkspaceCommand::Clean(
+            format!("svc_{}", "a".repeat(32)),
+            WorkspaceStorage::Rbd,
+        ));
         assert_eq!(Command::parse(&command.args()), Ok(command));
     }
 

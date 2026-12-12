@@ -22,13 +22,16 @@ use std::time::Duration;
 use arca_fc_agent::{Request, RunningRelease};
 use arca_mvm_engine::LaunchError;
 use arca_mvm_engine::api;
-use arca_mvm_engine::helper::{Command, Helper, VSOCK_SOCKET, WorkspaceCommand, WorkspaceNetwork};
+use arca_mvm_engine::helper::{
+    Command, Helper, VSOCK_SOCKET, WorkspaceCommand, WorkspaceNetwork, WorkspaceStorage,
+};
 use serde::Deserialize;
 
 pub struct Workspace<'a> {
     pub helper: &'a dyn Helper,
     pub id: &'a str,
     pub kernel: &'a str,
+    pub storage: WorkspaceStorage,
 }
 
 #[derive(Deserialize)]
@@ -71,7 +74,7 @@ impl Inspection {
 
 impl Workspace<'_> {
     pub fn create(&self) -> Result<(), LaunchError> {
-        self.command(WorkspaceCommand::Create(self.id.into()))
+        self.command(WorkspaceCommand::Create(self.id.into(), self.storage))
     }
 
     pub fn inspect(&self) -> Result<Inspection, LaunchError> {
@@ -84,7 +87,7 @@ impl Workspace<'_> {
 
     pub fn remove(&self) -> Result<(), LaunchError> {
         self.stop()?;
-        self.command(WorkspaceCommand::Remove(self.id.into()))
+        self.command(WorkspaceCommand::Remove(self.id.into(), self.storage))
     }
 
     fn run(&self, command: &WorkspaceCommand) -> Result<Inspection, LaunchError> {
@@ -122,7 +125,7 @@ mod tests {
                     calls.push("inspect");
                     Ok(json!({"root":"/jail/root","running":true}).to_string())
                 }
-                Command::Workspace(WorkspaceCommand::Clean(_)) => {
+                Command::Workspace(WorkspaceCommand::Clean(..)) => {
                     calls.push("wait for exit, clean and unmap");
                     Ok(String::new())
                 }
@@ -142,6 +145,7 @@ mod tests {
         let workspace = Workspace {
             helper: &fake,
             id: "test-id",
+            storage: WorkspaceStorage::Rbd,
             kernel: "vmlinux",
         };
         let steps = RefCell::new(Vec::new());
@@ -157,11 +161,15 @@ mod tests {
         };
         let boot = Command::Workspace(WorkspaceCommand::Boot {
             id: workspace.id.into(),
+            storage: workspace.storage,
             kernel: workspace.kernel.into(),
             rootfs: "workspace.ext4".into(),
             network: network.clone(),
         });
-        let clean = Command::Workspace(WorkspaceCommand::Clean(workspace.id.into()));
+        let clean = Command::Workspace(WorkspaceCommand::Clean(
+            workspace.id.into(),
+            workspace.storage,
+        ));
         let inspect = Command::Workspace(WorkspaceCommand::Inspect(workspace.id.into()));
         workspace.create().unwrap();
         let volume = dir.join("workspace-disks/ws-test-id");
@@ -240,6 +248,7 @@ mod tests {
         let workspace = Workspace {
             helper: &fake,
             id: "test-id",
+            storage: WorkspaceStorage::Rbd,
             kernel: "vmlinux",
         };
         assert_eq!(

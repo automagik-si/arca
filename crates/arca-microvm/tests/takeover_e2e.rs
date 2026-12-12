@@ -283,7 +283,7 @@ impl Helper for JailHelper {
                 }
                 return Ok(String::new());
             }
-            WorkspaceCommand::Clean(id) => {
+            WorkspaceCommand::Clean(id, _) => {
                 assert_eq!(id, ID);
                 self.events.add("clean");
                 if self.fail == Some("clean") {

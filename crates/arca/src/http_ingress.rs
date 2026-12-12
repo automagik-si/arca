@@ -27,9 +27,9 @@ use tokio::time::{sleep, timeout};
 use crate::config::NodeConfig;
 use crate::route::{Reach, dns_label_ok, hostname_ok};
 use crate::service::{Runtime, ServiceConfig};
-use crate::workloads::Workloads;
+use crate::workloads::{IngressAppLease, Workloads};
 
-const SOCKET: &str = ".http-ingress.sock";
+pub(crate) const SOCKET: &str = ".http-ingress.sock";
 pub(crate) const ALPN: &str = "arca/http/1";
 const MAX_HEADERS: usize = 32 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -66,7 +66,11 @@ impl Routes {
             }
             let service = Arc::new(service);
             for (host, rule) in &service.workload_routes {
-                if rule.reach == Reach::Private && rule.port > 0 && hostname_ok(host) {
+                if rule.reach == Reach::Private
+                    && rule.port > 0
+                    && hostname_ok(host)
+                    && (service.backend.is_some() || service.ports.contains(&rule.port))
+                {
                     routes.insert(
                         host.clone(),
                         Target {
@@ -111,6 +115,15 @@ struct Proxy {
     routes: Routes,
     workloads: Option<Arc<Workloads>>,
     workspace_probes: Arc<Semaphore>,
+    #[cfg(test)]
+    test_upstream: Option<TestUpstream>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestUpstream {
+    address: SocketAddrV4,
+    connected: Arc<dyn Fn() + Send + Sync>,
 }
 
 pub(crate) struct Ingress {
@@ -163,10 +176,24 @@ impl Ingress {
                 routes,
                 workloads,
                 workspace_probes: Arc::new(Semaphore::new(16)),
+                #[cfg(test)]
+                test_upstream: None,
             },
         };
         fs::set_permissions(&ingress.path, fs::Permissions::from_mode(0o600))?;
         Ok(ingress)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_upstream(
+        &mut self,
+        address: SocketAddrV4,
+        connected: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.proxy.test_upstream = Some(TestUpstream {
+            address,
+            connected: Arc::new(connected),
+        });
     }
 
     pub(crate) async fn serve(&self) -> io::Result<()> {
@@ -291,6 +318,7 @@ fn response(status: StatusCode) -> Response<Body> {
 struct ProxyBody {
     body: Incoming,
     uploaded: Option<oneshot::Sender<()>>,
+    _app: Option<Arc<IngressAppLease>>,
 }
 
 impl HttpBody for ProxyBody {
@@ -323,16 +351,10 @@ impl HttpBody for ProxyBody {
 }
 
 impl Proxy {
-    async fn address(&self, target: &Target) -> Option<Ipv4Addr> {
+    async fn workspace_address(&self, target: &Target) -> Option<Ipv4Addr> {
         let config = &target.service;
         if config.removing {
             return None;
-        }
-        if config.backend.is_none() {
-            if !config.start {
-                return None;
-            }
-            return self.workloads.as_ref()?.app_address(&config.entry_id());
         }
         let address = config.ipv4.parse().ok()?;
         let _permit = self.workspace_probes.try_acquire().ok()?;
@@ -360,23 +382,49 @@ impl Proxy {
         let Some(target) = self.routes.get(&host) else {
             return response(StatusCode::NOT_FOUND);
         };
-        let Some(ip) = self.address(&target).await else {
+        let (ip, app) = if target.service.backend.is_some() {
+            (self.workspace_address(&target).await, None)
+        } else {
+            let Some(node) = self
+                .workloads
+                .as_ref()
+                .filter(|_| target.service.start && !target.service.removing)
+            else {
+                return response(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            let app = node.lease_ingress_app(&target.service).await;
+            let ip = app.as_ref().map(|lease| lease.address);
+            (ip, app)
+        };
+        let Some(ip) = ip else {
             return response(StatusCode::SERVICE_UNAVAILABLE);
         };
-        if !self.routes.contains(&host, &target) {
+        let still_routable = || {
+            self.routes.contains(&host, &target)
+                && (target.service.backend.is_some()
+                    || self
+                        .workloads
+                        .as_ref()
+                        .and_then(|node| node.ingress_app_address(&target.service.entry_id()))
+                        == Some(ip))
+        };
+        if !still_routable() {
             return response(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let Ok(Ok(stream)) = timeout(
-            CONNECT_TIMEOUT,
-            TcpStream::connect(SocketAddrV4::new(ip, target.port)),
-        )
-        .await
-        else {
+        let upstream = SocketAddrV4::new(ip, target.port);
+        #[cfg(test)]
+        let upstream = self
+            .test_upstream
+            .as_ref()
+            .map_or(upstream, |test| test.address);
+        let Ok(Ok(stream)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(upstream)).await else {
             return response(StatusCode::BAD_GATEWAY);
         };
-        if !self.routes.contains(&host, &target)
-            || (target.service.backend.is_none() && self.address(&target).await != Some(ip))
-        {
+        #[cfg(test)]
+        if let Some(test) = &self.test_upstream {
+            (test.connected)();
+        }
+        if !still_routable() {
             return response(StatusCode::SERVICE_UNAVAILABLE);
         }
         let upgrade = websocket(request.headers());
@@ -400,9 +448,14 @@ impl Proxy {
         };
         tokio::spawn(connection.with_upgrades());
         let (uploaded, upload) = oneshot::channel();
+        let mut app = app.map(Arc::new);
         let request = request.map(|body| {
             let uploaded = (!body.is_end_stream()).then_some(uploaded);
-            ProxyBody { body, uploaded }
+            ProxyBody {
+                body,
+                uploaded,
+                _app: app.clone(),
+            }
         });
         let deadline = async {
             // Count from the end of the upload so a streaming request body can keep going.
@@ -422,8 +475,10 @@ impl Proxy {
                 return response(StatusCode::BAD_GATEWAY);
             };
             let upstream = hyper::upgrade::on(&mut answer);
+            let app = app.take();
             tokio::spawn(async move {
                 let _permit = permit;
+                let _app = app;
                 if let Ok((client, upstream)) = tokio::try_join!(client, upstream) {
                     let _ = tokio::io::copy_bidirectional(
                         &mut TokioIo::new(client),
@@ -438,6 +493,7 @@ impl Proxy {
             Body::new(ProxyBody {
                 body,
                 uploaded: None,
+                _app: app,
             })
         })
     }

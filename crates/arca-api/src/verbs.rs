@@ -2941,6 +2941,18 @@ fn summary_route_remove(v: &Value) -> String {
 }
 fn summary_route_list(v: &Value) -> String {
     let routes = v["routes"].as_array().map_or(0, Vec::len);
+    let link_routes = v["routes"].as_array().map_or(0, |rows| {
+        rows.iter()
+            .filter(|route| route["tenant"].is_string())
+            .count()
+    });
+    if link_routes != 0 {
+        return match v["edge"]["name"].as_str() {
+            Some(edge) => format!("{routes} route(s) across arca-link and {edge}"),
+            None if routes == link_routes => format!("{routes} route(s) on arca-link"),
+            None => format!("{routes} route(s), {link_routes} on arca-link"),
+        };
+    }
     match v["edge"]["name"].as_str() {
         Some(edge) => format!("{routes} route(s) on the edge {edge}"),
         None => "no edge on this node".into(),
