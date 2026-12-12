@@ -6088,6 +6088,18 @@ mod tests {
             crate::config::check(&no_pool),
             Err(crate::config::ConfigError::Tenants(_))
         ));
+
+        let mut policy = zero_policy();
+        policy["createRate"]["count"] = json!(2);
+        let rig = zero_rig(policy, false);
+        rig.create_tenant(TENANT_A).unwrap();
+        let journal = rig.cfg.state_dir.join("tenant-creates");
+        fs::write(&journal, format!("{UPDATE_NOW}\n{}", u64::MAX)).unwrap();
+        rig.create_tenant(TENANT_B).unwrap();
+        assert_eq!(
+            fs::read_to_string(&journal).unwrap(),
+            format!("{UPDATE_NOW}\n{UPDATE_NOW}\n")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6124,6 +6136,10 @@ mod tests {
             &who,
         );
         assert_eq!(made["state"], "stopped");
+        assert_eq!(
+            rig.result("tenant_status", json!({"id":TENANT_A}), &who)["instances"],
+            1
+        );
         let named = json!({"tenant":TENANT_A,"name":"workspace"});
         rig.result(
             "service_secret_set",
@@ -6140,6 +6156,12 @@ mod tests {
         let starts = rig.helper.workspace_starts();
         assert_eq!(starts[0].settings["publicUrl"], public_url);
         assert_eq!(starts[0].secrets["APP_TOKEN"], "fixture-value");
+        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
+        assert!(rig.helper.commands().iter().any(|command| matches!(
+            command,
+            Command::Workspace(WorkspaceCommand::Boot { network, .. })
+                if network.standalone && network.dns == std::net::Ipv4Addr::new(203, 0, 113, 53)
+        )));
         let status = rig.result("service_status", named.clone(), &who);
         assert_eq!(status["settings"]["publicUrl"], public_url);
         let list = rig.result("service_list", json!({"tenant":TENANT_A}), &who);
@@ -6172,6 +6194,28 @@ mod tests {
             rig.result("instance_stop", power, &who)["status"],
             "Stopped"
         );
+        let entry = service::entry_id(Some(TENANT_A), "workspace");
+        let workspace = rig.record_of(&entry);
+        let directory = rig.cfg.state_dir.join("secrets").join(&entry);
+        let disk = rig
+            .cfg
+            .state_dir
+            .join("fc/workspace-disks")
+            .join(format!("ws-{}", workspace.id.unwrap()));
+        fs::remove_dir_all(&directory).unwrap();
+        fs::write(&directory, []).unwrap();
+        let error = rig.execute("service_remove", named.clone()).unwrap_err();
+        assert!(
+            error
+                .refusal()
+                .unwrap()
+                .1
+                .contains("workspace secrets could not be removed")
+        );
+        assert!(disk.is_file());
+        fs::remove_file(&directory).unwrap();
+        // A prior attempt may have deleted the disk before saving the desired removal.
+        fs::remove_file(disk).unwrap();
         assert_eq!(
             rig.execute("service_remove", named).unwrap()["removed"],
             true

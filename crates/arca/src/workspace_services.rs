@@ -115,7 +115,7 @@ pub(super) fn remove(
     config: &ServiceConfig,
     now: u64,
 ) -> Result<(), CallError> {
-    workspace::remove(node, config)?;
+    workspace::stop(node, config)?;
     let id = config.entry_id();
     match std::fs::remove_dir_all(node.state_dir.join("secrets").join(&id)) {
         Ok(()) => {}
@@ -126,6 +126,7 @@ pub(super) fn remove(
             ));
         }
     }
+    workspace::remove(node, config)?;
     let outcomes = lock(kernel)?
         .propose(
             vec![crate::desired_store::EntryChange::Remove(EntryId(

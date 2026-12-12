@@ -347,6 +347,35 @@ fn rbd_args<'a>(op: &'a str, target: &'a str) -> [&'a str; 8] {
     ]
 }
 
+fn remove_image(image: &str) -> Result<(), String> {
+    sh("rbd", &rbd_args("rm", image)).or_else(|error| {
+        // A prior removal may have deleted the image before its caller could
+        // save the result. Require a successful listing to confirm absence.
+        let listed = capture(
+            "rbd",
+            &[
+                "ls",
+                "--pool",
+                POOL,
+                "--namespace",
+                NAMESPACE,
+                "--id",
+                NAMESPACE,
+                "--format",
+                "json",
+            ],
+        );
+        if listed.is_ok_and(|text| {
+            serde_json::from_str::<Vec<String>>(&text)
+                .is_ok_and(|images| !images.iter().any(|name| name == image))
+        }) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })
+}
+
 fn mapped(image: &str) -> Result<Option<PathBuf>, String> {
     let output = capture("rbd", &["device", "list", "--format", "json"])?;
     mapped_device(image, &output)
@@ -985,7 +1014,7 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
                     sh("rbd", &rbd_args("unmap", &device.to_string_lossy()))
                 })?;
                 if remove {
-                    sh("rbd", &rbd_args("rm", &image))?;
+                    remove_image(&image)?;
                 }
                 ownership.clear()?;
             }

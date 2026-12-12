@@ -907,27 +907,31 @@ fn create_rate_refusal(cfg: &NodeConfig, now: u64) -> Option<CallError> {
 
 const TENANT_CREATES_FILE: &str = "tenant-creates";
 
+fn workload_create_times(cfg: &NodeConfig) -> Result<Vec<u64>, CallError> {
+    let unreadable = || service_refused("the tenant create rate journal could not be read");
+    let text = match std::fs::read_to_string(cfg.state_dir.join(TENANT_CREATES_FILE)) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(unreadable()),
+    };
+    // A create is admitted only after its complete record is durable.
+    text.split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
+        .map(|line| line.parse::<u64>().map_err(|_| unreadable()))
+        .collect()
+}
+
 fn tenant_create_times(cfg: &NodeConfig, now: u64, window: u64) -> Result<Vec<u64>, CallError> {
+    if cfg.incus.is_none() {
+        let mut times = workload_create_times(cfg)?;
+        times.retain(|at| now.saturating_sub(*at) < window);
+        return Ok(times);
+    }
     let unavailable = || {
         service_refused(
             "the journal could not be read, so the tenant create rate (kernel.tenants.createRate) cannot be checked",
         )
     };
-    if cfg.incus.is_none() {
-        let text = match std::fs::read_to_string(cfg.state_dir.join(TENANT_CREATES_FILE)) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Err(unavailable()),
-        };
-        let mut recent = Vec::new();
-        for line in text.lines() {
-            let at = line.parse::<u64>().map_err(|_| unavailable())?;
-            if now.saturating_sub(at) < window {
-                recent.push(at);
-            }
-        }
-        return Ok(recent);
-    }
     let path = cfg.state_dir.join(crate::kernel::JOURNAL_FILE);
     let records = match arca_kernel::journal::read_journal(&path) {
         Ok((records, _)) => records,
@@ -955,19 +959,15 @@ fn tenant_create_times(cfg: &NodeConfig, now: u64, window: u64) -> Result<Vec<u6
 /// Charge admission before the desired write so an interrupted create cannot
 /// evade the rate limit. The shared write gate serializes this with other creates.
 fn record_tenant_create(cfg: &NodeConfig, now: u64) -> Result<(), CallError> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let write = || -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(cfg.state_dir.join(TENANT_CREATES_FILE))?;
-        writeln!(file, "{now}")?;
-        file.sync_all()?;
-        std::fs::File::open(&cfg.state_dir)?.sync_all()
-    };
-    write().map_err(|_| service_refused("the tenant create rate journal could not be saved"))
+    use std::fmt::Write as _;
+    let mut times = workload_create_times(cfg)?;
+    times.push(now);
+    let mut journal = String::new();
+    for at in times {
+        writeln!(&mut journal, "{at}").map_err(|_| internal())?;
+    }
+    crate::local_onboard::atomic_private(&cfg.state_dir, TENANT_CREATES_FILE, journal.as_bytes())
+        .map_err(|_| service_refused("the tenant create rate journal could not be saved"))
 }
 
 fn caps_json(caps: &TenantCaps) -> Value {
@@ -1756,10 +1756,8 @@ impl ToolHandler for TenantHandler {
             }
             "tenant_status" => {
                 let scope = scope_of(&self.cfg, id_arg(&args)?, &entries)?;
-                let mut instances = tenant_instances(&self.cfg, read.as_ref(), &scope, &entries)?
-                    .iter()
-                    .filter(|row| read.is_some() || row["status"] == "Running")
-                    .count();
+                let mut instances =
+                    tenant_instances(&self.cfg, read.as_ref(), &scope, &entries)?.len();
                 if let Some(node) = &workloads {
                     instances += tenant_apps(&entries, &scope)
                         .filter(|app| node.app_address(&app.entry_id()).is_some())

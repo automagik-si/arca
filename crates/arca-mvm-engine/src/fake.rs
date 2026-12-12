@@ -73,6 +73,7 @@ struct FakeVm {
     name: String,
     root: PathBuf,
     slot: u32,
+    workspace: bool,
     stopped: AtomicBool,
     cx: AtomicBool,
     app: AtomicBool,
@@ -280,11 +281,12 @@ impl FakeHelper {
         self.dir.join("jails").join(name).join("root")
     }
 
-    fn spawn(&self, name: &str, root: &Path, slot: u32) -> Result<(), String> {
+    fn spawn(&self, name: &str, root: &Path, slot: u32, workspace: bool) -> Result<(), String> {
         let vm = Arc::new(FakeVm {
             name: name.to_string(),
             root: root.to_path_buf(),
             slot,
+            workspace,
             stopped: AtomicBool::new(false),
             cx: AtomicBool::new(false),
             app: AtomicBool::new(false),
@@ -363,9 +365,7 @@ impl FakeHelper {
                 }
                 (204, String::new(), false)
             }
-            ("PUT", "/actions")
-                if vm.name.starts_with("ws-") && body["action_type"] == "SendCtrlAltDel" =>
-            {
+            ("PUT", "/actions") if vm.workspace && body["action_type"] == "SendCtrlAltDel" => {
                 vm.stop();
                 (204, String::new(), false)
             }
@@ -440,7 +440,7 @@ impl FakeHelper {
     fn start_agent(&self, vm: &Arc<FakeVm>) {
         let not_ready = lock(&self.world).not_ready;
         let agent = Arc::new(FakeAgent {
-            role: if vm.name.starts_with("ws-") {
+            role: if vm.workspace {
                 Role::Workspace
             } else if vm.cx.load(Ordering::SeqCst) {
                 Role::Cx
@@ -734,7 +734,7 @@ impl FakeHelper {
                 }
                 fs::File::open(disk).map_err(io)?;
                 fs::create_dir(&root).map_err(io)?;
-                self.spawn(&name, &root, 0).map_err(LaunchError)?;
+                self.spawn(&name, &root, 0, true).map_err(LaunchError)?;
                 return Ok(json!({ "root": root }).to_string());
             }
             WorkspaceCommand::Clean(_) | WorkspaceCommand::Remove(_) => {
@@ -748,7 +748,11 @@ impl FakeHelper {
                 }
                 lock(&self.world).jails.remove(&name);
                 if matches!(command, WorkspaceCommand::Remove(_)) {
-                    fs::remove_file(disk).map_err(io)?;
+                    match fs::remove_file(disk) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(io(error)),
+                    }
                 }
             }
             _ => unreachable!(),
@@ -783,7 +787,7 @@ impl FakeHelper {
                 let root = self.jail_root(name);
                 fs::create_dir_all(&root).map_err(|error| refused(error.to_string()))?;
                 fs::write(root.join(ROOT_DISK), "").map_err(|error| refused(error.to_string()))?;
-                self.spawn(name, &root, *slot).map_err(refused)?;
+                self.spawn(name, &root, *slot, false).map_err(refused)?;
                 Ok(json!({ "root": root, "reflink": true }).to_string())
             }
             Command::JailRestore {
@@ -806,7 +810,7 @@ impl FakeHelper {
                     fs::copy(class.join(file), root.join(file))
                         .map_err(|error| refused(error.to_string()))?;
                 }
-                self.spawn(name, &root, *slot).map_err(refused)?;
+                self.spawn(name, &root, *slot, false).map_err(refused)?;
                 Ok(json!({ "root": root, "reflink": true }).to_string())
             }
             Command::JailImage { name, image, .. } => {
