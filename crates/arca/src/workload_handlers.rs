@@ -6513,10 +6513,16 @@ mod tests {
     async fn zero_incus_node_metrics_reports_a_real_local_pool() {
         let rig = zero_rig(zero_policy(), false);
         let missing = rig.cfg.state_dir.join("missing-settings.json");
-        let (mut sampler, _) = new_sampler_with_helper_settings(&rig.cfg, false, None, |path| {
-            assert_eq!(path, Path::new(arca_mvm_engine::helper::SETTINGS_PATH));
-            fs::read(missing)
-        });
+        let (mut sampler, _) = new_sampler_with_helper_store(
+            &rig.cfg,
+            false,
+            Some(missing.clone().into_os_string()),
+            |path| {
+                assert_eq!(path, Path::new(SETTINGS_PATH));
+                fs::read(missing)
+            },
+            |_| None,
+        );
         let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
         let pool = &row["latest"]["pools"][0];
         let total = pool["totalBytes"].as_u64().unwrap();
@@ -6552,77 +6558,137 @@ mod tests {
     async fn zero_incus_node_metrics_uses_effective_helper_settings_and_keeps_missing_capacity_unknown()
      {
         let rig = zero_rig(zero_policy(), false);
-        let system_store = rig.cfg.state_dir.join("workload-store");
-        fs::create_dir(&system_store).unwrap();
-        let override_store = Path::new("/dev/shm");
-        let capacity = |path: &Path| {
-            let stat = rustix::fs::statvfs(path).unwrap();
-            stat.f_blocks * stat.f_frsize
-        };
-        assert_ne!(capacity(&system_store), capacity(override_store));
+        let store = rig.cfg.state_dir.join("workload-store");
+        fs::create_dir(&store).unwrap();
+        let private_file = rig.cfg.state_dir.join("private-settings.json");
+        write_helper_settings(&private_file, &store);
+        let mut cfg = (*rig.cfg).clone();
+        let pools = cfg.workloads.as_mut().unwrap();
+        pools.function = pools.app.take();
+        let function = pools.function.as_mut().unwrap();
+        function.settings.helper = ["/usr/bin/env", "arca-fc-helper"]
+            .map(String::from)
+            .to_vec();
+        cfg.kernel.tenants = None;
+        crate::config::check(&cfg).unwrap();
 
-        let system = rig.cfg.state_dir.join("system-settings.json");
-        let override_file = rig.cfg.state_dir.join("private-settings.json");
-        write_helper_settings(&system, &system_store);
-        write_helper_settings(&override_file, override_store);
-        let mut sudo_app = (*rig.cfg).clone();
-        sudo_app
-            .workloads
+        let private_override = || Some(private_file.clone().into_os_string());
+        let engine = Some(("arca-engine", store.clone()));
+        let local = Some(("local", cfg.state_dir.clone()));
+        let system = Path::new(SETTINGS_PATH);
+        for (reply, expected) in [
+            (HelperStore::Store(store.clone()), engine.clone()),
+            (HelperStore::MissingSystemSettings, local.clone()),
+            (HelperStore::Unavailable, None),
+        ] {
+            assert_eq!(
+                local_metrics_pool(
+                    &cfg,
+                    false,
+                    private_override(),
+                    |_| panic!("unexpected fallback"),
+                    |cmd| {
+                        assert_eq!(cmd, ["/usr/bin/env", "arca-fc-helper"]);
+                        Some(reply.clone())
+                    }
+                ),
+                expected
+            );
+        }
+
+        for (contents, expected) in [
+            (fs::read(&private_file), engine.clone()),
+            (Err(io::ErrorKind::NotFound.into()), local),
+            (Err(io::ErrorKind::PermissionDenied.into()), None),
+            (Ok(b"{}".to_vec()), None),
+        ] {
+            assert_eq!(
+                local_metrics_pool(
+                    &cfg,
+                    false,
+                    private_override(),
+                    |path| {
+                        assert_eq!(path, system);
+                        contents
+                    },
+                    |_| None
+                ),
+                expected
+            );
+        }
+
+        let mut without_pools = cfg.clone();
+        without_pools.workloads = None;
+        for (root, expected_path) in [(false, private_file.as_path()), (true, system)] {
+            assert_eq!(
+                local_metrics_pool(
+                    &without_pools,
+                    root,
+                    private_override(),
+                    |path| {
+                        assert_eq!(path, expected_path);
+                        fs::read(&private_file)
+                    },
+                    |_| panic!("no configured helper")
+                ),
+                engine
+            );
+        }
+
+        fs::remove_dir(&store).unwrap();
+        let (mut sampler, _) = new_sampler_with_helper_store(
+            &cfg,
+            false,
+            private_override(),
+            |_| panic!("unexpected fallback"),
+            |_| Some(HelperStore::Store(store.clone())),
+        );
+        let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
+        let pool = &row["latest"]["pools"][0];
+        assert_eq!(pool["name"], "arca-engine");
+        assert!(pool["totalBytes"].is_null() && pool["usedBytes"].is_null());
+
+        let pools = cfg.workloads.as_mut().unwrap();
+        pools.app = pools.function.clone();
+        let mut calls = 0;
+        let one_store = local_metrics_pool(
+            &cfg,
+            false,
+            None,
+            |_| panic!("unexpected fallback"),
+            |_| {
+                calls += 1;
+                Some(HelperStore::Store(store.clone()))
+            },
+        );
+        assert_eq!((one_store, calls), (engine, 1));
+
+        cfg.workloads
             .as_mut()
             .unwrap()
             .app
             .as_mut()
             .unwrap()
             .settings
-            .helper = vec!["/usr/bin/sudo".into(), "-n".into(), "arca-fc-helper".into()];
-        let mut sudo_function = sudo_app.clone();
-        let pools = sudo_function.workloads.as_mut().unwrap();
-        pools.function = pools.app.take();
-        sudo_function.kernel.tenants = None;
-        crate::config::check(&sudo_function).unwrap();
-
-        let system_path = Path::new(arca_mvm_engine::helper::SETTINGS_PATH);
-        for (cfg, root, expected, store) in [
-            (&*rig.cfg, false, override_file.as_path(), override_store),
-            (&*rig.cfg, true, system_path, system_store.as_path()),
-            (&sudo_app, false, system_path, system_store.as_path()),
-            (&sudo_function, false, system_path, system_store.as_path()),
+            .helper = vec!["another-helper".into()];
+        for other in [
+            HelperStore::Store(cfg.state_dir.clone()),
+            HelperStore::Unavailable,
         ] {
-            let (mut sampler, _) = new_sampler_with_helper_settings(
-                cfg,
-                root,
-                Some(override_file.clone().into_os_string()),
-                |path| {
-                    assert_eq!(path, expected);
-                    fs::read(if path == system_path { &system } else { path })
-                },
-            );
-            let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
-            let pool = &row["latest"]["pools"][0];
-            assert_eq!(pool["name"], "arca-engine");
-            assert_eq!(pool["totalBytes"], capacity(store));
-        }
-        for cfg in [&sudo_app, &sudo_function] {
-            let (mut sampler, _) = new_sampler_with_helper_settings(
-                cfg,
+            let selected = local_metrics_pool(
+                &cfg,
                 false,
-                Some(override_file.clone().into_os_string()),
-                |path| {
-                    assert_eq!(path, system_path);
-                    Err(std::io::ErrorKind::NotFound.into())
+                None,
+                |_| panic!("unexpected fallback"),
+                |cmd| {
+                    Some(if cmd[0] == "another-helper" {
+                        other.clone()
+                    } else {
+                        HelperStore::Store(store.clone())
+                    })
                 },
             );
-            let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
-            let pool = &row["latest"]["pools"][0];
-            assert_eq!(pool["name"], "local");
-            assert_eq!(pool["totalBytes"], capacity(&cfg.state_dir));
+            assert_eq!(selected, None);
         }
-        let (mut sampler, _) =
-            new_sampler_with_helper_settings(&sudo_app, false, None, |_| fs::read(&system));
-        fs::remove_dir(&system_store).unwrap();
-        let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
-        let pool = &row["latest"]["pools"][0];
-        assert_eq!(pool["name"], "arca-engine");
-        assert!(pool["totalBytes"].is_null() && pool["usedBytes"].is_null());
     }
 }

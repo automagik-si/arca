@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +30,9 @@ use arca_mcp::{CallError, Caller, GetHandler, GetReply, TokenStore, ToolHandler}
 use arca_metrics::{
     DEFAULT_MINUTES, HostMode, HostModeChoice, HostSample, MODE_PROBE_TIMEOUT, ModeRetry, OsUpdate,
     Sampler, SamplerConfig, choose_host_mode, metrics_row,
+};
+use arca_mvm_engine::helper::{
+    Command as HelperCommand, HelperStore, SETTINGS_PATH, settings_path,
 };
 use arca_providers::ReadOnlyIncusProvider;
 use arca_reconcile::{Outcome, PLAN_TTL_MS};
@@ -195,19 +199,21 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// with the reason it was chosen. The mode is resolved once, here, from the server the socket reaches: the explicit
 /// `incus.local` wins, then the Incus server name against the local host name, then the socket path rule.
 pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeChoice>>) {
-    new_sampler_with_helper_settings(
+    new_sampler_with_helper_store(
         cfg,
         rustix::process::geteuid().is_root(),
         arca_mvm_engine::helper::settings_override(),
         |path| std::fs::read(path),
+        probe_helper_store,
     )
 }
 
-fn new_sampler_with_helper_settings(
+fn new_sampler_with_helper_store(
     cfg: &NodeConfig,
     root: bool,
     override_path: Option<std::ffi::OsString>,
     read_settings: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+    query: impl FnMut(&[String]) -> Option<HelperStore>,
 ) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeChoice>>) {
     let (reader, choice, pools, retry) = if let Some(incus) = &cfg.incus {
         let reader = UnixIncus::new(incus.socket.clone());
@@ -260,32 +266,96 @@ fn new_sampler_with_helper_settings(
         cfg.state_dir.join("os-update-state.json"),
         PathBuf::from("/dev/disk/by-id"),
     );
-    let sampler = if cfg.incus.is_none() {
-        use arca_mvm_engine::helper::{SETTINGS_PATH, Settings, settings_path};
-        // A helper command with a prefix (sudo -n in production) uses the system settings.
-        // Workspaces reuse a runner or app helper, so their command is included among the pools.
-        let privileged =
-            root || crate::runners::firecracker_pools(cfg).any(|(_, helper)| helper.len() > 1);
-        let path = settings_path(privileged, override_path);
-        match read_settings(&path) {
-            Ok(raw) => match serde_json::from_slice::<Settings>(&raw) {
-                Ok(settings) if settings.store.is_absolute() => {
-                    sampler.with_local_pool("arca-engine".into(), settings.store)
-                }
-                _ => sampler,
-            },
-            Err(error)
-                if path == Path::new(SETTINGS_PATH)
-                    && error.kind() == std::io::ErrorKind::NotFound =>
-            {
-                sampler.with_local_pool("local".into(), cfg.state_dir.clone())
-            }
-            Err(_) => sampler,
-        }
+    let sampler = if cfg.incus.is_none()
+        && let Some((name, path)) =
+            local_metrics_pool(cfg, root, override_path, read_settings, query)
+    {
+        sampler.with_local_pool(name.into(), path)
     } else {
         sampler
     };
     (sampler, shared)
+}
+
+fn local_metrics_pool(
+    cfg: &NodeConfig,
+    root: bool,
+    override_path: Option<std::ffi::OsString>,
+    read_settings: impl FnOnce(&Path) -> io::Result<Vec<u8>>,
+    mut query: impl FnMut(&[String]) -> Option<HelperStore>,
+) -> Option<(&'static str, PathBuf)> {
+    let candidate = |reply| match reply {
+        HelperStore::Store(store) => Some(("arca-engine", store)),
+        HelperStore::MissingSystemSettings => Some(("local", cfg.state_dir.clone())),
+        HelperStore::Unavailable => None,
+    };
+    let helpers: BTreeSet<_> = crate::runners::firecracker_pools(cfg)
+        .map(|(_, helper)| helper)
+        .collect();
+    if helpers.is_empty() {
+        let path = settings_path(root, override_path);
+        return candidate(HelperStore::from_settings(&path, read_settings(&path)));
+    }
+
+    // Legacy helpers and denied sudo invocations share one system-only fallback.
+    let fallback = std::cell::LazyCell::new(|| {
+        let path = Path::new(SETTINGS_PATH);
+        HelperStore::from_settings(path, read_settings(path))
+    });
+    let candidates: Vec<_> = helpers
+        .into_iter()
+        .map(|helper| candidate(query(helper).unwrap_or_else(|| (*fallback).clone())))
+        .collect();
+    let mut candidates = candidates.into_iter();
+    let first = candidates.next().flatten()?;
+    candidates
+        .all(|pool| pool.as_ref() == Some(&first))
+        .then_some(first)
+}
+
+fn probe_helper_store(helper: &[String]) -> Option<HelperStore> {
+    use std::io::Read as _;
+
+    const REPLY_LIMIT: u64 = 32 * 1024;
+    let (program, prefix) = helper.split_first()?;
+    let mut child = ProcessCommand::new(program)
+        .args(prefix)
+        .args(HelperCommand::Store.args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let reply = (|| {
+        let stdout = child.stdout.take()?;
+        rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK).ok()?;
+        let mut stdout = stdout.take(REPLY_LIMIT);
+        let mut raw = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match stdout.read_to_end(&mut raw) {
+                Ok(_) if stdout.limit() == 0 => return None,
+                Ok(_) => {
+                    if let Some(status) = child.try_wait().ok()? {
+                        return HelperStore::parse(&raw).filter(|_| status.success());
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return None,
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    })();
+    if reply.is_none() && !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        // Reap outside the probe deadline, even if an elevated wrapper cannot be killed by this user.
+        let _ = thread::Builder::new().spawn(move || child.wait());
+    }
+    reply
 }
 
 /// How many times a watch reads the project index around its listing. The listing is filtered to the projects read before it,

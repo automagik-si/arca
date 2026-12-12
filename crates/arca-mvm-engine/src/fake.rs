@@ -776,6 +776,10 @@ impl FakeHelper {
         lock(&self.world).commands.push(command.clone());
         let refused = |why: String| LaunchError(format!("the fake helper: {why}"));
         match command {
+            Command::Store => {
+                serde_json::to_string(&arca_fc_helper::HelperStore::Store(self.store()))
+                    .map_err(|error| refused(error.to_string()))
+            }
             Command::Workspace(command) => self.workspace(command),
             Command::NetUp { .. }
             | Command::AppNetUp { .. }

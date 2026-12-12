@@ -480,9 +480,12 @@ jailer's own folder in the jail folder, `<jails>/firecracker`) that anyone but r
 write, or any folder above them that others may write. A root-owned sticky folder such as `/tmp` may be above them,
 never one of them.
 
-On nodes without Incus, `node_metrics` measures the filesystem of the store in the helper's settings file. Root helpers,
-including those launched through `sudo -n`, always use `/etc/arca/firecracker.json`. For local tests, a directly launched
-unprivileged helper and the sampler both honor `ARCA_FC_HELPER_SETTINGS` when set. Both otherwise use the system file.
+On nodes without Incus, `node_metrics` asks each distinct configured Firecracker helper for its store. Root helpers,
+including those launched through `sudo -n`, always use `/etc/arca/firecracker.json`. Unprivileged helpers honor
+`ARCA_FC_HELPER_SETTINGS` when set. If a helper fails to run or reply, the sampler reads only the system settings.
+An absent system settings file selects the node's state filesystem. Unavailable settings or conflicting helper
+results leave capacity unknown, as does a configured store directory that has vanished. Without configured Firecracker
+pools, the sampler resolves the settings directly using its own effective user.
 
 `keep` takes
 only plain files with no other name: a link the jail's user planted in its folder is refused, never followed. Every argument is checked against its
@@ -490,8 +493,9 @@ shape (a machine name that starts with the pool's name, a tap name of the pool, 
 key of 16 hex digits, a file name with no `/`, a subnet inside the private ranges, a slot the subnet holds) and
 anything else is refused before any action:
 
-| Command | What it does as root |
+| Command | What it does |
 |---|---|
+| `store` | reports the effective settings' store path as JSON, including when the store directory is absent. If the settings cannot be read or used, reports `missing_system_settings` or `unavailable` |
 | `net-up <pool> <subnet> <range>` | reserves the pool's UID range, sets up its nftables table and IPv4 forwarding, and reports what on the host would drop forwarded packets |
 | `net-down <pool>` | deletes the pool's table |
 | `reconcile [<pool> ...]` | keeps the listed pools and retires the others |
