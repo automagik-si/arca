@@ -150,6 +150,7 @@ mod tests {
         let network = WorkspaceNetwork {
             address,
             dns,
+            standalone: false,
             ingress: vec![],
             egress: vec![],
         };

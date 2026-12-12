@@ -418,6 +418,9 @@ pub struct ServiceConfig {
     pub runtime: Runtime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload_app: Option<WorkloadApp>,
+    /// The app pool that owns this workload's persistent disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_pool: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workload_routes: BTreeMap<String, crate::route::WorkloadRoute>,
     /// Issued once at create. Older records derive their identity until their next normal write.
@@ -483,6 +486,8 @@ pub struct ServiceConfig {
     /// A record whose create has not settled, shown as `creating` after a restart.
     #[serde(default)]
     pub creating: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removing: bool,
     /// Present on a virtual machine. A container's record never carries the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm: Option<Vm>,
@@ -731,6 +736,14 @@ impl DataVolumeLocator {
     }
 }
 impl ServiceConfig {
+    pub(crate) fn ensure_not_removing(&self) -> Result<(), &'static str> {
+        if self.removing {
+            Err("the service is being removed")
+        } else {
+            Ok(())
+        }
+    }
+
     fn is_automagik_workspace(&self) -> bool {
         self.backend.is_some()
             || matches!(
@@ -1492,7 +1505,10 @@ impl Plugin for Service {
     fn apply(ctx: &mut Ctx<'_>, cfg: &ServiceConfig) -> Result<(), PluginError> {
         if cfg.runtime == Runtime::Firecracker {
             return if cfg.backend.is_none()
-                && cfg.tenant.is_none()
+                && cfg.project_ok()
+                && cfg.instance == cfg.instance_name()
+                && (cfg.tenant.is_none()
+                    || (cfg.workload_app.is_some() && cfg.workload_routes.is_empty()))
                 && !cfg.adopted
                 && cfg.vm.is_none()
                 && cfg.entry_id() == ctx.entry().0

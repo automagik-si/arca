@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arca_api::{conforms, verb};
 use arca_incus::{FakeIncus, FakeState, RecordingShim, ShimHandle};
 use arca_mcp::TokenStore;
+use arca_mvm_engine::helper::{HelperStore, SETTINGS_PATH};
 use serde_json::{Value, json};
 
 const FIXTURE: &str = concat!(
@@ -1199,6 +1200,113 @@ fn metrics_prints_a_node_metrics_result_with_no_renter_gate() {
         rig.fake.requests().iter().all(|r| r.method == "GET"),
         "the upstream saw only GET"
     );
+}
+
+#[test]
+fn zero_incus_node_metrics_uses_the_compiled_helper_through_direct_env_and_sudo_commands() {
+    // Workspace test builds include the helper binary. Cargo only exposes CARGO_BIN_EXE for this package's binaries.
+    let helper = Path::new(env!("CARGO_BIN_EXE_arca")).with_file_name("arca-fc-helper");
+    if !helper.is_file() {
+        eprintln!(
+            "compiled helper unavailable; build both arca and arca-fc-helper to run this test"
+        );
+        return;
+    }
+    assert!(!rustix::process::geteuid().is_root());
+    let scratch = Scratch::new("function-metrics");
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = scratch.at("store");
+    fs::create_dir(&store).unwrap();
+    fs::create_dir(scratch.at("state")).unwrap();
+    let settings = |store: &Path| {
+        json!({
+            "store": store, "firecracker": "firecracker", "jailer": "jailer", "jails": "jails",
+            "images": "images", "uidBase": 200000, "gid": 200000
+        })
+    };
+    let private = write_config(&scratch, "private.json", &settings(&store));
+    let other = write_config(
+        &scratch,
+        "other.json",
+        &settings(&scratch.at("other-store")),
+    );
+    let mut cfg = config(&scratch, &scratch.at("unused.sock"));
+    cfg.as_object_mut().unwrap().remove("incus");
+    cfg["workloads"] = json!({
+        "listen": "127.0.0.1:8088",
+        "function": {"name": "functions", "settings": {
+            "subnet": format!("{}/28", std::net::Ipv4Addr::new(10, 245, 0, 0)),
+            "uidRange": 21, "dns": ["203.0.113.53"],
+            "egress": ["203.0.113.53"], "kernel": "vmlinux", "supervisor": "workload.ext4",
+            "scratch": "empty.ext4", "helper": [helper], "maxInstances": 2
+        }}
+    });
+    let sample = |cfg: &Value, file: &Path| {
+        let path = write_config(&scratch, "node.json", cfg);
+        let out = arca()
+            .args(["metrics", "--json", "--sample-for", "0", "--config"])
+            .arg(path)
+            .env("ARCA_FC_HELPER_SETTINGS", file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr_text(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["latest"]["pools"].clone()
+    };
+
+    for command in [json!([helper]), json!(["/usr/bin/env", helper])] {
+        cfg["workloads"]["function"]["settings"]["helper"] = command;
+        let pools = sample(&cfg, &private);
+        assert_eq!(pools[0]["name"], "arca-engine");
+        let stat = rustix::fs::statvfs(&store).unwrap();
+        assert_eq!(pools[0]["totalBytes"], stat.f_blocks * stat.f_frsize);
+        fs::remove_dir(&store).unwrap();
+        let vanished = sample(&cfg, &private);
+        assert_eq!(vanished[0]["name"], "arca-engine");
+        assert!(vanished[0]["totalBytes"].is_null());
+        fs::create_dir(&store).unwrap();
+    }
+    assert_eq!(sample(&cfg, &scratch.at("missing.json")), json!([]));
+
+    let mut app = cfg["workloads"]["function"].clone();
+    app["name"] = json!("apps");
+    app["settings"]["subnet"] = json!(format!("{}/28", std::net::Ipv4Addr::new(10, 245, 0, 16)));
+    app["settings"]["uidRange"] = json!(22);
+    app["settings"]["helper"] = json!([
+        "/usr/bin/env",
+        format!("ARCA_FC_HELPER_SETTINGS={}", other.display()),
+        helper
+    ]);
+    cfg["workloads"]["app"] = app;
+    assert_eq!(sample(&cfg, &private), json!([]));
+
+    cfg["workloads"].as_object_mut().unwrap().remove("app");
+    cfg["workloads"]["function"]["settings"]["helper"] = json!(["/usr/bin/sudo", "-n", helper]);
+    let sudo = Command::new("/usr/bin/sudo")
+        .arg("-n")
+        .arg(&helper)
+        .arg("store")
+        .env("ARCA_FC_HELPER_SETTINGS", &private)
+        .output();
+    let system = Path::new(SETTINGS_PATH);
+    let expected = match sudo {
+        Ok(out) if out.status.success() => HelperStore::parse(&out.stdout).unwrap(),
+        _ => HelperStore::from_settings(system, fs::read(system)),
+    };
+    assert_ne!(expected, HelperStore::Store(store));
+    let pools = sample(&cfg, &private);
+    match expected {
+        HelperStore::Store(path) => {
+            assert_eq!(pools[0]["name"], "arca-engine");
+            if let Ok(stat) = rustix::fs::statvfs(path) {
+                assert_eq!(pools[0]["totalBytes"], stat.f_blocks * stat.f_frsize);
+            }
+        }
+        HelperStore::MissingSystemSettings => {
+            assert_eq!(pools[0]["name"], "local");
+            assert!(pools[0]["totalBytes"].as_u64().unwrap() > 0);
+        }
+        HelperStore::Unavailable => assert_eq!(pools, json!([])),
+    }
 }
 
 /// Waits until a unix socket accepts a connection, or the deadline passes.

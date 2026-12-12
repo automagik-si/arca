@@ -314,6 +314,7 @@ struct Previous {
 pub struct Sampler<R: IncusRead> {
     cfg: SamplerConfig,
     incus: Option<R>,
+    local_pool: Option<(String, PathBuf)>,
     native: Option<NativeReaders>,
     capacity: usize,
     ring: VecDeque<HostSample>,
@@ -402,6 +403,7 @@ impl<R: IncusRead> Sampler<R> {
         Self {
             cfg,
             incus,
+            local_pool: None,
             native: None,
             capacity,
             ring: VecDeque::new(),
@@ -434,6 +436,12 @@ impl<R: IncusRead> Sampler<R> {
             cpu_before: BTreeMap::new(),
             read_offsets: BTreeMap::new(),
         }
+    }
+
+    /// Sample the filesystem that holds workloads on a node without Incus.
+    pub fn with_local_pool(mut self, name: String, path: PathBuf) -> Self {
+        self.local_pool = Some((name, path));
+        self
     }
 
     /// Read the local OS and drives when no Incus is configured or the corresponding incus-osd endpoint is absent.
@@ -583,10 +591,30 @@ impl<R: IncusRead> Sampler<R> {
         self.retry_mode();
         let previous = self.previous;
         let host = read_host(&self.cfg, self.incus.as_ref(), previous, now_ms);
-        let pools = self
-            .incus
-            .as_ref()
-            .and_then(|incus| incus::read_pools(incus, &self.cfg.pools));
+        let pools = match (&self.incus, &self.local_pool) {
+            (Some(incus), _) => incus::read_pools(incus, &self.cfg.pools),
+            (None, Some((name, path))) => {
+                let stats = path
+                    .is_dir()
+                    .then(|| rustix::fs::statvfs(path).ok())
+                    .flatten();
+                let pool = stats.map_or_else(
+                    || Pool::unread(name.clone()),
+                    |stat| {
+                        let total = stat.f_blocks.saturating_mul(stat.f_frsize);
+                        let free = stat.f_bfree.saturating_mul(stat.f_frsize);
+                        Pool {
+                            name: name.clone(),
+                            total_bytes: Some(total),
+                            used_bytes: Some(total.saturating_sub(free)),
+                            free_bytes: Some(free),
+                        }
+                    },
+                );
+                Some(vec![pool])
+            }
+            _ => None,
+        };
         let mut identities: BTreeMap<(String, String), (Option<String>, Option<String>)> =
             BTreeMap::new();
         let instances = self

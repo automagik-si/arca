@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +30,9 @@ use arca_mcp::{CallError, Caller, GetHandler, GetReply, TokenStore, ToolHandler}
 use arca_metrics::{
     DEFAULT_MINUTES, HostMode, HostModeChoice, HostSample, MODE_PROBE_TIMEOUT, ModeRetry, OsUpdate,
     Sampler, SamplerConfig, choose_host_mode, metrics_row,
+};
+use arca_mvm_engine::helper::{
+    Command as HelperCommand, HelperStore, SETTINGS_PATH, settings_path,
 };
 use arca_providers::ReadOnlyIncusProvider;
 use arca_reconcile::{Outcome, PLAN_TTL_MS};
@@ -195,6 +199,22 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// with the reason it was chosen. The mode is resolved once, here, from the server the socket reaches: the explicit
 /// `incus.local` wins, then the Incus server name against the local host name, then the socket path rule.
 pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeChoice>>) {
+    new_sampler_with_helper_store(
+        cfg,
+        rustix::process::geteuid().is_root(),
+        arca_mvm_engine::helper::settings_override(),
+        |path| std::fs::read(path),
+        probe_helper_store,
+    )
+}
+
+fn new_sampler_with_helper_store(
+    cfg: &NodeConfig,
+    root: bool,
+    override_path: Option<std::ffi::OsString>,
+    read_settings: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+    query: impl FnMut(&[String]) -> Option<HelperStore>,
+) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeChoice>>) {
     let (reader, choice, pools, retry) = if let Some(incus) = &cfg.incus {
         let reader = UnixIncus::new(incus.socket.clone());
         let probe = reader.clone().with_timeout(MODE_PROBE_TIMEOUT);
@@ -246,7 +266,96 @@ pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeC
         cfg.state_dir.join("os-update-state.json"),
         PathBuf::from("/dev/disk/by-id"),
     );
+    let sampler = if cfg.incus.is_none()
+        && let Some((name, path)) =
+            local_metrics_pool(cfg, root, override_path, read_settings, query)
+    {
+        sampler.with_local_pool(name.into(), path)
+    } else {
+        sampler
+    };
     (sampler, shared)
+}
+
+fn local_metrics_pool(
+    cfg: &NodeConfig,
+    root: bool,
+    override_path: Option<std::ffi::OsString>,
+    read_settings: impl FnOnce(&Path) -> io::Result<Vec<u8>>,
+    mut query: impl FnMut(&[String]) -> Option<HelperStore>,
+) -> Option<(&'static str, PathBuf)> {
+    let candidate = |reply| match reply {
+        HelperStore::Store(store) => Some(("arca-engine", store)),
+        HelperStore::MissingSystemSettings => Some(("local", cfg.state_dir.clone())),
+        HelperStore::Unavailable => None,
+    };
+    let helpers: BTreeSet<_> = crate::runners::firecracker_pools(cfg)
+        .map(|(_, helper)| helper)
+        .collect();
+    if helpers.is_empty() {
+        let path = settings_path(root, override_path);
+        return candidate(HelperStore::from_settings(&path, read_settings(&path)));
+    }
+
+    // Legacy helpers and denied sudo invocations share one system-only fallback.
+    let fallback = std::cell::LazyCell::new(|| {
+        let path = Path::new(SETTINGS_PATH);
+        HelperStore::from_settings(path, read_settings(path))
+    });
+    let candidates: Vec<_> = helpers
+        .into_iter()
+        .map(|helper| candidate(query(helper).unwrap_or_else(|| (*fallback).clone())))
+        .collect();
+    let mut candidates = candidates.into_iter();
+    let first = candidates.next().flatten()?;
+    candidates
+        .all(|pool| pool.as_ref() == Some(&first))
+        .then_some(first)
+}
+
+fn probe_helper_store(helper: &[String]) -> Option<HelperStore> {
+    use std::io::Read as _;
+
+    const REPLY_LIMIT: u64 = 32 * 1024;
+    let (program, prefix) = helper.split_first()?;
+    let mut child = ProcessCommand::new(program)
+        .args(prefix)
+        .args(HelperCommand::Store.args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let reply = (|| {
+        let stdout = child.stdout.take()?;
+        rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK).ok()?;
+        let mut stdout = stdout.take(REPLY_LIMIT);
+        let mut raw = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match stdout.read_to_end(&mut raw) {
+                Ok(_) if stdout.limit() == 0 => return None,
+                Ok(_) => {
+                    if let Some(status) = child.try_wait().ok()? {
+                        return HelperStore::parse(&raw).filter(|_| status.success());
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return None,
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    })();
+    if reply.is_none() && !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        // Reap outside the probe deadline, even if an elevated wrapper cannot be killed by this user.
+        let _ = thread::Builder::new().spawn(move || child.wait());
+    }
+    reply
 }
 
 /// How many times a watch reads the project index around its listing. The listing is filtered to the projects read before it,
@@ -1843,6 +1952,14 @@ impl ToolHandler for ActionPropose {
         if self.node.as_ref().is_some_and(|node| node.incus.is_none()) {
             match action {
                 ActionKind::GithubLink | ActionKind::HostNetworkRestore => {}
+                ActionKind::TenantCreate
+                | ActionKind::TenantCapsSet
+                | ActionKind::TenantRemove
+                | ActionKind::DeployRemove
+                    if self
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.kernel.tenants.is_some()) => {}
                 ActionKind::ServiceCreate
                 | ActionKind::ServiceRemove
                 | ActionKind::FunctionCreate
@@ -4964,7 +5081,13 @@ fn enrich_service_create(
     card_uses: &mut Option<String>,
     now: u64,
 ) -> Result<Value, CallError> {
-    if let Some(bound) = workload_handlers::bind_app_create(cfg, entries, payload)? {
+    if workspace_services::is_create(cfg, payload) {
+        let (bound, _, _) = workspace_services::prepare_create(cfg, entries, payload, now)?;
+        let scope = tenants::tenant_arg(cfg, &bound, entries)?;
+        tenants::joinable_deploy(cfg, scope.as_ref(), &bound, APPROVED_CALLER, now)?;
+        return Ok(bound);
+    }
+    if let Some(bound) = workload_handlers::bind_app_create(cfg, entries, payload, now)? {
         return Ok(bound);
     }
     let socket = incus_socket(cfg, "service_create")?;
@@ -6812,6 +6935,8 @@ mod service_reach;
 mod service_routes;
 #[path = "workload_handlers.rs"]
 pub(crate) mod workload_handlers;
+#[path = "workspace_services.rs"]
+mod workspace_services;
 pub use service_follow::{
     Attestation, FollowEdges, Followed, Follower, Version as ReleaseVersion, spawn_follower,
 };
@@ -6834,7 +6959,9 @@ pub(crate) use service_wiring::failure_reason as service_apply_failure;
 mod tenant_images;
 #[path = "tenants.rs"]
 mod tenants;
-pub use tenants::{SnapshotListInTenant, spawn_front_sync, sync_front, tenant_handlers};
+pub use tenants::{
+    SnapshotListInTenant, register_tenant_plugin, spawn_front_sync, sync_front, tenant_handlers,
+};
 
 // Services: one record in the desired document, plus the live Incus row for state.
 
@@ -8041,6 +8168,7 @@ pub(crate) fn adopted_config(
     Some(crate::service::ServiceConfig {
         runtime: crate::service::Runtime::Incus,
         workload_app: None,
+        workload_pool: None,
         workload_routes: BTreeMap::new(),
         id: None,
         name: name.to_string(),
@@ -8074,6 +8202,7 @@ pub(crate) fn adopted_config(
         start: false,
         adopted: true,
         creating: false,
+        removing: false,
         vm: None,
         backend: None,
         tenant: None,
@@ -8416,6 +8545,7 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
     Ok(crate::service::ServiceConfig {
         runtime: crate::service::Runtime::Incus,
         workload_app: None,
+        workload_pool: None,
         workload_routes: BTreeMap::new(),
         id: Some(crate::service::fresh_id().map_err(|_| internal())?),
         name: parts.name.to_string(),
@@ -8449,6 +8579,7 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
         start,
         adopted: false,
         creating: false,
+        removing: false,
         vm: None,
         backend: None,
         tenant: None,
@@ -8509,6 +8640,7 @@ fn vm_service_config(
     Ok(crate::service::ServiceConfig {
         runtime: crate::service::Runtime::Incus,
         workload_app: None,
+        workload_pool: None,
         workload_routes: BTreeMap::new(),
         id: Some(crate::service::fresh_id().map_err(|_| internal())?),
         name: name.to_string(),
@@ -8540,6 +8672,7 @@ fn vm_service_config(
         start: template.secrets.is_empty(),
         adopted: false,
         creating: false,
+        removing: false,
         vm: Some(crate::service::Vm {
             root_size,
             mac,
@@ -8926,6 +9059,9 @@ impl ToolHandler for ServiceHandler {
                 if up { "up" } else { "down" },
             )));
         }
+        if let Some(answer) = self.workspace_call(&args, caller)? {
+            return Ok(answer);
+        }
         if let Some(answer) = self.workload_call(&args, caller)? {
             return Ok(answer);
         }
@@ -8977,6 +9113,9 @@ impl ToolHandler for ServiceHandler {
         }
         if let Some(refusal) = service_external::recorded_refusal(&self.cfg, self.verb, &args) {
             return Err(refusal);
+        }
+        if let Some(answer) = self.workspace_call(&args, caller)? {
+            return Ok(answer);
         }
         if let Some(answer) = self.workload_call(&args, caller)? {
             return Ok(answer);
@@ -9900,15 +10039,17 @@ impl ServiceHandler {
                         lock(&self.kernel)?.entries(),
                         &config.project,
                         &config.instance,
-                    );
-                    if current.as_ref().and_then(|current| current.id.as_ref())
-                        != config.id.as_ref()
-                    {
-                        return Err(service_not_found(format!(
-                            "service {name}: its record changed"
-                        )));
-                    }
-                    crate::workspace::remove(&self.cfg, &config)?;
+                    )
+                    .filter(|current| current.id == config.id)
+                    .ok_or_else(|| {
+                        service_not_found(format!("service {name}: its record changed"))
+                    })?;
+                    workspace_services::remove_storage_and_secrets(
+                        &self.cfg,
+                        &self.kernel,
+                        &current,
+                        now,
+                    )?;
                 }
                 let service_id = lock(&self.kernel)?.service_id(&id, &config);
                 let removal = lock(&self.kernel)?

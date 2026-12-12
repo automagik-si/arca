@@ -651,6 +651,7 @@ impl ServiceHandler {
         let mut config = ServiceConfig {
             runtime: crate::service::Runtime::Incus,
             workload_app: None,
+            workload_pool: None,
             workload_routes: BTreeMap::new(),
             id: None,
             name: name.clone(),
@@ -693,6 +694,7 @@ impl ServiceHandler {
             start: false,
             adopted: false,
             creating: false,
+            removing: false,
             vm: None,
             backend: None,
             tenant: None,

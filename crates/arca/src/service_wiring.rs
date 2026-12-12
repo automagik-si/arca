@@ -399,6 +399,7 @@ impl ServiceHandler {
             ));
         }
         if sets_secret {
+            cfg.ensure_not_removing().map_err(service_refused)?;
             let key = match args.get("key") {
                 None if self.verb == "tailscale_key_mint" => crate::tailscale_handlers::DEFAULT_KEY,
                 Some(Value::String(key)) => key,

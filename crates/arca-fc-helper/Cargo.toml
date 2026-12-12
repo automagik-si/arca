@@ -15,10 +15,11 @@ name = "arca-fc-helper"
 path = "src/main.rs"
 
 [dependencies]
+linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["loop_device", "std"] }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"

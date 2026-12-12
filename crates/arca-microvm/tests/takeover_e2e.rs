@@ -328,6 +328,7 @@ fn plan(lease: SignedLease, dead_node: Option<NodeId>) -> TakeoverPlan {
         network: WorkspaceNetwork {
             address: Ipv4Addr::new(192, 0, 2, 10),
             dns: Ipv4Addr::new(192, 0, 2, 53),
+            standalone: false,
             ingress: vec![],
             egress: vec![],
         },

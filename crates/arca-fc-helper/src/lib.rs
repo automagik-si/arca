@@ -5,12 +5,12 @@
 //! name that does not start with the pool's name, a key that is not 16 hex digits, a file name with a `/`, a subnet
 //! outside the private ranges, a slot the subnet does not hold). [`Command::args`] is its inverse, which the launcher
 //! uses. The helper's paths and the jail's user come from its own root-owned settings file ([`Settings`]), never from
-//! its arguments. [`execute`] does the work as root; the binary `arca-fc-helper` is `parse` then `execute`. It is a
-//! crate of its own, with four dependencies, so the program that runs as root is small and builds static.
-
-#![forbid(unsafe_code)]
+//! its arguments. [`execute`] does the work as root. The binary answers `store` before checking the jail and store
+//! directories so the sampler can still locate a store that has vanished. The helper is a
+//! crate of its own so the program that runs as root is small and builds static.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
@@ -21,6 +21,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 mod digest_cache;
+#[allow(unsafe_code)]
+mod loop_status;
 mod workload;
 pub mod workspace;
 pub use workload::{WORKLOAD_DATA_DISK, WorkloadData, WorkloadImage, WorkloadImageFormat};
@@ -29,12 +31,73 @@ pub use workspace::{
     shutdown_timeout, workspace_tap,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 /// Where the helper's settings are.
 pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
+
+/// Resolves the helper settings for its effective privilege. A root helper, including one launched via sudo,
+/// always uses the system file. A directly launched unprivileged helper can select a private settings file.
+pub fn settings_path(privileged: bool, override_path: Option<OsString>) -> PathBuf {
+    if !privileged && let Some(path) = override_path {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(SETTINGS_PATH)
+}
+
+/// The settings override shared by the unprivileged helper and the metrics sampler.
+pub fn settings_override() -> Option<OsString> {
+    std::env::var_os("ARCA_FC_HELPER_SETTINGS")
+}
+
+/// The `store` reply shared by the helper and the metrics sampler.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(
+    tag = "status",
+    content = "store",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum HelperStore {
+    Store(PathBuf),
+    MissingSystemSettings,
+    Unavailable,
+}
+
+impl HelperStore {
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        match serde_json::from_slice(raw).ok()? {
+            Self::Store(store) if !store.is_absolute() => None,
+            reply => Some(reply),
+        }
+    }
+
+    /// Reads just the configured store from settings, even if that directory has vanished.
+    pub fn from_settings(path: &Path, contents: io::Result<Vec<u8>>) -> Self {
+        match contents {
+            Ok(raw) => match serde_json::from_slice::<Settings>(&raw) {
+                Ok(settings) => Self::configured(settings.store),
+                Err(_) => Self::Unavailable,
+            },
+            Err(error)
+                if path == Path::new(SETTINGS_PATH) && error.kind() == io::ErrorKind::NotFound =>
+            {
+                Self::MissingSystemSettings
+            }
+            Err(_) => Self::Unavailable,
+        }
+    }
+
+    fn configured(store: PathBuf) -> Self {
+        if store.is_absolute() {
+            Self::Store(store)
+        } else {
+            Self::Unavailable
+        }
+    }
+}
 /// Where the host's cgroup v2 hierarchy is mounted.
 pub const CGROUPS: &str = "/sys/fs/cgroup";
 /// Where the host's kernel lists its network devices, a tap among them.
@@ -270,6 +333,8 @@ pub fn table_name(pool: &str) -> String {
 /// One command of the helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    /// Reports the configured store without inspecting the store or the jails.
+    Store,
     Workspace(WorkspaceCommand),
     /// The pool's nftables table and IPv4 forwarding.
     NetUp {
@@ -337,6 +402,10 @@ pub enum Command {
         pool: String,
         name: String,
         bytes: u64,
+    },
+    WorkloadVolumeRemove {
+        pool: String,
+        name: String,
     },
     /// Stages the OCI image and data disk before boot or snapshot load.
     JailImage {
@@ -450,6 +519,7 @@ impl Command {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         let command = match words.as_slice() {
+            ["store"] => Self::Store,
             ["net-up", pool, subnet] => Self::NetUp {
                 pool: pool_ok(pool)?,
                 subnet: Subnet::parse(subnet)?,
@@ -560,6 +630,16 @@ impl Command {
                     bytes,
                 }
             }
+            ["workload-volume-remove", pool, name] => {
+                let name = file_ok(name)?;
+                if !name.ends_with(".ext4") {
+                    return Err("invalid workload volume name".into());
+                }
+                Self::WorkloadVolumeRemove {
+                    pool: pool_ok(pool)?,
+                    name,
+                }
+            }
             ["jail-image", pool, name, image, data_kind, data_name] => Self::JailImage {
                 pool: pool_ok(pool)?,
                 name: name_ok(pool, name)?,
@@ -600,6 +680,7 @@ impl Command {
     /// The helper's arguments for this command: `parse` reads them back to the same command.
     pub fn args(&self) -> Vec<String> {
         let words: Vec<String> = match self {
+            Self::Store => vec!["store".into()],
             Self::Workspace(command) => {
                 let mut words = vec!["workspace".into()];
                 words.extend(command.args());
@@ -714,6 +795,9 @@ impl Command {
                 name.clone(),
                 bytes.to_string(),
             ],
+            Self::WorkloadVolumeRemove { pool, name } => {
+                vec!["workload-volume-remove".into(), pool.clone(), name.clone()]
+            }
             Self::JailImage {
                 pool,
                 name,
@@ -2021,6 +2105,8 @@ pub fn class_snapshot_present(class: &Path) -> bool {
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.
 pub fn execute(settings: &Settings, command: &Command) -> Result<String, String> {
     match command {
+        Command::Store => serde_json::to_string(&HelperStore::configured(settings.store.clone()))
+            .map_err(|error| error.to_string()),
         Command::Workspace(command) => workspace::execute(settings, command),
         Command::NetUp {
             pool,
@@ -2155,6 +2241,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         Command::WorkloadVolume { pool, name, bytes } => {
             workload::provision(settings, pool, name, *bytes)
         }
+        Command::WorkloadVolumeRemove { pool, name } => workload::remove(settings, pool, name),
         Command::JailImage {
             pool,
             name,
@@ -2274,12 +2361,12 @@ fn pool_jails(settings: &Settings) -> Result<BTreeMap<String, Vec<String>>, Stri
 }
 
 /// A file's owner and mode, for the helper's check of its own settings file: root's, and nobody else may write it.
-pub fn settings_file_is_roots(path: &Path) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+pub fn settings_file_is_roots(path: &Path) -> io::Result<()> {
+    let meta = fs::metadata(path)?;
     if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-        return Err(format!(
-            "{} must be root's and writable by root only",
-            path.display()
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "must be root's and writable by root only",
         ));
     }
     Ok(())
@@ -2288,6 +2375,14 @@ pub fn settings_file_is_roots(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[test]
+    fn store_has_no_arguments() {
+        let args = Command::Store.args();
+        assert_eq!(args, ["store"]);
+        assert_eq!(Command::parse(&args), Ok(Command::Store));
+        assert!(Command::parse(&["store".into(), "/another/store".into()]).is_err());
+    }
 
     #[test]
     fn app_net_up_parses_its_pool_subnet_and_uid_range() {

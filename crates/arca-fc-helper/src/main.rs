@@ -5,11 +5,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
-
 use arca_fc_helper::{
-    Command, SETTINGS_PATH, Settings, execute, set_umask, settings_file_is_roots,
+    Command, HelperStore, SETTINGS_PATH, Settings, execute, set_umask, settings_file_is_roots,
+    settings_override, settings_path,
 };
+use std::io::ErrorKind;
+use std::path::Path;
 
 fn main() {
     // Before anything else: the modes the helper makes are its own, never its caller's umask.
@@ -23,12 +24,14 @@ fn main() {
         }
     };
     let root = rustix::process::geteuid().is_root();
-    let path = match std::env::var_os("ARCA_FC_HELPER_SETTINGS") {
-        Some(path) if !root => PathBuf::from(path),
-        _ => PathBuf::from(SETTINGS_PATH),
-    };
+    let path = settings_path(root, settings_override());
+    if command == Command::Store {
+        let reply = store(root, &path);
+        println!("{}", serde_json::to_string(&reply).expect("store reply"));
+        return;
+    }
     if root && let Err(why) = settings_file_is_roots(&path) {
-        eprintln!("arca-fc-helper: refused: {why}");
+        eprintln!("arca-fc-helper: refused: {}: {why}", path.display());
         std::process::exit(2);
     }
     let settings = match Settings::read(&path) {
@@ -53,4 +56,15 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+fn store(root: bool, path: &Path) -> HelperStore {
+    if root && let Err(error) = settings_file_is_roots(path) {
+        return if error.kind() == ErrorKind::NotFound && path == Path::new(SETTINGS_PATH) {
+            HelperStore::MissingSystemSettings
+        } else {
+            HelperStore::Unavailable
+        };
+    }
+    HelperStore::from_settings(path, std::fs::read(path))
 }

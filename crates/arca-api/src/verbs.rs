@@ -4682,6 +4682,7 @@ fn tenant_usage_result() -> Value {
                 ("limitsMemory", true, nullable(string())),
                 ("rootDiskSize", true, nullable(string())),
                 ("service", true, nullable(string())),
+                ("ipv4", false, string()),
                 ("provisional", false, boolean()),
                 ("deploy", false, string()),
             ])),

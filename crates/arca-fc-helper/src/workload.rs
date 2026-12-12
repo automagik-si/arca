@@ -1,11 +1,15 @@
 //! Install OCI image backing files at the paths recorded by Firecracker.
 //! The same operation precedes both boot and snapshot load.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
+
+use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, flock, open, openat, statat, unlinkat};
 
 use crate::{
     JAIL_USERS, Settings, WORKSPACE_USERS, chown, clone_file, file_ok, jail_uid, lock_jail,
@@ -206,6 +210,98 @@ pub(crate) fn provision(
     })
 }
 
+pub(crate) fn remove(settings: &Settings, pool: &str, name: &str) -> Result<String, String> {
+    remove_checked(
+        settings,
+        pool,
+        name,
+        Path::new("/sys/block"),
+        crate::loop_status::backing_identity,
+    )
+}
+
+fn remove_checked(
+    settings: &Settings,
+    pool: &str,
+    name: &str,
+    sys_block: &Path,
+    probe: impl Fn(&OsStr) -> io::Result<Option<(u64, u64)>>,
+) -> Result<String, String> {
+    let _lock = start_lock(settings)?;
+    if !crate::pool_ranges(settings)?.contains_key(pool) {
+        return Err("unknown workload pool".into());
+    }
+    let parent = settings.store.join(".workload-data");
+    let dir = parent.join(pool);
+    for path in [&parent, &dir] {
+        if fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
+            return Ok(String::new());
+        }
+        protected(path)?;
+    }
+    let dir = File::from(
+        open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| err.to_string())?,
+    );
+    let volume = match openat(
+        &dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => {
+            dir.sync_all().map_err(|err| err.to_string())?;
+            return Ok(String::new());
+        }
+        Err(err) => return Err(format!("could not open the workload volume: {err}")),
+    };
+    let meta = volume.metadata().map_err(|err| err.to_string())?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 {
+        return Err("the workload volume is unsafe or still attached".into());
+    }
+    flock(&volume, FlockOperation::NonBlockingLockExclusive)
+        .map_err(|err| format!("could not lock the workload volume exclusively: {err}"))?;
+    check_loop_backing(sys_block, &meta, probe)?;
+    let named = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|err| err.to_string())?;
+    if named.st_dev != meta.dev()
+        || named.st_ino != meta.ino()
+        || named.st_nlink != 1
+        || named.st_mode != meta.mode()
+    {
+        return Err("the workload volume changed during removal".into());
+    }
+    unlinkat(&dir, name, AtFlags::empty()).map_err(|err| err.to_string())?;
+    drop(volume);
+    dir.sync_all().map_err(|err| err.to_string())?;
+    Ok(String::new())
+}
+
+fn check_loop_backing(
+    sys_block: &Path,
+    volume: &Metadata,
+    probe: impl Fn(&OsStr) -> io::Result<Option<(u64, u64)>>,
+) -> Result<(), String> {
+    let unknown = |err| format!("could not verify workload volume loop attachments: {err}");
+    for device in fs::read_dir(sys_block).map_err(unknown)? {
+        let device = device.map_err(unknown)?.file_name();
+        let Some(number) = device.as_bytes().strip_prefix(b"loop") else {
+            continue;
+        };
+        if number.is_empty() || !number.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        if probe(&device).map_err(unknown)? == Some((volume.dev(), volume.ino())) {
+            return Err("the workload volume backs a loop device".into());
+        }
+    }
+    Ok(())
+}
+
 fn staged(
     temporary: &Path,
     target: &Path,
@@ -346,6 +442,13 @@ mod tests {
         assert!(parse(&image, "persistent", "../data.ext4").is_err());
         assert!(parse(&image, "persistent", "data").is_err());
         assert!(parse(&image, "raw", "empty.ext4").is_err());
+        let remove = |disk: &str| {
+            crate::Command::parse(&["workload-volume-remove", "test", disk].map(str::to_owned))
+        };
+        let command = remove("data.ext4").unwrap();
+        assert_eq!(command, crate::Command::parse(&command.args()).unwrap());
+        assert!(remove("../data.ext4").is_err());
+        assert!(remove("data").is_err());
     }
 
     #[test]
@@ -375,6 +478,8 @@ mod tests {
         };
         let volumes = settings.store.join(".workload-data/test");
         fs::create_dir_all(&volumes).unwrap();
+        fs::create_dir(&settings.jails).unwrap();
+        crate::reserve_pool(&settings, "test", 1).unwrap();
         for directory in [&volumes, &settings.store.join(".workload-data")] {
             fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -401,8 +506,55 @@ mod tests {
         let second = lab.join("second.ext4");
         data_disk(&settings, "test", &data, &disk).unwrap();
         assert!(data_disk(&settings, "test", &data, &second).is_err());
+        assert!(remove(&settings, "test", "data.ext4").is_err());
         fs::remove_file(disk).unwrap();
         data_disk(&settings, "test", &data, &second).unwrap();
-        assert_eq!(fs::read(second).unwrap(), b"persistent data");
+        assert_eq!(fs::read(&second).unwrap(), b"persistent data");
+        let other = volumes.join("other.ext4");
+        fs::write(&other, b"other volume").unwrap();
+        fs::remove_file(second).unwrap();
+        let sys_block = lab.join("sys/block");
+        fs::create_dir_all(sys_block.join("loop0")).unwrap();
+        let identity = |file: &File| {
+            let meta = file.metadata().unwrap();
+            (meta.dev(), meta.ino())
+        };
+        let remove = |sys_block: &Path, status: io::Result<Option<(u64, u64)>>| {
+            remove_checked(&settings, "test", "data.ext4", sys_block, |device| {
+                assert_eq!(device, "loop0");
+                status.as_ref().copied().map_err(|err| err.kind().into())
+            })
+        };
+        let held = File::open(&volume).unwrap();
+        flock(&held, FlockOperation::LockShared).unwrap();
+        assert!(
+            remove(&sys_block, Ok(None))
+                .unwrap_err()
+                .contains("exclusively")
+        );
+        assert_eq!(fs::read(&volume).unwrap(), b"persistent data");
+        let target = identity(&held);
+        drop(held);
+        assert!(
+            remove(&sys_block, Ok(Some(target)))
+                .unwrap_err()
+                .contains("backs a loop device")
+        );
+        assert!(
+            remove(&sys_block, Err(io::ErrorKind::PermissionDenied.into()))
+                .unwrap_err()
+                .contains("could not verify workload volume loop attachments")
+        );
+        assert_eq!(fs::read(&volume).unwrap(), b"persistent data");
+        assert!(remove(&lab.join("missing"), Ok(None)).is_err());
+        assert!(volume.is_file());
+        // An unrelated loop keeps its inode alive after the backing filename disappears.
+        let unrelated = File::open(&other).unwrap();
+        fs::remove_file(&other).unwrap();
+        assert!(!other.exists());
+        assert_ne!(identity(&unrelated), target);
+        remove(&sys_block, Ok(Some(identity(&unrelated)))).unwrap();
+        remove(&sys_block, Ok(None)).unwrap();
+        assert!(!volume.exists());
     }
 }

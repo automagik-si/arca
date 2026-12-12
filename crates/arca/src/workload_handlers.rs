@@ -10,20 +10,23 @@ fn names(args: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// The node's own record a call names, if any. A call that names a tenant reaches that tenant's services only, never a
-/// node-owned workload of the same name: it goes on to the Incus handlers, as `action_propose` resolves its card
-/// (`service_update::firecracker_target`).
-fn node_target<'a>(
+pub(super) fn in_scope(config: &ServiceConfig, tenant: Option<&str>) -> bool {
+    config.runtime == Runtime::Firecracker
+        && config.tenant.as_ref().map(|scope| scope.id.as_str()) == tenant
+}
+
+pub(super) fn workload_target<'a>(
     records: &'a [(arca_kernel::desired::Entry, ServiceConfig)],
     args: &Value,
 ) -> Option<&'a (arca_kernel::desired::Entry, ServiceConfig)> {
-    if args.get("tenant").is_some() {
-        return None;
-    }
+    let tenant = match args.get("tenant") {
+        Some(value) => Some(value.as_str()?),
+        None => None,
+    };
     let name = names(args)?;
     records
         .iter()
-        .find(|(_, cfg)| cfg.name == name && cfg.tenant.is_none())
+        .find(|(_, cfg)| cfg.name == name && in_scope(cfg, tenant))
 }
 
 fn selected(cfg: &NodeConfig, args: &Value) -> Result<Option<TemplateContent>, CallError> {
@@ -44,14 +47,17 @@ fn selected(cfg: &NodeConfig, args: &Value) -> Result<Option<TemplateContent>, C
         return Ok(None);
     }
     let content = service::load_template_content(&cfg.state_dir.join("templates"), name);
+    let needs_app = requested == Some("firecracker")
+        || (cfg.incus.is_none()
+            && cfg
+                .workloads
+                .as_ref()
+                .is_some_and(|settings| settings.app.is_some()));
     match content {
-        Ok(content)
-            if requested == Some("firecracker")
-                || content.template.runtime == Runtime::Firecracker =>
-        {
+        Ok(content) if needs_app || content.template.runtime == Runtime::Firecracker => {
             Ok(Some(content))
         }
-        Err(err) if requested == Some("firecracker") => Err(service_template_error(err)),
+        Err(err) if needs_app => Err(service_template_error(err)),
         _ => Ok(None),
     }
 }
@@ -60,6 +66,7 @@ pub(super) fn bind_app_create(
     cfg: &NodeConfig,
     entries: &[arca_kernel::desired::Entry],
     args: &Value,
+    now: u64,
 ) -> Result<Option<Value>, CallError> {
     let Some(content) = selected(cfg, args)? else {
         return Ok(None);
@@ -72,19 +79,19 @@ pub(super) fn bind_app_create(
     {
         return Err(service_refused("the node has no Firecracker app pool"));
     }
-    let name = service_name(args)?;
-    if instance_name_taken(entries, None, &name) {
-        return Err(name_taken("service", &name));
+    let scope = tenants::tenant_arg(cfg, args, entries)?;
+    if scope.is_some() && node_only_looks(cfg) {
+        return Err(only_looks());
     }
     let args = bind_app(args, &content)?;
+    app_record(&args, &content, entries, scope.as_ref(), now)?;
+    tenants::joinable_deploy(cfg, scope.as_ref(), &args, APPROVED_CALLER, now)?;
     Ok(Some(args))
 }
 
 fn bind_app(args: &Value, content: &TemplateContent) -> Result<Value, CallError> {
     for key in [
-        "tenant",
         "registry",
-        "deploy",
         "bridge",
         "mac",
         "kernelAccess",
@@ -164,6 +171,7 @@ pub(super) fn app_update_target(
     cfg: &ServiceConfig,
     args: &Value,
 ) -> Result<(String, Value), CallError> {
+    cfg.ensure_not_removing().map_err(service_refused)?;
     let name = &cfg.name;
     if cfg.function.is_some() {
         return Err(service_refused(format!(
@@ -549,7 +557,54 @@ fn base(name: &str, template: &str, now: u64) -> Result<ServiceConfig, CallError
     .map_err(|_| internal())
 }
 
-fn gate(kernel: &mut Kernel, verb: &str, args: &Value) -> Result<(), CallError> {
+fn app_record(
+    args: &Value,
+    content: &TemplateContent,
+    entries: &[arca_kernel::desired::Entry],
+    scope: Option<&tenants::TenantScope>,
+    now: u64,
+) -> Result<ServiceConfig, CallError> {
+    let name = service_name(args)?;
+    let tenant = scope.map(|scope| scope.id.as_str());
+    let id = service::entry_id(tenant, &name);
+    if entries.iter().any(|entry| entry.id.0 == id) {
+        return Err(service_exists(&name));
+    }
+    if instance_name_taken(entries, tenant, &name) {
+        return Err(name_taken("service", &name));
+    }
+    let template = service_update::template_at(&content.template, args.get("digest"))?;
+    let mut cfg = base(&name, &template.name, now)?;
+    cfg.ports.clone_from(&template.ports);
+    cfg.health.clone_from(&template.health);
+    cfg.data.clone_from(&template.data);
+    cfg.limits.clone_from(&template.limits);
+    cfg.connector.clone_from(&template.connector);
+    cfg.source = service::source(&template).map_err(service_template_error)?;
+    cfg.start = args["start"] != false;
+    cfg.workload_app = Some(
+        content
+            .workload_app(&template)
+            .map_err(service_template_error)?,
+    );
+    if let Some(scope) = scope {
+        cfg.project = scope.project.clone();
+        cfg.instance = service::instance_name(tenant, &name);
+        cfg.tenant = Some(service::TenantRef {
+            id: scope.id.clone(),
+            block: scope.config.block.clone(),
+            front: None,
+            deploy: None,
+        });
+        crate::workloads::volume(&cfg).map_err(service_refused)?;
+        if let Some(refusal) = tenants::app_caps_refusal(scope, entries, &cfg) {
+            return Err(refusal);
+        }
+    }
+    Ok(cfg)
+}
+
+pub(super) fn gate(kernel: &mut Kernel, verb: &str, args: &Value) -> Result<(), CallError> {
     let approved = args["approval"]
         .as_str()
         .is_some_and(|grant| kernel.consume_action_grant(verb, args, grant));
@@ -560,15 +615,25 @@ fn gate(kernel: &mut Kernel, verb: &str, args: &Value) -> Result<(), CallError> 
     }
 }
 
-fn caller_allowed(verb: &str, args: &Value, caller: &Caller) -> Result<(), CallError> {
-    if args.get("tenant").is_some()
-        || caller.limits.tenant.is_some()
-        || caller.limits.services.is_some()
+pub(crate) fn caller_allowed(verb: &str, args: &Value, caller: &Caller) -> Result<(), CallError> {
+    let tenant = args["tenant"].as_str();
+    if caller
+        .limits
+        .tenant
+        .as_deref()
+        .is_some_and(|bound| Some(bound) != tenant)
+        || (tenant.is_none() && caller.limits.services.is_some())
         || !arca_api::verb(verb).is_some_and(|verb| caller.admits(verb))
     {
         return Err(CallError::Forbidden { verb: verb.into() });
     }
-    let schema = (arca_api::verb(verb).expect("registered verb").params)();
+    let verb_spec = arca_api::verb(verb).expect("registered verb");
+    if let Some(services) = &caller.limits.services
+        && arca_api::limits::check(verb_spec, services, args).is_err()
+    {
+        return Err(CallError::Forbidden { verb: verb.into() });
+    }
+    let schema = (verb_spec.params)();
     if verb == "service_create"
         && let Some(approval) = args.get("approval")
     {
@@ -627,10 +692,14 @@ pub(crate) fn power_target(
     let instance = crate::lifecycle::instance_of(args).ok()?;
     let project = crate::lifecycle::project_of(kernel, args).ok()?;
     let node = kernel.workloads.clone()?;
+    let tenant = match args.get("tenant") {
+        Some(value) => Some(value.as_str()?),
+        None => None,
+    };
     service_entries(kernel.entries())
         .into_iter()
         .find_map(|(_, cfg)| {
-            (!cfg.runtime.is_incus()
+            (in_scope(&cfg, tenant)
                 && cfg.function.is_none()
                 && cfg.instance == instance
                 && cfg.project == project)
@@ -650,6 +719,9 @@ pub(crate) fn power(
     };
     let verb = action.as_str();
     caller_allowed(verb, args, caller)?;
+    if action != ActionKind::InstanceStop {
+        cfg.ensure_not_removing().map_err(service_refused)?;
+    }
     // The app's claim first, then the write gate, in the order an update takes them: a call that arrives while an update
     // of the app fetches, swaps or rolls back is refused at once, never run once the update lets go.
     // The entry key is reused by an app made again under the name; its stable id is not.
@@ -665,8 +737,17 @@ pub(crate) fn power(
             service_refused("the app changed during the request. Nothing was changed")
         })?;
     let kind = verb.strip_prefix("instance_").expect("instance action");
+    if action != ActionKind::InstanceStop {
+        cfg.ensure_not_removing().map_err(service_refused)?;
+        node.app_pool_for(&cfg).map_err(service_refused)?;
+    }
+    if cfg.tenant.is_some() && args.get("approval").is_none() {
+        crate::lifecycle::require_tenant_tool(caller, verb)?;
+    }
     if action != ActionKind::InstanceStart {
-        gate(&mut *lock(kernel)?, verb, args)?;
+        if cfg.tenant.is_none() || args.get("approval").is_some() {
+            gate(&mut *lock(kernel)?, verb, args)?;
+        }
         cfg.start = false;
         put_recovered(&mut *lock(kernel)?, &node, &cfg, verb, now)?;
         node.sync();
@@ -724,12 +805,92 @@ pub(super) fn app_view(node: &Workloads, cfg: &ServiceConfig) -> Value {
     view["data"] =
         json!({"volume": cfg.data.as_ref().and(cfg.id.as_ref()).map(|id| format!("{id}.ext4"))});
     view["runtime"] = json!(Runtime::Firecracker);
-    view["state"] = json!(if cfg.start { "idle" } else { "stopped" });
-    if let Some(address) = node.app_address(&cfg.entry_id()) {
-        view["state"] = json!("running");
+    let address = node.app_address(&cfg.entry_id());
+    view["state"] = json!(state(cfg, address.is_some()));
+    if let Some(address) = address {
         view["ipv4"] = json!(address.to_string());
     }
     view
+}
+
+pub(super) fn state(cfg: &ServiceConfig, running: bool) -> &'static str {
+    if running {
+        "running"
+    } else if cfg.start {
+        "idle"
+    } else {
+        "stopped"
+    }
+}
+
+/// Removes one tenant app under the tenant handler's write gate. The claim
+/// never waits for an update that is itself waiting for that gate.
+pub(super) fn remove_tenant_app(
+    kernel: &Mutex<Kernel>,
+    cfg: &ServiceConfig,
+    verb: &str,
+    now: u64,
+) -> Result<(), CallError> {
+    let node = lock(kernel)?
+        .workloads
+        .clone()
+        .ok_or_else(|| service_refused("the node has no Firecracker app pool"))?;
+    let _claim = claim_app(&node, cfg)?;
+    delete_tenant_app(kernel, &node, cfg.clone(), verb, now)
+}
+
+fn delete_tenant_app(
+    kernel: &Mutex<Kernel>,
+    node: &Workloads,
+    mut cfg: ServiceConfig,
+    verb: &str,
+    now: u64,
+) -> Result<(), CallError> {
+    park_app_for_removal(kernel, node, &mut cfg, verb, now)?;
+    finish_app_removal(kernel, node, &cfg, now)
+}
+
+fn park_app_for_removal(
+    kernel: &Mutex<Kernel>,
+    node: &Workloads,
+    cfg: &mut ServiceConfig,
+    verb: &str,
+    now: u64,
+) -> Result<(), CallError> {
+    node.app_pool_for(cfg).map_err(service_refused)?;
+    let id = cfg.entry_id();
+    cfg.start = false;
+    cfg.removing = true;
+    put_recovered(&mut *lock(kernel)?, node, cfg, verb, now)?;
+    node.sync();
+    node.stop_app(&id).map_err(service_refused)
+}
+
+fn finish_app_removal(
+    kernel: &Mutex<Kernel>,
+    node: &Workloads,
+    cfg: &ServiceConfig,
+    now: u64,
+) -> Result<(), CallError> {
+    let id = cfg.entry_id();
+    node.delete_app_volume(cfg).map_err(service_refused)?;
+    match std::fs::remove_dir_all(node.state_dir().join("secrets").join(&id)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(service_refused("the workload secrets could not be removed")),
+    }
+    let outcomes = lock(kernel)?
+        .propose(
+            vec![crate::desired_store::EntryChange::Remove(EntryId(
+                id.clone(),
+            ))],
+            now,
+        )
+        .map_err(|_| internal())?;
+    if service_wiring::failed_for(&outcomes, &[&id]) {
+        return Err(service_refused("the workload record could not be removed"));
+    }
+    Ok(())
 }
 
 impl ServiceHandler {
@@ -746,9 +907,30 @@ impl ServiceHandler {
             let kernel = lock(&self.kernel)?;
             (kernel.workloads.clone(), kernel.entries().to_vec())
         };
+        let tenant_app_verb = matches!(
+            self.verb,
+            "service_create"
+                | "service_list"
+                | "service_status"
+                | "service_logs"
+                | "service_secret_set"
+                | "service_remove"
+                | "service_update"
+                | "service_connect"
+                | "service_disconnect"
+        );
+        if args.get("tenant").is_some() && !tenant_app_verb {
+            return Ok(None);
+        }
+        let scope = if args.get("tenant").is_some() && (self.cfg.incus.is_none() || node.is_some())
+        {
+            tenants::tenant_arg(&self.cfg, args, &entries)?
+        } else {
+            None
+        };
         let records = service_entries(&entries);
-        let target = node_target(&records, args);
-        let runtime = target.is_some_and(|(_, cfg)| !cfg.runtime.is_incus());
+        let target = workload_target(&records, args);
+        let runtime = target.is_some();
         let host = args["hostname"].as_str().map(str::to_ascii_lowercase);
         let has_route = host.as_ref().is_some_and(|host| {
             records
@@ -778,15 +960,39 @@ impl ServiceHandler {
             "route_remove" => has_route || no_incus,
             "route_list" | "service_list" | "function_list" => no_incus,
             "function_run" | "function_runs" => runtime || no_incus,
+            "service_connect" | "service_disconnect"
+                if self.cfg.incus.is_none() && scope.is_some() =>
+            {
+                return Err(service_refused(
+                    "Firecracker tenant service links are unavailable",
+                ));
+            }
+            "service_status" | "service_logs" | "service_secret_set" | "service_remove"
+            | "service_update"
+                if no_incus && scope.is_some() =>
+            {
+                true
+            }
             _ => runtime,
         };
         if !chosen {
             return Ok(None);
         }
         caller_allowed(self.verb, args, caller)?;
+        if scope.is_some()
+            && node_only_looks(&self.cfg)
+            && arca_api::verb(self.verb).is_some_and(|verb| verb.writes)
+        {
+            return Err(only_looks());
+        }
         let node = node
             .ok_or_else(|| service_refused("the node has no Firecracker workload configuration"))?;
         let now = (self.clock)();
+        if self.verb == "service_secret_set"
+            && let Some((_, cfg)) = target
+        {
+            cfg.ensure_not_removing().map_err(service_refused)?;
+        }
         // A removal binds the workload it looked up, app or function, before the write gate, and a removal of an app
         // takes the app's claim there, in the order an update takes them: one that arrives while an update of the app
         // swaps or rolls back is refused at once, never run once the update lets go.
@@ -819,10 +1025,16 @@ impl ServiceHandler {
             None
         };
         let latest = lock(&self.kernel)?.entries().to_vec();
+        let scope = tenants::tenant_arg(&self.cfg, args, &latest)?;
         let records = service_entries(&latest);
-        let target = node_target(&records, args);
+        let target = workload_target(&records, args);
         if runtime
-            && target.is_some_and(|(_, cfg)| cfg.runtime.is_incus())
+            && target.is_none()
+            && names(args).is_some_and(|name| {
+                records.iter().any(|(_, cfg)| {
+                    cfg.name == name && cfg.tenant.is_none() && cfg.runtime.is_incus()
+                })
+            })
             && !matches!(
                 self.verb,
                 "route_add" | "route_remove" | "service_reconfigure"
@@ -839,13 +1051,18 @@ impl ServiceHandler {
                 }
                 let content = app.expect("selected Firecracker template");
                 let bound = bind_app(args, &content)?;
-                if args.get("approval").is_none() {
-                    return Err(import_not_approved());
-                }
-                if bound != *args {
+                if args.get("approval").is_some() && bound != *args {
                     return Err(template_not_bound(&content.template.name));
                 }
-                let cfg = self.create_workload_app(args, &content, &latest, now)?;
+                let mut cfg = app_record(args, &content, &latest, scope.as_ref(), now)?;
+                cfg.workload_pool = Some(
+                    node.app_pool_for(&cfg)
+                        .map_err(service_refused)?
+                        .name()
+                        .into(),
+                );
+                let cfg =
+                    self.create_workload_app(args, &content, cfg, scope.as_ref(), caller, now)?;
                 let mut view = app_view(&node, &cfg);
                 for key in [
                     "id",
@@ -880,10 +1097,21 @@ impl ServiceHandler {
                 let dummy = UnixIncus::new(self.cfg.state_dir.join(".unused-incus"));
                 self.call_function(args, caller, &dummy, &latest, &[], "", "", now, false)?
             }
-            "service_list" => json!({
-                "services": records.iter().filter(|(_, cfg)| !cfg.runtime.is_incus() && cfg.function.is_none())
-                    .map(|(_, cfg)| app_view(&node, cfg)).collect::<Vec<_>>()
-            }),
+            "service_list" => {
+                let mut views = Vec::new();
+                for (entry, cfg) in &records {
+                    if in_scope(cfg, scope.as_ref().map(|scope| scope.id.as_str()))
+                        && cfg.function.is_none()
+                    {
+                        views.push(app_view(&node, cfg));
+                    } else if workspace_services::matches(cfg, scope.as_ref()) {
+                        let live = crate::workspace::live(&self.cfg, cfg)?;
+                        views.push(lock(&self.kernel)?.service_view(&entry.id, cfg, Some(&live)));
+                    }
+                }
+                views.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                json!({"services": views})
+            }
             "service_status" => {
                 let (_, cfg) = target.ok_or_else(|| service_not_found("unknown workload"))?;
                 let mut view = app_view(&node, cfg);
@@ -953,6 +1181,7 @@ impl ServiceHandler {
             }
             "service_secret_set" | "function_secret_set" => {
                 let (_, cfg) = target.ok_or_else(|| service_not_found("unknown workload"))?;
+                cfg.ensure_not_removing().map_err(service_refused)?;
                 let mut cfg = cfg.clone();
                 let key = args["key"].as_str().ok_or_else(internal)?;
                 let keys = match (&cfg.workload_app, &cfg.function, self.verb) {
@@ -1024,20 +1253,22 @@ impl ServiceHandler {
                     ));
                 }
                 gate(&mut *lock(&self.kernel)?, self.verb, args)?;
-                if cfg.function.is_some() {
+                if cfg.tenant.is_some() {
+                    delete_tenant_app(&self.kernel, &node, cfg, self.verb, now)?;
+                    return Ok(Some(json!({"removed":true})));
+                } else if cfg.function.is_some() {
                     let runner = self.runner()?;
                     if !runner.retire(&cfg.name, Duration::from_secs(150)) {
                         runner.restore(&cfg.name);
                         return Err(service_refused("the function run is still stopping"));
                     }
                 } else {
-                    cfg.start = false;
-                    put_recovered(&mut *lock(&self.kernel)?, &node, &cfg, self.verb, now)?;
-                    node.sync();
-                    node.stop_app(&entry.id.0).map_err(service_refused)?;
+                    park_app_for_removal(&self.kernel, &node, &mut cfg, self.verb, now)?;
                     for host in cfg.workload_routes.keys().cloned().collect::<Vec<_>>() {
                         self.remove_workload_route(&node, &mut cfg, &host, caller, now)?;
                     }
+                    finish_app_removal(&self.kernel, &node, &cfg, now)?;
+                    return Ok(Some(json!({"removed":true})));
                 }
                 lock(&self.kernel)?
                     .propose(
@@ -1050,7 +1281,14 @@ impl ServiceHandler {
                 }
                 json!({"removed":true})
             }
-            "service_reconfigure" => self.switch_runtime(&node, target, args, now)?,
+            "service_reconfigure" => {
+                let target = target.or_else(|| {
+                    records.iter().find(|(_, cfg)| {
+                        cfg.tenant.is_none() && names(args) == Some(cfg.name.as_str())
+                    })
+                });
+                self.switch_runtime(&node, target, args, now)?
+            }
             "service_update" => self.update_workload_app(&node, target, args, now)?,
             _ => {
                 return Err(service_refused(
@@ -1065,36 +1303,29 @@ impl ServiceHandler {
         &self,
         args: &Value,
         content: &TemplateContent,
-        entries: &[arca_kernel::desired::Entry],
+        mut cfg: ServiceConfig,
+        scope: Option<&tenants::TenantScope>,
+        caller: &Caller,
         now: u64,
     ) -> Result<ServiceConfig, CallError> {
-        let name = service_name(args)?;
-        if instance_name_taken(entries, None, &name) {
-            return Err(name_taken("service", &name));
-        }
-        let template = service_update::template_at(&content.template, args.get("digest"))?;
-        let app = content
-            .workload_app(&template)
-            .map_err(service_template_error)?;
-        let mut cfg = base(&name, &template.name, now)?;
-        cfg.ports.clone_from(&template.ports);
-        cfg.health.clone_from(&template.health);
-        cfg.data.clone_from(&template.data);
-        cfg.limits.clone_from(&template.limits);
-        cfg.connector.clone_from(&template.connector);
-        cfg.source = service::source(&template).map_err(service_template_error)?;
         let mut kernel = lock(&self.kernel)?;
-        gate(&mut kernel, self.verb, args)?;
+        if scope.is_some() && args.get("approval").is_none() {
+            crate::lifecycle::require_tenant_tool(caller, self.verb)?;
+        } else {
+            gate(&mut kernel, self.verb, args)?;
+        }
         let id = cfg.entry_id();
+        let deploy = tenants::open_deploy(&self.cfg, scope, args, caller, &id, now)?;
+        if let Some(tenant) = &mut cfg.tenant {
+            tenant.deploy = deploy;
+        }
         let dir = self.cfg.state_dir.join("secrets");
-        for (key, prefix) in &template.generate {
+        for (key, prefix) in &content.template.generate {
             secret_dir(&self.cfg, &id)?;
             service::generate_secret(&dir, &id, key, prefix).map_err(service_template_error)?;
         }
         // A registered app wakes on its first request. Explicit start also
         // supports apps without an HTTP route, such as connector workloads.
-        cfg.start = args["start"] != false;
-        cfg.workload_app = Some(app);
         put(&mut kernel, &cfg, now)?;
         Ok(cfg)
     }
@@ -1692,6 +1923,7 @@ impl ServiceHandler {
         now: u64,
     ) -> Result<Value, CallError> {
         let (entry, cfg) = target.ok_or_else(|| service_not_found("unknown workload"))?;
+        cfg.ensure_not_removing().map_err(service_refused)?;
         let runtime: Runtime = serde_json::from_value(args["runtime"].clone())
             .map_err(|_| CallError::Invalid("runtime is required".into()))?;
         if cfg.runtime == runtime {
@@ -1755,6 +1987,12 @@ impl ServiceHandler {
                 ));
             }
             updated.workload_app = Some(app);
+            updated.workload_pool = Some(
+                node.app_pool_for(cfg)
+                    .map_err(service_refused)?
+                    .name()
+                    .into(),
+            );
         } else {
             updated.start = false;
             put(&mut *lock(&self.kernel)?, &updated, now)?;
@@ -2114,7 +2352,7 @@ mod tests {
         let approved = {
             let mut kernel = kernel.lock().unwrap();
             assert!(service_entries(kernel.entries()).is_empty());
-            let bound = bind_app_create(&cfg, kernel.entries(), &args)
+            let bound = bind_app_create(&cfg, kernel.entries(), &args, NOW)
                 .unwrap()
                 .unwrap();
             let proposal = kernel
@@ -2211,6 +2449,13 @@ mod tests {
     }
 
     fn rig_on(with_incus: bool) -> UpdateRig {
+        rig_on_config(with_incus, |_, _| {})
+    }
+
+    fn rig_on_config(
+        with_incus: bool,
+        configure: impl FnOnce(&std::path::Path, &mut Value),
+    ) -> UpdateRig {
         // Short: the fake helper's sockets live under it, and a long TMPDIR must still leave them within SUN_LEN.
         let scratch =
             Scratch(std::env::temp_dir().join(format!("arca-au-{}", &fresh_nonce().unwrap()[..8])));
@@ -2242,12 +2487,16 @@ mod tests {
             );
             fake
         });
-        rig_at(scratch, incus)
+        rig_at(scratch, incus, configure)
     }
 
     /// The node of a rig whose state directory is `scratch`'s, opened as a daemon opens it after a restart: its kernel
     /// loads the desired state on disk, and its workloads start with nothing running.
-    fn rig_at(scratch: Scratch, incus: Option<arca_incus::FakeIncus>) -> UpdateRig {
+    fn rig_at(
+        scratch: Scratch,
+        incus: Option<arca_incus::FakeIncus>,
+        configure: impl FnOnce(&std::path::Path, &mut Value),
+    ) -> UpdateRig {
         use arca_mvm_engine::api::WorkloadRole;
         use arca_mvm_engine::image::{BuiltImage, ImageConfig, ImageFormat};
         use arca_mvm_engine::workload::Pool;
@@ -2271,6 +2520,7 @@ mod tests {
                 },
             });
         }
+        configure(&dir, &mut node);
         let cfg = Arc::new(serde_json::from_value::<NodeConfig>(node).unwrap());
         let key = test_passkey::SoftPasskey::from_seed(7);
         let lines = parse_passkeys(key.line(ARCA_NAMESPACE).as_bytes()).unwrap();
@@ -2290,9 +2540,7 @@ mod tests {
             plugins.add::<arca_netproject::NetProject>().unwrap();
         }
         plugins.add::<service::Service>().unwrap();
-        if with_incus {
-            plugins.add::<arca_netproject::tenant::Tenant>().unwrap();
-        }
+        register_tenant_plugin(&mut plugins, with_incus).unwrap();
         let tenants = arca_providers::incus::TenantProjects::default();
         let (socket, secrets, admitted) = (
             incus.as_ref().map(|fake| fake.socket().to_path_buf()),
@@ -2333,7 +2581,10 @@ mod tests {
         let helper = arca_mvm_engine::fake::FakeHelper::new(&dir.join("fc"));
         let pool = Arc::new(
             Pool::new(
-                "apps".into(),
+                cfg.workloads
+                    .as_ref()
+                    .and_then(|workloads| workloads.app.as_ref())
+                    .map_or_else(|| "apps".into(), |app| app.name.clone()),
                 serde_json::from_value(json!({
                     "subnet": "10.218.0.0/28", "uidRange": 21, "dns": ["192.0.2.53"],
                     "egress": ["192.0.2.53"], "kernel": "vmlinux", "supervisor": "workload.ext4",
@@ -2409,18 +2660,26 @@ mod tests {
                     pace: Duration::from_millis(10),
                 },
             )
-            .into_iter()
-            .chain(tenant_handlers(
-                kernel.clone(),
-                Arc::new(|| UPDATE_NOW),
-                cfg.clone(),
-            ))
-            .collect()
         } else {
             service_handlers(kernel.clone(), Arc::new(|| UPDATE_NOW), cfg.clone())
-                .into_iter()
-                .collect()
-        };
+        }
+        .into_iter()
+        .chain(tenant_handlers(
+            kernel.clone(),
+            Arc::new(|| UPDATE_NOW),
+            cfg.clone(),
+        ))
+        .chain(crate::lifecycle::handlers(
+            kernel.clone(),
+            Arc::new(|| UPDATE_NOW),
+            (!node_only_looks(&cfg)).then(|| {
+                Arc::new(
+                    crate::lifecycle::InstanceLifecycle::without_incus(&dir)
+                        .with_workspace(cfg.clone(), kernel.clone()),
+                )
+            }),
+        ))
+        .collect();
         UpdateRig {
             _scratch: scratch,
             cfg,
@@ -2440,6 +2699,10 @@ mod tests {
     impl UpdateRig {
         /// The same node after a daemon restart: everything in memory is let go, the state directory kept.
         fn reopen(self) -> UpdateRig {
+            self.reopen_with(|_, _| {})
+        }
+
+        fn reopen_with(self, configure: impl FnOnce(&std::path::Path, &mut Value)) -> UpdateRig {
             let UpdateRig {
                 _scratch: scratch,
                 incus,
@@ -2452,7 +2715,7 @@ mod tests {
             drop(handlers);
             drop(node);
             drop(kernel);
-            rig_at(scratch, incus)
+            rig_at(scratch, incus, configure)
         }
 
         fn handler(&self, verb: &str) -> Arc<dyn ToolHandler> {
@@ -2522,23 +2785,31 @@ mod tests {
         /// The answer of `action_propose` for a `service_update` of `args`, on this node: Firecracker workloads and no
         /// Incus, as an Arca OS 2 node runs, or both on a [`dual_rig`].
         fn propose(&self, args: &Value) -> Result<Value, CallError> {
+            self.propose_action("service_update", args)
+        }
+
+        fn propose_action(&self, action: &str, args: &Value) -> Result<Value, CallError> {
             let mut node = (*self.cfg).clone();
             assert_eq!(node.incus.is_some(), self.incus.is_some());
-            node.workloads = Some(
+            if node.workloads.is_none() {
+                node.workloads = Some(
                 serde_json::from_value(json!({"listen": "127.0.0.1:8088", "app": {"name": "apps", "settings": {
                     "subnet": "10.218.0.0/28", "uidRange": 21, "dns": ["192.0.2.53"], "egress": ["192.0.2.53"],
                     "kernel": "vmlinux", "supervisor": "workload.ext4", "scratch": "empty.ext4",
                     "helper": ["true"], "maxInstances": 2
                 }}}))
                 .unwrap(),
-            );
+                );
+            }
+            let lifecycle = crate::lifecycle::InstanceLifecycle::without_incus(&node.state_dir)
+                .with_workspace(Arc::new(node.clone()), self.kernel.clone());
             let propose = plan_handlers_served(
                 self.kernel.clone(),
                 Arc::new(|| UPDATE_NOW),
                 None,
                 None,
                 None,
-                None,
+                Some(Arc::new(lifecycle)),
                 ActionSlot::default(),
                 Some(Arc::new(node)),
             )
@@ -2546,7 +2817,7 @@ mod tests {
             .find(|(name, _)| *name == "action_propose")
             .map(|(_, handler)| handler)
             .unwrap();
-            propose.call(json!({"action": "service_update", "args": args}), &doctor())
+            propose.call(json!({"action": action, "args": args}), &doctor())
         }
 
         /// Proposes `args` through `action_propose`, has the owner approve that card with the passkey, and runs it as
@@ -2578,11 +2849,10 @@ mod tests {
 
         /// The owner's passkey signature over the `service_update` card `card`, with a fresh nonce.
         fn approval(&self, card: &Value) -> Value {
-            assert_eq!(card["action"], "service_update");
             let statement = action_statement(
                 "node",
                 card["id"].as_str().unwrap(),
-                "service_update",
+                card["action"].as_str().unwrap(),
                 card["argsDigest"].as_str().unwrap(),
                 UPDATE_NOW,
                 &fresh_nonce().unwrap(),
@@ -5425,5 +5695,1000 @@ mod tests {
         rig.node.sync();
         assert!(!rig.marked(&id));
         assert!(!rig.routed());
+    }
+
+    const TENANT_A: &str = "aaaaaaaa";
+    const TENANT_B: &str = "bbbbbbbb";
+    const APP_SECRET: &str = "WK_MCP_MASTER_KEY";
+
+    fn zero_policy() -> Value {
+        json!({
+            "capacity": {"instances": 40, "cpu": 64, "memory": "128GiB", "disk": "1TiB"},
+            "maxTenants": 6,
+            "defaultCaps": {"instances": 4, "containers": 0, "virtualMachines": 2,
+                            "cpu": 8, "memory": "16GiB", "disk": "64GiB"},
+            "createRate": {"count": 6, "perSeconds": 3600}
+        })
+    }
+
+    fn zero_rig(policy: Value, workspace: bool) -> UpdateRig {
+        rig_on_config(false, zero_config(policy, workspace, "apps"))
+    }
+
+    fn zero_config(
+        policy: Value,
+        workspace: bool,
+        pool: &'static str,
+    ) -> impl FnOnce(&std::path::Path, &mut Value) {
+        move |_, node| {
+            node["kernel"]["serviceCidr"] = json!("192.0.2.0/24");
+            node["kernel"]["tenants"] = policy;
+            if workspace {
+                node["kernel"]["workspaceMicrovm"] = json!({"rootfs": "workspace.ext4"});
+            }
+            node["workloads"] = json!({
+                "listen": "127.0.0.1:8088", "app": {"name": "apps", "settings": {
+                    "subnet": format!("{}/28", std::net::Ipv4Addr::new(10, 245, 0, 0)), "uidRange": 21, "dns": ["203.0.113.53"],
+                    "egress": ["203.0.113.53"], "kernel": "vmlinux", "supervisor": "workload.ext4",
+                    "scratch": "empty.ext4", "helper": ["true"], "maxInstances": 2
+                }}
+            });
+            node["workloads"]["app"]["name"] = json!(pool);
+        }
+    }
+
+    fn tenant_caller(tenant: &str) -> Caller {
+        Caller {
+            token_id: format!("token-{tenant}"),
+            limits: arca_mcp::auth::Limits {
+                tenant: Some(tenant.to_string()),
+                ..Default::default()
+            },
+            tools: Some(
+                arca_api::verbs()
+                    .iter()
+                    .filter(|verb| arca_api::tenant::offered(verb))
+                    .map(|verb| verb.name.to_string())
+                    .collect(),
+            ),
+            ..doctor()
+        }
+    }
+
+    impl UpdateRig {
+        fn call(&self, verb: &str, args: Value, caller: &Caller) -> Result<Value, CallError> {
+            tokio::task::block_in_place(|| self.handler(verb).call(args, caller))
+        }
+
+        fn create_tenant(&self, id: &str) -> Result<Value, CallError> {
+            self.call(
+                "tenant_create",
+                json!({"id":id, "label":"Example"}),
+                &Caller {
+                    tools: Some(vec!["tenant_create".into()]),
+                    ..doctor()
+                },
+            )
+        }
+
+        fn execute(&self, verb: &str, args: Value) -> Result<Value, CallError> {
+            let card = self.propose_action(verb, &args)?;
+            self.run(&self.approve(&card)?)
+        }
+
+        fn app_paths(&self, tenant: &str, name: &str) -> (PathBuf, PathBuf) {
+            let id = service::entry_id(Some(tenant), name);
+            let app = self.record_of(&id);
+            let secret =
+                service::secret_file(&self.cfg.state_dir.join("secrets"), &id, APP_SECRET).unwrap();
+            let volume = self
+                .helper
+                .store()
+                .join(".workload-data")
+                .join(app.workload_pool.as_deref().unwrap_or("apps"))
+                .join(format!("{}.ext4", app.id.unwrap()));
+            (secret, volume)
+        }
+
+        fn result(&self, verb: &str, args: Value, caller: &Caller) -> Value {
+            let value = self.call(verb, args, caller).unwrap();
+            arca_api::conforms(&(arca_api::verb(verb).unwrap().result)(), &value).unwrap();
+            value
+        }
+    }
+
+    fn app_args(tenant: &str, name: &str) -> Value {
+        json!({"tenant": tenant, "name": name, "template":"workit", "start":false})
+    }
+
+    fn set_app_secret(rig: &UpdateRig, tenant: &str, value: &str) {
+        rig.result(
+            "service_secret_set",
+            json!({"tenant":tenant,"name":"web","key":APP_SECRET,"value":value}),
+            &tenant_caller(tenant),
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_only_incus_node_refuses_retained_firecracker_app_power() {
+        let rig = zero_rig(zero_policy(), false);
+        rig.create_tenant(TENANT_A).unwrap();
+        let who = tenant_caller(TENANT_A);
+        rig.result("service_create", app_args(TENANT_A, "web"), &who);
+        set_app_secret(&rig, TENANT_A, "fixture-value");
+
+        let rig = rig.reopen_with(|dir, node| {
+            zero_config(zero_policy(), false, "apps")(dir, node);
+            node["incus"] = json!({"socket": dir.join("incus.sock")});
+        });
+        assert!(node_only_looks(&rig.cfg));
+        let power = json!({"tenant":TENANT_A,"service":"web"});
+        let (_, retained) = power_target(&rig.kernel.lock().unwrap(), &power).unwrap();
+        assert!(!retained.start);
+        let desired = rig.cfg.state_dir.join(crate::desired_store::STATE_FILE);
+        let before = fs::read(&desired).unwrap();
+        let commands = rig.helper.commands();
+        for verb in ["instance_start", "instance_stop", "instance_restart"] {
+            let error = rig.call(verb, power.clone(), &who).unwrap_err();
+            assert_eq!(
+                error.refusal(),
+                Some((
+                    "InstanceLifecycleDisabled",
+                    arca_mcp::jsonrpc::ONLY_LOOKS_NOTE
+                )),
+                "{verb}: {error:?}"
+            );
+        }
+        assert_eq!(fs::read(desired).unwrap(), before);
+        assert!(!rig.record_of(&retained.entry_id()).start);
+        assert_eq!(rig.helper.commands(), commands);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_app_pool_change_preserves_the_record_and_disk() {
+        let rig = rig_on_config(false, zero_config(zero_policy(), false, "apps-a"));
+        rig.create_tenant(TENANT_A).unwrap();
+        let who = tenant_caller(TENANT_A);
+        let service = json!({"tenant":TENANT_A,"name":"web"});
+        let power = json!({"tenant":TENANT_A,"service":"web"});
+        rig.result("service_create", app_args(TENANT_A, "web"), &who);
+        set_app_secret(&rig, TENANT_A, "fixture-value");
+        rig.result("instance_start", power.clone(), &who);
+        let entry = service::entry_id(Some(TENANT_A), "web");
+        let original = rig.record_of(&entry);
+        assert_eq!(original.workload_pool.as_deref(), Some("apps-a"));
+        let (secret, volume) = rig.app_paths(TENANT_A, "web");
+        assert!(secret.is_file() && volume.is_file());
+        rig.result("instance_stop", power.clone(), &who);
+        let rig = rig.reopen_with(zero_config(zero_policy(), false, "apps-b"));
+        for error in [
+            rig.call("instance_start", power, &who).unwrap_err(),
+            rig.execute("service_remove", service.clone()).unwrap_err(),
+        ] {
+            let message = error.refusal().unwrap().1;
+            assert!(
+                message.contains("apps-a") && message.contains("apps-b"),
+                "{message}"
+            );
+        }
+        assert_eq!(rig.record_of(&entry).id, original.id);
+        assert!(secret.is_file() && volume.is_file());
+        let rig = rig.reopen_with(zero_config(zero_policy(), false, "apps-a"));
+        assert_eq!(
+            rig.execute("service_remove", service).unwrap()["removed"],
+            true
+        );
+        assert!(!secret.exists() && !volume.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_app_removal_tombstone_blocks_writes_after_disk_deletion() {
+        let rig = zero_rig(zero_policy(), false);
+        rig.create_tenant(TENANT_A).unwrap();
+        let who = tenant_caller(TENANT_A);
+        rig.result("service_create", app_args(TENANT_A, "web"), &who);
+        set_app_secret(&rig, TENANT_A, "fixture-value");
+        let power = json!({"tenant":TENANT_A,"service":"web"});
+        rig.result("instance_start", power.clone(), &who);
+        let service = json!({"tenant":TENANT_A,"name":"web"});
+        let entry = service::entry_id(Some(TENANT_A), "web");
+        let original_id = rig.record_of(&entry).id;
+        let (secret, volume) = rig.app_paths(TENANT_A, "web");
+        let directory = secret.parent().unwrap();
+        assert!(secret.is_file() && volume.is_file());
+        fs::remove_dir_all(directory).unwrap();
+        fs::write(directory, []).unwrap();
+        let error = rig.execute("service_remove", service.clone()).unwrap_err();
+        assert!(
+            error
+                .refusal()
+                .unwrap()
+                .1
+                .contains("workload secrets could not be removed")
+        );
+        assert!(!volume.exists());
+
+        let rig = rig.reopen_with(zero_config(zero_policy(), false, "apps"));
+        let record = rig.record_of(&entry);
+        assert_eq!(record.id, original_id);
+        assert!(record.removing);
+        let claim = claim_app(&rig.node, &record).unwrap();
+        for (verb, args) in [
+            ("instance_start", power.clone()),
+            ("instance_restart", power),
+            (
+                "service_update",
+                json!({"tenant":TENANT_A,"name":"web","digest":NEW_DIGEST}),
+            ),
+            (
+                "service_secret_set",
+                json!({"tenant":TENANT_A,"name":"web","key":APP_SECRET,"value":"fixture-new"}),
+            ),
+        ] {
+            let error = rig.call(verb, args, &who).unwrap_err();
+            assert!(
+                error
+                    .refusal()
+                    .unwrap()
+                    .1
+                    .contains("service is being removed"),
+                "{verb}: {error:?}"
+            );
+        }
+        drop(claim);
+        assert!(!volume.exists());
+        fs::remove_file(directory).unwrap();
+        assert_eq!(
+            rig.execute("service_remove", service).unwrap()["removed"],
+            true
+        );
+        assert!(
+            !rig.kernel
+                .lock()
+                .unwrap()
+                .entries()
+                .iter()
+                .any(|held| held.id.0 == entry)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_tenant_app_lifecycle_and_deploy_confirmation() {
+        let rig = zero_rig(zero_policy(), false);
+        assert!(crate::config::check(&rig.cfg).is_ok());
+        assert_eq!(rig.create_tenant(TENANT_A).unwrap()["instances"], 0);
+        let who = tenant_caller(TENANT_A);
+        let tenant = json!({"id":TENANT_A});
+        let service = json!({"tenant":TENANT_A,"name":"web"});
+        let power = json!({"tenant":TENANT_A,"service":"web"});
+        let deploy = json!({"tenant":TENANT_A,"deploy":"first"});
+        let rows = rig.result("tenant_list", json!({}), &doctor());
+        let caps = &rows["tenants"][0]["caps"];
+        assert_eq!(caps.as_object().unwrap().len(), 6);
+        assert_eq!(caps["containers"], 0);
+
+        let mut create = app_args(TENANT_A, "web");
+        create["deploy"] = json!("first");
+        assert_eq!(
+            rig.result("service_create", create.clone(), &who)["state"],
+            "stopped"
+        );
+        assert!(rig.call("service_create", create, &who).is_err());
+        let status = rig.result("tenant_status", tenant.clone(), &who);
+        assert_eq!(status["instances"], 0);
+        assert_eq!(
+            status["use"],
+            json!({
+                "instances":1, "containers":0, "virtualMachines":0,
+                "cpu":1, "memoryBytes":256 << 20, "diskBytes":10u64 << 30
+            })
+        );
+        set_app_secret(&rig, TENANT_A, "fixture-a");
+        assert_eq!(
+            rig.result("instance_start", power.clone(), &who)["status"],
+            "running"
+        );
+        let entry_id = service::entry_id(Some(TENANT_A), "web");
+        let address = rig.node.app_address(&entry_id).unwrap().to_string();
+        let usage = rig
+            .node
+            .with_app_io_held(&entry_id, || {
+                assert_eq!(
+                    rig.result("tenant_status", tenant.clone(), &who)["instances"],
+                    1
+                );
+                rig.result("tenant_usage", tenant.clone(), &who)
+            })
+            .await;
+        assert_eq!(
+            usage["instances"][0],
+            json!({
+                "name":format!("web-{TENANT_A}"),"service":"web","kind":"vm","state":"running",
+                "limitsCpu":"1","limitsMemory":"256MiB","rootDiskSize":"10GiB","ipv4":address,
+                "provisional":true,"deploy":"first"
+            })
+        );
+        assert_eq!(
+            rig.result("service_list", json!({"tenant":TENANT_A}), &who)["services"][0]["state"],
+            "running"
+        );
+        assert_eq!(
+            rig.result("service_status", service.clone(), &who)["state"],
+            "running"
+        );
+        assert_eq!(
+            rig.result("service_logs", service.clone(), &who)["source"],
+            "journal"
+        );
+        let denied = rig
+            .call(
+                "service_connect",
+                json!({"tenant":TENANT_A,"from":"web","to":"db"}),
+                &who,
+            )
+            .unwrap_err();
+        assert!(
+            denied
+                .refusal()
+                .unwrap()
+                .1
+                .contains("links are unavailable")
+        );
+        assert_eq!(
+            rig.result("deploy_confirm", deploy, &who)["confirmed"],
+            true
+        );
+        let usage = rig.result("tenant_usage", tenant.clone(), &who);
+        assert!(usage["instances"][0].get("provisional").is_none());
+
+        let update = rig
+            .execute(
+                "service_update",
+                json!({"tenant":TENANT_A,"name":"web","digest":NEW_DIGEST}),
+            )
+            .unwrap();
+        assert_eq!(update["updated"], true);
+        assert_eq!(
+            rig.record_of(&entry_id).workload_pool.as_deref(),
+            Some("apps")
+        );
+        assert_eq!(
+            rig.execute("instance_restart", power.clone()).unwrap()["status"],
+            "running"
+        );
+        assert_eq!(
+            rig.execute("instance_stop", power).unwrap()["status"],
+            "stopped"
+        );
+        let (secret, volume) = rig.app_paths(TENANT_A, "web");
+        assert!(secret.is_file() && volume.is_file());
+        assert_eq!(
+            rig.execute("service_remove", service).unwrap()["removed"],
+            true
+        );
+        assert!(!secret.exists() && !volume.exists());
+        assert_eq!(
+            rig.execute("tenant_remove", tenant).unwrap()["removed"],
+            true
+        );
+        assert_eq!(
+            rig.result("tenant_list", json!({}), &doctor())["tenants"],
+            json!([])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_same_name_apps_are_isolated_through_rollback_and_tenant_removal() {
+        let rig = zero_rig(zero_policy(), false);
+        let a = rig.create_tenant(TENANT_A).unwrap();
+        let b = rig.create_tenant(TENANT_B).unwrap();
+        assert_ne!(a["block"], b["block"]);
+        let first = tenant_caller(TENANT_A);
+        let second = tenant_caller(TENANT_B);
+        rig.execute(
+            "service_create",
+            json!({"name":"web","template":"workit","start":false}),
+        )
+        .unwrap();
+        rig.result(
+            "service_create",
+            json!({
+                "tenant":TENANT_A,"name":"web","template":"workit","start":false,"deploy":"preview"
+            }),
+            &first,
+        );
+        rig.result("service_create", app_args(TENANT_B, "web"), &second);
+        rig.execute("service_create", app_args(TENANT_B, "only-b"))
+            .unwrap();
+        for (id, who, value) in [
+            (TENANT_A, &first, "alpha-fixture"),
+            (TENANT_B, &second, "beta-fixture"),
+        ] {
+            set_app_secret(&rig, id, value);
+            rig.result("instance_start", json!({"tenant":id,"service":"web"}), who);
+        }
+        let (a_secret, a_volume) = rig.app_paths(TENANT_A, "web");
+        let (b_secret, b_volume) = rig.app_paths(TENANT_B, "web");
+        assert_ne!(a_volume, b_volume);
+        assert_eq!(
+            fs::read_to_string(&a_secret).unwrap().trim(),
+            "alpha-fixture"
+        );
+        assert_eq!(
+            fs::read_to_string(&b_secret).unwrap().trim(),
+            "beta-fixture"
+        );
+        let starts = rig.helper.app_starts();
+        assert_eq!(starts[0].1.secrets[APP_SECRET], "alpha-fixture");
+        assert_eq!(starts[1].1.secrets[APP_SECRET], "beta-fixture");
+
+        let own = rig.result("service_list", json!({"tenant":TENANT_A}), &first);
+        assert_eq!(own["services"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            own["services"][0]["id"],
+            json!(rig.record_of(&service::entry_id(Some(TENANT_A), "web")).id)
+        );
+        let node = rig.result("service_list", json!({}), &doctor());
+        assert_eq!(node["services"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            node["services"][0]["id"],
+            json!(rig.record_of("service-web").id)
+        );
+        for (verb, named) in [
+            ("service_list", json!({})),
+            ("service_status", json!({"name":"web"})),
+            ("service_logs", json!({"name":"web"})),
+            (
+                "service_secret_set",
+                json!({"name":"web","key":APP_SECRET,"value":"other-fixture"}),
+            ),
+            ("instance_start", json!({"service":"web"})),
+            ("instance_stop", json!({"service":"web"})),
+            ("service_remove", json!({"name":"web","approval":"fixture"})),
+        ] {
+            let mut foreign = named.clone();
+            foreign["tenant"] = json!(TENANT_B);
+            assert!(rig.call(verb, foreign, &first).is_err(), "{verb}");
+            let node = if verb.starts_with("instance_") {
+                json!({"project":arca_netproject::PROJECT,"instance":"web"})
+            } else {
+                named
+            };
+            assert!(rig.call(verb, node, &first).is_err(), "{verb}");
+        }
+        assert!(
+            rig.call(
+                "instance_stop",
+                json!({"tenant":TENANT_A,"instance":format!("web-{TENANT_B}")}),
+                &first
+            )
+            .is_err()
+        );
+        let rolled_back = rig.result(
+            "deploy_rollback",
+            json!({"tenant":TENANT_A,"deploy":"preview"}),
+            &first,
+        );
+        assert_eq!(rolled_back["removed"], json!(["web"]));
+        assert!(!a_secret.exists() && !a_volume.exists());
+        assert!(b_secret.is_file() && b_volume.is_file());
+        assert_eq!(
+            rig.result(
+                "service_status",
+                json!({"tenant":TENANT_B,"name":"web"}),
+                &second
+            )["state"],
+            "running"
+        );
+        assert_eq!(
+            rig.result("service_status", json!({"name":"web"}), &doctor())["state"],
+            "stopped"
+        );
+        rig.execute("tenant_remove", json!({"id":TENANT_B}))
+            .unwrap();
+        assert!(!b_secret.exists() && !b_volume.exists());
+        assert_eq!(
+            rig.result("service_list", json!({}), &doctor())["services"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_confirmed_deploy_removal_and_tenant_cap_changes() {
+        let rig = zero_rig(zero_policy(), false);
+        rig.create_tenant(TENANT_A).unwrap();
+        let who = tenant_caller(TENANT_A);
+        let deploy = json!({"tenant":TENANT_A,"deploy":"first"});
+        let mut create = app_args(TENANT_A, "web");
+        create["deploy"] = json!("first");
+        rig.result("service_create", create, &who);
+        rig.result(
+            "tenant_label_set",
+            json!({"id":TENANT_A,"label":"Updated"}),
+            &doctor(),
+        );
+        assert_eq!(
+            rig.result("tenant_status", json!({"id":TENANT_A}), &who)["label"],
+            "Updated"
+        );
+        let floor = rig
+            .propose_action(
+                "tenant_caps_set",
+                &json!({"id":TENANT_A,"caps":{"disk":"1GiB"}}),
+            )
+            .unwrap_err();
+        assert_eq!(floor.refusal().unwrap().0, "capacity");
+        assert_eq!(
+            rig.execute("tenant_caps_set", json!({"id":TENANT_A,"caps":{"cpu":6}}))
+                .unwrap()["caps"]["cpu"],
+            6
+        );
+        set_app_secret(&rig, TENANT_A, "fixture-secret");
+        rig.result(
+            "instance_start",
+            json!({"tenant":TENANT_A,"service":"web"}),
+            &who,
+        );
+        let (secret, volume) = rig.app_paths(TENANT_A, "web");
+        assert!(rig.propose_action("deploy_remove", &deploy).is_err());
+        rig.result("deploy_confirm", deploy.clone(), &who);
+        assert_eq!(
+            rig.execute("deploy_remove", deploy).unwrap()["parts"],
+            json!(["web"])
+        );
+        assert!(!secret.exists() && !volume.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_admission_refuses_each_app_cap_and_tenant_limit() {
+        for (key, value, reason) in [
+            ("instances", json!(1), "limits.instances"),
+            ("cpu", json!(1), "limits.cpu"),
+            ("memory", json!("256MiB"), "limits.memory"),
+            ("disk", json!("10GiB"), "limits.disk"),
+        ] {
+            let mut policy = zero_policy();
+            policy["defaultCaps"]["virtualMachines"] = json!(0);
+            policy["defaultCaps"][key] = value;
+            let rig = zero_rig(policy, false);
+            rig.create_tenant(TENANT_A).unwrap();
+            let who = tenant_caller(TENANT_A);
+            rig.call("service_create", app_args(TENANT_A, "web"), &who)
+                .unwrap();
+            let refusal = rig
+                .call("service_create", app_args(TENANT_A, "extra"), &who)
+                .unwrap_err();
+            assert_eq!(refusal.refusal().unwrap().0, "capacity");
+            assert!(refusal.refusal().unwrap().1.contains(reason), "{refusal:?}");
+        }
+        for (section, field, expected) in [
+            ("", "maxTenants", "maxTenants"),
+            ("capacity", "instances", "capacity.instances"),
+            ("createRate", "count", "rate"),
+        ] {
+            let mut policy = zero_policy();
+            if section.is_empty() {
+                policy[field] = json!(1);
+            } else {
+                policy[section][field] = if section == "capacity" {
+                    json!(4)
+                } else {
+                    json!(1)
+                };
+            }
+            let rig = zero_rig(policy, false);
+            rig.create_tenant(TENANT_A).unwrap();
+            if expected == "rate" {
+                rig.execute("tenant_remove", json!({"id":TENANT_A}))
+                    .unwrap();
+            }
+            let error = rig.create_tenant(TENANT_B).unwrap_err();
+            let (code, message) = error.refusal().unwrap();
+            if expected == "rate" {
+                assert_eq!(code, expected);
+            } else {
+                assert_eq!(code, "capacity");
+                assert!(message.contains(expected), "{message}");
+            }
+        }
+        let rig = zero_rig(zero_policy(), false);
+        let mut no_pool = (*rig.cfg).clone();
+        no_pool.workloads = None;
+        assert!(matches!(
+            crate::config::check(&no_pool),
+            Err(crate::config::ConfigError::Tenants(_))
+        ));
+
+        let mut policy = zero_policy();
+        policy["createRate"]["count"] = json!(2);
+        let rig = zero_rig(policy, false);
+        rig.create_tenant(TENANT_A).unwrap();
+        let journal = rig.cfg.state_dir.join("tenant-creates");
+        fs::write(&journal, format!("{UPDATE_NOW}\n{}", u64::MAX)).unwrap();
+        rig.create_tenant(TENANT_B).unwrap();
+        assert_eq!(
+            fs::read_to_string(&journal).unwrap(),
+            format!("{UPDATE_NOW}\n{UPDATE_NOW}\n")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_workspace_preserves_settings_address_progress_and_usage() {
+        let rig = zero_rig(zero_policy(), true);
+        let template = crate::workspace::TEMPLATE;
+        fs::write(
+            rig.cfg
+                .state_dir
+                .join("templates")
+                .join(format!("{template}.json")),
+            json!({
+                "name":template, "kind":"virtual-machine", "image":"images:debian/13",
+                "limits":{"cpu":"2","memory":"4GiB"},"rootSize":"20GiB","ports":[3082],
+                "settings":{"reach":"cloud","publicUrl":"https://workspace.example.test/default"},
+                "createSettings":["publicUrl"],"secrets":["APP_TOKEN"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (kernel, helper) = crate::workspace::runner(&rig.cfg).unwrap();
+        assert_eq!(kernel, "vmlinux");
+        assert_eq!(helper, ["true"]);
+        crate::workspace::TEST_HELPER.set(Some(rig.helper.clone()));
+        rig.create_tenant(TENANT_A).unwrap();
+        let who = tenant_caller(TENANT_A);
+        let public_url = "https://workspace.example.test/launch";
+        let made = rig.result(
+            "service_create",
+            json!({
+                "tenant":TENANT_A,"name":"workspace","template":template,
+                "start":false,"deploy":"first","settings":{"publicUrl":public_url}
+            }),
+            &who,
+        );
+        assert_eq!(made["state"], "stopped");
+        assert_eq!(
+            rig.result("tenant_status", json!({"id":TENANT_A}), &who)["instances"],
+            1
+        );
+        let named = json!({"tenant":TENANT_A,"name":"workspace"});
+        rig.result(
+            "service_secret_set",
+            json!({
+                "tenant":TENANT_A,"name":"workspace","key":"APP_TOKEN","value":"fixture-value"
+            }),
+            &who,
+        );
+        let power = json!({"tenant":TENANT_A,"service":"workspace"});
+        assert_eq!(
+            rig.result("instance_start", power.clone(), &who)["status"],
+            "Running"
+        );
+        let starts = rig.helper.workspace_starts();
+        assert_eq!(starts[0].settings["publicUrl"], public_url);
+        assert_eq!(starts[0].secrets["APP_TOKEN"], "fixture-value");
+        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
+        assert!(rig.helper.commands().iter().any(|command| matches!(
+            command,
+            Command::Workspace(WorkspaceCommand::Boot { network, .. })
+                if network.standalone && network.dns == std::net::Ipv4Addr::new(203, 0, 113, 53)
+        )));
+        let status = rig.result("service_status", named.clone(), &who);
+        assert_eq!(status["settings"]["publicUrl"], public_url);
+        let update = json!({"tenant":TENANT_A,"name":"workspace","updateNow":true});
+        let queued = rig.result("service_update", update.clone(), &who);
+        assert_eq!(queued["scheduled"], true);
+        assert_eq!(queued["updated"], false);
+        let checks = rig.helper.workspace_update_checks();
+        let entry = service::entry_id(Some(TENANT_A), "workspace");
+        let workspace = rig.record_of(&entry);
+        assert_eq!(checks, [format!("ws-{}", workspace.id.as_deref().unwrap())]);
+        let error = rig
+            .call(
+                "service_update",
+                json!({"tenant":TENANT_A,"name":"workspace","follow":true}),
+                &who,
+            )
+            .unwrap_err();
+        assert!(error.refusal().unwrap().1.contains("use updateNow"));
+        let mut mixed = update.clone();
+        mixed["follow"] = json!(true);
+        assert!(matches!(
+            rig.call("service_update", mixed, &who),
+            Err(CallError::Invalid(_))
+        ));
+        let mut app_card = update.clone();
+        app_card["workload"] = json!({"id":"fixture-app","image":"fixture-image"});
+        assert!(
+            rig.call("service_update", app_card, &who)
+                .unwrap_err()
+                .refusal()
+                .unwrap()
+                .1
+                .contains("the card names a Firecracker app")
+        );
+        assert!(matches!(
+            rig.call("service_update", update.clone(), &tenant_caller(TENANT_B)),
+            Err(CallError::Forbidden { .. })
+        ));
+        let list = rig.result("service_list", json!({"tenant":TENANT_A}), &who);
+        assert_eq!(list["services"][0]["state"], "running");
+        assert!(
+            list["services"][0]["ipv4"]
+                .as_str()
+                .is_some_and(|address| !address.is_empty())
+        );
+        let logs = rig.result("service_logs", named.clone(), &who);
+        for step in ["install", "signature", "answers"] {
+            assert!(logs["lines"].as_array().unwrap().contains(&json!(format!(
+                "arca-automagik-workspace: progress {step} done"
+            ))));
+        }
+        let usage = rig.result("tenant_usage", json!({"id":TENANT_A}), &who);
+        assert_eq!(
+            usage["instances"][0],
+            json!({
+                "name":format!("workspace-{TENANT_A}"),"service":"workspace","kind":"vm","state":"running",
+                "limitsCpu":"2","limitsMemory":"4GiB","rootDiskSize":"20GiB",
+                "provisional":true,"deploy":"first"
+            })
+        );
+        assert_eq!(
+            rig.result("instance_restart", power.clone(), &who)["status"],
+            "Running"
+        );
+        assert_eq!(
+            rig.result("instance_stop", power.clone(), &who)["status"],
+            "Stopped"
+        );
+        let directory = rig.cfg.state_dir.join("secrets").join(&entry);
+        let disk = rig
+            .cfg
+            .state_dir
+            .join("fc/workspace-disks")
+            .join(format!("ws-{}", workspace.id.as_deref().unwrap()));
+        let secret = || {
+            arca_providers::incus::read_entry_secret(
+                &rig.cfg.state_dir.join("secrets"),
+                &EntryId(entry.clone()),
+                &workspace.secret_refs["APP_TOKEN"],
+            )
+            .unwrap()
+        };
+        let saved_disk = disk.with_extension("saved");
+        fs::rename(&disk, &saved_disk).unwrap();
+        fs::create_dir(&disk).unwrap(); // The fake RBD removal fails while this obstacle is in place.
+        let error = rig.execute("service_remove", named.clone()).unwrap_err();
+        assert!(
+            error.refusal().unwrap().1.contains("Is a directory"),
+            "{error:?}"
+        );
+        assert_eq!(secret(), "fixture-value");
+        assert!(saved_disk.is_file());
+        let record = rig.record_of(&entry);
+        assert!(record.removing);
+        assert_eq!(record.id, workspace.id);
+        for (verb, args) in [
+            ("instance_start", power.clone()),
+            ("instance_restart", power),
+            ("service_update", update),
+            (
+                "service_secret_set",
+                json!({"tenant":TENANT_A,"name":"workspace","key":"APP_TOKEN","value":"fixture-new"}),
+            ),
+        ] {
+            let error = rig.call(verb, args, &who).unwrap_err();
+            assert!(
+                error
+                    .refusal()
+                    .unwrap()
+                    .1
+                    .contains("service is being removed"),
+                "{verb}: {error:?}"
+            );
+        }
+        assert_eq!(rig.helper.workspace_update_checks(), checks);
+        assert_eq!(secret(), "fixture-value");
+        fs::remove_dir(&disk).unwrap();
+        fs::rename(saved_disk, &disk).unwrap();
+        assert_eq!(
+            rig.execute("service_remove", named).unwrap()["removed"],
+            true
+        );
+        assert!(!disk.exists() && !directory.exists());
+        assert!(
+            !rig.kernel
+                .lock()
+                .unwrap()
+                .entries()
+                .iter()
+                .any(|held| held.id.0 == entry)
+        );
+        crate::workspace::TEST_HELPER.set(None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_node_metrics_reports_a_real_local_pool() {
+        let rig = zero_rig(zero_policy(), false);
+        let missing = rig.cfg.state_dir.join("missing-settings.json");
+        let (mut sampler, _) = new_sampler_with_helper_store(
+            &rig.cfg,
+            false,
+            Some(missing.clone().into_os_string()),
+            |path| {
+                assert_eq!(path, Path::new(SETTINGS_PATH));
+                fs::read(missing)
+            },
+            |_| None,
+        );
+        let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
+        let pool = &row["latest"]["pools"][0];
+        let total = pool["totalBytes"].as_u64().unwrap();
+        let used = pool["usedBytes"].as_u64().unwrap();
+        assert!(total > 0 && used <= total);
+        assert_eq!(pool["name"], "local");
+    }
+
+    fn sampled_node_metrics(sampler: &mut Sampler<UnixIncus>, at: u64) -> Value {
+        let published = Published::default();
+        published.publish(vec![sampler.sample(at).clone()]);
+        MetricsHandler {
+            published,
+            node: "node".into(),
+        }
+        .call(json!({}), &doctor())
+        .unwrap()
+    }
+
+    fn write_helper_settings(path: &Path, store: &Path) {
+        fs::write(
+            path,
+            json!({
+                "store":store,"firecracker":"firecracker","jailer":"jailer","jails":"jails",
+                "images":"images","uidBase":200000,"gid":200000
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_node_metrics_uses_effective_helper_settings_and_keeps_missing_capacity_unknown()
+     {
+        let rig = zero_rig(zero_policy(), false);
+        let store = rig.cfg.state_dir.join("workload-store");
+        fs::create_dir(&store).unwrap();
+        let private_file = rig.cfg.state_dir.join("private-settings.json");
+        write_helper_settings(&private_file, &store);
+        let mut cfg = (*rig.cfg).clone();
+        let pools = cfg.workloads.as_mut().unwrap();
+        pools.function = pools.app.take();
+        let function = pools.function.as_mut().unwrap();
+        function.settings.helper = ["/usr/bin/env", "arca-fc-helper"]
+            .map(String::from)
+            .to_vec();
+        cfg.kernel.tenants = None;
+        crate::config::check(&cfg).unwrap();
+
+        let private_override = || Some(private_file.clone().into_os_string());
+        let engine = Some(("arca-engine", store.clone()));
+        let local = Some(("local", cfg.state_dir.clone()));
+        let system = Path::new(SETTINGS_PATH);
+        for (reply, expected) in [
+            (HelperStore::Store(store.clone()), engine.clone()),
+            (HelperStore::MissingSystemSettings, local.clone()),
+            (HelperStore::Unavailable, None),
+        ] {
+            assert_eq!(
+                local_metrics_pool(
+                    &cfg,
+                    false,
+                    private_override(),
+                    |_| panic!("unexpected fallback"),
+                    |cmd| {
+                        assert_eq!(cmd, ["/usr/bin/env", "arca-fc-helper"]);
+                        Some(reply.clone())
+                    }
+                ),
+                expected
+            );
+        }
+
+        for (contents, expected) in [
+            (fs::read(&private_file), engine.clone()),
+            (Err(io::ErrorKind::NotFound.into()), local),
+            (Err(io::ErrorKind::PermissionDenied.into()), None),
+            (Ok(b"{}".to_vec()), None),
+        ] {
+            assert_eq!(
+                local_metrics_pool(
+                    &cfg,
+                    false,
+                    private_override(),
+                    |path| {
+                        assert_eq!(path, system);
+                        contents
+                    },
+                    |_| None
+                ),
+                expected
+            );
+        }
+
+        let mut without_pools = cfg.clone();
+        without_pools.workloads = None;
+        for (root, expected_path) in [(false, private_file.as_path()), (true, system)] {
+            assert_eq!(
+                local_metrics_pool(
+                    &without_pools,
+                    root,
+                    private_override(),
+                    |path| {
+                        assert_eq!(path, expected_path);
+                        fs::read(&private_file)
+                    },
+                    |_| panic!("no configured helper")
+                ),
+                engine
+            );
+        }
+
+        fs::remove_dir(&store).unwrap();
+        let (mut sampler, _) = new_sampler_with_helper_store(
+            &cfg,
+            false,
+            private_override(),
+            |_| panic!("unexpected fallback"),
+            |_| Some(HelperStore::Store(store.clone())),
+        );
+        let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
+        let pool = &row["latest"]["pools"][0];
+        assert_eq!(pool["name"], "arca-engine");
+        assert!(pool["totalBytes"].is_null() && pool["usedBytes"].is_null());
+
+        let pools = cfg.workloads.as_mut().unwrap();
+        pools.app = pools.function.clone();
+        let mut calls = 0;
+        let one_store = local_metrics_pool(
+            &cfg,
+            false,
+            None,
+            |_| panic!("unexpected fallback"),
+            |_| {
+                calls += 1;
+                Some(HelperStore::Store(store.clone()))
+            },
+        );
+        assert_eq!((one_store, calls), (engine, 1));
+
+        cfg.workloads
+            .as_mut()
+            .unwrap()
+            .app
+            .as_mut()
+            .unwrap()
+            .settings
+            .helper = vec!["another-helper".into()];
+        for other in [
+            HelperStore::Store(cfg.state_dir.clone()),
+            HelperStore::Unavailable,
+        ] {
+            let selected = local_metrics_pool(
+                &cfg,
+                false,
+                None,
+                |_| panic!("unexpected fallback"),
+                |cmd| {
+                    Some(if cmd[0] == "another-helper" {
+                        other.clone()
+                    } else {
+                        HelperStore::Store(store.clone())
+                    })
+                },
+            );
+            assert_eq!(selected, None);
+        }
     }
 }

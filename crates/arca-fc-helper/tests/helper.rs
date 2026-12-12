@@ -11,10 +11,10 @@ use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arca_fc_helper::{
-    FIRECRACKER_LOG, GUEST_MAC, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP, POOL_USERS, POOLS,
-    START_LOCK, Settings, Subnet, clone_file, end_jail, forward_blockers, host_cpu, jail_uid,
-    jailer_command, key_of, list_jails, mark_slot, new_jail, new_jail_then, nft_rules, pool_tag,
-    run_jailer, start_jail, tap_name,
+    FIRECRACKER_LOG, GUEST_MAC, HelperStore, JAILER_ERRORS_MAX, KeyInputs, PARENT_CGROUP,
+    POOL_USERS, POOLS, SETTINGS_PATH, START_LOCK, Settings, Subnet, clone_file, end_jail,
+    forward_blockers, host_cpu, jail_uid, jailer_command, key_of, list_jails, mark_slot, new_jail,
+    new_jail_then, nft_rules, pool_tag, run_jailer, start_jail, tap_name,
 };
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -150,6 +150,42 @@ fn mode(path: &Path) -> u32 {
 
 fn text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn store_reports_private_settings_even_after_the_store_directory_disappears() {
+    let lab = Lab::user();
+    let reply = || {
+        let output = lab.helper(&["store"]);
+        assert!(output.status.success() && output.stderr.is_empty());
+        HelperStore::parse(&output.stdout).unwrap()
+    };
+    assert_eq!(reply(), HelperStore::Store(lab.store()));
+    fs::remove_dir(lab.store()).unwrap();
+    assert_eq!(reply(), HelperStore::Store(lab.store()));
+    fs::write(&lab.settings, "{}").unwrap();
+    assert_eq!(reply(), HelperStore::Unavailable);
+    fs::remove_file(&lab.settings).unwrap();
+    assert_eq!(reply(), HelperStore::Unavailable);
+}
+
+#[test]
+fn store_reports_missing_system_settings() {
+    // The test never replaces the host's system settings.
+    if !matches!(fs::metadata(SETTINGS_PATH), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return;
+    }
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
+        .env_remove("ARCA_FC_HELPER_SETTINGS")
+        .arg("store")
+        .output()
+        .unwrap();
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(
+        HelperStore::parse(&output.stdout),
+        Some(HelperStore::MissingSystemSettings)
+    );
 }
 
 /// Writes the executable stub `script` at `path` from a child shell, never from this process. A test thread that forks

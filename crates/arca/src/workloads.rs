@@ -166,6 +166,17 @@ impl Config {
             }
             used.push((tag, range, subnet));
         }
+        if cfg.incus.is_none()
+            && cfg.kernel.workspace_microvm.is_some()
+            && let Some(cidr) = &cfg.kernel.service_cidr
+            && let Ok(gateway) = arca_netproject::check_cidr(cidr, &[])
+            && used.iter().any(|(_, _, pool)| {
+                let mask = u32::MAX << (32 - pool.prefix.min(24));
+                u32::from(pool.base) & mask == u32::from(gateway) & mask
+            })
+        {
+            return Err("the workspace service subnet overlaps a Firecracker pool subnet".into());
+        }
         if let Some(pool) = &self.function
             && pool
                 .settings
@@ -186,6 +197,8 @@ pub(crate) struct Workloads {
     function: Option<Arc<Pool>>,
     state: PathBuf,
     live: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Live>>>>,
+    // An entry represents a running app. Readers never take the guest I/O lock.
+    observed_apps: Arc<Mutex<BTreeMap<String, std::net::Ipv4Addr>>>,
     registered: Mutex<BTreeSet<String>>,
     /// Apps whose routes stay off whatever their record says: an update of the app is under way, or one could not
     /// confirm the record its rollback wrote, so the kernel may hold one that would wake an image that did not come up.
@@ -303,6 +316,7 @@ impl Workloads {
             function,
             state: cfg.state_dir.clone(),
             live: Mutex::default(),
+            observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
             listen: config.listen,
@@ -330,6 +344,7 @@ impl Workloads {
             function: None,
             state,
             live: Mutex::default(),
+            observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
             listen,
@@ -353,6 +368,7 @@ impl Workloads {
             function: None,
             state,
             live: Mutex::default(),
+            observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
             listen: "127.0.0.1:8088".parse().expect("test listen address"),
@@ -407,6 +423,7 @@ impl Workloads {
         let mut current = BTreeSet::new();
         for (_, service) in crate::handlers::service_entries(kernel.entries()) {
             if service.runtime != Runtime::Firecracker
+                || service.removing
                 || (service.function.is_none() && !service.start)
                 || suppressed.contains(&service.entry_id())
             {
@@ -698,22 +715,31 @@ impl Workloads {
         pinned: bool,
         prepared: Option<Prepared>,
     ) -> Result<IpAddr, String> {
-        let live = self.live(&config.entry_id());
+        let id = config.entry_id();
+        let live = self.live(&id);
         let mut state = live.lock().await;
-        if state.retiring || (!pinned && !self.record(&config.entry_id())?.start) {
+        config.ensure_not_removing()?;
+        let pool = self.app_pool_for(&config)?.clone();
+        if !pinned {
+            let current = self.record(&id)?;
+            current.ensure_not_removing()?;
+            if current.id != config.id || !current.start {
+                return Err("the Firecracker app is stopped or draining".into());
+            }
+        }
+        if state.retiring {
             return Err("the Firecracker app is stopped or draining".into());
         }
         if let Some(app) = &state.app {
-            let ip = app.address().into();
+            let ip = app.address();
             state.pinned |= pinned;
             state.leases += usize::from(!pinned);
-            return Ok(ip);
+            return Ok(ip.into());
         }
         // A run an earlier boot left behind is ended first: a new boot never takes another slot while one is left.
         self.end_orphans(&mut state)
             .await
             .map_err(|why| format!("{why}, so the app is not started"))?;
-        let pool = self.app.clone().ok_or("the node has no app pool")?;
         let spec = config
             .workload_app
             .as_ref()
@@ -787,11 +813,15 @@ impl Workloads {
                 return Err(err);
             }
         };
-        let ip = slot.address().into();
+        let ip = slot.address();
         state.app = Some(slot);
+        self.observed_apps
+            .lock()
+            .expect("observed app lock")
+            .insert(id, ip);
         state.pinned |= pinned;
         state.leases = usize::from(!pinned);
-        Ok(ip)
+        Ok(ip.into())
     }
 
     async fn release_app(&self, id: &str, route: bool, failed: bool) -> Result<(), String> {
@@ -813,11 +843,14 @@ impl Workloads {
         }
         state.retiring = true;
         let pool = self.app.clone().ok_or("the node has no app pool")?;
+        let observed = self.observed_apps.clone();
+        let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             if let Some(app) = state.app.as_ref() {
                 let _ = app.call(&Request::Drain {}, Instant::now() + CONTROL);
                 pool.release(app).map_err(|error| error.0)?;
                 state.app = None;
+                observed.lock().expect("observed app lock").remove(&id);
             }
             state.retiring = false;
             Ok(())
@@ -917,9 +950,44 @@ impl Workloads {
     }
 
     pub(crate) fn app_address(&self, id: &str) -> Option<std::net::Ipv4Addr> {
-        let live = self.live.lock().ok()?.get(id)?.clone();
-        let running = live.try_lock().ok()?;
-        running.app.as_ref().map(Instance::address)
+        self.observed_apps
+            .lock()
+            .expect("observed app lock")
+            .get(id)
+            .copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn with_app_io_held<T>(&self, id: &str, f: impl FnOnce() -> T) -> T {
+        let live = self.live(id);
+        let _io = live.lock().await;
+        f()
+    }
+
+    pub(crate) fn app_pool_for(&self, config: &ServiceConfig) -> Result<&Arc<Pool>, String> {
+        let pool = self.app.as_ref().ok_or("the node has no app pool")?;
+        if let Some(recorded) = config
+            .workload_pool
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            && recorded != pool.name()
+        {
+            return Err(format!(
+                "the app belongs to workload pool {recorded}, but the configured app pool is {}",
+                pool.name()
+            ));
+        }
+        Ok(pool)
+    }
+
+    pub(crate) fn delete_app_volume(&self, config: &ServiceConfig) -> Result<(), String> {
+        let pool = self.app_pool_for(config)?;
+        if config.data.is_some() {
+            let id = config.id.as_ref().ok_or("the app has no stable ID")?;
+            pool.remove_volume(format!("{id}.ext4"))
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn app_call(
@@ -1163,7 +1231,7 @@ fn platform() -> Platform<'static> {
     }
 }
 
-fn resources(config: &ServiceConfig) -> Resources {
+pub(crate) fn resources(config: &ServiceConfig) -> Resources {
     let cpu = config
         .limits
         .as_ref()
@@ -1180,7 +1248,7 @@ fn resources(config: &ServiceConfig) -> Resources {
     Resources::new(cpu, memory.div_ceil(1 << 20))
 }
 
-fn volume(config: &ServiceConfig) -> Result<Option<u64>, String> {
+pub(crate) fn volume(config: &ServiceConfig) -> Result<Option<u64>, String> {
     config
         .data
         .as_ref()
@@ -1606,6 +1674,7 @@ mod tests {
             function: None,
             state: state.clone(),
             live: Mutex::default(),
+            observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
             listen: address,
@@ -1731,6 +1800,7 @@ mod tests {
             function: None,
             state: state.clone(),
             live: Mutex::default(),
+            observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
             listen: "127.0.0.1:8088".parse().unwrap(),
@@ -1740,6 +1810,7 @@ mod tests {
         let content = service::load_template_content(&templates(), "workit").unwrap();
         let mut config = template_record(&content);
         config.project = arca_netproject::PROJECT.into();
+        config.id = Some(service::fresh_id().unwrap());
         let id = config.entry_id();
         {
             let mut kernel = kernel.lock().unwrap();
@@ -1749,6 +1820,10 @@ mod tests {
         }
         // Supply a running guest so instance_start can pin it without pulling an image.
         node.live(&id).lock().await.app = Some(instance);
+        node.observed_apps
+            .lock()
+            .unwrap()
+            .insert(id.clone(), address);
         let caller = Caller {
             token_id: "doctor".into(),
             scope: Scope::Doctor,
@@ -1759,7 +1834,9 @@ mod tests {
             action: ActionKind::InstanceStart,
             kernel,
             clock: Arc::new(|| 0),
-            lifecycle: None,
+            lifecycle: Some(Arc::new(
+                crate::lifecycle::InstanceLifecycle::without_incus(&state),
+            )),
         };
         let started = tokio::task::block_in_place(|| {
             handler.call(
