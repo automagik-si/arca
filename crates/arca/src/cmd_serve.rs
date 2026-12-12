@@ -263,8 +263,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     plugins
         .add::<arca_postgres::consumer::Consumer>()
         .map_err(kernel_failure)?;
-    plugins
-        .add::<arca_netproject::tenant::Tenant>()
+    crate::handlers::register_tenant_plugin(&mut plugins, cfg.incus.is_some())
         .map_err(kernel_failure)?;
     // The projects of the node's tenants: the kernel keeps the set, and every writer reads it.
     let tenant_projects = arca_providers::incus::TenantProjects::new(cfg.kernel.scratch);

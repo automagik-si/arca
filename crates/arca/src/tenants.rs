@@ -12,6 +12,58 @@ use arca_netproject::tenant::{
 use serde_json::Map;
 use std::net::Ipv4Addr;
 
+/// On a Firecracker-only node tenants own records and address reservations,
+/// without an Incus project or profile to reconcile.
+struct WorkloadTenant;
+
+impl arca_kernel::plugin::Plugin for WorkloadTenant {
+    const ID: &'static str = "arca.tenant";
+    type Config = TenantConfig;
+
+    fn manifest() -> arca_kernel::plugin::Manifest {
+        arca_kernel::plugin::Manifest {
+            id: arca_kernel::desired::PluginId(Self::ID.into()),
+            version: "0.1.0".into(),
+            provides: vec![],
+            effects: vec![],
+            projects: vec![],
+            observes: false,
+        }
+    }
+
+    fn apply(
+        ctx: &mut arca_kernel::plugin::Ctx<'_>,
+        cfg: &TenantConfig,
+    ) -> Result<(), arca_kernel::plugin::PluginError> {
+        if tenant_id_ok(&cfg.id)
+            && ctx.entry().0 == tenant_entry(&cfg.id)
+            && tenant_of_project(&cfg.project) == Some(cfg.id.as_str())
+            && cfg.bridge.is_empty()
+            && cfg.pool.is_empty()
+            && !cfg.snapshots
+            && block::caps_ok(&cfg.caps, crate::service::size_ok)
+            && block::parse_block(&cfg.block, &cfg.cidr)
+                .is_some_and(|block| block.addresses().len() >= cfg.caps.instances as usize)
+        {
+            return Ok(());
+        }
+        Err(arca_kernel::plugin::PluginError::Config(
+            "invalid Firecracker tenant record".into(),
+        ))
+    }
+}
+
+pub fn register_tenant_plugin(
+    plugins: &mut arca_reconcile::PluginSet,
+    incus: bool,
+) -> Result<(), arca_kernel::KernelError> {
+    if incus {
+        plugins.add::<block::Tenant>()
+    } else {
+        plugins.add::<WorkloadTenant>()
+    }
+}
+
 /// The tenant a call acts in: its id, its project and the first address of its block.
 #[derive(Clone)]
 pub(super) struct TenantScope {
@@ -407,7 +459,7 @@ pub(super) fn sync_front_held(
     cfg: &NodeConfig,
     now: u64,
 ) -> Result<usize, CallError> {
-    if cfg.kernel.tenants.is_none() {
+    if cfg.kernel.tenants.is_none() || cfg.incus.is_none() {
         return Ok(0);
     }
     let entries = lock(kernel)?.entries().to_vec();
@@ -419,6 +471,9 @@ pub(super) fn sync_front_held(
     let open = deploys(cfg)?;
     let mut changes = Vec::new();
     for (entry, mut record) in service_entries(&entries) {
+        if !record.runtime.is_incus() {
+            continue;
+        }
         let Some(tenant) = record.tenant.clone() else {
             continue;
         };
@@ -507,6 +562,7 @@ impl ToolHandler for SnapshotListInTenant {
 struct Use {
     containers: u128,
     virtual_machines: u128,
+    apps: u128,
     cpu: u128,
     memory: u128,
     disk: u128,
@@ -516,9 +572,14 @@ impl Use {
     fn add(&mut self, other: Use) {
         self.containers += other.containers;
         self.virtual_machines += other.virtual_machines;
+        self.apps += other.apps;
         self.cpu = self.cpu.saturating_add(other.cpu);
         self.memory = self.memory.saturating_add(other.memory);
         self.disk = self.disk.saturating_add(other.disk);
+    }
+
+    fn instances(&self) -> u128 {
+        self.containers + self.virtual_machines + self.apps
     }
 }
 
@@ -545,22 +606,47 @@ fn container_use(
         .map_or_else(|| bytes(PROFILE_MEMORY), bytes);
     Use {
         containers: 1,
-        virtual_machines: 0,
         cpu,
         memory,
         disk: bytes(root.unwrap_or(CONTAINER_ROOT_SIZE)).saturating_add(data.map_or(0, bytes)),
+        ..Use::default()
     }
 }
 
 fn vm_use(limits: &Option<crate::service::Limits>, root_size: &str) -> Use {
     let limit = |pick: fn(&crate::service::Limits) -> Option<&str>| limits.as_ref().and_then(pick);
     Use {
-        containers: 0,
         virtual_machines: 1,
         cpu: limit(|l| l.cpu.as_deref()).map_or(u128::MAX, |cpu| cpu.parse().unwrap_or(u128::MAX)),
         memory: limit(|l| l.memory.as_deref()).map_or(u128::MAX, bytes),
         disk: bytes(root_size),
+        ..Use::default()
     }
+}
+
+fn app_use(config: &ServiceConfig) -> Use {
+    let resources = crate::workloads::resources(config);
+    Use {
+        apps: 1,
+        cpu: u128::from(resources.cpu),
+        memory: u128::from(resources.memory_mib) << 20,
+        disk: crate::workloads::volume(config)
+            .map_or(u128::MAX, |size| u128::from(size.unwrap_or(0))),
+        ..Use::default()
+    }
+}
+
+pub(super) fn app_caps_refusal(
+    scope: &TenantScope,
+    entries: &[Entry],
+    config: &ServiceConfig,
+) -> Option<CallError> {
+    caps_exceeded(
+        scope,
+        used(scope, entries, None),
+        app_use(config),
+        &format!("creating {}", config.name),
+    )
 }
 
 /// What the tenant's records use together: its services, whether or not they run.
@@ -571,6 +657,18 @@ fn used(scope: &TenantScope, entries: &[Entry], except: Option<&str>) -> Use {
             continue;
         }
         total.add(match &record.vm {
+            _ if record.runtime == crate::service::Runtime::Firecracker => {
+                if record
+                    .tenant
+                    .as_ref()
+                    .is_some_and(|tenant| tenant.id == scope.id)
+                {
+                    app_use(&record)
+                } else {
+                    continue;
+                }
+            }
+            _ if record.backend.is_some() && scope.config.pool.is_empty() => workspace_use(),
             Some(vm) => vm_use(&record.limits, &vm.root_size),
             None => container_use(
                 &record.limits,
@@ -582,6 +680,29 @@ fn used(scope: &TenantScope, entries: &[Entry], except: Option<&str>) -> Use {
     total
 }
 
+fn workspace_use() -> Use {
+    Use {
+        virtual_machines: 1,
+        cpu: u128::from(crate::workspace::CPUS),
+        memory: bytes(crate::workspace::MEMORY),
+        disk: bytes(crate::workspace::ROOT_DISK),
+        ..Use::default()
+    }
+}
+
+pub(super) fn workspace_caps_refusal(
+    scope: &TenantScope,
+    entries: &[Entry],
+    name: &str,
+) -> Option<CallError> {
+    caps_exceeded(
+        scope,
+        used(scope, entries, None),
+        workspace_use(),
+        &format!("creating {name}"),
+    )
+}
+
 type CapCheck = (Limit, &'static str, &'static str, u128, u128, u128);
 
 fn cap_checks(caps: &TenantCaps, held: Use, asked: Use) -> [CapCheck; 6] {
@@ -590,8 +711,8 @@ fn cap_checks(caps: &TenantCaps, held: Use, asked: Use) -> [CapCheck; 6] {
             Limit::Instances,
             "instances",
             "limits.instances",
-            held.containers + held.virtual_machines,
-            asked.containers + asked.virtual_machines,
+            held.instances(),
+            asked.instances(),
             u128::from(caps.instances),
         ),
         (
@@ -755,22 +876,63 @@ fn within(caps: &TenantCaps, default: &TenantCaps) -> bool {
         && bytes(&caps.disk) <= bytes(&default.disk)
 }
 
-/// Why one more tenant would pass `kernel.tenants.createRate`, or `None`. The creates are counted from the effect
-/// journal (each tenant's project create, whether or not the tenant still exists), so a restart does not reset the count.
+/// Why one more tenant would pass `kernel.tenants.createRate`, or `None`. The count is read from durable state.
 /// A journal that cannot be read refuses the create, as a plain refusal: no wait is known to end it. A rate that is
 /// passed is a `rate` refusal, with the wait until the next create is allowed.
 fn create_rate_refusal(cfg: &NodeConfig, now: u64) -> Option<CallError> {
     let rate = cfg.kernel.tenants.as_ref()?.create_rate;
     let window = rate.per_seconds.saturating_mul(1000);
+    let mut times = match tenant_create_times(cfg, now, window) {
+        Ok(times) => times,
+        Err(refusal) => return Some(refusal),
+    };
+    if (times.len() as u64) < u64::from(rate.count) {
+        return None;
+    }
+    // The next create is allowed once enough of the oldest ones have left the span.
+    times.sort_unstable();
+    let leaving = times[times.len() - rate.count as usize];
+    let allowed_at = leaving.saturating_add(window);
+    Some(CallError::rate(
+        format!(
+            "this node creates at most {} tenants in {} seconds (kernel.tenants.createRate), and {} were created in that time; the next create is allowed at {}",
+            rate.count,
+            rate.per_seconds,
+            times.len(),
+            iso_utc(allowed_at)
+        ),
+        Some(seconds_until(allowed_at, now)),
+    ))
+}
+
+const TENANT_CREATES_FILE: &str = "tenant-creates";
+
+fn tenant_create_times(cfg: &NodeConfig, now: u64, window: u64) -> Result<Vec<u64>, CallError> {
+    let unavailable = || {
+        service_refused(
+            "the journal could not be read, so the tenant create rate (kernel.tenants.createRate) cannot be checked",
+        )
+    };
+    if cfg.incus.is_none() {
+        let text = match std::fs::read_to_string(cfg.state_dir.join(TENANT_CREATES_FILE)) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(unavailable()),
+        };
+        let mut recent = Vec::new();
+        for line in text.lines() {
+            let at = line.parse::<u64>().map_err(|_| unavailable())?;
+            if now.saturating_sub(at) < window {
+                recent.push(at);
+            }
+        }
+        return Ok(recent);
+    }
     let path = cfg.state_dir.join(crate::kernel::JOURNAL_FILE);
     let records = match arca_kernel::journal::read_journal(&path) {
         Ok((records, _)) => records,
         Err(_) if !path.exists() => Vec::new(),
-        Err(_) => {
-            return Some(service_refused(
-                "the journal could not be read, so the tenant create rate (kernel.tenants.createRate) cannot be checked",
-            ));
-        }
+        Err(_) => return Err(unavailable()),
     };
     let mut created: BTreeMap<u64, u64> = BTreeMap::new();
     for record in records {
@@ -787,24 +949,25 @@ fn create_rate_refusal(cfg: &NodeConfig, now: u64) -> Option<CallError> {
             created.insert(record.id, record.at_ms);
         }
     }
-    if (created.len() as u64) < u64::from(rate.count) {
-        return None;
-    }
-    // The next create is allowed once enough of the oldest ones have left the span.
-    let mut times: Vec<u64> = created.into_values().collect();
-    times.sort_unstable();
-    let leaving = times[times.len() - rate.count as usize];
-    let allowed_at = leaving.saturating_add(window);
-    Some(CallError::rate(
-        format!(
-            "this node creates at most {} tenants in {} seconds (kernel.tenants.createRate), and {} were created in that time; the next create is allowed at {}",
-            rate.count,
-            rate.per_seconds,
-            times.len(),
-            iso_utc(allowed_at)
-        ),
-        Some(seconds_until(allowed_at, now)),
-    ))
+    Ok(created.into_values().collect())
+}
+
+/// Charge admission before the desired write so an interrupted create cannot
+/// evade the rate limit. The shared write gate serializes this with other creates.
+fn record_tenant_create(cfg: &NodeConfig, now: u64) -> Result<(), CallError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(cfg.state_dir.join(TENANT_CREATES_FILE))?;
+        writeln!(file, "{now}")?;
+        file.sync_all()?;
+        std::fs::File::open(&cfg.state_dir)?.sync_all()
+    };
+    write().map_err(|_| service_refused("the tenant create rate journal could not be saved"))
 }
 
 fn caps_json(caps: &TenantCaps) -> Value {
@@ -925,7 +1088,7 @@ fn admission_refusal(
             ));
         }
     }
-    if caps.virtual_machines != 0 {
+    if cfg.incus.is_some() && caps.virtual_machines != 0 {
         let Some(node) = cfg.kernel.vm_caps() else {
             return Some(service_refused(
                 "the caps allow virtual machines (virtualMachines), and this node sets no virtual-machine caps (kernel.vmLimits, or kernel.bridged with its limits)",
@@ -1364,11 +1527,11 @@ fn tenant_rows(read: &UnixIncus, scope: &TenantScope) -> Result<Vec<Value>, Call
 
 fn tenant_instances(
     node: &NodeConfig,
-    read: &UnixIncus,
+    read: Option<&UnixIncus>,
     scope: &TenantScope,
     entries: &[Entry],
 ) -> Result<Vec<Value>, CallError> {
-    let mut rows = tenant_rows(read, scope)?;
+    let mut rows = read.map_or_else(|| Ok(Vec::new()), |read| tenant_rows(read, scope))?;
     for (_, config) in service_entries(entries) {
         if config.project == scope.project && config.backend.is_some() {
             rows.push(crate::workspace::live(node, &config)?);
@@ -1384,7 +1547,7 @@ fn status_json(scope: &TenantScope, entries: &[Entry], instances: Option<usize>)
         "block": scope.config.block,
         "caps": caps_json(&scope.config.caps),
         "use": {
-            "instances": (held.containers + held.virtual_machines) as u64,
+            "instances": held.instances() as u64,
             "containers": held.containers as u64,
             "virtualMachines": held.virtual_machines as u64,
             "cpu": held.cpu.min(u128::from(u64::MAX)) as u64,
@@ -1435,7 +1598,10 @@ fn usage_row(row: &Value) -> Option<Value> {
 
 impl ToolHandler for TenantHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
-        if self.verb != "tenant_label_set" {
+        if self.verb != "tenant_label_set"
+            && self.cfg.incus.is_none()
+            && self.cfg.kernel.tenants.is_none()
+        {
             crate::handlers::require_incus(&self.cfg, self.verb)?;
         }
         if self.verb == "tenant_caps_set" {
@@ -1569,8 +1735,15 @@ impl ToolHandler for TenantHandler {
         if self.verb == "tenant_caps_set" {
             return self.set_caps(&args, now);
         }
-        let entries = lock(&self.kernel)?.entries().to_vec();
-        let read = UnixIncus::new(crate::handlers::incus_socket(&self.cfg, self.verb)?);
+        let (entries, workloads) = {
+            let kernel = lock(&self.kernel)?;
+            (kernel.entries().to_vec(), kernel.workloads.clone())
+        };
+        let read = self
+            .cfg
+            .incus
+            .as_ref()
+            .map(|cfg| UnixIncus::new(cfg.socket.clone()));
         match self.verb {
             "tenant_list" => {
                 let mut rows: Vec<Value> = tenants(&entries)
@@ -1583,7 +1756,15 @@ impl ToolHandler for TenantHandler {
             }
             "tenant_status" => {
                 let scope = scope_of(&self.cfg, id_arg(&args)?, &entries)?;
-                let instances = tenant_instances(&self.cfg, &read, &scope, &entries)?.len();
+                let mut instances = tenant_instances(&self.cfg, read.as_ref(), &scope, &entries)?
+                    .iter()
+                    .filter(|row| read.is_some() || row["status"] == "Running")
+                    .count();
+                if let Some(node) = &workloads {
+                    instances += tenant_apps(&entries, &scope)
+                        .filter(|app| node.app_address(&app.entry_id()).is_some())
+                        .count();
+                }
                 Ok(status_json(&scope, &entries, Some(instances)))
             }
             "tenant_usage" => {
@@ -1605,31 +1786,58 @@ impl ToolHandler for TenantHandler {
                         ))
                     })
                     .collect();
-                let mut instances: Vec<Value> =
-                    tenant_instances(&self.cfg, &read, &scope, &entries)?
-                        .iter()
-                        .filter_map(usage_row)
-                        .map(|mut row| {
-                            let record = row["name"].as_str().and_then(|name| records.get(name));
-                            row["service"] = json!(record.map(|(service, _)| service));
-                            if let Some(deploy) = record.and_then(|(_, deploy)| deploy.as_ref()) {
-                                row["provisional"] = json!(true);
-                                row["deploy"] = json!(deploy);
-                            }
-                            row
-                        })
-                        .collect();
+                let rows = tenant_instances(&self.cfg, read.as_ref(), &scope, &entries)?;
+                let mut instances: Vec<Value> = rows
+                    .iter()
+                    .filter_map(usage_row)
+                    .map(|mut row| {
+                        let record = row["name"].as_str().and_then(|name| records.get(name));
+                        row["service"] = json!(record.map(|(service, _)| service));
+                        if let Some(deploy) = record.and_then(|(_, deploy)| deploy.as_ref()) {
+                            row["provisional"] = json!(true);
+                            row["deploy"] = json!(deploy);
+                        }
+                        row
+                    })
+                    .collect();
+                instances.extend(tenant_apps(&entries, &scope).map(|app| {
+                    let resource = crate::workloads::resources(&app);
+                    let mut row = json!({
+                        "name": app.instance, "service": app.name, "kind": "vm",
+                        "state": workload_handlers::app_state(workloads.as_deref(), &app),
+                        "limitsCpu": resource.cpu.to_string(),
+                        "limitsMemory": format!("{}MiB", resource.memory_mib),
+                        "rootDiskSize": app.data.as_ref().and_then(|data| data.size.as_deref())
+                    });
+                    if let Some((_, Some(deploy))) = records.get(&app.instance) {
+                        row["provisional"] = json!(true);
+                        row["deploy"] = json!(deploy);
+                    }
+                    row
+                }));
                 instances.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
                 Ok(json!({ "id": scope.id, "instances": instances }))
             }
             "deploy_confirm" | "deploy_rollback" | "deploy_remove" => {
                 self.deploy(&args, caller, &entries, now)
             }
-            "tenant_create" => self.create(&args, &entries, &read, now),
-            "tenant_remove" => self.remove(&args, &entries, &read, now),
+            "tenant_create" => self.create(&args, &entries, read.as_ref(), now),
+            "tenant_remove" => self.remove(&args, &entries, read.as_ref(), now),
             _ => Err(service_not_found("unknown tenant verb")),
         }
     }
+}
+
+fn tenant_apps<'a>(
+    entries: &[Entry],
+    scope: &'a TenantScope,
+) -> impl Iterator<Item = ServiceConfig> + 'a {
+    service_entries(entries)
+        .into_iter()
+        .map(|(_, config)| config)
+        .filter(|config| {
+            workload_handlers::in_scope(config, Some(&scope.id)) && config.workload_app.is_some()
+        })
 }
 
 impl TenantHandler {
@@ -1799,6 +2007,29 @@ impl TenantHandler {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            if let Some(app) = tenant_apps(std::slice::from_ref(entry), &scope).next() {
+                if workload_handlers::remove_tenant_app(&self.kernel, &app, self.verb, now).is_ok()
+                {
+                    removed.push(name);
+                } else {
+                    left.push(name);
+                }
+                continue;
+            }
+            if self.cfg.incus.is_none() {
+                let workspace = service_entries(std::slice::from_ref(entry))
+                    .into_iter()
+                    .map(|(_, config)| config)
+                    .find(|config| workspace_services::matches(config, Some(&scope)));
+                if workspace.is_some_and(|config| {
+                    workspace_services::remove(&self.cfg, &self.kernel, &config, now).is_ok()
+                }) {
+                    removed.push(name);
+                } else {
+                    left.push(name);
+                }
+                continue;
+            }
             if let Some(config) = crate::workspace::record(
                 entries,
                 &scope.project,
@@ -1892,7 +2123,7 @@ impl TenantHandler {
         &self,
         args: &Value,
         entries: &[Entry],
-        read: &UnixIncus,
+        read: Option<&UnixIncus>,
         now: u64,
     ) -> Result<Value, CallError> {
         let CreateArgs { id, label, caps } = create_args(&self.cfg, entries, args)?;
@@ -1910,32 +2141,36 @@ impl TenantHandler {
         let (cidr, _) = network(&self.cfg)?;
         let project = tenant_project(&id, self.cfg.kernel.scratch);
         // A project of that name that this tenant's entry did not make is left alone.
-        match read.get(&format!("/1.0/projects/{project}")) {
-            Err(arca_incus::IncusError::Status { code: 404, .. }) => {}
-            Ok(_) => {
-                return Err(service_refused(format!(
-                    "the Incus project {project} already exists and Arca did not create it for this tenant; it is left alone"
-                )));
+        let (in_use, problem) = if let Some(read) = read {
+            match read.get(&format!("/1.0/projects/{project}")) {
+                Err(arca_incus::IncusError::Status { code: 404, .. }) => {}
+                Ok(_) => {
+                    return Err(service_refused(format!(
+                        "the Incus project {project} already exists and Arca did not create it for this tenant; it is left alone"
+                    )));
+                }
+                Err(error) => {
+                    return Err(super::incus_read_refused(
+                        &error,
+                        "the Incus project a new tenant would take",
+                        &format!("tenant {id}"),
+                        "Nothing was created.",
+                    ));
+                }
             }
-            Err(error) => {
-                return Err(super::incus_read_refused(
-                    &error,
-                    "the Incus project a new tenant would take",
-                    &format!("tenant {id}"),
-                    "Nothing was created.",
-                ));
-            }
-        }
-        // The block: the highest one of the tenant's size that overlaps no tenant's and holds no address in use.
-        let subject = format!("tenant {id}");
-        // A new tenant's block holds no address in use, and a live address is in no record: the state of each running
-        // instance on the service network is read, and no other.
-        let rows = service_listing(read, None, &subject, "Nothing was created.")?;
-        let live = with_live_state(read, &rows, on_service_network);
-        let problem = state_problem(&live.unread);
-        let rows = live.rows;
-        let leases = service_leases(read, &subject)?;
-        let in_use = service_used(&rows, &leases, entries);
+            // The block: the highest one of the tenant's size that overlaps no tenant's and holds no address in use.
+            let subject = format!("tenant {id}");
+            // A new tenant's block holds no address in use, and a live address is in no record: the state of each running
+            // instance on the service network is read, and no other.
+            let rows = service_listing(read, None, &subject, "Nothing was created.")?;
+            let live = with_live_state(read, &rows, on_service_network);
+            let problem = state_problem(&live.unread);
+            let rows = live.rows;
+            let leases = service_leases(read, &subject)?;
+            (service_used(&rows, &leases, entries), problem)
+        } else {
+            (service_used(&[], &[], entries), None)
+        };
         let held = held_blocks(&self.cfg, entries);
         let prefix = block::block_prefix(&caps);
         let block = block::blocks(&cidr, prefix)
@@ -1962,11 +2197,19 @@ impl TenantHandler {
                     },
                 )
             })?;
-        let pool = service_pool(&self.cfg)
-            .map_err(|_| service_refused("the default profile does not name a storage pool"))?;
+        let (pool, bridge) = if read.is_some() {
+            (
+                service_pool(&self.cfg).map_err(|_| {
+                    service_refused("the default profile does not name a storage pool")
+                })?,
+                arca_netproject::BRIDGE.into(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         // A node that runs services of its own makes the managed bridge first. A scratch run never does: it joins the
         // bridge the node already has.
-        let mut changes = if self.cfg.kernel.scratch {
+        let mut changes = if read.is_none() || self.cfg.kernel.scratch {
             Vec::new()
         } else {
             ensure_netproject(entries, &self.cfg).map_err(no_service_project)?
@@ -1976,7 +2219,7 @@ impl TenantHandler {
             id: id.clone(),
             label,
             project: project.clone(),
-            bridge: arca_netproject::BRIDGE.into(),
+            bridge,
             cidr,
             block: block.text(),
             pool,
@@ -1989,6 +2232,9 @@ impl TenantHandler {
             "arca.tenant",
             serde_json::to_value(&config).map_err(|_| internal())?,
         )));
+        if read.is_none() {
+            record_tenant_create(&self.cfg, now)?;
+        }
         let outcomes = lock(&self.kernel)?
             .propose(changes, now)
             .map_err(|_| internal())?;
@@ -1996,7 +2242,8 @@ impl TenantHandler {
             let why = service_wiring::failure_reason(&outcomes, &[entry_id.as_str()])
                 .unwrap_or_else(|| "the kernel recorded no reason".to_string());
             // A create that made no project leaves no record. One that made it keeps its record, so tenant_remove removes it.
-            let made = read.get(&format!("/1.0/projects/{project}")).is_ok();
+            let made =
+                read.is_some_and(|read| read.get(&format!("/1.0/projects/{project}")).is_ok());
             if !made {
                 let _ = lock(&self.kernel)?.propose(
                     vec![crate::desired_store::EntryChange::Remove(EntryId(entry_id))],
@@ -2025,11 +2272,22 @@ impl TenantHandler {
         &self,
         args: &Value,
         entries: &[Entry],
-        read: &UnixIncus,
+        read: Option<&UnixIncus>,
         now: u64,
     ) -> Result<Value, CallError> {
         let scope = scope_of(&self.cfg, id_arg(args)?, entries)?;
         check_no_groups(entries, &scope.id)?;
+        for config in tenant_apps(entries, &scope) {
+            workload_handlers::remove_tenant_app(&self.kernel, &config, self.verb, now)?;
+        }
+        if read.is_none() {
+            for (_, config) in service_entries(entries) {
+                if workspace_services::matches(&config, Some(&scope)) {
+                    workspace_services::remove(&self.cfg, &self.kernel, &config, now)?;
+                }
+            }
+        }
+        let entries = lock(&self.kernel)?.entries().to_vec();
         let inside: Vec<EntryId> = entries
             .iter()
             .filter(|entry| record_project(entry) == Some(scope.project.as_str()))
@@ -2048,7 +2306,22 @@ impl TenantHandler {
                 .collect())
         };
         let entry = EntryId(tenant_entry(&scope.id));
-        for (_, config) in service_entries(entries) {
+        let Some(read) = read else {
+            if !inside.is_empty() {
+                return Err(partial("services requiring Incus remain".into()));
+            }
+            let outcomes = lock(&self.kernel)?
+                .propose(
+                    vec![crate::desired_store::EntryChange::Remove(entry.clone())],
+                    now,
+                )
+                .map_err(|_| internal())?;
+            if service_wiring::failed_for(&outcomes, &[entry.0.as_str()]) {
+                return Err(partial("the tenant record could not be removed".into()));
+            }
+            return Ok(json!({ "removed": true }));
+        };
+        for (_, config) in service_entries(&entries) {
             if config.project == scope.project && config.backend.is_some() {
                 crate::workspace::remove(&self.cfg, &config).map_err(|error| {
                     partial(

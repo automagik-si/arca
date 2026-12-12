@@ -1492,7 +1492,10 @@ impl Plugin for Service {
     fn apply(ctx: &mut Ctx<'_>, cfg: &ServiceConfig) -> Result<(), PluginError> {
         if cfg.runtime == Runtime::Firecracker {
             return if cfg.backend.is_none()
-                && cfg.tenant.is_none()
+                && cfg.project_ok()
+                && cfg.instance == cfg.instance_name()
+                && (cfg.tenant.is_none()
+                    || (cfg.workload_app.is_some() && cfg.workload_routes.is_empty()))
                 && !cfg.adopted
                 && cfg.vm.is_none()
                 && cfg.entry_id() == ctx.entry().0

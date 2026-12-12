@@ -185,6 +185,15 @@ impl Pool {
         &self.name
     }
 
+    pub fn remove_volume(&self, name: String) -> Result<(), LaunchError> {
+        self.helper
+            .run(&Command::WorkloadVolumeRemove {
+                pool: self.name.clone(),
+                name,
+            })
+            .map(|_| ())
+    }
+
     fn network(&self, dns_only: bool) -> Command {
         if self.settings.public_egress && !dns_only {
             return Command::AppNetUp {

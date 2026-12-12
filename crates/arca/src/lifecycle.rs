@@ -1352,6 +1352,20 @@ pub fn project_of(kernel: &Kernel, args: &Value) -> Result<String, CallError> {
     Ok(project.to_string())
 }
 
+pub(crate) fn require_tenant_tool(caller: &Caller, verb: &str) -> Result<(), CallError> {
+    if !caller
+        .tools
+        .as_ref()
+        .is_some_and(|tools| tools.iter().any(|tool| tool == verb))
+    {
+        return Err(refused(
+            "NotAllowed",
+            format!("{verb} inside a tenant is for a token whose tool allowlist names {verb}"),
+        ));
+    }
+    Ok(())
+}
+
 /// `instance_start`, `instance_stop` and `instance_restart`. A start runs for a doctor. A stop and a restart take the
 /// one-shot grant of an approved action proposal in `approval` and consume it before any work, so a direct call without
 /// one is refused and an approval is spent once. The instance's owner is checked again here, at the moment of the write.
@@ -1382,6 +1396,13 @@ impl ToolHandler for LifecycleHandler {
             return Err(disabled());
         };
         lifecycle.require_workspace(&args, self.action.as_str())?;
+        if lifecycle.changer.is_none() {
+            crate::handlers::workload_handlers::caller_allowed(
+                self.action.as_str(),
+                &args,
+                caller,
+            )?;
+        }
         let state_action = match self.action {
             ActionKind::InstanceStart => StateAction::Start,
             ActionKind::InstanceStop => StateAction::Stop,
@@ -1409,19 +1430,7 @@ impl ToolHandler for LifecycleHandler {
             (StateAction::Start, _) if !in_tenant => None,
             (_, Some(grant)) if state_action != StateAction::Start => Some(grant),
             _ if in_tenant => {
-                let verb = self.action.as_str();
-                if !caller
-                    .tools
-                    .as_ref()
-                    .is_some_and(|tools| tools.iter().any(|tool| tool == verb))
-                {
-                    return Err(refused(
-                        "NotAllowed",
-                        format!(
-                            "{verb} inside a tenant is for a token whose tool allowlist names {verb}"
-                        ),
-                    ));
-                }
+                require_tenant_tool(caller, self.action.as_str())?;
                 None
             }
             _ => return Err(CallError::Invalid("approval is required".to_string())),

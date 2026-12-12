@@ -82,6 +82,9 @@ pub enum WorkspaceCommand {
 pub struct WorkspaceNetwork {
     pub address: Ipv4Addr,
     pub dns: Ipv4Addr,
+    /// Route through the host without a managed service bridge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone: bool,
     pub ingress: Vec<WorkspaceRule>,
     pub egress: Vec<WorkspaceRule>,
 }
@@ -438,6 +441,13 @@ fn apply_network(tap: &str, net: &WorkspaceNetwork) -> Result<(), String> {
     let address = net.address;
     let dns = net.dns;
     let rules = |rules: &[WorkspaceRule]| rules.iter().map(rule_text).collect::<String>();
+    let nat = if net.standalone {
+        format!(
+            "chain nat {{ type nat hook postrouting priority srcnat; policy accept;\n iifname \"{tap}\" ip saddr {address} masquerade\n }}"
+        )
+    } else {
+        String::new()
+    };
     with_input(
         "nft",
         &["-f", "-"],
@@ -471,6 +481,7 @@ fn apply_network(tap: &str, net: &WorkspaceNetwork) -> Result<(), String> {
              ct state established,related accept
              {}drop
            }}
+           {nat}
          }}",
             rules(&net.egress),
             rules(&net.ingress)
@@ -491,7 +502,12 @@ fn setup_tap(
         return Err(format!("workspace tap {tap} already exists"));
     }
     add_tap(tap, uid, settings.gid)?;
-    if let Err(error) = fs::write(network_path(jail), net.address.to_string()) {
+    let network = if net.standalone {
+        format!("standalone {}", net.address)
+    } else {
+        net.address.to_string()
+    };
+    if let Err(error) = fs::write(network_path(jail), network) {
         let _ = sh(IP, &["link", "del", tap]);
         return Err(error.to_string());
     }
@@ -513,7 +529,11 @@ fn setup_tap(
         IP,
         &["route", "replace", &format!("{address}/32"), "dev", tap],
     )?;
-    sh(IP, &["neigh", "replace", "proxy", &address, "dev", BRIDGE])
+    if net.standalone {
+        Ok(())
+    } else {
+        sh(IP, &["neigh", "replace", "proxy", &address, "dev", BRIDGE])
+    }
 }
 
 pub(super) fn enable_memory(cgroups: &Path) -> Result<(), String> {
@@ -544,7 +564,9 @@ pub(super) fn clean_tap(settings: &Settings, jail: &Path, jail_name: &str) -> Re
         &["-f", "-"],
         &format!("table inet {tap} {{}}\ndelete table inet {tap}\n"),
     )?;
-    let _ = sh(IP, &["neigh", "del", "proxy", &address, "dev", BRIDGE]);
+    if !address.starts_with("standalone ") {
+        let _ = sh(IP, &["neigh", "del", "proxy", &address, "dev", BRIDGE]);
+    }
     let _ = sh(IP, &["link", "del", &tap]);
     if Path::new(NET_DEVICES).join(&tap).exists() {
         return Err(format!("workspace tap {tap} is still present"));
@@ -1020,6 +1042,7 @@ mod tests {
         let net = WorkspaceNetwork {
             address: "192.0.2.2".parse().unwrap(),
             dns: "192.0.2.53".parse().unwrap(),
+            standalone: false,
             ingress: vec![],
             egress: vec![],
         };

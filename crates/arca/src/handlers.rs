@@ -246,6 +246,16 @@ pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeC
         cfg.state_dir.join("os-update-state.json"),
         PathBuf::from("/dev/disk/by-id"),
     );
+    let sampler = if cfg.incus.is_none() {
+        let engine = Path::new("/var/lib/arca-engine");
+        if engine.is_dir() {
+            sampler.with_local_pool("arca-engine".into(), engine.to_path_buf())
+        } else {
+            sampler.with_local_pool("local".into(), cfg.state_dir.clone())
+        }
+    } else {
+        sampler
+    };
     (sampler, shared)
 }
 
@@ -1843,6 +1853,14 @@ impl ToolHandler for ActionPropose {
         if self.node.as_ref().is_some_and(|node| node.incus.is_none()) {
             match action {
                 ActionKind::GithubLink | ActionKind::HostNetworkRestore => {}
+                ActionKind::TenantCreate
+                | ActionKind::TenantCapsSet
+                | ActionKind::TenantRemove
+                | ActionKind::DeployRemove
+                    if self
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.kernel.tenants.is_some()) => {}
                 ActionKind::ServiceCreate
                 | ActionKind::ServiceRemove
                 | ActionKind::FunctionCreate
@@ -4964,7 +4982,13 @@ fn enrich_service_create(
     card_uses: &mut Option<String>,
     now: u64,
 ) -> Result<Value, CallError> {
-    if let Some(bound) = workload_handlers::bind_app_create(cfg, entries, payload)? {
+    if workspace_services::is_create(cfg, payload) {
+        let (bound, _, _) = workspace_services::prepare_create(cfg, entries, payload, now)?;
+        let scope = tenants::tenant_arg(cfg, &bound, entries)?;
+        tenants::joinable_deploy(cfg, scope.as_ref(), &bound, APPROVED_CALLER, now)?;
+        return Ok(bound);
+    }
+    if let Some(bound) = workload_handlers::bind_app_create(cfg, entries, payload, now)? {
         return Ok(bound);
     }
     let socket = incus_socket(cfg, "service_create")?;
@@ -6812,6 +6836,8 @@ mod service_reach;
 mod service_routes;
 #[path = "workload_handlers.rs"]
 pub(crate) mod workload_handlers;
+#[path = "workspace_services.rs"]
+mod workspace_services;
 pub use service_follow::{
     Attestation, FollowEdges, Followed, Follower, Version as ReleaseVersion, spawn_follower,
 };
@@ -6834,7 +6860,9 @@ pub(crate) use service_wiring::failure_reason as service_apply_failure;
 mod tenant_images;
 #[path = "tenants.rs"]
 mod tenants;
-pub use tenants::{SnapshotListInTenant, spawn_front_sync, sync_front, tenant_handlers};
+pub use tenants::{
+    SnapshotListInTenant, register_tenant_plugin, spawn_front_sync, sync_front, tenant_handlers,
+};
 
 // Services: one record in the desired document, plus the live Incus row for state.
 
@@ -8926,6 +8954,9 @@ impl ToolHandler for ServiceHandler {
                 if up { "up" } else { "down" },
             )));
         }
+        if let Some(answer) = self.workspace_call(&args, caller)? {
+            return Ok(answer);
+        }
         if let Some(answer) = self.workload_call(&args, caller)? {
             return Ok(answer);
         }
@@ -8977,6 +9008,9 @@ impl ToolHandler for ServiceHandler {
         }
         if let Some(refusal) = service_external::recorded_refusal(&self.cfg, self.verb, &args) {
             return Err(refusal);
+        }
+        if let Some(answer) = self.workspace_call(&args, caller)? {
+            return Ok(answer);
         }
         if let Some(answer) = self.workload_call(&args, caller)? {
             return Ok(answer);

@@ -12,7 +12,6 @@ use arca_kernel::desired::{Entry, EntryId};
 use arca_mcp::CallError;
 use arca_microvm::Workspace;
 use arca_netproject::tenant::{PolicyRule, Purpose};
-use arca_runners::config::FirecrackerConfig;
 use arca_runners::firecracker::helper::{
     Command, ExecHelper, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork, WorkspaceRule,
 };
@@ -27,7 +26,10 @@ use crate::service::{ServiceBackend, ServiceConfig};
 
 pub(crate) mod import;
 
-const TEMPLATE: &str = "cloud-automagik-workspace";
+pub(crate) const TEMPLATE: &str = "cloud-automagik-workspace";
+pub(crate) const CPUS: u32 = 2;
+pub(crate) const MEMORY: &str = "4GiB";
+pub(crate) const ROOT_DISK: &str = "20GiB";
 const DESIRED_STATE: &str = "desired_state";
 
 fn selected(
@@ -84,7 +86,7 @@ fn id(config: &ServiceConfig) -> Result<&str, CallError> {
         .ok_or_else(|| refused("workspace has no service ID"))
 }
 
-fn runner(node: &NodeConfig) -> Result<&FirecrackerConfig, CallError> {
+pub(crate) fn runner(node: &NodeConfig) -> Result<(&str, &[String]), CallError> {
     node.runners
         .as_ref()
         .and_then(|runners| {
@@ -96,7 +98,18 @@ fn runner(node: &NodeConfig) -> Result<&FirecrackerConfig, CallError> {
                 }
             })
         })
+        .map(|runner| (runner.kernel.as_str(), runner.helper.as_slice()))
+        .or_else(|| {
+            let app = &node.workloads.as_ref()?.app.as_ref()?.settings;
+            Some((app.kernel.as_str(), app.helper.as_slice()))
+        })
         .ok_or_else(|| refused("the workspace needs this node's Firecracker kernel and helper"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_HELPER: std::cell::RefCell<Option<arca_mvm_engine::fake::FakeHelper>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn with<T>(
@@ -104,11 +117,20 @@ fn with<T>(
     config: &ServiceConfig,
     action: impl FnOnce(Workspace<'_>) -> Result<T, LaunchError>,
 ) -> Result<T, CallError> {
-    let runner = runner(node)?;
-    let helper = ExecHelper::new(runner.helper.clone()).map_err(refused)?;
+    let (kernel, args) = runner(node)?;
+    #[cfg(test)]
+    if let Some(helper) = TEST_HELPER.with(|helper| helper.borrow().clone()) {
+        return action(Workspace {
+            helper: &helper,
+            kernel,
+            id: id(config)?,
+        })
+        .map_err(refused);
+    }
+    let helper = ExecHelper::new(args.to_vec()).map_err(refused)?;
     action(Workspace {
         helper: &helper,
-        kernel: &runner.kernel,
+        kernel,
         id: id(config)?,
     })
     .map_err(refused)
@@ -237,8 +259,8 @@ fn live_row(node: &NodeConfig, config: &ServiceConfig, running: bool) -> Value {
         "type": crate::service::VM_KIND,
         "status": if running { "Running" } else { "Stopped" },
         "last_used_at": started,
-        "config": { "limits.cpu": "2", "limits.memory": "4GiB" },
-        "devices": { "root": { "type": "disk", "path": "/", "size": "20GiB" } }
+        "config": { "limits.cpu": CPUS.to_string(), "limits.memory": MEMORY },
+        "devices": { "root": { "type": "disk", "path": "/", "size": ROOT_DISK } }
     })
 }
 
@@ -278,11 +300,35 @@ fn network(
     config: &ServiceConfig,
     edge: Option<&ServiceConfig>,
 ) -> Result<WorkspaceNetwork, CallError> {
+    let standalone = node.incus.is_none();
     let hosts = match &node.incus {
         Some(incus) => host_observation(&UnixIncus::new(incus.socket.clone()))?,
         None => local_host_addresses()?,
     };
-    let policy = crate::service::workspace_policy(config, &hosts, edge);
+    let mut policy = crate::service::workspace_policy(config, &hosts, edge);
+    let mut dns = config.gateway.parse().map_err(refused)?;
+    if standalone {
+        dns = node
+            .workloads
+            .as_ref()
+            .and_then(|workloads| workloads.app.as_ref())
+            .and_then(|app| app.settings.dns.first())
+            .copied()
+            .unwrap_or(dns);
+        policy.ingress.clear();
+        for protocol in ["tcp", "udp"] {
+            policy.egress.insert(
+                0,
+                PolicyRule::new(
+                    Purpose::Dns,
+                    true,
+                    vec![format!("{dns}/32")],
+                    "configured workspace DNS",
+                )
+                .on(protocol, "53"),
+            );
+        }
+    }
     let rules = |rules: Vec<PolicyRule>| {
         rules
             .into_iter()
@@ -299,7 +345,8 @@ fn network(
     };
     Ok(WorkspaceNetwork {
         address: config.ipv4.parse().map_err(refused)?,
-        dns: config.gateway.parse().map_err(refused)?,
+        dns,
+        standalone,
         ingress: rules(policy.ingress),
         egress: rules(policy.egress),
     })

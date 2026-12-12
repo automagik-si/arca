@@ -338,6 +338,10 @@ pub enum Command {
         name: String,
         bytes: u64,
     },
+    WorkloadVolumeRemove {
+        pool: String,
+        name: String,
+    },
     /// Stages the OCI image and data disk before boot or snapshot load.
     JailImage {
         pool: String,
@@ -560,6 +564,16 @@ impl Command {
                     bytes,
                 }
             }
+            ["workload-volume-remove", pool, name] => {
+                let name = file_ok(name)?;
+                if !name.ends_with(".ext4") {
+                    return Err("invalid workload volume name".into());
+                }
+                Self::WorkloadVolumeRemove {
+                    pool: pool_ok(pool)?,
+                    name,
+                }
+            }
             ["jail-image", pool, name, image, data_kind, data_name] => Self::JailImage {
                 pool: pool_ok(pool)?,
                 name: name_ok(pool, name)?,
@@ -714,6 +728,9 @@ impl Command {
                 name.clone(),
                 bytes.to_string(),
             ],
+            Self::WorkloadVolumeRemove { pool, name } => {
+                vec!["workload-volume-remove".into(), pool.clone(), name.clone()]
+            }
             Self::JailImage {
                 pool,
                 name,
@@ -2155,6 +2172,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         Command::WorkloadVolume { pool, name, bytes } => {
             workload::provision(settings, pool, name, *bytes)
         }
+        Command::WorkloadVolumeRemove { pool, name } => workload::remove(settings, pool, name),
         Command::JailImage {
             pool,
             name,

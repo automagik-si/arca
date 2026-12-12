@@ -1027,6 +1027,16 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
     check_import_services(kernel)?;
     check_instance_import(kernel)?;
     check_tenants(kernel)?;
+    if kernel.tenants.is_some()
+        && config.incus.is_none()
+        && config
+            .workloads
+            .as_ref()
+            .and_then(|workloads| workloads.app.as_ref())
+            .is_none()
+    {
+        return Err(ConfigError::Tenants("requires Incus or workloads.app"));
+    }
     check_service_destinations(kernel)?;
     check_service_listen_addresses(kernel)?;
     if kernel.scratch {

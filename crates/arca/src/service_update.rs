@@ -777,19 +777,10 @@ fn same_digest_with_template(name: &str) -> CallError {
     ))
 }
 
-/// The Firecracker workload of the node's own (no tenant's) that a `service_update` of `payload` names, if any. A node
-/// without Incus takes a proposal only for such a target; `check_proposal` holds it to what a Firecracker app takes.
+/// The Firecracker workload named in the proposal's scope.
 pub(super) fn firecracker_target(entries: &[Entry], payload: &Value) -> Option<ServiceConfig> {
-    if payload.get("tenant").is_some() {
-        return None;
-    }
-    let name = payload["name"].as_str()?;
-    service_entries(entries)
-        .into_iter()
-        .find(|(_, config)| {
-            config.name == name && config.tenant.is_none() && !config.runtime.is_incus()
-        })
-        .map(|(_, config)| config)
+    super::workload_handlers::workload_target(&service_entries(entries), payload)
+        .map(|(_, config)| config.clone())
 }
 
 /// Why an approved `service_update` card no longer names the app and image it was proposed for, if it does not: the
@@ -843,6 +834,7 @@ pub(super) fn check_proposal(
     // ID and the image the run starts (`workload`), and nothing an Incus container update takes. A function is refused.
     // The bound app makes the card the owner's passkey's alone.
     if let Some(config) = firecracker_target(entries, payload) {
+        tenants::tenant_arg(cfg, payload, entries)?;
         let (image, _) = super::workload_handlers::app_update_target(cfg, &config, payload)?;
         let id = config.id.clone().ok_or_else(internal)?;
         let mut bound = payload.clone();
@@ -851,7 +843,7 @@ pub(super) fn check_proposal(
     }
     if payload.get("workload").is_some() {
         return Err(CallError::Invalid(
-            "workload: action_propose binds it for a Firecracker app of the node's own; it is never stated".into(),
+            "workload: action_propose binds it for a Firecracker app; it is never stated".into(),
         ));
     }
     // The service must be one the call reaches: a name the node (or the named tenant) does not hold is refused now, so

@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use arca_fc_agent::{AppStart, CxStart, Guest, Identity, Role, Start};
+use arca_fc_agent::{
+    AppStart, CxStart, Guest, Identity, Role, Start, WorkspaceStart, WorkspaceStartError,
+};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -51,6 +53,7 @@ struct World {
     not_ready: u32,
     fail_app_starts: u32,
     app_starts: Vec<(String, AppStart)>,
+    workspace_starts: Vec<WorkspaceStart>,
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
     gate: Option<(String, mpsc::Sender<Command>, mpsc::Receiver<()>)>,
@@ -188,6 +191,10 @@ impl FakeHelper {
     /// Every app start a fake app guest took, by jail.
     pub fn app_starts(&self) -> Vec<(String, AppStart)> {
         lock(&self.world).app_starts.clone()
+    }
+
+    pub fn workspace_starts(&self) -> Vec<WorkspaceStart> {
+        lock(&self.world).workspace_starts.clone()
     }
 
     /// The exit code of a runner with no fake GitHub.
@@ -356,6 +363,12 @@ impl FakeHelper {
                 }
                 (204, String::new(), false)
             }
+            ("PUT", "/actions")
+                if vm.name.starts_with("ws-") && body["action_type"] == "SendCtrlAltDel" =>
+            {
+                vm.stop();
+                (204, String::new(), false)
+            }
             ("PUT", "/actions") => {
                 self.start_agent(vm);
                 (204, String::new(), false)
@@ -427,7 +440,9 @@ impl FakeHelper {
     fn start_agent(&self, vm: &Arc<FakeVm>) {
         let not_ready = lock(&self.world).not_ready;
         let agent = Arc::new(FakeAgent {
-            role: if vm.cx.load(Ordering::SeqCst) {
+            role: if vm.name.starts_with("ws-") {
+                Role::Workspace
+            } else if vm.cx.load(Ordering::SeqCst) {
                 Role::Cx
             } else if vm.app.load(Ordering::SeqCst) {
                 Role::App
@@ -503,6 +518,16 @@ impl FakeAgent {
 impl Guest for FakeAgent {
     fn role(&self) -> Role {
         self.role
+    }
+
+    fn workspace_start(&self, start: &WorkspaceStart) -> Result<(), WorkspaceStartError> {
+        lock(&self.world).workspace_starts.push(start.clone());
+        self.state().started = true;
+        Ok(())
+    }
+
+    fn workspace_ready(&self) -> bool {
+        self.state().started
     }
 
     fn cx_identified(&self) -> bool {
@@ -665,6 +690,8 @@ impl FakeHelper {
             | WorkspaceCommand::Inspect(id)
             | WorkspaceCommand::Boot { id, .. }
             | WorkspaceCommand::Clean(id)
+            | WorkspaceCommand::Wait(id)
+            | WorkspaceCommand::Kill(id)
             | WorkspaceCommand::Remove(id) => id,
             _ => return Err(LaunchError("unsupported fake workspace command".into())),
         };
@@ -685,6 +712,17 @@ impl FakeHelper {
             }
             WorkspaceCommand::Inspect(_) => {
                 return Ok(json!({ "root": root, "running": running }).to_string());
+            }
+            WorkspaceCommand::Wait(_) => {
+                return if running {
+                    Err(LaunchError("the fake workspace is still running".into()))
+                } else {
+                    Ok(String::new())
+                };
+            }
+            WorkspaceCommand::Kill(_) => {
+                self.crash(&name);
+                return Ok(running.to_string());
             }
             WorkspaceCommand::Boot { .. } => {
                 match fs::create_dir(jail) {
@@ -820,7 +858,26 @@ impl FakeHelper {
                 Ok(String::new())
             }
             Command::List { .. } => Ok(json!(self.jails()).to_string()),
-            Command::PublishWorkloadImage(_) | Command::WorkloadVolume { .. } => Ok(String::new()),
+            Command::PublishWorkloadImage(_) => Ok(String::new()),
+            Command::WorkloadVolume { pool, name, .. } => {
+                let dir = self.store().join(".workload-data").join(pool);
+                fs::create_dir_all(&dir).map_err(|err| refused(err.to_string()))?;
+                fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(dir.join(name))
+                    .map_err(|err| refused(err.to_string()))?;
+                Ok(String::new())
+            }
+            Command::WorkloadVolumeRemove { pool, name } => {
+                match fs::remove_file(self.store().join(".workload-data").join(pool).join(name)) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(refused(err.to_string())),
+                }
+                Ok(String::new())
+            }
         }
     }
 }

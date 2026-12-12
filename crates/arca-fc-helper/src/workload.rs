@@ -206,6 +206,34 @@ pub(crate) fn provision(
     })
 }
 
+pub(crate) fn remove(settings: &Settings, pool: &str, name: &str) -> Result<String, String> {
+    let _lock = start_lock(settings)?;
+    if !crate::pool_ranges(settings)?.contains_key(pool) {
+        return Err("unknown workload pool".into());
+    }
+    let parent = settings.store.join(".workload-data");
+    let dir = parent.join(pool);
+    for path in [&parent, &dir] {
+        if fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
+            return Ok(String::new());
+        }
+        protected(path)?;
+    }
+    let path = dir.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o777 == 0o600 => {
+            fs::remove_file(path).map_err(|err| err.to_string())?;
+        }
+        Ok(_) => return Err("the workload volume is unsafe or still attached".into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|err| err.to_string())?;
+    Ok(String::new())
+}
+
 fn staged(
     temporary: &Path,
     target: &Path,
@@ -346,6 +374,13 @@ mod tests {
         assert!(parse(&image, "persistent", "../data.ext4").is_err());
         assert!(parse(&image, "persistent", "data").is_err());
         assert!(parse(&image, "raw", "empty.ext4").is_err());
+        let remove = |disk: &str| {
+            crate::Command::parse(&["workload-volume-remove", "test", disk].map(str::to_owned))
+        };
+        let command = remove("data.ext4").unwrap();
+        assert_eq!(command, crate::Command::parse(&command.args()).unwrap());
+        assert!(remove("../data.ext4").is_err());
+        assert!(remove("data").is_err());
     }
 
     #[test]
@@ -375,6 +410,8 @@ mod tests {
         };
         let volumes = settings.store.join(".workload-data/test");
         fs::create_dir_all(&volumes).unwrap();
+        fs::create_dir(&settings.jails).unwrap();
+        crate::reserve_pool(&settings, "test", 1).unwrap();
         for directory in [&volumes, &settings.store.join(".workload-data")] {
             fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -401,8 +438,16 @@ mod tests {
         let second = lab.join("second.ext4");
         data_disk(&settings, "test", &data, &disk).unwrap();
         assert!(data_disk(&settings, "test", &data, &second).is_err());
+        assert!(remove(&settings, "test", "data.ext4").is_err());
         fs::remove_file(disk).unwrap();
         data_disk(&settings, "test", &data, &second).unwrap();
-        assert_eq!(fs::read(second).unwrap(), b"persistent data");
+        assert_eq!(fs::read(&second).unwrap(), b"persistent data");
+        let other = volumes.join("other.ext4");
+        fs::write(&other, b"other volume").unwrap();
+        fs::remove_file(second).unwrap();
+        remove(&settings, "test", "data.ext4").unwrap();
+        remove(&settings, "test", "data.ext4").unwrap();
+        assert!(!volume.exists());
+        assert_eq!(fs::read(other).unwrap(), b"other volume");
     }
 }

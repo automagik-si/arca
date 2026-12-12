@@ -166,6 +166,17 @@ impl Config {
             }
             used.push((tag, range, subnet));
         }
+        if cfg.incus.is_none()
+            && cfg.kernel.workspace_microvm.is_some()
+            && let Some(cidr) = &cfg.kernel.service_cidr
+            && let Ok(gateway) = arca_netproject::check_cidr(cidr, &[])
+            && used.iter().any(|(_, _, pool)| {
+                let mask = u32::MAX << (32 - pool.prefix.min(24));
+                u32::from(pool.base) & mask == u32::from(gateway) & mask
+            })
+        {
+            return Err("the workspace service subnet overlaps a Firecracker pool subnet".into());
+        }
         if let Some(pool) = &self.function
             && pool
                 .settings
@@ -922,6 +933,18 @@ impl Workloads {
         running.app.as_ref().map(Instance::address)
     }
 
+    pub(crate) fn delete_app_volume(&self, config: &ServiceConfig) -> Result<(), String> {
+        if config.data.is_some() {
+            let id = config.id.as_ref().ok_or("the app has no stable ID")?;
+            self.app
+                .as_ref()
+                .ok_or("the node has no app pool")?
+                .remove_volume(format!("{id}.ext4"))
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn app_call(
         &self,
         id: &str,
@@ -1163,7 +1186,7 @@ fn platform() -> Platform<'static> {
     }
 }
 
-fn resources(config: &ServiceConfig) -> Resources {
+pub(crate) fn resources(config: &ServiceConfig) -> Resources {
     let cpu = config
         .limits
         .as_ref()
@@ -1180,7 +1203,7 @@ fn resources(config: &ServiceConfig) -> Resources {
     Resources::new(cpu, memory.div_ceil(1 << 20))
 }
 
-fn volume(config: &ServiceConfig) -> Result<Option<u64>, String> {
+pub(crate) fn volume(config: &ServiceConfig) -> Result<Option<u64>, String> {
     config
         .data
         .as_ref()
