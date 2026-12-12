@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.130.0 (2026-12-12)
+
+- feat: zero-Incus HTTP ingress over arca-link, tenant routes, and local workspace storage (#552)
+
 ## 0.129.0 (2026-12-12)
 
 - feat(gpu-fabric): add streaming inference gateway and GPU rental watchdog (#554)
