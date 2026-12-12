@@ -1508,7 +1508,13 @@ impl Plugin for Service {
                 && cfg.project_ok()
                 && cfg.instance == cfg.instance_name()
                 && (cfg.tenant.is_none()
-                    || (cfg.workload_app.is_some() && cfg.workload_routes.is_empty()))
+                    || (cfg.workload_app.is_some()
+                        && cfg.workload_routes.iter().all(|(hostname, route)| {
+                            crate::route::hostname_ok(hostname)
+                                && route.port != 0
+                                && route.reach == crate::route::Reach::Private
+                                && route.path_prefix == "/"
+                        })))
                 && !cfg.adopted
                 && cfg.vm.is_none()
                 && cfg.entry_id() == ctx.entry().0

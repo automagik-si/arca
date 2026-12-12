@@ -700,6 +700,7 @@ impl FakeHelper {
         let id = match command {
             WorkspaceCommand::Create(id)
             | WorkspaceCommand::Inspect(id)
+            | WorkspaceCommand::Network(id, _)
             | WorkspaceCommand::Boot { id, .. }
             | WorkspaceCommand::Clean(id)
             | WorkspaceCommand::Wait(id)
@@ -725,6 +726,7 @@ impl FakeHelper {
             WorkspaceCommand::Inspect(_) => {
                 return Ok(json!({ "root": root, "running": running }).to_string());
             }
+            WorkspaceCommand::Network(_, _) => {}
             WorkspaceCommand::Wait(_) => {
                 return if running {
                     Err(LaunchError("the fake workspace is still running".into()))

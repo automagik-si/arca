@@ -44,7 +44,10 @@ rsa.workspace = true
 rustls.workspace = true
 rustix.workspace = true
 webpki-roots.workspace = true
+arc-swap.workspace = true
 axum.workspace = true
+hyper = { workspace = true, features = ["client", "server", "http1"] }
+hyper-util.workspace = true
 base64.workspace = true
 getrandom.workspace = true
 serde.workspace = true

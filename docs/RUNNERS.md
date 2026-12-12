@@ -480,6 +480,13 @@ jailer's own folder in the jail folder, `<jails>/firecracker`) that anyone but r
 write, or any folder above them that others may write. A root-owned sticky folder such as `/tmp` may be above them,
 never one of them.
 
+`workspaceStorage` in `/etc/arca/firecracker.json` selects the workspace disk backend.
+It defaults to `"rbd"` when omitted. Set it to `"local"` on a standalone host to keep
+sparse 20 GiB workspace disks in the private `<store>/.workspace-data` directory.
+The store and the jails must share the same XFS filesystem so the helper can hard-link
+each workspace disk into its jail. Local workspaces use no RBD commands. The setting
+applies to new workspace disks and does not migrate existing images.
+
 On nodes without Incus, `node_metrics` asks each distinct configured Firecracker helper for its store. Root helpers,
 including those launched through `sudo -n`, always use `/etc/arca/firecracker.json`. Unprivileged helpers honor
 `ARCA_FC_HELPER_SETTINGS` when set. If a helper fails to run or reply, the sampler reads only the system settings.

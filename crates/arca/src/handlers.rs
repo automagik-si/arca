@@ -9059,6 +9059,18 @@ impl ToolHandler for ServiceHandler {
                 if up { "up" } else { "down" },
             )));
         }
+        if matches!(self.verb, "route_add" | "route_remove" | "route_list") {
+            if self.cfg.incus.is_none()
+                || (node_only_looks(&self.cfg) && args.get("tenant").is_some())
+            {
+                return self.standalone_routes(&args, caller);
+            }
+            if args.get("tenant").is_some() {
+                return Err(service_refused(
+                    "tenant routes require a standalone Firecracker node",
+                ));
+            }
+        }
         if let Some(answer) = self.workspace_call(&args, caller)? {
             return Ok(answer);
         }

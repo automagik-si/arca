@@ -1919,7 +1919,7 @@ static VERBS: [Verb; 126] = [
         output_key: None,
         summary_text: summary_route_list,
         cut: no_cut,
-        params: on_node!(empty_params),
+        params: on_node!(route_list_params),
         result: route_list_result,
         target: Target::Node,
     },
@@ -2496,6 +2496,7 @@ fn route_add_params() -> Value {
         "additionalProperties": false,
         "properties": {
             "hostname": hostname_schema(),
+            "tenant": tenant_schema(),
             "pathPrefix": { "type": "string", "maxLength": 1024, "pattern": "^/", "description": "HTTP path prefix for a Firecracker workload route." },
             "adopt_unmanaged_dns": {
                 "description": "With public reach and a configured Cloudflare tunnel, adopt an unmanaged CNAME for this exact hostname once.",
@@ -2547,8 +2548,15 @@ fn ingress_sync_params() -> Value {
 fn route_remove_params() -> Value {
     json!({
         "additionalProperties": false,
-        "properties": { "hostname": hostname_schema() },
+        "properties": { "hostname": hostname_schema(), "tenant": tenant_schema() },
         "required": ["hostname"],
+        "type": "object"
+    })
+}
+fn route_list_params() -> Value {
+    json!({
+        "additionalProperties": false,
+        "properties": { "tenant": tenant_schema() },
         "type": "object"
     })
 }

@@ -329,6 +329,7 @@ fn plan(lease: SignedLease, dead_node: Option<NodeId>) -> TakeoverPlan {
             address: Ipv4Addr::new(192, 0, 2, 10),
             dns: Ipv4Addr::new(192, 0, 2, 53),
             standalone: false,
+            routed_tcp_ports: vec![],
             ingress: vec![],
             egress: vec![],
         },

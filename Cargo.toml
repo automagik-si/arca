@@ -44,6 +44,7 @@ arca-watch = { path = "crates/arca-watch" }
 arca-wit = { path = "crates/arca-wit" }
 arca-witness = { path = "crates/arca-witness", default-features = false }
 arca-ws-keeper = { path = "crates/arca-ws-keeper" }
+arc-swap = "=1.9.3"
 axum = "=0.8.9"
 blake3 = "=1.8.7"
 hyper = { version = "=1.12.0", default-features = false }

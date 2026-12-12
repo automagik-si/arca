@@ -60,6 +60,7 @@ impl LocalOnboard {
         service_facts: impl Fn() -> Option<ServiceFacts> + Send + Sync + 'static,
     ) -> Self {
         let mut link_config = cfg.link_config();
+        crate::http_ingress::register_forward(cfg, &mut link_config);
         link_config
             .forward
             .entry("arca/mcp/1".to_owned())
@@ -692,6 +693,35 @@ fn managed_link_merges_fabric_mesh_hints_and_defaults() {
     let local_only = build(&cfg);
     assert_eq!(local_only.port, None);
     assert_eq!(local_only.peers, with_fabric.peers);
+}
+
+#[test]
+fn standalone_managed_link_defaults_http_forward_and_respects_an_override() {
+    let mut cfg: crate::config::NodeConfig = serde_json::from_value(json!({
+        "stateDir": "/nonexistent/state",
+        "listen": {"unix":"/nonexistent/mcp.sock"},
+        "tokens": {"hashDir":"/nonexistent/tokens"},
+        "kernel": {"projects":[],"droiddProjects":[]}
+    }))
+    .unwrap();
+    let config = |cfg: &crate::config::NodeConfig| {
+        LocalOnboard::new(cfg, "fixture".into(), || false, || None).link_config
+    };
+    assert_eq!(
+        config(&cfg).forward["arca/http/1"],
+        cfg.state_dir.join(".http-ingress.sock")
+    );
+    cfg.link = Some(arca_link::Config {
+        forward: std::collections::BTreeMap::from([(
+            "arca/http/1".into(),
+            "/nonexistent/override.sock".into(),
+        )]),
+        ..Default::default()
+    });
+    assert_eq!(
+        config(&cfg).forward["arca/http/1"],
+        Path::new("/nonexistent/override.sock")
+    );
 }
 
 #[cfg(test)]

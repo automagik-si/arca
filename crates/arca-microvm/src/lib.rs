@@ -151,6 +151,7 @@ mod tests {
             address,
             dns,
             standalone: false,
+            routed_tcp_ports: vec![],
             ingress: vec![],
             egress: vec![],
         };

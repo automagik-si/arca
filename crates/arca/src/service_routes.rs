@@ -39,6 +39,244 @@ pub(super) fn allowed(verb: &str) -> &'static [&'static str] {
     }
 }
 
+impl ServiceHandler {
+    /// Standalone routes live on the stable service record. A tenant can move a hostname between
+    /// its services in one transaction, and removing a service removes its routes with it.
+    pub(super) fn standalone_routes(
+        &self,
+        args: &Value,
+        caller: &Caller,
+    ) -> Result<Value, CallError> {
+        if caller.limits.tenant.is_some() {
+            return Err(CallError::Forbidden {
+                verb: self.verb.into(),
+            });
+        }
+        super::workload_handlers::caller_allowed(self.verb, args, caller)?;
+        let listing = self.verb == "route_list";
+        if !listing && node_only_looks(&self.cfg) {
+            return Err(only_looks());
+        }
+        let _write = if listing {
+            None
+        } else {
+            Some(self.writes.lock().map_err(|_| internal())?)
+        };
+        let (entries, workloads) = {
+            let kernel = lock(&self.kernel)?;
+            (kernel.entries().to_vec(), kernel.workloads.clone())
+        };
+        let tenant = tenants::tenant_arg(&self.cfg, args, &entries)?;
+        let records = service_entries(&entries);
+        if listing {
+            let mut routes = Vec::new();
+            for (_, config) in &records {
+                if let Some(owner) = &config.tenant {
+                    if !config.removing && tenant.as_ref().is_none_or(|scope| scope.id == owner.id)
+                    {
+                        routes.extend(config.workload_routes.iter().map(|(host, route)| {
+                            standalone_row(host, config, route.port, workloads.as_deref())
+                        }));
+                    }
+                } else if tenant.is_none() {
+                    routes.extend(
+                        config
+                            .edge
+                            .iter()
+                            .flat_map(|edge| &edge.routes)
+                            .map(Route::view),
+                    );
+                }
+            }
+            if tenant.is_none()
+                && let Some(node) = &workloads
+            {
+                routes.extend(super::workload_handlers::workload_route_rows(
+                    node, &records,
+                ));
+            }
+            routes.sort_by(|a, b| a["hostname"].as_str().cmp(&b["hostname"].as_str()));
+            return Ok(json!({"edge":null, "routes":routes}));
+        }
+
+        let tenant = tenant
+            .ok_or_else(|| CallError::Invalid("tenant is required for standalone routes".into()))?;
+        let host = hostname_arg(args)?;
+        let collision =
+            || service_refused("the hostname is already owned by another tenant or a node route");
+        if records.iter().any(|(_, cfg)| {
+            cfg.edge
+                .as_ref()
+                .is_some_and(|edge| edge.find(&host).is_some())
+        }) {
+            return Err(collision());
+        }
+        let mut previous = None;
+        for (_, cfg) in records
+            .iter()
+            .filter(|(_, cfg)| cfg.workload_routes.contains_key(&host))
+        {
+            if cfg.project != tenant.project
+                || cfg
+                    .tenant
+                    .as_ref()
+                    .is_none_or(|owner| owner.id != tenant.id)
+                || previous.is_some()
+            {
+                return Err(collision());
+            }
+            previous = Some(cfg);
+        }
+
+        let mut updates = Vec::new();
+        let mut reply = if self.verb == "route_remove" {
+            if let Some(before) = previous {
+                let mut after = before.clone();
+                after.workload_routes.remove(&host);
+                updates.push((before, after));
+            }
+            json!({"hostname":host, "url":format!("http://{host}/"), "removed":previous.is_some()})
+        } else {
+            if args.get("reach").is_some_and(|reach| reach != "private")
+                || route::adopt_unmanaged_dns(args).map_err(CallError::Invalid)?
+            {
+                return Err(service_refused(
+                    "standalone routes require private reach without DNS adoption; use the arca/http/1 link",
+                ));
+            }
+            if args.get("project").is_some() || args.get("pathPrefix").is_some() {
+                return Err(CallError::Invalid(
+                    "standalone routes take tenant and instance, and serve the whole hostname"
+                        .into(),
+                ));
+            }
+            let instance = args["instance"].as_str().ok_or_else(internal)?;
+            let mut matching = records.iter().filter(|(_, cfg)| {
+                cfg.tenant
+                    .as_ref()
+                    .is_some_and(|owner| owner.id == tenant.id)
+                    && cfg.project == tenant.project
+                    && (cfg.name == instance || cfg.instance == instance)
+                    && crate::http_ingress::eligible(cfg)
+            });
+            let (_, before) = matching.next().ok_or_else(|| {
+                service_not_found("no routable Firecracker instance in this tenant")
+            })?;
+            if matching.next().is_some() {
+                return Err(service_refused(
+                    "the service name is ambiguous in this tenant",
+                ));
+            }
+            before.ensure_not_removing().map_err(service_refused)?;
+            let port = args["port"]
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port != 0)
+                .ok_or_else(|| CallError::Invalid("invalid route port".into()))?;
+            if let Some(old) = previous.filter(|old| old.entry_id() != before.entry_id()) {
+                let mut after = old.clone();
+                after.workload_routes.remove(&host);
+                updates.push((old, after));
+            }
+            let mut after = before.clone();
+            after.workload_routes.insert(
+                host.clone(),
+                crate::route::WorkloadRoute {
+                    port,
+                    path_prefix: "/".into(),
+                    reach: Reach::Private,
+                },
+            );
+            updates.push((before, after));
+            standalone_row(&host, before, port, workloads.as_deref())
+        };
+        self.save_standalone_routes(updates)?;
+        reply["edge"] = json!({"name":"arca-link", "address":crate::http_ingress::ALPN});
+        reply["applied"] = json!(true);
+        reply["reloaded"] = json!(true);
+        Ok(reply)
+    }
+
+    fn save_standalone_routes(
+        &self,
+        updates: Vec<(&ServiceConfig, ServiceConfig)>,
+    ) -> Result<(), CallError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let changes = updates
+            .iter()
+            .map(|(_, cfg)| service_wiring::change(cfg))
+            .collect::<Result<_, _>>()?;
+        // Serialize with boot and stop. Revoke the old workspace ports before publishing the
+        // replacement route. If an update fails before the document applies, restore its firewall.
+        let workspaces = updates
+            .iter()
+            .filter(|(_, cfg)| cfg.backend.is_some())
+            .collect::<Vec<_>>();
+        let _starts = workspaces
+            .iter()
+            .map(|(cfg, _)| crate::workspace::start_lock(&self.cfg, cfg))
+            .collect::<Result<Vec<_>, _>>()?;
+        let restore = |applied: usize| {
+            let mut result = Ok(());
+            for (old, _) in workspaces.iter().take(applied).rev() {
+                let restored = crate::workspace::sync_network(&self.cfg, old, None);
+                result = result.and(restored);
+            }
+            result
+        };
+        for (index, (_, new)) in workspaces.iter().enumerate() {
+            if let Err(error) = crate::workspace::sync_network(&self.cfg, new, None) {
+                restore(index)?;
+                return Err(error);
+            }
+        }
+        let mut kernel = lock(&self.kernel)?;
+        let before = kernel.applied_seq();
+        let result = kernel.propose(changes, (self.clock)());
+        let committed = kernel.applied_seq() != before;
+        drop(kernel);
+        if !committed {
+            restore(workspaces.len())?;
+        }
+        let outcomes =
+            result.map_err(|error| service_wiring::state_not_saved(self.verb, &error))?;
+        let ids = updates
+            .iter()
+            .map(|(_, cfg)| cfg.entry_id())
+            .collect::<Vec<_>>();
+        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        if service_wiring::failed_for(&outcomes, &ids) {
+            return Err(service_refused(
+                "the standalone route record did not reconcile",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn standalone_row(
+    host: &str,
+    config: &ServiceConfig,
+    port: u16,
+    workloads: Option<&crate::workloads::Workloads>,
+) -> Value {
+    let address = if config.backend.is_some() {
+        config.ipv4.clone()
+    } else {
+        workloads
+            .and_then(|node| node.app_address(&config.entry_id()))
+            .map_or_else(String::new, |ip| ip.to_string())
+    };
+    json!({
+        "hostname":host, "url":format!("http://{host}/"), "instance":config.instance,
+        "project":config.project, "tenant":config.tenant.as_ref().map(|tenant| &tenant.id),
+        "service_id":config.id, "address":address, "port":port, "reach":"private",
+        "runtime":"firecracker",
+    })
+}
+
 fn hostname_arg(args: &Value) -> Result<String, CallError> {
     args["hostname"]
         .as_str()
