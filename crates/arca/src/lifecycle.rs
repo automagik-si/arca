@@ -261,6 +261,11 @@ impl InstanceLifecycle {
         drop(lifecycle);
         drop(write);
 
+        if node.incus.is_none() {
+            // A surviving VM may have kept an nftables transaction from before a daemon crash.
+            // Restore its host-facing ports from the signed record while boot and route edits are excluded.
+            workspace::sync_network(node, &record, None)?;
+        }
         let ready = if pending.is_empty() {
             if workspace::running(node, &record)? {
                 return Ok(());

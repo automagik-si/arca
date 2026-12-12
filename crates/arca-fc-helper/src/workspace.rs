@@ -3,6 +3,7 @@ use serde::Serialize;
 use std::fmt::Write as _;
 
 mod import;
+mod local;
 mod snapshot;
 
 pub const DATA_DISK: &str = "data";
@@ -85,6 +86,8 @@ pub struct WorkspaceNetwork {
     /// Route through the host without a managed service bridge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub standalone: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routed_tcp_ports: Vec<u16>,
     pub ingress: Vec<WorkspaceRule>,
     pub egress: Vec<WorkspaceRule>,
 }
@@ -113,13 +116,15 @@ fn network(text: &str) -> Result<WorkspaceNetwork, String> {
         port.split_once('-')
             .map_or_else(|| valid(port), |(first, last)| valid(first) && valid(last))
     };
-    if net.ingress.iter().chain(&net.egress).any(|rule| {
-        (!rule.source.is_empty() && !cidr(&rule.source))
-            || !rule.destination.iter().all(|range| cidr(range))
-            || !matches!(rule.protocol.as_str(), "" | "tcp" | "udp" | "icmp4")
-            || (!rule.ports.is_empty() && !matches!(rule.protocol.as_str(), "tcp" | "udp"))
-            || !rule.ports.iter().all(|p| port(p))
-    }) {
+    if net.routed_tcp_ports.contains(&0)
+        || net.ingress.iter().chain(&net.egress).any(|rule| {
+            (!rule.source.is_empty() && !cidr(&rule.source))
+                || !rule.destination.iter().all(|range| cidr(range))
+                || !matches!(rule.protocol.as_str(), "" | "tcp" | "udp" | "icmp4")
+                || (!rule.ports.is_empty() && !matches!(rule.protocol.as_str(), "tcp" | "udp"))
+                || !rule.ports.iter().all(|p| port(p))
+        })
+    {
         return Err("invalid workspace network rule".into());
     }
     Ok(net)
@@ -467,6 +472,10 @@ fn rule_text(rule: &WorkspaceRule) -> String {
 }
 
 fn apply_network(tap: &str, net: &WorkspaceNetwork) -> Result<(), String> {
+    with_input("nft", &["-f", "-"], &network_rules(tap, net))
+}
+
+fn network_rules(tap: &str, net: &WorkspaceNetwork) -> String {
     let address = net.address;
     let dns = net.dns;
     let rules = |rules: &[WorkspaceRule]| rules.iter().map(rule_text).collect::<String>();
@@ -477,11 +486,29 @@ fn apply_network(tap: &str, net: &WorkspaceNetwork) -> Result<(), String> {
     } else {
         String::new()
     };
-    with_input(
-        "nft",
-        &["-f", "-"],
-        &format!(
-            "table inet {tap} {{}}
+    let mut host_input = String::new();
+    let mut host_output = format!("oifname \"{tap}\" ct state established,related accept");
+    if net.standalone {
+        host_input =
+            format!("iifname \"{tap}\" ct direction reply ct state established,related accept");
+        host_output =
+            format!("oifname \"{tap}\" ct direction reply ct state established,related accept");
+        if !net.routed_tcp_ports.is_empty() {
+            let ports = net
+                .routed_tcp_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(
+                host_output,
+                "\n oifname \"{tap}\" ip daddr {address} tcp dport {{ {ports} }} accept"
+            )
+            .expect("write to string");
+        }
+    }
+    format!(
+        "table inet {tap} {{}}
          delete table inet {tap}
          table inet {tap} {{
            chain guard {{ type filter hook prerouting priority -300; policy accept;
@@ -490,12 +517,13 @@ fn apply_network(tap: &str, net: &WorkspaceNetwork) -> Result<(), String> {
              iifname \"{tap}\" ip saddr != {address} drop
            }}
            chain input {{ type filter hook input priority -10; policy accept;
+             {host_input}
              iifname \"{tap}\" ip daddr {dns} udp dport 53 accept
              iifname \"{tap}\" ip daddr {dns} tcp dport 53 accept
              iifname \"{tap}\" drop
            }}
            chain output {{ type filter hook output priority -10; policy accept;
-             oifname \"{tap}\" ct state established,related accept
+             {host_output}
              oifname \"{tap}\" drop
            }}
            chain forward {{ type filter hook forward priority -10; policy accept;
@@ -512,9 +540,8 @@ fn apply_network(tap: &str, net: &WorkspaceNetwork) -> Result<(), String> {
            }}
            {nat}
          }}",
-            rules(&net.egress),
-            rules(&net.ingress)
-        ),
+        rules(&net.egress),
+        rules(&net.ingress)
     )
 }
 
@@ -796,6 +823,32 @@ fn boot(
     net: &WorkspaceNetwork,
 ) -> Result<String, String> {
     let ownership = DiskOwnership::lock(settings, id)?;
+    if settings.workspace_storage == WorkspaceStorage::Local {
+        let disk =
+            local::Disk::open(settings, id, Some(0o600))?.ok_or("workspace disk is missing")?;
+        let jail_name = name(id);
+        let (root, _lock) = new_jail(settings, MARK, &jail_name)?;
+        let uid = workspace_uid(settings.uid_base, net.address);
+        let result = install_cold_images(settings, &root, kernel, rootfs)
+            .and_then(|()| disk.attach(&root, uid, settings.gid))
+            .and_then(|()| launch(settings, &root, id, net, uid));
+        if let Err(cause) = result {
+            let cleanup = end_locked(
+                settings,
+                Path::new(CGROUPS),
+                Path::new(NET_DEVICES),
+                IP,
+                MARK,
+                &jail_name,
+            )
+            .and_then(|()| disk.restore());
+            return Err(match cleanup {
+                Ok(()) => cause,
+                Err(cleanup) => format!("{cause}; cleaning workspace jail: {cleanup}"),
+            });
+        }
+        return Ok(json!({ "root": root }).to_string());
+    }
     let image = format!("ws-{id}");
     let jail_name = name(id);
     let (root, _lock) = new_jail(settings, MARK, &jail_name)?;
@@ -811,7 +864,9 @@ fn boot(
         .map_err(|error| format!("RBD block device: {error}"))?
         .rdev();
     install_cold_images(settings, &root, kernel, rootfs)?;
-    launch(settings, &root, id, net, rdev)?;
+    let uid = workspace_uid(settings.uid_base, net.address);
+    install_disk(&root, rdev, uid, settings.gid)?;
+    launch(settings, &root, id, net, uid)?;
     Ok(json!({ "root": root }).to_string())
 }
 
@@ -833,7 +888,10 @@ fn launch_external(
     if let Err(cause) = install_images(&root) {
         return Err(unmade(&settings.jail(&name), cause));
     }
-    if let Err(cause) = launch(settings, &root, id, net, rdev) {
+    let uid = workspace_uid(settings.uid_base, net.address);
+    if let Err(cause) = install_disk(&root, rdev, uid, settings.gid)
+        .and_then(|()| launch(settings, &root, id, net, uid))
+    {
         let cgroups = Path::new(CGROUPS);
         return Err(
             match end_locked(settings, cgroups, Path::new(NET_DEVICES), IP, MARK, &name) {
@@ -860,11 +918,9 @@ fn launch(
     root: &Path,
     id: &str,
     net: &WorkspaceNetwork,
-    rdev: u64,
+    uid: u32,
 ) -> Result<(), String> {
     let name = name(id);
-    let uid = workspace_uid(settings.uid_base, net.address);
-    install_disk(root, rdev, uid, settings.gid)?;
     chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
     setup_tap(
         settings,
@@ -913,11 +969,21 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
     let cgroups = Path::new(CGROUPS);
     match command {
         WorkspaceCommand::Create(id) => {
+            if settings.workspace_storage == WorkspaceStorage::Local {
+                let _ownership = DiskOwnership::lock(settings, id)?;
+                local::create(settings, id)?;
+                return Ok(String::new());
+            }
             let image = format!("ws-{id}");
             let mut args = rbd_args("create", &image).to_vec();
             args.extend(["--size", "20G", "--image-feature", "layering"]);
             sh("rbd", &args)?;
             Ok(String::new())
+        }
+        WorkspaceCommand::Import { .. } | WorkspaceCommand::ImportReady(_)
+            if settings.workspace_storage == WorkspaceStorage::Local =>
+        {
+            Err("RBD workspace import requires workspaceStorage=rbd".into())
         }
         WorkspaceCommand::Import { id, source, ticket } => {
             import::copy(settings, id, source, ticket)?;
@@ -993,6 +1059,16 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
         WorkspaceCommand::Kill(id) => Ok(kill(settings, cgroups, id)?.to_string()),
         WorkspaceCommand::Clean(id) | WorkspaceCommand::Remove(id) => {
             let ownership = DiskOwnership::lock(settings, id)?;
+            if settings.workspace_storage == WorkspaceStorage::Local {
+                clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
+                if matches!(command, WorkspaceCommand::Remove(_)) {
+                    local::remove(settings, id)?;
+                } else if let Some(disk) = local::Disk::open(settings, id, None)? {
+                    disk.restore()?;
+                }
+                ownership.clear()?;
+                return Ok(String::new());
+            }
             let owner = ownership.owner()?;
             let legacy_jail =
                 owner.is_none() && fs::symlink_metadata(settings.jail(&name(id))).is_ok();
@@ -1028,6 +1104,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn standalone_workspace_host_output_admits_only_current_routed_ports() {
+        let mut net = WorkspaceNetwork {
+            address: "192.0.2.2".parse().unwrap(),
+            dns: "192.0.2.53".parse().unwrap(),
+            standalone: true,
+            routed_tcp_ports: vec![3000, 8080],
+            ingress: vec![],
+            egress: vec![],
+        };
+        let output = |net: &WorkspaceNetwork| {
+            network_rules("fcwsfixture", net)
+                .split("chain output")
+                .nth(1)
+                .unwrap()
+                .split("chain forward")
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let before = output(&net);
+        let opening = r#"oifname "fcwsfixture" ip daddr 192.0.2.2 tcp dport { 3000, 8080 } accept"#;
+        let drop = r#"oifname "fcwsfixture" drop"#;
+        assert!(before.find(opening).unwrap() < before.find(drop).unwrap());
+        assert!(before.contains("ct direction reply ct state established"));
+        net.routed_tcp_ports.remove(0);
+        let updated = output(&net);
+        assert!(updated.contains("tcp dport { 8080 } accept"));
+        assert!(!updated.contains("3000"));
+        net.routed_tcp_ports.clear();
+        assert!(!output(&net).contains("tcp dport"));
+        assert!(output(&net).contains(drop));
+    }
+
+    #[test]
     fn external_device_names_are_checked_without_path_normalization() {
         for good in ["/dev/rbd0", "/dev/drbd17"] {
             assert!(validate_block_device_path(Path::new(good)).is_ok());
@@ -1061,6 +1171,7 @@ mod tests {
             store: dir.join("store"),
             images: dir.join("images"),
             uid_base: 1000,
+            workspace_storage: Default::default(),
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
@@ -1072,6 +1183,7 @@ mod tests {
             address: "192.0.2.2".parse().unwrap(),
             dns: "192.0.2.53".parse().unwrap(),
             standalone: false,
+            routed_tcp_ports: vec![],
             ingress: vec![],
             egress: vec![],
         };
@@ -1202,6 +1314,7 @@ mod tests {
             store: dir.join("store"),
             images: dir.join("images"),
             uid_base: 1000,
+            workspace_storage: Default::default(),
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
@@ -1233,6 +1346,7 @@ mod tests {
             store: dir.join("store"),
             images: dir.join("images"),
             uid_base: 1000,
+            workspace_storage: Default::default(),
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";

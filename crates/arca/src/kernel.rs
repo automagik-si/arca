@@ -56,6 +56,7 @@ pub(crate) enum BindingCommitFailure {
 /// action proposals an owner may approve with a passkey.
 pub struct Kernel {
     pub(crate) workloads: Option<Arc<crate::workloads::Workloads>>,
+    http_routes: Option<crate::http_ingress::Routes>,
     state_dir: PathBuf,
     store: DesiredStore,
     applied_seq: AppliedSeq,
@@ -238,6 +239,7 @@ impl Kernel {
         applied_seq.publish(store.applied().map(|applied| applied.seq));
         Ok(Kernel {
             workloads: None,
+            http_routes: None,
             state_dir: state_dir.to_path_buf(),
             store,
             applied_seq,
@@ -274,6 +276,13 @@ impl Kernel {
         self.store
             .current()
             .map_or(&[], |s| s.document.entries.as_slice())
+    }
+
+    pub(crate) fn http_routes(&mut self) -> crate::http_ingress::Routes {
+        let routes = crate::http_ingress::Routes::default();
+        routes.publish(self.entries());
+        self.http_routes = Some(routes.clone());
+        routes
     }
 
     /// Identity from the newest live class-B instance effect, never from the desired record or a fresh Incus listing.
@@ -1139,6 +1148,9 @@ impl Kernel {
             }
         }
         let signed = self.store.propose(changes, now_ms)?;
+        if let Some(routes) = &self.http_routes {
+            routes.publish(&signed.document.entries);
+        }
         self.applied_seq.publish(Some(signed.document.seq));
         // A tenant the document adds is in the family before its entry applies; one it removes stays until its removal
         // has left nothing in the journal.

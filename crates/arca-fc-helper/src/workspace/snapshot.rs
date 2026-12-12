@@ -454,6 +454,7 @@ mod tests {
             store: dir.join("store"),
             images: dir.join("images"),
             uid_base: 1000,
+            workspace_storage: Default::default(),
             gid: rustix::process::getegid().as_raw(),
         }
     }

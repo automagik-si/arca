@@ -1335,3 +1335,84 @@ async fn gossip_dial_requires_cached_pairing_and_updates_seen() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn control_dial_defaults_to_mcp_and_only_accepts_the_two_alpns() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    timeout(LOADED, async {
+        let (a, b) = (Temp::new(), Temp::new());
+        let mut forward = BTreeMap::new();
+        let mut echoes = tokio::task::JoinSet::new();
+        for (alpn, marker) in [("arca/mcp/1", b'M'), ("arca/http/1", b'H')] {
+            let path = a.0.join(format!("echo-{marker}.sock"));
+            let listener = UnixListener::bind(&path).unwrap();
+            forward.insert(alpn.to_owned(), path);
+            echoes.spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut body = [0; 4];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"ping");
+                stream.write_u8(marker).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            });
+        }
+        let host = Link::start(
+            a.state(),
+            Config {
+                name: Some("host".into()),
+                forward,
+                ..Default::default()
+            },
+            Network::local(),
+        )
+        .await
+        .unwrap();
+        let guest = node(&b, "guest", false).await;
+        paired(&a, &host, &guest).await;
+
+        let dial = |request: &'static str| {
+            let socket = b.0.join(".link-control.sock");
+            async move {
+                let mut stream = BufReader::new(UnixStream::connect(socket).await.unwrap());
+                stream.write_all(request.as_bytes()).await.unwrap();
+                stream.write_all(b"\n").await.unwrap();
+                let mut reply = String::new();
+                stream.read_line(&mut reply).await.unwrap();
+                (
+                    stream,
+                    serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+                )
+            }
+        };
+        for (request, expected) in [
+            (r#"{"dial":"host"}"#, b"Mping"),
+            (r#"{"dial":"host","alpn":"arca/http/1"}"#, b"Hping"),
+        ] {
+            let (mut stream, reply) = dial(request).await;
+            assert_eq!(reply, serde_json::json!({"ok":true}));
+            stream.write_all(b"ping").await.unwrap();
+            let mut body = [0; 5];
+            stream.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, expected);
+        }
+        let (_, denied) = dial(r#"{"dial":"absent","alpn":"arca/pair/1"}"#).await;
+        assert!(
+            denied["error"]
+                .as_str()
+                .unwrap()
+                .contains("unsupported dial ALPN")
+        );
+        let (_, denied) = dial(r#"{"dial":"host","alpn":"arca/http/1","extra":true}"#).await;
+        assert!(denied["error"].is_string());
+        assert!(denied.get("ok").is_none());
+        while let Some(result) = echoes.join_next().await {
+            result.unwrap();
+        }
+        guest.shutdown().await;
+        host.shutdown().await;
+    })
+    .await
+    .unwrap();
+}

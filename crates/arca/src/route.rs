@@ -433,7 +433,7 @@ pub fn hostname_ok(name: &str) -> bool {
             .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_lowercase()))
 }
 
-fn dns_label_ok(label: &str) -> bool {
+pub(crate) fn dns_label_ok(label: &str) -> bool {
     (1..=63).contains(&label.len())
         && label
             .bytes()

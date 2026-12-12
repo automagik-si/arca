@@ -225,6 +225,27 @@ pub(crate) fn running(node: &NodeConfig, config: &ServiceConfig) -> Result<bool,
     })
 }
 
+/// Read the helper's live state without holding any workspace lock. Cancellation by the HTTP
+/// listener drops the child process as well as its wait.
+pub(crate) async fn inspect_running(node: &NodeConfig, config: &ServiceConfig) -> Option<bool> {
+    let (_, helper) = runner(node).ok()?;
+    let (program, prefix) = helper.split_first()?;
+    let inspect = Command::Workspace(WorkspaceCommand::Inspect(id(config).ok()?.into()));
+    let output = tokio::process::Command::new(program)
+        .args(prefix)
+        .args(inspect.args())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let state: Value = serde_json::from_slice(&output.stdout).ok()?;
+    state["running"].as_bool()
+}
+
 /// Wait briefly for a surviving VM. A stopped VM has no guest to ask.
 pub(crate) fn readiness(
     node: &NodeConfig,
@@ -347,6 +368,17 @@ fn network(
         address: config.ipv4.parse().map_err(refused)?,
         dns,
         standalone,
+        routed_tcp_ports: if standalone {
+            config
+                .workload_routes
+                .values()
+                .map(|route| route.port)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        },
         ingress: rules(policy.ingress),
         egress: rules(policy.egress),
     })
@@ -447,8 +479,16 @@ pub(crate) fn start(
             .map_err(|why| refused(format!("could not read workspace secret {key}: {why}")))
         })
         .collect::<Result<_, _>>()?;
-    let edge = edge(kernel.lock().map_err(refused)?.entries());
-    let rules = network(node, config, edge.as_ref())?;
+    let (edge, current) = {
+        let kernel = kernel.lock().map_err(refused)?;
+        let entries = kernel.entries();
+        let current = record(entries, &config.project, &config.instance)
+            .filter(|current| current.id == config.id)
+            .ok_or_else(|| refused("workspace changed before starting"))?;
+        (edge(entries), current)
+    };
+    current.ensure_not_removing().map_err(refused)?;
+    let rules = network(node, &current, edge.as_ref())?;
     let mut seed = [0; 64];
     getrandom::fill(&mut seed).map_err(refused)?;
     let identity = Identity {

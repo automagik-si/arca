@@ -423,6 +423,7 @@ impl Workloads {
         let mut current = BTreeSet::new();
         for (_, service) in crate::handlers::service_entries(kernel.entries()) {
             if service.runtime != Runtime::Firecracker
+                || service.tenant.is_some()
                 || service.removing
                 || (service.function.is_none() && !service.start)
                 || suppressed.contains(&service.entry_id())
@@ -847,10 +848,10 @@ impl Workloads {
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             if let Some(app) = state.app.as_ref() {
+                observed.lock().expect("observed app lock").remove(&id);
                 let _ = app.call(&Request::Drain {}, Instant::now() + CONTROL);
                 pool.release(app).map_err(|error| error.0)?;
                 state.app = None;
-                observed.lock().expect("observed app lock").remove(&id);
             }
             state.retiring = false;
             Ok(())

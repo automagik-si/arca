@@ -2228,7 +2228,7 @@ pub(super) fn workload_route_rows(
 ) -> Vec<Value> {
     let mut rows: Vec<_> = records
         .iter()
-        .filter(|(_, cfg)| !cfg.runtime.is_incus())
+        .filter(|(_, cfg)| cfg.tenant.is_none() && !cfg.runtime.is_incus())
         .flat_map(|(_, cfg)| {
             cfg.workload_routes
                 .iter()
@@ -5810,6 +5810,155 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standalone_tenant_routes_move_persist_and_follow_service_removals() {
+        let rig = zero_rig(zero_policy(), false);
+        let caller = doctor();
+        for tenant in [TENANT_A, TENANT_B] {
+            rig.create_tenant(tenant).unwrap();
+            rig.result(
+                "service_create",
+                app_args(tenant, "web"),
+                &tenant_caller(tenant),
+            );
+        }
+        let mut second = app_args(TENANT_A, "preview");
+        second["deploy"] = json!("trial");
+        rig.result("service_create", second, &tenant_caller(TENANT_A));
+        rig.add_app(false);
+        let args = |host: &str, tenant: &str, instance: &str, port: u16| {
+            json!({
+                "hostname":host, "tenant":tenant, "instance":instance, "port":port
+            })
+        };
+        let host = "tenant.example.com";
+        let add = |rig: &UpdateRig, tenant: &str, instance: &str, port: u16| {
+            rig.call("route_add", args(host, tenant, instance, port), &caller)
+        };
+        let list = |rig: &UpdateRig, tenant| {
+            rig.result("route_list", json!({"tenant":tenant}), &caller)["routes"].clone()
+        };
+        let remove = |rig: &UpdateRig, tenant| {
+            rig.call(
+                "route_remove",
+                json!({"hostname":host,"tenant":tenant}),
+                &caller,
+            )
+        };
+        let other_instance = format!("web-{TENANT_B}");
+        assert!(add(&rig, TENANT_A, &other_instance, 3000).is_err());
+        assert!(
+            rig.call(
+                "route_add",
+                args("workit.example.com", TENANT_A, "web", 3000),
+                &caller
+            )
+            .is_err()
+        );
+        assert!(
+            rig.call(
+                "route_remove",
+                json!({"hostname":"workit.example.com","tenant":TENANT_A}),
+                &caller
+            )
+            .is_err()
+        );
+        for (field, value) in [
+            ("reach", json!("public")),
+            ("reach", json!("tailnet")),
+            ("reach", json!("lan")),
+            ("adopt_unmanaged_dns", json!(true)),
+            ("confirm", json!(true)),
+        ] {
+            let mut bad = args(host, TENANT_A, "web", 3000);
+            bad[field] = value;
+            assert!(rig.call("route_add", bad, &caller).is_err(), "{field}");
+        }
+        let route = rig.result("route_add", args(host, TENANT_A, "web", 3000), &caller);
+        assert_eq!(route["reach"], "private");
+        assert_eq!(route["tenant"], TENANT_A);
+        assert_eq!(add(&rig, TENANT_A, "web", 3000).unwrap(), route);
+        assert_eq!(add(&rig, TENANT_A, "web", 3001).unwrap()["port"], 3001);
+        assert!(add(&rig, TENANT_B, "web", 3000).is_err());
+        assert!(remove(&rig, TENANT_B).is_err());
+        assert_eq!(list(&rig, TENANT_B), json!([]));
+        assert_eq!(add(&rig, TENANT_A, "preview", 4000).unwrap()["port"], 4000);
+        assert!(
+            rig.record_of(&service::entry_id(Some(TENANT_A), "web"))
+                .workload_routes
+                .is_empty()
+        );
+
+        let rig = rig.reopen_with(zero_config(zero_policy(), false, "apps"));
+        let snapshot = rig.kernel.lock().unwrap().http_routes();
+        assert_eq!(snapshot.port_for_test(host), Some(4000));
+        assert_eq!(list(&rig, TENANT_A)[0]["port"], 4000);
+        assert_eq!(remove(&rig, TENANT_A).unwrap()["removed"], true);
+        assert_eq!(snapshot.port_for_test(host), None);
+        assert_eq!(remove(&rig, TENANT_A).unwrap()["removed"], false);
+
+        add(&rig, TENANT_A, "preview", 4000).unwrap();
+        rig.result(
+            "deploy_rollback",
+            json!({"tenant":TENANT_A,"deploy":"trial"}),
+            &tenant_caller(TENANT_A),
+        );
+        assert_eq!(list(&rig, TENANT_A), json!([]));
+        assert_eq!(snapshot.port_for_test(host), None);
+        add(&rig, TENANT_A, "web", 3000).unwrap();
+        rig.execute("service_remove", json!({"tenant":TENANT_A, "name":"web"}))
+            .unwrap();
+        assert_eq!(list(&rig, TENANT_A), json!([]));
+        add(&rig, TENANT_B, "web", 3000).unwrap();
+
+        let mut tombstone = rig.record_of(&service::entry_id(Some(TENANT_B), "web"));
+        tombstone.removing = true;
+        put(&mut rig.kernel.lock().unwrap(), &tombstone, UPDATE_NOW).unwrap();
+        assert_eq!(snapshot.port_for_test(host), None);
+        assert!(add(&rig, TENANT_B, "web", 3000).is_err());
+        rig.execute("tenant_remove", json!({"id":TENANT_B}))
+            .unwrap();
+        let all = rig.result("route_list", json!({}), &caller);
+        assert_eq!(all["routes"].as_array().unwrap().len(), 1);
+        assert_eq!(all["routes"][0]["hostname"], "workit.example.com");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_only_route_writes_refuse_and_listing_is_available() {
+        let rig = zero_rig(zero_policy(), false);
+        rig.create_tenant(TENANT_A).unwrap();
+        let who = doctor();
+        rig.result(
+            "service_create",
+            app_args(TENANT_A, "web"),
+            &tenant_caller(TENANT_A),
+        );
+        let add =
+            json!({"hostname":"web.example.com", "tenant":TENANT_A,"instance":"web","port":3000});
+        rig.result("route_add", add.clone(), &who);
+        let rig = rig.reopen_with(|dir, node| {
+            zero_config(zero_policy(), false, "apps")(dir, node);
+            node["incus"] = json!({"socket": dir.join("incus.sock")});
+        });
+        assert!(node_only_looks(&rig.cfg));
+        for (verb, args) in [
+            ("route_add", add),
+            (
+                "route_remove",
+                json!({"hostname":"web.example.com","tenant":TENANT_A}),
+            ),
+        ] {
+            assert_eq!(
+                rig.call(verb, args, &who).unwrap_err().refusal().unwrap().1,
+                arca_mcp::jsonrpc::ONLY_LOOKS_NOTE
+            );
+        }
+        assert_eq!(
+            rig.result("route_list", json!({"tenant":TENANT_A}), &who)["routes"][0]["port"],
+            3000
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn watch_only_incus_node_refuses_retained_firecracker_app_power() {
         let rig = zero_rig(zero_policy(), false);
         rig.create_tenant(TENANT_A).unwrap();
@@ -6375,6 +6524,28 @@ mod tests {
             Command::Workspace(WorkspaceCommand::Boot { network, .. })
                 if network.standalone && network.dns == std::net::Ipv4Addr::new(203, 0, 113, 53)
         )));
+        let route = json!({"hostname":"workspace.example.com", "tenant":TENANT_A,
+                           "instance":"workspace","port":3082});
+        rig.result("route_add", route.clone(), &doctor());
+        let mut changed = route;
+        changed["port"] = json!(4000);
+        rig.result("route_add", changed, &doctor());
+        rig.result(
+            "route_remove",
+            json!({"hostname":"workspace.example.com", "tenant":TENANT_A}),
+            &doctor(),
+        );
+        let port_updates: Vec<_> = rig
+            .helper
+            .commands()
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                Command::Workspace(WorkspaceCommand::Network(_, net)) => Some(net.routed_tcp_ports),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(port_updates, [vec![3082], vec![4000], vec![]]);
+
         let status = rig.result("service_status", named.clone(), &who);
         assert_eq!(status["settings"]["publicUrl"], public_url);
         let update = json!({"tenant":TENANT_A,"name":"workspace","updateNow":true});

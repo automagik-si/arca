@@ -127,7 +127,7 @@ fn read_only_image(settings: &Settings, source: &Path, dest: &Path) -> Result<()
     fs::hard_link(source, dest).map_err(|error| format!("linking {}: {error}", source.display()))
 }
 
-fn protected(path: &Path) -> Result<(), String> {
+pub(super) fn protected(path: &Path) -> Result<(), String> {
     let meta =
         fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if !meta.is_dir()
@@ -239,33 +239,58 @@ fn remove_checked(
         }
         protected(path)?;
     }
-    let dir = File::from(
-        open(
-            &dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|err| err.to_string())?,
-    );
+    remove_volume(&dir, name, sys_block, probe)
+}
+
+pub(super) fn open_volume_dir(dir: &Path) -> Result<File, String> {
+    protected(dir)?;
+    open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|err| err.to_string())
+}
+
+pub(super) fn lock_volume(
+    dir: &File,
+    name: &str,
+    required_mode: Option<u32>,
+) -> Result<Option<(File, Metadata)>, String> {
     let volume = match openat(
-        &dir,
+        dir,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => File::from(fd),
-        Err(rustix::io::Errno::NOENT) => {
-            dir.sync_all().map_err(|err| err.to_string())?;
-            return Ok(String::new());
-        }
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(err) => return Err(format!("could not open the workload volume: {err}")),
     };
-    let meta = volume.metadata().map_err(|err| err.to_string())?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 {
-        return Err("the workload volume is unsafe or still attached".into());
-    }
     flock(&volume, FlockOperation::NonBlockingLockExclusive)
         .map_err(|err| format!("could not lock the workload volume exclusively: {err}"))?;
+    let meta = volume.metadata().map_err(|err| err.to_string())?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || required_mode.is_some_and(|mode| meta.mode() & 0o7777 != mode)
+    {
+        return Err("the workload volume is unsafe or still attached".into());
+    }
+    Ok(Some((volume, meta)))
+}
+
+pub(super) fn remove_volume(
+    dir: &Path,
+    name: &str,
+    sys_block: &Path,
+    probe: impl Fn(&OsStr) -> io::Result<Option<(u64, u64)>>,
+) -> Result<String, String> {
+    let dir = open_volume_dir(dir)?;
+    let Some((volume, meta)) = lock_volume(&dir, name, Some(0o600))? else {
+        dir.sync_all().map_err(|err| err.to_string())?;
+        return Ok(String::new());
+    };
     check_loop_backing(sys_block, &meta, probe)?;
     let named = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|err| err.to_string())?;
     if named.st_dev != meta.dev()
@@ -473,6 +498,7 @@ mod tests {
             jails: lab.join("jails"),
             firecracker: "firecracker".into(),
             jailer: "jailer".into(),
+            workspace_storage: Default::default(),
             uid_base: 200000,
             gid: 200000,
         };
