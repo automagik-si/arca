@@ -1,11 +1,61 @@
 use crate::{
     Result,
-    config::{Kind, Slot, token, valid_id},
+    config::{Kind, Slot, instance_id_valid, token},
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{sync::Mutex, time::Instant};
+
+#[derive(Default)]
+pub(crate) struct InspectionBudget {
+    next: Option<Instant>,
+    failures: u32,
+}
+
+#[derive(Debug)]
+struct InspectError {
+    message: &'static str,
+    retry_after: Option<Duration>,
+}
+
+impl From<&'static str> for InspectError {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message,
+            retry_after: None,
+        }
+    }
+}
+
+fn inspect_response(response: Response) -> std::result::Result<Response, InspectError> {
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                v.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
+                    let date = chrono::DateTime::parse_from_rfc2822(v).ok()?;
+                    (date.to_utc() - chrono::Utc::now()).to_std().ok()
+                })
+            });
+        return Err(InspectError {
+            message: "provider inspection rate limited",
+            retry_after,
+        });
+    }
+    response
+        .error_for_status()
+        .map_err(|_| "cannot inspect compute".into())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderStatus {
@@ -60,26 +110,24 @@ pub(crate) trait ProviderClient {
 pub(crate) struct Provider {
     http: Client,
     active: AtomicBool,
+    budget: Arc<Mutex<InspectionBudget>>,
 }
 
 impl Provider {
-    pub fn new(http: Client, slot: &Slot) -> Self {
+    pub fn new(http: Client, slot: &Slot, budget: Arc<Mutex<InspectionBudget>>) -> Self {
         Self {
             http,
+            budget,
             active: AtomicBool::new(slot.mock_running || slot.provider == Kind::Owned),
         }
     }
 
     fn request(&self, slot: &Slot, method: reqwest::Method, path: &str) -> Result<RequestBuilder> {
-        let base = slot.api_base.as_deref().unwrap_or(match slot.provider {
-            Kind::Vast => "https://console.vast.ai/api/v0",
-            Kind::Verda => "https://api.verda.com/v1",
-            _ => return Err("provider has no control API"),
-        });
+        let base = slot.api_base()?;
         let credential = token(slot.token_file.as_ref().ok_or("missing token file")?)?;
         Ok(self
             .http
-            .request(method, format!("{}{path}", base.trim_end_matches('/')))
+            .request(method, format!("{base}{path}"))
             .bearer_auth(credential))
     }
 
@@ -114,14 +162,50 @@ async fn send(req: RequestBuilder) -> Result<Response> {
 
 #[derive(Deserialize)]
 struct VastRecord {
-    actual_status: String,
+    actual_status: Option<String>,
+    cur_state: Option<String>,
+    next_state: Option<String>,
+    intended_status: Option<String>,
     gpu_util: Option<f64>,
     dph_total: Option<f64>,
     storage_total_cost: Option<f64>,
 }
 
-impl ProviderClient for Provider {
-    async fn inspect(&self, slot: &Slot) -> Result<Inspection> {
+impl VastRecord {
+    fn status(&self) -> ProviderStatus {
+        let actual = self.actual_status.as_deref().unwrap_or("");
+        let current = self.cur_state.as_deref().unwrap_or("");
+        if [actual, current].contains(&"scheduling") {
+            return ProviderStatus::Scheduling;
+        }
+        if [actual, current].contains(&"offline") {
+            return ProviderStatus::Unknown;
+        }
+        let starting = [&self.next_state, &self.intended_status]
+            .into_iter()
+            .flatten()
+            .any(|s| matches!(s.as_str(), "running" | "loading" | "scheduling"));
+        if !starting
+            && !matches!(
+                ProviderStatus::parse(actual),
+                ProviderStatus::Running | ProviderStatus::Loading
+            )
+            && (current == "stopped"
+                || (self.intended_status.as_deref() == Some("stopped")
+                    && matches!(actual, "exited" | "stopped")))
+        {
+            return ProviderStatus::Stopped;
+        }
+        match ProviderStatus::parse(actual) {
+            ProviderStatus::Running => ProviderStatus::Running,
+            ProviderStatus::Loading => ProviderStatus::Loading,
+            _ => ProviderStatus::Unknown,
+        }
+    }
+}
+
+impl Provider {
+    async fn inspect_raw(&self, slot: &Slot) -> std::result::Result<Inspection, InspectError> {
         let mut info = Inspection {
             status: ProviderStatus::Unknown,
             id: slot.instance_id.clone(),
@@ -137,20 +221,14 @@ impl ProviderClient for Provider {
                     &format!("/instances/{}/", slot.instance_id),
                 )?)
                 .await?;
-                if response.status() == StatusCode::NOT_FOUND {
-                    info.status = ProviderStatus::Deleted;
-                    return Ok(info);
-                }
-                let value: Value = response
-                    .error_for_status()
-                    .map_err(|_| "cannot inspect instance")?
+                let value: Value = inspect_response(response)?
                     .json()
                     .await
                     .map_err(|_| "invalid instance record")?;
                 let record = value.get("instances").unwrap_or(&value);
                 let v: VastRecord = serde_json::from_value(record.clone())
                     .map_err(|_| "invalid Vast instance record")?;
-                info.status = ProviderStatus::parse(&v.actual_status);
+                info.status = v.status();
                 info.rate = v.dph_total.filter(|r| *r > 0.0).unwrap_or(slot.dph_usd);
                 info.gpu_util = v.gpu_util;
                 info.storage_cost = v.storage_total_cost;
@@ -166,9 +244,7 @@ impl ProviderClient for Provider {
                     os_volume_id: Option<String>,
                     status: String,
                 }
-                let records: Vec<Instance> = response
-                    .error_for_status()
-                    .map_err(|_| "cannot inspect compute")?
+                let records: Vec<Instance> = inspect_response(response)?
                     .json()
                     .await
                     .map_err(|_| "invalid active compute list")?;
@@ -177,11 +253,11 @@ impl ProviderClient for Provider {
                         || r.os_volume_id.as_ref() == Some(&deploy.os_volume_id)
                 });
                 if let Some(r) = found.next() {
-                    if !valid_id(&r.id)
+                    if !instance_id_valid(Kind::Verda, &r.id)
                         || found.next().is_some()
                         || r.os_volume_id.as_ref() != Some(&deploy.os_volume_id)
                     {
-                        return Err("ambiguous Verda compute identity");
+                        return Err("ambiguous Verda compute identity".into());
                     }
                     info.id = r.id;
                     info.status = ProviderStatus::parse(&r.status);
@@ -202,6 +278,37 @@ impl ProviderClient for Provider {
         }
         Ok(info)
     }
+}
+
+impl ProviderClient for Provider {
+    async fn inspect(&self, slot: &Slot) -> Result<Inspection> {
+        if !matches!(slot.provider, Kind::Vast | Kind::Verda) {
+            return self.inspect_raw(slot).await.map_err(|e| e.message);
+        }
+        let mut budget = self.budget.lock().await;
+        if let Some(next) = budget.next {
+            if budget.failures > 0 && Instant::now() < next {
+                return Err("provider inspection backing off");
+            }
+            tokio::time::sleep_until(next).await;
+        }
+        let result = self.inspect_raw(slot).await;
+        let delay = match &result {
+            Ok(_) => {
+                budget.failures = 0;
+                Duration::from_secs(1)
+            }
+            Err(err) => {
+                budget.failures = budget.failures.saturating_add(1);
+                Duration::from_secs(1 << budget.failures.min(6))
+                    .max(err.retry_after.unwrap_or_default())
+            }
+        };
+        // Saturate unrepresentable HTTP dates at a horizon beyond the service lifetime.
+        budget.next = Some(Instant::now() + delay.min(Duration::from_secs(100 * 366 * 86400)));
+        result.map_err(|e| e.message)
+    }
+
     async fn start(&self, slot: &Slot, prior: &Inspection) -> Result<()> {
         match slot.provider {
             Kind::Vast => {

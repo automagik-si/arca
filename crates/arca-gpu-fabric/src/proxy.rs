@@ -135,26 +135,32 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
         &f.cfg.tier0
     };
     let uri = parts.uri.path_and_query().expect("inference path").as_str();
-    let response = f
+    let request = f
         .upstream
         .post(format!("{}{uri}", slot.endpoint.trim_end_matches('/')))
         .headers(end_to_end(parts.headers))
         .body(bytes)
-        .send()
-        .await;
-    let Ok(upstream) = response else {
-        return StatusCode::BAD_GATEWAY.into_response();
+        .send();
+    let upstream = match tokio::time::timeout(
+        Duration::from_secs(f.cfg.policy.response_header_timeout_s.into()),
+        request,
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
+        Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
     };
     let status = upstream.status();
     let headers = end_to_end(upstream.headers().clone());
     // The lease is owned by the response body. Both upstream EOF and downstream cancellation release it.
-    let chunks = stream::try_unfold((upstream, lease), |(mut upstream, lease)| async move {
-        Ok::<_, reqwest::Error>(
-            upstream
-                .chunk()
-                .await?
-                .map(|chunk| (chunk, (upstream, lease))),
-        )
+    let inactivity = Duration::from_secs(f.cfg.policy.stream_inactivity_s.into());
+    let chunks = stream::try_unfold((upstream, lease), move |(mut upstream, lease)| async move {
+        let chunk = tokio::time::timeout(inactivity, upstream.chunk())
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+            .map_err(std::io::Error::other)?;
+        Ok::<_, std::io::Error>(chunk.map(|chunk| (chunk, (upstream, lease))))
     });
     let mut response = Response::new(Body::from_stream(chunks));
     *response.status_mut() = status;

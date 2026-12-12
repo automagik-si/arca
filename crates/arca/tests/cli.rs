@@ -3658,7 +3658,15 @@ fn gpu_fabric_check_requires_private_admin_and_strict_config() {
             .unwrap()
     };
     assert!(check(&settings).status.success());
-    assert!(!dir.at("receipts.jsonl").exists());
+    let journal = dir.at("receipts.jsonl");
+    assert!(!journal.exists());
+    fs::write(&journal, b"unfinished record").unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(check(&settings).status.code(), Some(2));
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(check(&settings).status.success());
+    assert_eq!(fs::read(&journal).unwrap(), b"unfinished record");
+
     settings["listen"] = json!("0.0.0.0:8090");
     assert_eq!(check(&settings).status.code(), Some(2));
     settings["adminListen"] = json!("127.0.0.1:8091");

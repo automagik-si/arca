@@ -1,12 +1,13 @@
 use crate::Result;
 use reqwest::Url;
+use rustix::fs::{CWD, Mode, OFlags, openat};
 use serde::Deserialize;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Read,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -81,6 +82,8 @@ pub(crate) struct Policy {
     pub wake_concurrency: Option<usize>,
     pub wake_queue_ms: u64,
     pub tier0_max_context: usize,
+    pub response_header_timeout_s: u32,
+    pub stream_inactivity_s: u32,
     pub dry_run: bool,
 }
 
@@ -98,6 +101,8 @@ impl Default for Policy {
             wake_concurrency: None,
             wake_queue_ms: 100,
             tier0_max_context: 8192,
+            response_header_timeout_s: 30,
+            stream_inactivity_s: 60,
             dry_run: false,
         }
     }
@@ -157,30 +162,70 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .any(|s| id.to_ascii_lowercase().contains(s))
 }
 
-pub(crate) fn private_file(path: &Path, append: bool) -> Result<File> {
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-    let f = OpenOptions::new()
-        .read(!append)
-        .append(append)
-        .create(append)
-        .mode(0o600)
-        .custom_flags(flags.bits() as i32)
-        .open(path)
-        .map_err(|_| "cannot open private file")?;
+pub(crate) fn instance_id_valid(kind: Kind, id: &str) -> bool {
+    match kind {
+        Kind::Vast => id
+            .parse::<u64>()
+            .is_ok_and(|n| n > 0 && n.to_string() == id),
+        Kind::Verda => {
+            id.len() == 36
+                && id.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
+                    }
+                })
+        }
+        _ => valid_id(id),
+    }
+}
+
+pub(crate) enum FileUse {
+    Credential,
+    JournalCheck,
+    JournalAppend,
+}
+
+pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> {
+    let parent = path.parent().ok_or("private file requires a filename")?;
+    let name = path.file_name().ok_or("private file requires a filename")?;
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let dir_flags = flags | OFlags::DIRECTORY | OFlags::RDONLY;
+    let mut dir =
+        openat(CWD, ".", dir_flags, Mode::empty()).map_err(|_| "cannot open working directory")?;
+    for component in parent.components() {
+        if component == Component::CurDir {
+            continue;
+        }
+        dir = openat(&dir, component.as_os_str(), dir_flags, Mode::empty())
+            .map_err(|_| "cannot open private file parent")?;
+    }
+    let access = match usage {
+        FileUse::Credential => OFlags::RDONLY,
+        FileUse::JournalCheck => OFlags::RDWR,
+        FileUse::JournalAppend => OFlags::RDWR | OFlags::APPEND | OFlags::CREATE,
+    };
+    let f = match openat(&dir, name, flags | access, Mode::RUSR | Mode::WUSR) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) if matches!(usage, FileUse::JournalCheck) => return Ok(None),
+        Err(_) => return Err("cannot open private file"),
+    };
     let m = f.metadata().map_err(|_| "cannot inspect private file")?;
     let mode = m.mode() & 0o7777;
     if !m.is_file()
         || m.uid() != rustix::process::geteuid().as_raw()
-        || !(mode == 0o600 || (!append && mode == 0o400))
+        || !(mode == 0o600 || (matches!(usage, FileUse::Credential) && mode == 0o400))
     {
         return Err("private file requires owner-only permissions");
     }
-    Ok(f)
+    Ok(Some(f))
 }
 
 pub(crate) fn token(path: &Path) -> Result<String> {
     let mut s = String::new();
-    private_file(path, false)?
+    private_file(path, FileUse::Credential)?
+        .ok_or("missing credential")?
         .take(8193)
         .read_to_string(&mut s)
         .map_err(|_| "invalid credential file")?;
@@ -192,6 +237,19 @@ pub(crate) fn token(path: &Path) -> Result<String> {
 }
 
 impl Slot {
+    pub(crate) fn api_base(&self) -> Result<String> {
+        let raw = self.api_base.as_deref().unwrap_or(match self.provider {
+            Kind::Vast => "https://console.vast.ai/api/v0",
+            Kind::Verda => "https://api.verda.com/v1",
+            _ => return Ok(String::new()),
+        });
+        Ok(Url::parse(raw)
+            .map_err(|_| "invalid provider API base")?
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned())
+    }
+
     fn validate(&self, floor: bool) -> Result<()> {
         endpoint(&self.endpoint, false, false)?;
         if let Some(raw) = &self.dev_sleep_url {
@@ -211,7 +269,7 @@ impl Slot {
         {
             return Err("invalid tier provider, rate or minimum instances");
         }
-        if !floor && !valid_id(&self.instance_id) {
+        if !floor && !instance_id_valid(self.provider, &self.instance_id) {
             return Err("invalid instance identifier");
         }
         if let Some(base) = &self.api_base {
@@ -224,6 +282,9 @@ impl Slot {
             return Err("mockRunning requires a mock provider");
         }
         if self.provider == Kind::Verda {
+            if self.dph_usd <= 0.0 {
+                return Err("Verda requires positive dphUsd");
+            }
             let d = self
                 .deployment
                 .as_ref()
@@ -267,12 +328,14 @@ impl Config {
             f.validate(false)?;
         }
         let slots = std::iter::once(&self.tier1).chain(self.fallback.iter());
+        let journal = private_file(&self.receipts_path, FileUse::JournalCheck)?;
         for path in slots.clone().filter_map(|s| s.token_file.as_ref()) {
             let credential = token(path)?;
             if slots.clone().any(|s| s.instance_id.contains(&credential)) {
                 return Err("invalid instance identifier");
             }
-            if let Ok(receipts) = fs::metadata(&self.receipts_path) {
+            if let Some(journal) = &journal {
+                let receipts = journal.metadata().map_err(|_| "cannot inspect journal")?;
                 let key = fs::metadata(path).map_err(|_| "cannot inspect credential file")?;
                 if key.dev() == receipts.dev() && key.ino() == receipts.ino() {
                     return Err("receipts and credentials require separate files");
@@ -281,13 +344,19 @@ impl Config {
         }
         if let Some(f) = &self.fallback
             && f.provider == self.tier1.provider
-            && f.api_base == self.tier1.api_base
-            && f.instance_id == self.tier1.instance_id
+            && ((f.api_base()? == self.tier1.api_base()?
+                && f.instance_id == self.tier1.instance_id)
+                || f.deployment
+                    .as_ref()
+                    .zip(self.tier1.deployment.as_ref())
+                    .is_some_and(|(a, b)| a.os_volume_id.eq_ignore_ascii_case(&b.os_volume_id)))
         {
             return Err("fallback requires a distinct instance");
         }
         let p = &self.policy;
-        if p.reconcile_interval_s == 0
+        if p.response_header_timeout_s == 0
+            || p.stream_inactivity_s == 0
+            || p.reconcile_interval_s == 0
             || p.scheduling_timeout_s == 0
             || p.idle_stop_s == 0
             || p.tier0_slots == 0
