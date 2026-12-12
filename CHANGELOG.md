@@ -4,6 +4,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.128.0 (2026-12-12)
+
+- feat(arca): support tenants on Firecracker-only nodes (#548)
+- fix(images): handle early-close BrokenPipeError in live-bulletin test client (#544)
+
 ## 0.127.0 (2026-12-11)
 
 - feat(images): add generic arca-live-bulletin OCI image and publish workflow (#542)
