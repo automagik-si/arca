@@ -1,0 +1,663 @@
+use crate::{
+    Config, Result,
+    config::{Kind, Slot, private_file},
+    provider::{Inspection, Provider, ProviderClient, ProviderStatus},
+};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::Write,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use tokio::{
+    sync::{Notify, Semaphore},
+    time::Instant,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Idle,
+    Zombie,
+    Unschedulable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Stopped,
+    Unready,
+    Waking,
+    Ready,
+    Draining(Instant),
+    Sleeping,
+    SoftSleeping,
+    Stopping(Stop),
+}
+
+impl Phase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Unready => "unready",
+            Self::Waking => "waking",
+            Self::Ready => "ready",
+            Self::Draining(_) => "draining",
+            Self::Sleeping => "draining",
+            Self::SoftSleeping => "soft_sleeping",
+            Self::Stopping(_) => "stopping",
+        }
+    }
+}
+
+struct Rental {
+    phase: Phase,
+    billable: bool,
+    rate: f64,
+    id: String,
+    boot: Instant,
+    failed_since: Option<Instant>,
+    failures: u64,
+    scheduling_since: Option<Instant>,
+    started: bool,
+    wake_from_sleep: bool,
+    stop_sent: Option<Instant>,
+    wake_pending: bool,
+    retired: bool,
+    dry_reported: bool,
+}
+
+impl Rental {
+    fn new(slot: &Slot) -> Self {
+        Self {
+            phase: Phase::Unready,
+            billable: true,
+            rate: slot.dph_usd,
+            id: slot.instance_id.clone(),
+            boot: Instant::now(),
+            failed_since: None,
+            failures: 0,
+            scheduling_since: None,
+            started: false,
+            wake_from_sleep: false,
+            stop_sent: None,
+            wake_pending: false,
+            retired: false,
+            dry_reported: false,
+        }
+    }
+    fn reset_failures(&mut self) {
+        self.failed_since = None;
+        self.failures = 0;
+        self.dry_reported = false;
+    }
+    fn wake(&mut self) {
+        self.wake_from_sleep = self.phase == Phase::SoftSleeping;
+        self.phase = Phase::Waking;
+        self.boot = Instant::now();
+        self.scheduling_since = None;
+        self.started = false;
+        self.wake_pending = false;
+        self.reset_failures();
+    }
+}
+
+struct State {
+    rentals: Vec<Rental>,
+    selected: usize,
+    generation: u64,
+    activity: Instant,
+    floor_streams: usize,
+    burst_streams: usize,
+    floor_healthy: bool,
+    recent: VecDeque<Value>,
+    journal: File,
+}
+
+impl State {
+    fn idle(&self) -> Duration {
+        if self.floor_streams + self.burst_streams == 0 {
+            self.activity.elapsed()
+        } else {
+            Duration::ZERO
+        }
+    }
+    fn demand(&mut self) {
+        let r = &mut self.rentals[self.selected];
+        match r.phase {
+            Phase::Stopped if !r.retired => {
+                self.generation += 1;
+                r.wake();
+            }
+            Phase::SoftSleeping => r.wake(),
+            Phase::Stopping(_) | Phase::Sleeping => r.wake_pending = true,
+            Phase::Draining(_) if r.wake_from_sleep => {
+                r.phase = Phase::SoftSleeping;
+                r.wake();
+            }
+            Phase::Draining(_) => r.phase = Phase::Ready,
+            _ => {}
+        }
+    }
+    fn receipt(&mut self, event: &str, idx: usize, kind: Kind, saved: f64) -> Result<()> {
+        let r = &self.rentals[idx];
+        let receipt = json!({"event":event,"provider":kind.name(),"instance_id":r.id,"saved_dph_usd":saved,
+            "consecutive_failures":r.failures,"generation":self.generation,"billable":r.billable,
+            "timestamp_utc":chrono::Utc::now().to_rfc3339()});
+        let mut line = serde_json::to_vec(&receipt).map_err(|_| "cannot encode receipt")?;
+        line.push(b'\n');
+        self.journal
+            .write_all(&line)
+            .and_then(|_| self.journal.sync_data())
+            .map_err(|_| "cannot persist lifecycle receipt")?;
+        if self.recent.len() == 64 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(receipt);
+        Ok(())
+    }
+}
+
+pub(crate) struct Fabric {
+    pub cfg: Config,
+    pub upstream: Client,
+    control: Client,
+    providers: Vec<Provider>,
+    state: Mutex<State>,
+    pub slots: Arc<Semaphore>,
+    notify: Notify,
+}
+
+pub(crate) struct Lease {
+    pub fabric: Arc<Fabric>,
+    pub burst: Option<usize>,
+    pub permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut s = self.fabric.lock();
+        if self.burst.is_some() {
+            s.burst_streams -= 1;
+        } else {
+            s.floor_streams -= 1;
+        }
+        s.activity = Instant::now();
+    }
+}
+
+impl Fabric {
+    pub fn new(cfg: Config) -> Result<Arc<Self>> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = || {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .http1_only()
+                .connect_timeout(Duration::from_secs(5))
+        };
+        let upstream = client().build().map_err(|_| "cannot build proxy client")?;
+        let control = client()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| "cannot build control client")?;
+        let slots = Arc::new(Semaphore::new(cfg.policy.tier0_slots));
+        let burst = std::iter::once(&cfg.tier1).chain(cfg.fallback.iter());
+        let rentals = burst.clone().map(Rental::new).collect();
+        let providers = burst.map(|s| Provider::new(control.clone(), s)).collect();
+        let journal = private_file(&cfg.receipts_path, true)?;
+        Ok(Arc::new(Self {
+            cfg,
+            upstream,
+            control,
+            slots,
+            providers,
+            notify: Notify::new(),
+            state: Mutex::new(State {
+                rentals,
+                selected: 0,
+                generation: 0,
+                activity: Instant::now(),
+                floor_streams: 0,
+                burst_streams: 0,
+                floor_healthy: false,
+                recent: VecDeque::new(),
+                journal,
+            }),
+        }))
+    }
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("fabric state")
+    }
+    pub fn slot(&self, idx: usize) -> &Slot {
+        if idx == 0 {
+            &self.cfg.tier1
+        } else {
+            self.cfg.fallback.as_ref().expect("configured fallback")
+        }
+    }
+
+    pub fn status(&self) -> Value {
+        let s = self.lock();
+        let r = &s.rentals[s.selected];
+        let rate: f64 = s
+            .rentals
+            .iter()
+            .filter(|r| r.billable)
+            .map(|r| r.rate)
+            .sum();
+        json!({"tier0":{"state":if s.floor_healthy {"ready"} else {"unready"},"active_streams":s.floor_streams,"dph_usd":0.0,"billable":false},
+            "tier1":{"state":r.phase.label(),"active_streams":s.burst_streams,"dph_usd":rate,"billable":s.rentals.iter().any(|r| r.billable)},
+            "generation":s.generation,"idle_seconds":s.idle().as_secs_f64(),"active_streams":s.floor_streams+s.burst_streams,
+            "estimated_dph_usd":rate,"recent_receipts":s.recent})
+    }
+    pub fn ready(&self) -> bool {
+        self.lock().floor_healthy
+    }
+    pub fn admit(self: &Arc<Self>, heavy: bool) -> Lease {
+        let mut s = self.lock();
+        let idx = s.selected;
+        let phase = s.rentals[idx].phase;
+        let limit = self
+            .cfg
+            .policy
+            .wake_concurrency
+            .unwrap_or_else(|| self.cfg.policy.tier0_slots.saturating_mul(7).div_ceil(10));
+        if heavy
+            || s.floor_streams + 1 >= limit
+            || matches!(
+                phase,
+                Phase::Draining(_) | Phase::Sleeping | Phase::SoftSleeping
+            )
+        {
+            s.demand();
+            self.notify.notify_one();
+        }
+        let burst = (s.rentals[idx].phase == Phase::Ready).then_some(idx);
+        if burst.is_some() {
+            s.burst_streams += 1;
+        } else {
+            s.floor_streams += 1;
+        }
+        s.activity = Instant::now();
+        Lease {
+            fabric: self.clone(),
+            burst,
+            permit: None,
+        }
+    }
+    pub fn queue_pressure(&self) {
+        self.lock().demand();
+        self.notify.notify_one();
+    }
+
+    async fn health(&self, slot: &Slot) -> bool {
+        let health = format!("{}/health", slot.endpoint.trim_end_matches('/'));
+        for url in std::iter::once(health.as_str()).chain(slot.heartbeat_url.as_deref()) {
+            if !self
+                .control
+                .get(url)
+                .send()
+                .await
+                .is_ok_and(|r| r.status() == StatusCode::OK)
+            {
+                return false;
+            }
+        }
+        true
+    }
+    async fn readiness(&self, slot: &Slot) -> bool {
+        if !self.health(slot).await {
+            return false;
+        }
+        let base = slot.endpoint.trim_end_matches('/');
+        if let Some(model) = &slot.model {
+            let Ok(r) = self.control.get(format!("{base}/v1/models")).send().await else {
+                return false;
+            };
+            if r.status() != StatusCode::OK
+                || !r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v["data"]
+                            .as_array()
+                            .map(|a| a.iter().any(|m| m["id"].as_str() == Some(model)))
+                    })
+                    .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+        if slot.sleep_mode_enabled {
+            let base = slot
+                .dev_sleep_url
+                .as_ref()
+                .expect("validated")
+                .trim_end_matches('/');
+            let Ok(r) = self.control.get(format!("{base}/is_sleeping")).send().await else {
+                return false;
+            };
+            if r.status() != StatusCode::OK
+                || !r.json::<Value>().await.is_ok_and(|v| {
+                    v.as_bool() == Some(false) || v["is_sleeping"].as_bool() == Some(false)
+                })
+            {
+                return false;
+            }
+        }
+        if slot.canary {
+            let Ok(r)=self.control.post(format!("{base}/v1/chat/completions"))
+                .json(&json!({"model":slot.model,"messages":[{"role":"user","content":"ping"}],"max_tokens":16,"temperature":0}))
+                .send().await else {return false};
+            if r.status() != StatusCode::OK || !r.bytes().await.is_ok_and(|b| !b.is_empty()) {
+                return false;
+            }
+        }
+        true
+    }
+    async fn sleep_action(&self, slot: &Slot, sleep: bool) -> bool {
+        let base = slot
+            .dev_sleep_url
+            .as_ref()
+            .expect("validated")
+            .trim_end_matches('/');
+        let req = if sleep {
+            self.control
+                .post(format!("{base}/sleep?level=1"))
+                .json(&json!({"level":"1"}))
+        } else {
+            self.control.post(format!("{base}/wake_up"))
+        };
+        req.send().await.is_ok_and(|r| r.status().is_success())
+    }
+
+    pub async fn initialize(&self) {
+        for (idx, provider) in self.providers.iter().enumerate() {
+            if let Ok(info) = provider.inspect(self.slot(idx)).await {
+                let mut s = self.lock();
+                let r = &mut s.rentals[idx];
+                r.billable = !info.off(self.slot(idx).provider);
+                r.rate = info.rate;
+                r.id = info.id;
+                if !r.billable {
+                    r.phase = Phase::Stopped;
+                }
+            }
+        }
+        let healthy = self.health(&self.cfg.tier0).await;
+        self.lock().floor_healthy = healthy;
+    }
+
+    pub async fn run(&self) -> Result<()> {
+        let mut reconcile =
+            tokio::time::interval(Duration::from_secs(self.cfg.policy.reconcile_interval_s));
+        let mut scale = tokio::time::interval(Duration::from_millis(200));
+        reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        scale.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let watchdog = tokio::select! { _=reconcile.tick()=>true,_=scale.tick()=>false,_=self.notify.notified()=>false };
+            for idx in 0..self.providers.len() {
+                self.tick(idx, watchdog).await?;
+            }
+            if watchdog {
+                let healthy = self.health(&self.cfg.tier0).await;
+                self.lock().floor_healthy = healthy;
+            }
+        }
+    }
+
+    async fn tick(&self, idx: usize, watchdog: bool) -> Result<()> {
+        let slot = self.slot(idx);
+        let (phase, generation) = {
+            let mut s = self.lock();
+            let idle = s.idle();
+            let r = &mut s.rentals[idx];
+            let p = &self.cfg.policy;
+            match r.phase {
+                Phase::Ready | Phase::SoftSleeping
+                    if idle >= Duration::from_secs(p.idle_stop_s) =>
+                {
+                    r.phase = Phase::Draining(Instant::now());
+                }
+                Phase::Ready
+                    if slot.sleep_mode_enabled
+                        && p.soft_sleep_idle_s
+                            .is_some_and(|s| idle >= Duration::from_secs(s))
+                        && !idle.is_zero() =>
+                {
+                    r.phase = Phase::Sleeping
+                }
+                Phase::Draining(at)
+                    if idle >= Duration::from_secs(p.idle_stop_s)
+                        && at.elapsed() >= Duration::from_secs(p.drain_grace_s) =>
+                {
+                    r.phase = Phase::Stopping(Stop::Idle)
+                }
+                _ => {}
+            }
+            (r.phase, s.generation)
+        };
+        if phase == Phase::Sleeping {
+            let slept = self.sleep_action(slot, true).await;
+            let mut s = self.lock();
+            let r = &mut s.rentals[idx];
+            r.phase = if slept {
+                Phase::SoftSleeping
+            } else {
+                Phase::Ready
+            };
+            r.wake_from_sleep = slept;
+            if r.wake_pending && s.selected == idx {
+                s.demand();
+            }
+            return Ok(());
+        }
+        if !watchdog && !matches!(phase, Phase::Waking | Phase::Stopping(_)) {
+            return Ok(());
+        }
+        let provider = &self.providers[idx];
+        let Ok(info) = provider.inspect(slot).await else {
+            self.lock().rentals[idx].reset_failures();
+            return Ok(());
+        };
+        {
+            let mut s = self.lock();
+            if s.generation != generation || s.rentals[idx].phase != phase {
+                return Ok(());
+            }
+            let r = &mut s.rentals[idx];
+            r.id = info.id.clone();
+            if !info.off(slot.provider) {
+                r.rate = info.rate;
+            }
+            if !info.off(slot.provider) {
+                if !r.billable && phase == Phase::Stopped {
+                    r.boot = Instant::now();
+                }
+                r.billable = true;
+            } else if !matches!(phase, Phase::Waking | Phase::Stopping(_)) {
+                r.billable = false;
+                r.phase = Phase::Stopped;
+                r.reset_failures();
+                return Ok(());
+            }
+        }
+        match phase {
+            Phase::Stopping(reason) => self.stopping(idx, reason, &info).await?,
+            Phase::Waking => self.waking(idx, &info).await,
+            Phase::SoftSleeping | Phase::Draining(_) => {}
+            _ => self.watchdog(idx, phase, generation, &info).await?,
+        }
+        Ok(())
+    }
+
+    async fn waking(&self, idx: usize, info: &Inspection) {
+        let slot = self.slot(idx);
+        let (started, from_sleep) = {
+            let s = self.lock();
+            (s.rentals[idx].started, s.rentals[idx].wake_from_sleep)
+        };
+        if !started {
+            let ok = if from_sleep {
+                self.sleep_action(slot, false).await
+            } else if matches!(
+                info.status,
+                ProviderStatus::Stopped | ProviderStatus::Deleted | ProviderStatus::Exited
+            ) {
+                self.providers[idx].start(slot, info).await.is_ok()
+            } else {
+                info.status != ProviderStatus::Unknown
+            };
+            let mut s = self.lock();
+            let r = &mut s.rentals[idx];
+            if ok {
+                r.started = true;
+                r.billable = true;
+            } else {
+                r.phase = Phase::Unready;
+            }
+            return;
+        }
+        if info.status == ProviderStatus::Scheduling {
+            let mut s = self.lock();
+            let r = &mut s.rentals[idx];
+            if r.scheduling_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                >= Duration::from_secs(self.cfg.policy.scheduling_timeout_s)
+            {
+                r.phase = Phase::Stopping(Stop::Unschedulable);
+            }
+            return;
+        }
+        self.lock().rentals[idx].scheduling_since = None;
+        if info.status == ProviderStatus::Running && self.readiness(slot).await {
+            let mut s = self.lock();
+            let r = &mut s.rentals[idx];
+            r.phase = Phase::Ready;
+            r.wake_from_sleep = false;
+        } else {
+            let mut s = self.lock();
+            let r = &mut s.rentals[idx];
+            if r.boot.elapsed()
+                >= Duration::from_secs(
+                    self.cfg
+                        .policy
+                        .boot_grace_s
+                        .max(self.cfg.policy.scheduling_timeout_s),
+                )
+            {
+                r.phase = Phase::Unready;
+            }
+        }
+    }
+
+    async fn watchdog(
+        &self,
+        idx: usize,
+        phase: Phase,
+        generation: u64,
+        info: &Inspection,
+    ) -> Result<()> {
+        let slot = self.slot(idx);
+        let healthy = info.status == ProviderStatus::Running && self.health(slot).await;
+        let promote = healthy
+            && matches!(phase, Phase::Stopped | Phase::Unready)
+            && self.readiness(slot).await;
+        let mut s = self.lock();
+        if s.generation != generation || s.rentals[idx].phase != phase {
+            return Ok(());
+        }
+        let pinned = s.selected == idx && s.burst_streams > 0;
+        let idle = s.idle();
+        let r = &mut s.rentals[idx];
+        if healthy {
+            r.reset_failures();
+            if promote {
+                r.phase = Phase::Ready;
+            } else if matches!(phase, Phase::Unready | Phase::Stopped) {
+                r.phase = Phase::Unready;
+                if !pinned
+                    && idle >= Duration::from_secs(self.cfg.policy.idle_stop_s)
+                    && r.boot.elapsed() >= Duration::from_secs(self.cfg.policy.boot_grace_s)
+                {
+                    r.phase = Phase::Stopping(Stop::Idle);
+                }
+            }
+        } else {
+            r.phase = Phase::Unready;
+            if info.status != ProviderStatus::Running
+                || pinned
+                || r.boot.elapsed() < Duration::from_secs(self.cfg.policy.boot_grace_s)
+            {
+                r.reset_failures();
+                if slot.provider == Kind::Verda
+                    && info.status == ProviderStatus::Stopped
+                    && idle >= Duration::from_secs(self.cfg.policy.idle_stop_s)
+                    && r.boot.elapsed() >= Duration::from_secs(self.cfg.policy.boot_grace_s)
+                {
+                    r.phase = Phase::Stopping(Stop::Idle);
+                }
+                return Ok(());
+            }
+            r.failures = r.failures.saturating_add(1);
+            if r.failed_since.get_or_insert_with(Instant::now).elapsed()
+                >= Duration::from_secs(self.cfg.policy.zombie_grace_s)
+            {
+                if self.cfg.policy.dry_run {
+                    if !r.dry_reported {
+                        r.dry_reported = true;
+                        s.receipt("zombie_detected_dry_run", idx, slot.provider, 0.0)?;
+                    }
+                } else {
+                    r.phase = Phase::Stopping(Stop::Zombie);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn stopping(&self, idx: usize, reason: Stop, info: &Inspection) -> Result<()> {
+        let slot = self.slot(idx);
+        if !info.off(slot.provider) {
+            let retry = self.lock().rentals[idx]
+                .stop_sent
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+            if retry
+                && info.status != ProviderStatus::Unknown
+                && self.providers[idx].stop(slot, &info.id).await.is_ok()
+            {
+                self.lock().rentals[idx].stop_sent = Some(Instant::now());
+            }
+            return Ok(());
+        }
+        let mut s = self.lock();
+        let r = &mut s.rentals[idx];
+        let saved = r.rate;
+        r.billable = false;
+        r.phase = Phase::Stopped;
+        r.stop_sent = None;
+        let pending = r.wake_pending;
+        let event = match reason {
+            Stop::Idle => "tier1_auto_stopped",
+            Stop::Zombie => "zombie_auto_stopped",
+            Stop::Unschedulable => "slot_unschedulable",
+        };
+        r.retired = reason == Stop::Unschedulable;
+        s.receipt(event, idx, slot.provider, saved)?;
+        s.rentals[idx].reset_failures();
+        if reason == Stop::Unschedulable && idx == 0 && self.cfg.fallback.is_some() {
+            s.selected = 1;
+            s.demand();
+        } else if pending && s.selected == idx {
+            s.demand();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

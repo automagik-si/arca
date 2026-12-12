@@ -18,6 +18,7 @@ arca-alerts.workspace = true
 arca-api.workspace = true
 arca-approval.workspace = true
 arca-cx.workspace = true
+arca-gpu-fabric.workspace = true
 arca-hostnet.workspace = true
 arca-incus.workspace = true
 arca-kernel.workspace = true

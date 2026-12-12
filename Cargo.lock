@@ -100,6 +100,7 @@ dependencies = [
  "arca-approval",
  "arca-cx",
  "arca-fc-agent",
+ "arca-gpu-fabric",
  "arca-hostnet",
  "arca-incus",
  "arca-kernel",
@@ -239,6 +240,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "tokio",
+]
+
+[[package]]
+name = "arca-gpu-fabric"
+version = "0.127.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -3495,6 +3511,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

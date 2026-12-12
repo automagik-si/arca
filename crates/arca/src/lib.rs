@@ -20,6 +20,7 @@ pub mod cloudflare_api;
 pub mod cmd_adopt;
 pub mod cmd_call;
 mod cmd_fabric;
+mod cmd_gpu_fabric;
 pub mod cmd_host_network;
 pub mod cmd_init;
 pub mod cmd_link;
@@ -115,6 +116,8 @@ const USAGE: &str = "usage: arca <command>
   link join [--] <link> [--config <file>]
   link peers [--config <file>]
   link remove [--] <name> [--config <file>]
+  gpu-fabric check --config <file> [--mode mock]
+  gpu-fabric serve --config <file> [--mode mock]
   fabric check [--config <file>] [--json] [--render]
   fabric status [--config <file>] [--json]
   witness serve [--state-dir <dir>] [--name <name>] [--port <udp>] [--local-only] [--config <file>]
@@ -608,6 +611,7 @@ const COMMANDS: &[&str] = &[
     "watch",
     "metrics",
     "link",
+    "gpu-fabric",
     "fabric",
     "witness",
     "probe",
@@ -664,6 +668,7 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
         "call" => cmd_call::call(rest),
         "host-network" => cmd_host_network::host_network(rest),
         "link" => cmd_link::link(rest),
+        "gpu-fabric" => cmd_gpu_fabric::command(rest),
         "fabric" => cmd_fabric::fabric(rest),
         "witness" => cmd_witness::witness(rest),
         "probe" => cmd_probe::probe(rest),
