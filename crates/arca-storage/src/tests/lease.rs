@@ -275,7 +275,7 @@ fn file_store_survives_reopen_and_refuses_corrupt_or_missing_state() {
 
 #[test]
 fn concurrent_attach_can_dispatch_only_once_across_store_instances() {
-    use super::ceph::{IMAGE, INFO, MAPPINGS, cluster, scoped};
+    use super::ceph::{IMAGE, INFO, MAPPINGS, METADATA, STAMPED, cluster, scoped};
 
     struct ConcurrentRunner(Arc<FakeCommandRunner>);
 
@@ -284,6 +284,8 @@ fn concurrent_attach_can_dispatch_only_once_across_store_instances() {
             assert_eq!(program, "rbd");
             let stdout = if args == scoped(INFO) {
                 IMAGE
+            } else if args == scoped(METADATA) {
+                STAMPED
             } else if args == cluster(MAPPINGS) {
                 "[]"
             } else {

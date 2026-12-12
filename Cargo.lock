@@ -350,6 +350,7 @@ name = "arca-microvm"
 version = "0.129.0"
 dependencies = [
  "arca-fc-agent",
+ "arca-fc-helper",
  "arca-link",
  "arca-mvm-engine",
  "arca-storage",

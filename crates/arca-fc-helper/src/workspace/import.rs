@@ -2,7 +2,7 @@ use super::*;
 use std::os::unix::fs::FileTypeExt as _;
 
 const MIN_BYTES: u64 = 20 << 30;
-const IMPORT_META: &str = "arca.workspace-import";
+pub(super) const IMPORT_META: &str = "arca.workspace-import";
 
 pub(super) fn source_name(source: &str) -> Result<String, String> {
     if !source.starts_with("virtual-machine_") || !source.ends_with(".block") {

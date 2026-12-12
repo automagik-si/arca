@@ -10,7 +10,7 @@
 //! Configuring the tailnet listener takes a doctor token. `route_list` is a read.
 use super::*;
 use crate::desired_store::EntryChange;
-use crate::kernel::PendingRoute;
+use crate::kernel::{PendingRoute, RouteRecovery};
 use crate::route::{self, CloudflareIngress, EdgeRecord, Reach, Route, TailnetEdge};
 use crate::service::{ServiceConfig, ServiceGrant};
 use arca_incus::exec::{ExecCommand, ServiceFile};
@@ -219,15 +219,28 @@ impl ServiceHandler {
     ) -> Result<(), CallError> {
         let pending = {
             let kernel = lock(&self.kernel)?;
-            kernel
-                .unresolved_routes
-                .iter()
-                .filter(|(pending, ids)| {
-                    matches!(pending, PendingRoute::Host(name) if name == host)
-                        || ids.iter().any(|id| affected.contains(id))
-                })
-                .map(|(host, ids)| (host.clone(), ids.clone()))
-                .collect::<Vec<_>>()
+            let mut services: std::collections::BTreeSet<_> = affected.iter().cloned().collect();
+            // Divergent moves can link earlier observations for different hostnames.
+            loop {
+                let pending = kernel
+                    .unresolved_routes
+                    .iter()
+                    .filter(|(key, recovery)| {
+                        matches!(key, PendingRoute::Host(name) if name == host)
+                            || recovery.services.iter().any(|id| services.contains(id))
+                    })
+                    .map(|(key, recovery)| (key.clone(), recovery.clone()))
+                    .collect::<Vec<_>>();
+                let before = services.len();
+                services.extend(
+                    pending
+                        .iter()
+                        .flat_map(|(_, recovery)| recovery.services.iter().cloned()),
+                );
+                if before == services.len() {
+                    break pending;
+                }
+            }
         };
         if pending.is_empty() {
             return Ok(());
@@ -236,7 +249,9 @@ impl ServiceHandler {
             .iter()
             .filter(|(_, cfg)| {
                 cfg.backend.is_some()
-                    && pending.iter().any(|(_, ids)| ids.contains(&cfg.entry_id()))
+                    && pending
+                        .iter()
+                        .any(|(_, recovery)| recovery.services.contains(&cfg.entry_id()))
             })
             .map(|(_, cfg)| cfg)
             .collect::<Vec<_>>();
@@ -247,20 +262,31 @@ impl ServiceHandler {
         {
             let mut kernel = lock(&self.kernel)?;
             // Only a pending transaction can have an unconfirmed rollback rename.
-            let sync_rollback = pending
-                .iter()
-                .any(|(key, _)| matches!(key, PendingRoute::Host(_)));
+            let sync_rollback = pending.iter().any(|(_, recovery)| recovery.sync_rollback);
             if kernel.desired_disk_differs()
                 || (sync_rollback && kernel.restore_desired_disk().is_err())
             {
                 let mut ids = affected.to_vec();
-                ids.extend(pending.iter().flat_map(|(_, ids)| ids.iter().cloned()));
+                ids.extend(
+                    pending
+                        .iter()
+                        .flat_map(|(_, recovery)| recovery.services.iter().cloned()),
+                );
                 ids.sort_unstable();
                 ids.dedup();
                 kernel
                     .unresolved_routes
-                    .insert(PendingRoute::Host(host.into()), ids);
+                    .entry(PendingRoute::Host(host.into()))
+                    .or_default()
+                    .services = ids;
                 return Err(standalone_unresolved());
+            }
+            if sync_rollback {
+                for (key, _) in &pending {
+                    if let Some(recovery) = kernel.unresolved_routes.get_mut(key) {
+                        recovery.sync_rollback = false;
+                    }
+                }
             }
         }
         for cfg in workspaces {
@@ -304,9 +330,13 @@ impl ServiceHandler {
         let prior = {
             let mut kernel = lock(&self.kernel)?;
             if kernel.desired_disk_differs() {
-                kernel
-                    .unresolved_routes
-                    .insert(PendingRoute::Host(host.into()), ids);
+                kernel.unresolved_routes.insert(
+                    PendingRoute::Host(host.into()),
+                    RouteRecovery {
+                        services: ids,
+                        sync_rollback: false,
+                    },
+                );
                 return Err(standalone_unresolved());
             }
             kernel.entries().to_vec()
@@ -378,9 +408,13 @@ impl ServiceHandler {
             if confirmed && network_restored {
                 return Err(error);
             }
-            lock(&self.kernel)?
-                .unresolved_routes
-                .insert(PendingRoute::Host(host.into()), ids);
+            lock(&self.kernel)?.unresolved_routes.insert(
+                PendingRoute::Host(host.into()),
+                RouteRecovery {
+                    services: ids,
+                    sync_rollback: !confirmed,
+                },
+            );
             return Err(standalone_unresolved());
         }
         Ok(())

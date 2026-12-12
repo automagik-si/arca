@@ -14,6 +14,9 @@ path = "src/lib.rs"
 name = "arca-fc-helper"
 path = "src/main.rs"
 
+[features]
+test-support = []
+
 [dependencies]
 linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["loop_device", "std"] }
 rustix.workspace = true

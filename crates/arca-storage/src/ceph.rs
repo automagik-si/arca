@@ -141,6 +141,30 @@ impl CephRbdBackend {
         Ok(serde_json::from_str(&self.rbd(args)?)?)
     }
 
+    fn needs_owner_stamp(&self, image: &str, info: &ImageInfo) -> Result<bool, StorageError> {
+        let raw = self.rbd(&["image-meta", "list", image, "--format", "json"])?;
+        // rbd prints nothing on a successful listing of an empty metadata set.
+        let metadata: BTreeMap<String, String> = if raw.trim().is_empty() {
+            BTreeMap::new()
+        } else {
+            serde_json::from_str(&raw)?
+        };
+        match metadata.get("arca.owner").map(String::as_str) {
+            Some("arca-storage") => Ok(false),
+            None if !metadata.contains_key("arca.workspace-import")
+                && info
+                    .features
+                    .iter()
+                    .any(|feature| feature == "exclusive-lock") =>
+            {
+                Ok(true)
+            }
+            _ => Err(StorageError::InvalidResponse(
+                "RBD image lacks backend provenance",
+            )),
+        }
+    }
+
     fn mapped_device(&self, image: &str) -> Result<Option<PathBuf>, StorageError> {
         let mappings: Vec<MappedDevice> =
             serde_json::from_str(&self.command("rbd", &["device", "list", "--format", "json"])?)?;
@@ -312,10 +336,11 @@ impl StorageBackend for CephRbdBackend {
             info.mirror_role()?;
         }
         let mapped = self.mapped_device(&image)?;
+        let stamp = self.needs_owner_stamp(&image, &info)?;
         self.authority.authorize_promote(id, lease)?;
-        if self.config.mirror_interval.is_some()
-            && self.image_info(&image)?.mirror_role()? == VolumeRole::Secondary
-        {
+        let promote = self.config.mirror_interval.is_some()
+            && self.image_info(&image)?.mirror_role()? == VolumeRole::Secondary;
+        if promote {
             self.authority.check_time(lease)?;
             let mut args = vec!["mirror", "image", "promote", &image];
             if lease.fence_target_node_id.is_some() {
@@ -324,6 +349,21 @@ impl StorageBackend for CephRbdBackend {
             self.rbd(&args)?;
         }
         self.authority.check_time(lease)?;
+        if stamp {
+            if let Err(error) =
+                self.rbd(&["image-meta", "set", &image, "arca.owner", "arca-storage"])
+            {
+                return Err(if promote {
+                    with_rollback(
+                        error,
+                        self.rbd(&["mirror", "image", "demote", &image]).map(|_| ()),
+                    )
+                } else {
+                    error
+                });
+            }
+            self.authority.check_time(lease)?;
+        }
         if let Some(path) = mapped {
             return Ok(path);
         }
@@ -439,6 +479,8 @@ fn mapped_device_accepts_numeric_and_string_ids() {
 
 #[derive(Deserialize)]
 struct ImageInfo {
+    #[serde(default)]
+    features: Vec<String>,
     name: Option<String>,
     size: u64,
     mirroring: Option<ImageMirroring>,

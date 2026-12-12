@@ -59,13 +59,28 @@ pub(crate) enum PendingRoute {
     Workspace(String),
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct RouteRecovery {
+    pub(crate) services: Vec<String>,
+    pub(crate) sync_rollback: bool,
+}
+
+impl RouteRecovery {
+    pub(crate) fn workspace(id: String) -> Self {
+        Self {
+            services: vec![id],
+            sync_rollback: false,
+        }
+    }
+}
+
 /// The kernel of one node: its desired-state store, its reconciler, the approval verifier for delete plans, and the inert
 /// action proposals an owner may approve with a passkey.
 pub struct Kernel {
     pub(crate) workloads: Option<Arc<crate::workloads::Workloads>>,
     http_routes: Option<crate::http_ingress::Routes>,
     /// Standalone route transactions whose signed state or workspace firewall was not confirmed.
-    pub(crate) unresolved_routes: std::collections::BTreeMap<PendingRoute, Vec<String>>,
+    pub(crate) unresolved_routes: std::collections::BTreeMap<PendingRoute, RouteRecovery>,
     state_dir: PathBuf,
     store: DesiredStore,
     applied_seq: AppliedSeq,
@@ -255,7 +270,7 @@ impl Kernel {
             .map(|(entry, _)| {
                 (
                     PendingRoute::Workspace(entry.id.0.clone()),
-                    vec![entry.id.0],
+                    RouteRecovery::workspace(entry.id.0),
                 )
             })
             .collect();

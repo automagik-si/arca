@@ -21,7 +21,7 @@ static SCRATCH: AtomicU64 = AtomicU64::new(0);
 const KEY: &str = "0123456789abcdef";
 const BOOT: &str = "fedcba9876543210";
 
-/// A lab of the helper's folders, `dir`, inside a private top folder under `/tmp`, with its settings file.
+/// A lab of the helper's folders, `dir`, inside a private temporary folder, with its settings file.
 struct Lab {
     top: PathBuf,
     dir: PathBuf,
@@ -36,14 +36,14 @@ impl Lab {
         let top = (0..64)
             .map(|_| {
                 let n = SCRATCH.fetch_add(1, Ordering::SeqCst);
-                PathBuf::from("/tmp").join(format!("afh-{}-{n}", std::process::id()))
+                std::env::temp_dir().join(format!("afh-{}-{n}", std::process::id()))
             })
             .find_map(|top| match fs::DirBuilder::new().mode(0o700).create(&top) {
                 Ok(()) => Some(top),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
                 Err(error) => panic!("{}: {error}", top.display()),
             })
-            .expect("64 lab folder names under /tmp are all taken: remove the stale afh-* folders");
+            .expect("64 temporary lab folder names are all taken");
         let dir = top.join("lab");
         let lab = Self {
             settings: dir.join("firecracker.json"),

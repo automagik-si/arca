@@ -1171,3 +1171,274 @@ async fn failed_restore_cleanup_prevents_cold_boot_and_storage_demotion() {
         );
     }
 }
+
+/// The command runner and the helper read the same simulated RBD image. Only
+/// Ceph, block-device stat and the Firecracker/guest processes are fixtures.
+struct RbdImage {
+    image: String,
+    features: Vec<&'static str>,
+    metadata: serde_json::Map<String, Value>,
+    primary: bool,
+    mapped: bool,
+    mutations: Vec<&'static str>,
+}
+
+impl RbdImage {
+    fn info(&self) -> String {
+        json!({"name":self.image, "size":2097152, "features":self.features,
+            "mirroring":{"mode":"snapshot","state":"enabled","primary":self.primary}})
+        .to_string()
+    }
+
+    fn metadata(&self) -> String {
+        if self.metadata.is_empty() {
+            String::new()
+        } else {
+            json!(self.metadata).to_string()
+        }
+    }
+
+    fn mappings(&self, device: &str) -> String {
+        if !self.mapped {
+            return "[]".into();
+        }
+        json!([{"pool":"incus","namespace":"arca-workspaces","name":self.image,
+            "snap":"-", "device":device}])
+        .to_string()
+    }
+}
+
+#[derive(Clone)]
+struct RbdHost(Arc<Mutex<RbdImage>>);
+
+impl arca_storage::CommandRunner for RbdHost {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+    ) -> Result<arca_storage::CommandOutput, StorageError> {
+        assert_eq!(program, "rbd");
+        let args = args
+            .strip_prefix(&["--cluster", "ceph", "--id", "arca-workspaces"])
+            .unwrap();
+        let mut disk = self.0.lock().unwrap();
+        let image = disk.image.clone();
+        let stdout = match args
+            .strip_prefix(&["--pool", "incus", "--namespace", "arca-workspaces"])
+            .unwrap_or(args)
+        {
+            ["info", id, "--format", "json"] if *id == image => disk.info(),
+            ["image-meta", "list", id, "--format", "json"] if *id == image => disk.metadata(),
+            ["image-meta", "set", id, "arca.owner", "arca-storage"]
+                if *id == image && disk.primary =>
+            {
+                disk.metadata
+                    .insert("arca.owner".into(), json!("arca-storage"));
+                disk.mutations.push("stamp");
+                String::new()
+            }
+            ["device", "list", "--format", "json"] => disk.mappings(DEVICE),
+            ["mirror", "image", "promote", id] if *id == image => {
+                disk.primary = true;
+                disk.mutations.push("promote");
+                String::new()
+            }
+            ["map", id] if *id == image && disk.primary => {
+                disk.mapped = true;
+                disk.mutations.push("map");
+                DEVICE.into()
+            }
+            ["unmap", DEVICE] if disk.mapped => {
+                disk.mapped = false;
+                disk.mutations.push("unmap");
+                String::new()
+            }
+            ["mirror", "image", "demote", id] if *id == image && !disk.mapped => {
+                disk.primary = false;
+                disk.mutations.push("demote");
+                String::new()
+            }
+            _ => panic!("unexpected storage command {args:?}"),
+        };
+        Ok(arca_storage::CommandOutput {
+            status_code: 0,
+            stdout,
+            stderr: String::new(),
+        })
+    }
+}
+
+struct DeviceHelper {
+    host: RbdHost,
+    settings: arca_fc_helper::Settings,
+    mapped_path: &'static str,
+    servers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Helper for DeviceHelper {
+    fn run(&self, cmd: &Command) -> Result<String, LaunchError> {
+        panic!("unexpected helper command {cmd:?}");
+    }
+
+    fn launch_external(
+        &self,
+        cmd: WorkspaceCommand,
+    ) -> Result<String, arca_fc_helper::workspace::ExternalLaunchError<LaunchError>> {
+        use arca_fc_helper::workspace::{ExternalLaunchError, boot_device_fixture};
+        let disk = self.host.0.lock().unwrap();
+        let answer = boot_device_fixture(
+            &self.settings,
+            cmd,
+            &disk.mappings(self.mapped_path),
+            |args| {
+                assert!(args.contains(&disk.image.as_str()));
+                match args {
+                    ["image-meta", "list", ..] => Ok(disk.metadata()),
+                    ["info", ..] => Ok(disk.info()),
+                    _ => panic!("unexpected helper command {args:?}"),
+                }
+            },
+            |path| match path.to_str() {
+                Some(DEVICE) => Ok(7),
+                Some("/dev/rbd8") => Ok(8),
+                _ => panic!("unexpected block device {path:?}"),
+            },
+        )
+        .map_err(|error| match error {
+            ExternalLaunchError::Refused(reason) => {
+                ExternalLaunchError::Refused(LaunchError(reason))
+            }
+            ExternalLaunchError::Failed(reason) => ExternalLaunchError::Failed(LaunchError(reason)),
+        })?;
+        let value: Value = serde_json::from_str(&answer).unwrap();
+        let root = Path::new(value["root"].as_str().unwrap());
+        self.servers.lock().unwrap().extend([
+            firecracker_socket(
+                root,
+                boot_calls(&workspace_tap(ID), true),
+                Events::default(),
+            ),
+            guest_socket(root, agent_requests(), Events::default(), || {}),
+        ]);
+        Ok(answer)
+    }
+}
+
+#[tokio::test]
+async fn ceph_takeover_checks_provenance_before_claiming_the_mapped_disk() {
+    use arca_storage::{CephRbdBackend, CephRbdConfig};
+    for (owner, exclusive_lock, imported, mapped_path) in [
+        (None, true, false, DEVICE),
+        (Some("arca-storage"), true, false, DEVICE),
+        (None, false, false, DEVICE),
+        (None, true, true, DEVICE),
+        (Some("other"), true, false, DEVICE),
+        (Some("arca-storage"), true, false, "/dev/rbd8"),
+    ] {
+        let dir = TestDir::new();
+        let witness = Witness::new(&dir.0);
+        let node = SecretKey::from_bytes(&[4; 32]).public();
+        let lease = witness.claim(node, 0, None, 10_000);
+        let clock = Arc::new(FakeClock::default());
+        clock.set(lease.issued_at_ms);
+        let mut disk = RbdImage {
+            image: format!("ws-{ID}"),
+            features: vec!["layering"],
+            metadata: Default::default(),
+            primary: false,
+            mapped: false,
+            mutations: Vec::new(),
+        };
+        if exclusive_lock {
+            disk.features.push("exclusive-lock");
+        }
+        if let Some(owner) = owner {
+            disk.metadata.insert("arca.owner".into(), json!(owner));
+        }
+        if imported {
+            disk.metadata
+                .insert("arca.workspace-import".into(), json!("snapshot"));
+        }
+        let host = RbdHost(Arc::new(Mutex::new(disk)));
+        let storage = CephRbdBackend::new(
+            CephRbdConfig {
+                mirror_interval: Some("1m".into()),
+                ..Default::default()
+            },
+            witness.storage(node, clock, Events::default()).authority,
+            Arc::new(host.clone()),
+        )
+        .unwrap();
+        let helper = Arc::new(DeviceHelper {
+            host: host.clone(),
+            settings: arca_fc_helper::Settings {
+                firecracker: "fc".into(),
+                jailer: "jailer".into(),
+                jails: dir.0.join("j"),
+                store: dir.0.join("store"),
+                images: dir.0.join("images"),
+                uid_base: 1000,
+                gid: 1000,
+                workspace_storage: Default::default(),
+            },
+            mapped_path,
+            servers: Default::default(),
+        });
+        let mut plan = plan(lease, None);
+        plan.snapshot_key = None;
+        let net = plan.network.clone();
+        let result = tokio::task::spawn_blocking({
+            let helper = helper.clone();
+            move || execute_takeover(&storage, helper.as_ref(), plan)
+        })
+        .await
+        .unwrap();
+        let marker = helper.settings.jails.join("arca-workspace-disks").join(ID);
+        let jail = helper
+            .settings
+            .jail(&format!("ws-{}", ID.trim_start_matches("svc_")));
+        let servers = std::mem::take(&mut *helper.servers.lock().unwrap());
+        for server in servers {
+            server.await.unwrap();
+        }
+        let mut disk = host.0.lock().unwrap();
+        if !exclusive_lock || imported || owner == Some("other") {
+            assert!(
+                matches!(result, Err(TakeoverError::Storage(_))),
+                "{result:?}"
+            );
+            assert!(disk.mutations.is_empty());
+            assert!(!disk.primary && !disk.mapped);
+            // A direct BootDevice on an already mapped legacy disk must refuse independently.
+            disk.mapped = true;
+            drop(disk);
+            let error = helper
+                .launch_external(WorkspaceCommand::BootDevice {
+                    id: ID.into(),
+                    kernel: "kernel".into(),
+                    rootfs: "workspace.ext4".into(),
+                    device: DEVICE.into(),
+                    network: net,
+                })
+                .unwrap_err();
+            assert!(
+                matches!(error, arca_fc_helper::workspace::ExternalLaunchError::Refused(why)
+                if why.0.contains("lacks backend provenance"))
+            );
+        } else if mapped_path != DEVICE {
+            assert!(
+                matches!(result, Err(TakeoverError::Launch(ref why)) if why.0.contains("different RBD disk"))
+            );
+            assert_eq!(disk.mutations, ["promote", "map", "unmap", "demote"]);
+            assert!(!disk.primary && !disk.mapped);
+        } else {
+            assert_eq!(result.unwrap().root, jail.join("root"));
+            assert!(disk.mapped && disk.primary);
+            assert_eq!(disk.metadata["arca.owner"], "arca-storage");
+            assert_eq!(disk.mutations.contains(&"stamp"), owner.is_none());
+            assert_eq!(fs::read(marker).unwrap(), b"backend");
+            continue;
+        }
+        assert!(!marker.exists() && !jail.exists());
+    }
+}

@@ -21,6 +21,8 @@ const CREATE: &[&str] = &[
     "layering,exclusive-lock",
     "ws-vm",
 ];
+pub(super) const METADATA: &[&str] = &["image-meta", "list", "ws-vm", "--format", "json"];
+pub(super) const STAMPED: &str = r#"{"arca.owner":"arca-storage"}"#;
 const OWNER: &[&str] = &["image-meta", "set", "ws-vm", "arca.owner", "arca-storage"];
 const ENABLE: &[&str] = &["mirror", "image", "enable", "ws-vm", "snapshot"];
 const SCHEDULE: &[&str] = &[
@@ -160,6 +162,7 @@ fn takeover_blocklists_every_matching_watcher_and_confirms_before_forced_promoti
         [
             Invocation::ok("rbd", &scoped(INFO), SECONDARY_INFO),
             Invocation::ok("rbd", &cluster(MAPPINGS), WRONG_MAPPINGS),
+            Invocation::ok("rbd", &scoped(METADATA), STAMPED),
         ]
     };
     let mut script = Vec::from(precheck());
@@ -284,12 +287,47 @@ fn fence_checks_unknown_peer_self_addresses_and_unconfirmed_entries() {
 }
 
 #[test]
+fn upgrading_an_unmarked_mirror_requires_authorization_and_rolls_back_a_failed_stamp() {
+    let id = volume("vm");
+    let mut info: serde_json::Value = serde_json::from_str(SECONDARY_INFO).unwrap();
+    info["features"] = serde_json::json!(["layering", "exclusive-lock"]);
+    let info = info.to_string();
+    let precheck = || {
+        [
+            Invocation::ok("rbd", &scoped(INFO), &info),
+            Invocation::ok("rbd", &cluster(MAPPINGS), "[]"),
+            Invocation::ok("rbd", &scoped(METADATA), ""),
+        ]
+    };
+    let mut script = Vec::from(precheck());
+    script.extend(precheck());
+    script.extend([
+        Invocation::ok("rbd", &scoped(INFO), &info),
+        Invocation::ok("rbd", &scoped(&["mirror", "image", "promote", "ws-vm"]), ""),
+        Invocation::failed("rbd", &scoped(OWNER)),
+        Invocation::ok("rbd", &scoped(&["mirror", "image", "demote", "ws-vm"]), ""),
+    ]);
+    let runner = FakeCommandRunner::new(script);
+    let backend = backend(config(true), runner.clone());
+    assert!(matches!(
+        backend.attach_primary(&id, &lease(&id, 2, 2, Some(3))),
+        Err(StorageError::FenceRequired { .. })
+    ));
+    assert!(matches!(
+        backend.attach_primary(&id, &lease(&id, 1, 2, None)),
+        Err(StorageError::CommandFailed { .. })
+    ));
+    runner.assert_complete();
+}
+
+#[test]
 fn bootstrap_never_forces_and_bad_device_paths_consume_the_accepted_epoch() {
     let id = volume("vm");
     let lease = lease(&id, 1, 2, None);
     let runner = FakeCommandRunner::new([
         Invocation::ok("rbd", &scoped(INFO), SECONDARY_INFO),
         Invocation::ok("rbd", &cluster(MAPPINGS), MAPPED),
+        Invocation::ok("rbd", &scoped(METADATA), STAMPED),
         Invocation::ok("rbd", &scoped(INFO), SECONDARY_INFO),
         Invocation::ok("rbd", &scoped(&["mirror", "image", "promote", "ws-vm"]), ""),
     ]);
@@ -321,9 +359,11 @@ fn bootstrap_never_forces_and_bad_device_paths_consume_the_accepted_epoch() {
         let runner = FakeCommandRunner::new([
             Invocation::ok("rbd", &scoped(INFO), IMAGE),
             Invocation::ok("rbd", &cluster(MAPPINGS), "[]"),
+            Invocation::ok("rbd", &scoped(METADATA), STAMPED),
             Invocation::ok("rbd", &scoped(&["map", "ws-vm"]), path),
             Invocation::ok("rbd", &scoped(INFO), IMAGE),
             Invocation::ok("rbd", &cluster(MAPPINGS), "[]"),
+            Invocation::ok("rbd", &scoped(METADATA), STAMPED),
         ]);
         let backend = backend(config(false), runner.clone());
         assert!(
@@ -347,6 +387,7 @@ fn attach_and_demote_ignore_snapshot_when_no_image_is_mapped() {
     let runner = FakeCommandRunner::new([
         Invocation::ok("rbd", &scoped(INFO), IMAGE),
         Invocation::ok("rbd", &cluster(MAPPINGS), SNAPSHOT_MAPPED),
+        Invocation::ok("rbd", &scoped(METADATA), STAMPED),
         Invocation::ok("rbd", &scoped(&["map", "ws-vm"]), "/dev/rbd7\n"),
         Invocation::ok("rbd", &cluster(MAPPINGS), SNAPSHOT_MAPPED),
     ]);
@@ -372,6 +413,7 @@ fn attach_and_demote_select_only_image_when_snapshot_is_also_mapped() {
     let runner = FakeCommandRunner::new([
         Invocation::ok("rbd", &scoped(INFO), IMAGE),
         Invocation::ok("rbd", &cluster(MAPPINGS), &mappings),
+        Invocation::ok("rbd", &scoped(METADATA), STAMPED),
         Invocation::ok("rbd", &cluster(MAPPINGS), &mappings),
         Invocation::ok("rbd", &cluster(&["unmap", "/dev/rbd7"]), ""),
         Invocation::ok("rbd", &cluster(MAPPINGS), SNAPSHOT_MAPPED),
@@ -563,6 +605,7 @@ fn already_primary_image_is_mapped_while_mirror_daemon_is_down() {
         Invocation::ok("rbd", &scoped(MIRROR), DOWN_STATUS),
         Invocation::ok("rbd", &scoped(INFO), PRIMARY_INFO),
         Invocation::ok("rbd", &cluster(MAPPINGS), WRONG_MAPPINGS),
+        Invocation::ok("rbd", &scoped(METADATA), STAMPED),
         Invocation::ok("rbd", &scoped(INFO), PRIMARY_INFO),
         Invocation::ok("rbd", &scoped(&["map", "ws-vm"]), "/dev/rbd8\n"),
     ]);
@@ -587,6 +630,7 @@ fn transient_ceph_precheck_failures_leave_the_promotion_epoch_available() {
         Invocation::failed("rbd", &cluster(MAPPINGS)),
         Invocation::ok("rbd", &scoped(INFO), IMAGE),
         Invocation::ok("rbd", &cluster(MAPPINGS), MAPPED),
+        Invocation::ok("rbd", &scoped(METADATA), STAMPED),
         Invocation::ok("rbd", &scoped(INFO), IMAGE),
         Invocation::ok("rbd", &cluster(MAPPINGS), MAPPED),
     ]);

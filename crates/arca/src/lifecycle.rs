@@ -269,7 +269,9 @@ impl InstanceLifecycle {
             let key = crate::kernel::PendingRoute::Workspace(id.clone());
             let mut kernel = kernel.lock().unwrap_or_else(PoisonError::into_inner);
             if let Err(error) = result {
-                kernel.unresolved_routes.insert(key, vec![id]);
+                kernel
+                    .unresolved_routes
+                    .insert(key, crate::kernel::RouteRecovery::workspace(id));
                 return Err(error);
             }
             kernel.unresolved_routes.remove(&key);

@@ -986,11 +986,38 @@ fn existing_mapping(image: &str) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-fn backend_owner(image: &str) -> Result<String, String> {
+fn backend_image(
+    image: &str,
+    rbd: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<bool, String> {
     let mut args = rbd_args("image-meta", image).to_vec();
-    args.insert(1, "get");
-    args.push("arca.owner");
-    capture("rbd", &args)
+    args.insert(1, "list");
+    args.extend(["--format", "json"]);
+    let raw = rbd(&args)?;
+    let metadata: BTreeMap<String, String> = if raw.trim().is_empty() {
+        BTreeMap::new()
+    } else {
+        serde_json::from_str(&raw).map_err(|error| error.to_string())?
+    };
+    if let Some(owner) = metadata.get("arca.owner") {
+        return Ok(owner == "arca-storage");
+    }
+    if metadata.contains_key(import::IMPORT_META) {
+        return Ok(false);
+    }
+    let mut args = rbd_args("info", image).to_vec();
+    args.extend(["--format", "json"]);
+    #[derive(Deserialize)]
+    struct ImageInfo {
+        name: String,
+        features: Vec<String>,
+    }
+    let info: ImageInfo = serde_json::from_str(&rbd(&args)?).map_err(|error| error.to_string())?;
+    Ok(info.name == image
+        && info
+            .features
+            .iter()
+            .any(|feature| feature == "exclusive-lock"))
 }
 
 fn check_external_device(
@@ -998,7 +1025,7 @@ fn check_external_device(
     id: &str,
     device: &Path,
     mapping: impl FnOnce(&str) -> Result<Option<PathBuf>, String>,
-    provenance: impl FnOnce(&str) -> Result<String, String>,
+    provenance: impl FnOnce(&str) -> Result<bool, String>,
     read_device: impl Fn(&Path) -> Result<u64, String>,
 ) -> Result<u64, String> {
     let owner = ownership.owner()?;
@@ -1009,10 +1036,7 @@ fn check_external_device(
     }
     let image = format!("ws-{id}");
     let mapped = mapping(&image)?;
-    if mapped.is_some()
-        && owner.is_none()
-        && !provenance(&image).is_ok_and(|owner| owner.trim_end() == "arca-storage")
-    {
+    if mapped.is_some() && !provenance(&image).unwrap_or(false) {
         return Err(
             "workspace RBD disk lacks backend provenance; refusing an external-device operation"
                 .into(),
@@ -1041,7 +1065,7 @@ fn launch_external(
         id,
         device,
         existing_mapping,
-        backend_owner,
+        |image| backend_image(image, |args| capture("rbd", args)),
         external_rdev,
         |root, rdev| {
             let name = name(id);
@@ -1070,7 +1094,7 @@ fn with_external_jail(
     id: &str,
     device: &Path,
     mapping: impl FnOnce(&str) -> Result<Option<PathBuf>, String>,
-    provenance: impl FnOnce(&str) -> Result<String, String>,
+    provenance: impl FnOnce(&str) -> Result<bool, String>,
     read_device: impl Fn(&Path) -> Result<u64, String>,
     launch: impl FnOnce(&Path, u64) -> Result<(), String>,
 ) -> Result<String, ExternalLaunchError<String>> {
@@ -1092,6 +1116,33 @@ fn with_external_jail(
     let (root, _lock) = make_jail(settings, MARK, &name, || Ok(()), || ())?;
     launch(&root, rdev).map_err(ExternalLaunchError::Failed)?;
     Ok(json!({ "root": root }).to_string())
+}
+
+/// Run BootDevice admission and jail creation against an unprivileged host fixture.
+#[cfg(feature = "test-support")]
+pub fn boot_device_fixture(
+    settings: &Settings,
+    command: WorkspaceCommand,
+    mappings: &str,
+    rbd: impl Fn(&[&str]) -> Result<String, String>,
+    read_device: impl Fn(&Path) -> Result<u64, String>,
+) -> Result<String, ExternalLaunchError<String>> {
+    let WorkspaceCommand::BootDevice { id, device, .. } = command else {
+        panic!("expected BootDevice")
+    };
+    with_external_jail(
+        settings,
+        &id,
+        &device,
+        |image| {
+            mapped_device(image, mappings, true)?
+                .map(Some)
+                .ok_or("fixture image is unmapped".into())
+        },
+        |image| backend_image(image, rbd),
+        read_device,
+        |_, _| Ok(()),
+    )
 }
 
 fn install_cold_images(
@@ -1398,13 +1449,22 @@ mod tests {
                 {"pool":POOL, "namespace":NAMESPACE, "name":image, "snap":"-", "device":"/dev/rbd7"}
             ]).to_string(), true)
         };
-        let run = |device: &str, owner: &str| {
+        let run = |device: &str, metadata: &str| {
             with_external_jail(
                 &settings,
                 id,
                 Path::new(device),
                 mapping,
-                |_| Ok(owner.into()),
+                |image| {
+                    backend_image(image, |args| match args {
+                        ["image-meta", "list", ..] => Ok(metadata.into()),
+                        ["info", ..] => Ok(
+                            json!({"name": image, "features": ["layering", "exclusive-lock"]})
+                                .to_string(),
+                        ),
+                        _ => panic!("unexpected RBD command {args:?}"),
+                    })
+                },
                 |path| Ok(if path == Path::new("/dev/rbd7") { 7 } else { 8 }),
                 |root, rdev| {
                     assert!(root.is_dir());
@@ -1414,11 +1474,11 @@ mod tests {
             )
         };
         assert!(matches!(
-            run("/dev/rbd8", "arca-storage"),
+            run("/dev/rbd8", r#"{"arca.owner":"arca-storage"}"#),
             Err(ExternalLaunchError::Refused(_))
         ));
         assert!(matches!(
-            run("/dev/rbd7", ""),
+            run("/dev/rbd7", r#"{"arca.owner":""}"#),
             Err(ExternalLaunchError::Refused(_))
         ));
         assert!(
@@ -1429,7 +1489,8 @@ mod tests {
                 .is_none()
         );
         assert!(!settings.jail(&name(id)).exists());
-        run("/dev/rbd7", "arca-storage").unwrap();
+        // No owner metadata on a pre-upgrade storage-backend image.
+        run("/dev/rbd7", "").unwrap();
         assert!(matches!(
             DiskOwnership::lock(&settings, id).unwrap().owner(),
             Ok(Some(DiskOwner::Backend))

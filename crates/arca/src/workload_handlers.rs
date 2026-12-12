@@ -727,6 +727,8 @@ pub(crate) fn power(
     // The entry key is reused by an app made again under the name; its stable id is not.
     let claimed = (cfg.entry_id(), cfg.id.clone());
     let _claim = claim_app(&node, &cfg)?;
+    node.check_stop(&claimed.0, action != ActionKind::InstanceStart)
+        .map_err(service_refused)?;
     #[cfg(test)]
     claimed_pause();
     let writes = write_gate(kernel);
@@ -5943,6 +5945,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stalled_helper_end_releases_the_power_gate_at_the_stop_deadline() {
+        stop_with_paused_end(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_end_after_the_stop_deadline_can_be_retried() {
+        stop_with_paused_end(true).await;
+    }
+
+    async fn stop_with_paused_end(fail_end: bool) {
         let rig = zero_rig(zero_policy(), false);
         rig.create_tenant(TENANT_A).unwrap();
         let tenant = tenant_caller(TENANT_A);
@@ -5952,8 +5963,10 @@ mod tests {
         rig.result("instance_start", target.clone(), &tenant);
         let id = service::entry_id(Some(TENANT_A), "web");
         let (reached, resume) = rig.helper.gate("end");
+        rig.helper.fail_ends(u32::from(fail_end));
         let stop = rig.handler("instance_stop");
-        let stopped = tokio::task::spawn_blocking(move || stop.call(target, &tenant));
+        let stop_args = target.clone();
+        let stopped = tokio::task::spawn_blocking(move || stop.call(stop_args, &tenant));
         tokio::task::block_in_place(|| reached.recv_timeout(Duration::from_secs(3))).unwrap();
         let error = tokio::time::timeout(Duration::from_secs(17), stopped)
             .await
@@ -5962,7 +5975,49 @@ mod tests {
             .unwrap_err();
         assert!(error.refusal().unwrap().1.contains("stop deadline"));
         assert!(rig.kernel.lock().unwrap().write_gate().try_lock().is_ok());
+        let start = rig.handler("instance_start");
+        let start_args = target.clone();
+        let started =
+            tokio::task::spawn_blocking(move || start.call(start_args, &tenant_caller(TENANT_A)));
+        let error = tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.refusal().unwrap().1.contains("already stopping"));
+        let write = rig.handler("tenant_create");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                write.call(
+                    json!({"id":TENANT_B, "label":"Example"}),
+                    &Caller {
+                        tools: Some(vec!["tenant_create".into()]),
+                        ..doctor()
+                    },
+                )
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
         drop(resume);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rig.node.check_stop(&id, true).is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if fail_end {
+            let error = rig
+                .call("instance_start", target.clone(), &tenant_caller(TENANT_A))
+                .unwrap_err();
+            assert!(error.refusal().unwrap().1.contains("teardown failed"));
+            assert_eq!(rig.helper.jails().len(), 1);
+            rig.result("instance_stop", target, &tenant_caller(TENANT_A));
+        }
         rig.node.with_app_io_held(&id, || ()).await;
         assert!(rig.node.app_address(&id).is_none());
         assert!(rig.helper.jails().is_empty());
@@ -6117,8 +6172,8 @@ mod tests {
                 let _ = restarting.await;
                 panic!("tenant restart was held by open ingress streams after the grace period");
             }
-            assert!(restarted.unwrap().unwrap().unwrap_err().refusal().unwrap().1.contains("stop deadline"));
-            assert!(started.elapsed() >= Duration::from_secs(15));
+            assert_eq!(restarted.unwrap().unwrap().unwrap()["status"], "running");
+            assert!(started.elapsed() >= Duration::from_secs(10));
             assert!(rig.kernel.lock().unwrap().write_gate().try_lock().is_ok());
             sse.read_to_end(&mut buffered).await.unwrap();
             assert_eq!(sse_upstream.read(&mut [0; 1]).await.unwrap(), 0);
@@ -6128,15 +6183,11 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), upload.read_to_end(&mut upload_reply)).await.unwrap().unwrap();
             assert!(upload_reply.is_empty() || upload_reply.starts_with(b"HTTP/1.1 503"));
             assert_eq!(upload_upstream.read(&mut [0; 1]).await.unwrap(), 0);
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while rig.node.app_address(&id).is_some() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                rig.node.with_app_io_held(&id, || ()).await;
-            }).await.unwrap();
-            assert!(rig.helper.jails().is_empty());
-            rig.result("instance_start", target.clone(), &tenant_caller(TENANT_A));
+            assert!(rig.node.app_address(&id).is_some());
+            assert_eq!(rig.helper.jails().len(), 1);
             rig.result("instance_stop", target, &tenant_caller(TENANT_A));
+            assert!(rig.node.app_address(&id).is_none());
+            assert!(rig.helper.jails().is_empty());
             request().await.read_exact(&mut status).await.unwrap();
             assert_eq!(&status, b"HTTP/1.1 503");
             serving.abort();
@@ -6848,6 +6899,15 @@ mod tests {
         rig.result("service_create", json!({
             "tenant":TENANT_A,"name":"workspace","template":crate::workspace::TEMPLATE,"start":false
         }), &tenant);
+        rig.result(
+            "service_secret_set",
+            json!({
+                "tenant":TENANT_A,"name":"workspace","key":"APP_TOKEN","value":"fixture-value"
+            }),
+            &tenant,
+        );
+        let power = json!({"tenant":TENANT_A,"service":"workspace"});
+        rig.result("instance_start", power.clone(), &tenant);
         rig.result("service_create", app_args(TENANT_A, "web"), &tenant);
         let who = doctor();
         let host = "workspace.example.com";
@@ -6859,6 +6919,7 @@ mod tests {
         rig.result("route_add", add(host, "workspace"), &who);
         let existing = add("web.example.com", "web");
         rig.result("route_add", existing.clone(), &who);
+        let helper = rig.helper.clone();
         let rig = rig.reopen_with(zero_config(zero_policy(), true, "apps"));
         let source = service::entry_id(Some(TENANT_A), "workspace");
         let dest = service::entry_id(Some(TENANT_A), "web");
@@ -6887,10 +6948,23 @@ mod tests {
         let mut ids = vec![source, dest];
         ids.sort();
         assert_eq!(
-            rig.kernel.lock().unwrap().unresolved_routes[&PendingRoute::Host(host.into())],
+            rig.kernel.lock().unwrap().unresolved_routes[&PendingRoute::Host(host.into())].services,
             ids
         );
-        refuses(existing);
+        refuses(existing.clone());
+        rig.kernel.lock().unwrap().restore_desired_disk().unwrap();
+        let calls = helper.commands().len();
+        crate::desired_store::AFTER_RENAME_FAULTS.set(1);
+        rig.result("route_add", existing.clone(), &who);
+        assert_eq!(crate::desired_store::AFTER_RENAME_FAULTS.replace(0), 1);
+        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
+        assert!(helper.commands()[calls..].iter().any(|cmd| matches!(cmd,
+            Command::Workspace(WorkspaceCommand::Network(_, net)) if net.routed_tcp_ports == [8080])));
+        assert!(rig.kernel.lock().unwrap().unresolved_routes.is_empty());
+        let calls = helper.commands().len();
+        rig.result("route_add", existing, &who);
+        assert_eq!(helper.commands().len(), calls);
+        rig.result("instance_stop", power, &tenant);
         crate::workspace::TEST_HELPER.set(None);
     }
 

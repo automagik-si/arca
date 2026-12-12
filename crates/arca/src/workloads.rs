@@ -199,6 +199,8 @@ pub(crate) struct Workloads {
     function: Option<Arc<Pool>>,
     state: PathBuf,
     live: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Live>>>>,
+    // Independent of the guest I/O mutex, which End may hold past the caller's deadline.
+    stops: Mutex<BTreeMap<String, StopState>>,
     // An entry represents a running app. Readers never take the guest I/O lock.
     observed_apps: Arc<Mutex<BTreeMap<String, std::net::Ipv4Addr>>>,
     registered: Mutex<BTreeSet<String>>,
@@ -211,6 +213,11 @@ pub(crate) struct Workloads {
     listen: SocketAddr,
     pub(crate) router: Router,
     images: ImageSource,
+}
+
+enum StopState {
+    Running,
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -341,6 +348,7 @@ impl Workloads {
             function,
             state: cfg.state_dir.clone(),
             live: Mutex::default(),
+            stops: Mutex::default(),
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
@@ -370,6 +378,7 @@ impl Workloads {
             function: None,
             state,
             live: Mutex::default(),
+            stops: Mutex::default(),
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
@@ -395,6 +404,7 @@ impl Workloads {
             function: None,
             state,
             live: Mutex::default(),
+            stops: Mutex::default(),
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
@@ -748,6 +758,7 @@ impl Workloads {
         cancel: Option<&CancellationToken>,
     ) -> Result<IpAddr, String> {
         let id = config.entry_id();
+        self.check_stop(&id, false)?;
         let live = self.live(&id);
         let mut state = live.lock_owned().await;
         config.ensure_not_removing()?;
@@ -976,6 +987,16 @@ impl Workloads {
         ))
     }
 
+    pub(crate) fn check_stop(&self, id: &str, can_retry: bool) -> Result<(), String> {
+        match self.stops.lock().expect("app stops lock").get(id) {
+            Some(StopState::Running) => Err("the app is already stopping".into()),
+            Some(StopState::Failed(error)) if !can_retry => {
+                Err(format!("app teardown failed ({error}); retry the stop"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn stop_app(self: &Arc<Self>, id: &str) -> Result<(), String> {
         self.handle.block_on(self.stop_app_after(id, CONTROL))
     }
@@ -984,20 +1005,20 @@ impl Workloads {
     /// are torn down.
     async fn stop_app_after(self: &Arc<Self>, id: &str, grace: Duration) -> Result<(), String> {
         let until = tokio::time::Instant::now() + grace;
-        let live = self.live(id);
-        // Keep our place in the live mutex queue even when activation outlasts the caller.
-        let mut acquire = Box::pin(live.clone().lock_owned());
-        let acquired = tokio::time::timeout_at(until, &mut acquire).await;
-        let node = self.clone();
-        let app_id = id.to_owned();
-        let stop = self.handle.spawn(async move {
-            let mut state = match acquired {
-                Ok(state) => state,
-                Err(_) => acquire.await,
-            };
-            if state.stopping {
+        // Reserve the last third for cancelling streams, guest Drain and helper End.
+        let force_at = until - grace / 3;
+        {
+            let mut stops = self.stops.lock().expect("app stops lock");
+            if matches!(stops.get(id), Some(StopState::Running)) {
                 return Err("the app is already stopping".into());
             }
+            stops.insert(id.into(), StopState::Running);
+        }
+        let live = self.live(id);
+        let node = self.clone();
+        let app_id = id.to_owned();
+        let mut stop = self.handle.spawn(async move {
+            let mut state = live.clone().lock_owned().await;
             state.pinned = false;
             state.retiring = true;
             state.stopping = true;
@@ -1014,16 +1035,24 @@ impl Workloads {
             state.stopping = false;
             let stopped = node.retire_app(&app_id, state).await;
             let orphans = node.end_orphans(&mut *live.lock().await).await;
-            stopped.and(orphans)
-        });
-        match tokio::time::timeout_at(until, stop).await {
-            Ok(result) => result.map_err(|error| error.to_string())?,
-            Err(_) => {
-                self.cancel_ingress(id);
-                self.router.force_drain_app(id);
-                Err("the app was still busy when its stop deadline expired".into())
+            let result = stopped.and(orphans);
+            let mut stops = node.stops.lock().expect("app stops lock");
+            if let Err(error) = &result {
+                stops.insert(app_id, StopState::Failed(error.clone()));
+            } else {
+                stops.remove(&app_id);
             }
+            result
+        });
+        if let Ok(result) = tokio::time::timeout_at(force_at, &mut stop).await {
+            return result.map_err(|error| error.to_string())?;
         }
+        self.cancel_ingress(id);
+        self.router.force_drain_app(id);
+        tokio::time::timeout_at(until, stop)
+            .await
+            .map_err(|_| "the app was still busy when its stop deadline expired".to_string())?
+            .map_err(|error| error.to_string())?
     }
 
     /// Ends each run in `state.orphans`. A run ended is dropped from it, and so is one already ended by a later
@@ -1848,6 +1877,7 @@ mod tests {
             function: None,
             state: state.clone(),
             live: Mutex::default(),
+            stops: Mutex::default(),
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
@@ -1896,6 +1926,7 @@ mod tests {
         assert_eq!(frame.into_data().unwrap(), "hello");
         assert!(node.router.unregister(&route.id));
         let grace = Duration::from_millis(30);
+        let (_reached, resume) = helper.gate("end");
         let started = Instant::now();
         let error = tokio::time::timeout(
             Duration::from_millis(500),
@@ -1906,6 +1937,7 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("stop deadline"));
         assert!(started.elapsed() >= grace);
+        drop(resume);
         tokio::time::timeout(Duration::from_secs(2), async {
             while node.live("service-workit").lock().await.app.is_some() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1982,6 +2014,7 @@ mod tests {
             function: None,
             state: state.clone(),
             live: Mutex::default(),
+            stops: Mutex::default(),
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
