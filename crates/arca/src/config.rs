@@ -1034,8 +1034,11 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
             .as_ref()
             .and_then(|workloads| workloads.app.as_ref())
             .is_none()
+        && (config.kernel.workspace_microvm.is_none() || crate::workspace::runner(config).is_err())
     {
-        return Err(ConfigError::Tenants("requires Incus or workloads.app"));
+        return Err(ConfigError::Tenants(
+            "requires Incus or a Firecracker app or workspace runner",
+        ));
     }
     check_service_destinations(kernel)?;
     check_service_listen_addresses(kernel)?;

@@ -16,6 +16,11 @@ fn main() {
     // Before anything else: the modes the helper makes are its own, never its caller's umask.
     set_umask();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["capture-console"] && !rustix::process::geteuid().is_root() {
+        std::process::exit(i32::from(
+            arca_fc_helper::workspace::capture_console().is_err(),
+        ));
+    }
     let command = match Command::parse(&args) {
         Ok(command) => command,
         Err(why) => {

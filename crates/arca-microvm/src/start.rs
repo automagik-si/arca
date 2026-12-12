@@ -26,6 +26,50 @@ impl Starting {
 }
 
 impl Workspace<'_> {
+    pub fn start_imported(
+        &self,
+        vcpu: u32,
+        mib: u64,
+        network: WorkspaceNetwork,
+    ) -> Result<(), LaunchError> {
+        if self.inspect()?.running {
+            return Err(LaunchError("the VM is already running".into()));
+        }
+        self.command(WorkspaceCommand::Clean(self.id.into(), self.storage))?;
+        let args = format!(
+            "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={}:::255.255.255.255::eth0:off",
+            network.address
+        );
+        let root = self
+            .run(&WorkspaceCommand::BootImported {
+                id: self.id.into(),
+                kernel: self.kernel.into(),
+                network,
+                mib,
+            })?
+            .root;
+        let result = arca_mvm_engine::cold_boot(
+            &root,
+            vcpu,
+            mib,
+            &args,
+            &arca_mvm_engine::helper::workspace_tap(self.id),
+            None,
+        )
+        .and_then(|()| {
+            if self.inspect()?.running {
+                Ok(())
+            } else {
+                Err(LaunchError("imported VM exited during boot".into()))
+            }
+        });
+        if let Err(error) = result {
+            self.stop_imported()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Ask a running guest whether it becomes ready within the given window.
     pub fn readiness(&self, window: Duration) -> Result<Option<bool>, LaunchError> {
         let live = self.inspect()?;

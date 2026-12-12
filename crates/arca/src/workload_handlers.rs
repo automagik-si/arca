@@ -7432,6 +7432,113 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn imported_vm_uses_the_requested_resources_and_an_agentless_writable_disk() {
+        let rig = zero_rig(zero_policy(), true);
+        crate::workspace::TEST_HELPER.set(Some(rig.helper.clone()));
+        let dir = rig.cfg.state_dir.join("fc/store/.vm-imports");
+        fs::create_dir(&dir).unwrap();
+        let mut bytes = vec![0; 4096];
+        bytes[1080..1082].copy_from_slice(&[0x53, 0xef]);
+        fs::write(dir.join("linux.ext4"), &bytes).unwrap();
+        rig.create_tenant(TENANT_A).unwrap();
+        let who = tenant_caller(TENANT_A);
+        let args = json!({"tenant":TENANT_A,"name":"linux","template":crate::workspace::IMPORTED,"settings":{"diskImage":"linux.ext4","vcpu":3,"memMib":1536},"start":true});
+        for (key, value) in [
+            ("vcpu", json!(0)),
+            ("vcpu", json!(33)),
+            ("vcpu", json!(1.5)),
+            ("memMib", json!(511)),
+            ("diskImage", json!("../linux.ext4")),
+            ("diskImage", json!("missing.ext4")),
+        ] {
+            let mut bad = args.clone();
+            bad["settings"][key] = value;
+            assert!(rig.call("service_create", bad, &who).is_err());
+        }
+        let named = json!({"tenant":TENANT_A,"name":"linux"});
+        let power = json!({"tenant":TENANT_A,"service":"linux"});
+        let made = rig.result("service_create", args.clone(), &who);
+        assert_eq!(made["state"], "running");
+        let mut too_large = args.clone();
+        too_large["name"] = json!("second");
+        too_large["settings"]["vcpu"] = json!(6);
+        assert!(
+            rig.call("service_create", too_large, &who)
+                .unwrap_err()
+                .refusal()
+                .unwrap()
+                .1
+                .contains("cap")
+        );
+        let list = rig.result("service_list", json!({"tenant":TENANT_A}), &who);
+        let service = &list["services"][0];
+        assert_eq!(service["state"], "running");
+        assert_eq!(service["ipv4"], made["ipv4"]);
+        assert_eq!(service["template"], crate::workspace::IMPORTED);
+        let status = rig.result("service_status", named.clone(), &who);
+        assert_eq!(status["settings"], args["settings"]);
+        let usage = rig.result("tenant_usage", json!({"id":TENANT_A}), &who);
+        assert_eq!(
+            usage["instances"][0],
+            json!({"name":format!("linux-{TENANT_A}"),"service":service["name"],"kind":"vm","state":"running","limitsCpu":"3","limitsMemory":"1536MiB","rootDiskSize":"0.000003814697265625GiB","provisional":false})
+        );
+        assert_eq!(
+            rig.result("tenant_status", json!({"id":TENANT_A}), &who)["use"]["diskBytes"],
+            4096
+        );
+        let log = rig.result(
+            "service_logs",
+            json!({"tenant":TENANT_A,"name":"linux","lines":1}),
+            &who,
+        );
+        assert_eq!(log["lines"], json!(["ready"]));
+        let calls = rig.helper.api_calls();
+        let request = |path: &str| calls.iter().find(|c| c.path == path).unwrap().body.clone();
+        assert_eq!(
+            request("/machine-config"),
+            json!({"vcpu_count":3,"mem_size_mib":1536,"smt":false})
+        );
+        assert_eq!(request("/drives/rootfs")["is_read_only"], false);
+        assert_eq!(request("/drives/rootfs")["cache_type"], "Writeback");
+        assert!(!calls.iter().any(|c| c.path == "/drives/data"));
+        let address = made["ipv4"].as_str().unwrap();
+        assert_eq!(
+            request("/boot-source")["boot_args"],
+            format!(
+                "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={address}:::255.255.255.255::eth0:off"
+            )
+        );
+        let entry = service::entry_id(Some(TENANT_A), "linux");
+        let id = rig.record_of(&entry).id.unwrap();
+        let disk = rig
+            .cfg
+            .state_dir
+            .join("fc/local-workspace-disks")
+            .join(format!("ws-{id}"));
+        assert_eq!(fs::read(&disk).unwrap(), bytes);
+        bytes[3000] = 91;
+        fs::write(&disk, &bytes).unwrap();
+        assert_eq!(
+            rig.result("instance_restart", power.clone(), &who)["status"],
+            "Running"
+        );
+        assert_eq!(
+            rig.result("instance_stop", power, &who)["status"],
+            "Stopped"
+        );
+        assert_eq!(fs::read(&disk).unwrap(), bytes);
+        assert!(rig.helper.workspace_starts().is_empty());
+        assert!(rig.helper.identities().is_empty());
+        assert_eq!(
+            rig.execute("service_remove", named).unwrap()["removed"],
+            true
+        );
+        assert!(!disk.exists());
+        assert!(dir.join("linux.ext4").exists());
+        crate::workspace::TEST_HELPER.set(None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zero_incus_workspace_preserves_settings_address_progress_and_usage() {
         let rig = zero_rig(zero_policy(), true);
         write_workspace_template(&rig);

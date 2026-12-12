@@ -723,14 +723,25 @@ impl Helper for FakeHelper {
 impl FakeHelper {
     fn workspace(&self, command: &WorkspaceCommand) -> Result<String, LaunchError> {
         let id = match command {
+            WorkspaceCommand::ImageSize(name) => {
+                let image = self.dir.join("store/.vm-imports").join(name);
+                return fs::File::open(image)
+                    .and_then(|f| arca_fc_helper::raw_image::validate(&f))
+                    .map(|n| n.to_string())
+                    .map_err(|e| LaunchError(e.to_string()));
+            }
+            WorkspaceCommand::Console(_) => return Ok("booting\nready\n".into()),
             WorkspaceCommand::Storage => {
                 return Ok(json!(lock(&self.world).workspace_storage).to_string());
             }
-            WorkspaceCommand::Create(id, _)
+            WorkspaceCommand::AdoptImage { id, .. }
+            | WorkspaceCommand::BootImported { id, .. }
+            | WorkspaceCommand::Create(id, _)
             | WorkspaceCommand::Inspect(id)
             | WorkspaceCommand::Network(id, _)
             | WorkspaceCommand::Boot { id, .. }
             | WorkspaceCommand::Clean(id, _)
+            | WorkspaceCommand::WaitImported(id)
             | WorkspaceCommand::Wait(id)
             | WorkspaceCommand::Kill(id)
             | WorkspaceCommand::Remove(id, _) => id,
@@ -740,7 +751,9 @@ impl FakeHelper {
         let root = self.jail_root(&name);
         let jail = root.parent().expect("a jail root has a parent");
         let disks = match command {
-            WorkspaceCommand::Create(_, WorkspaceStorage::Local)
+            WorkspaceCommand::AdoptImage { .. }
+            | WorkspaceCommand::BootImported { .. }
+            | WorkspaceCommand::Create(_, WorkspaceStorage::Local)
             | WorkspaceCommand::Boot {
                 storage: WorkspaceStorage::Local,
                 ..
@@ -755,6 +768,16 @@ impl FakeHelper {
             .is_some_and(|vm| !vm.stopped.load(Ordering::SeqCst));
         let io = |error: std::io::Error| LaunchError(error.to_string());
         match command {
+            WorkspaceCommand::AdoptImage { image, .. } => {
+                fs::create_dir_all(disk.parent().expect("disk parent")).map_err(io)?;
+                let mut dest = fs::File::create_new(disk).map_err(io)?;
+                std::io::copy(
+                    &mut fs::File::open(self.dir.join("store/.vm-imports").join(image))
+                        .map_err(io)?,
+                    &mut dest,
+                )
+                .map_err(io)?;
+            }
             WorkspaceCommand::Create(..) => {
                 fs::create_dir_all(disk.parent().expect("a workspace disk has a parent"))
                     .map_err(io)?;
@@ -767,6 +790,7 @@ impl FakeHelper {
                 return Err(LaunchError("the workspace firewall update failed".into()));
             }
             WorkspaceCommand::Network(_, _) => {}
+            WorkspaceCommand::WaitImported(_) => return Ok((!running).to_string()),
             WorkspaceCommand::Wait(_) => {
                 return if running {
                     Err(LaunchError("the fake workspace is still running".into()))
@@ -778,7 +802,7 @@ impl FakeHelper {
                 self.crash(&name);
                 return Ok(running.to_string());
             }
-            WorkspaceCommand::Boot { .. } => {
+            WorkspaceCommand::Boot { .. } | WorkspaceCommand::BootImported { .. } => {
                 match fs::create_dir(jail) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {

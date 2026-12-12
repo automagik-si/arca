@@ -54,6 +54,7 @@ impl Fixture {
             provider_path: Some(scratch.0.as_os_str().to_owned()),
             provider_home: None,
             deepseek: DeepSeek::new(base),
+            import: None,
             link_config: arca_link::Config {
                 name: Some("test-node".into()),
                 local_only: true,
@@ -768,6 +769,7 @@ fn acp_discovery_falls_back_to_user_local_bin_dirs_when_path_omits_them() {
         provider_path: Some(std::ffi::OsString::from("/nonexistent-path")),
         provider_home: Some(scratch.0.clone()),
         deepseek: DeepSeek::new("http://localhost:1"),
+        import: None,
         link_config: arca_link::Config::default(),
         managed_link: Mutex::new(None),
         fleet: None,

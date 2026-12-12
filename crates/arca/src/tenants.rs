@@ -668,7 +668,7 @@ fn used(scope: &TenantScope, entries: &[Entry], except: Option<&str>) -> Use {
                     continue;
                 }
             }
-            _ if record.backend.is_some() && scope.config.pool.is_empty() => workspace_use(),
+            _ if record.backend.is_some() && scope.config.pool.is_empty() => workspace_use(&record),
             Some(vm) => vm_use(&record.limits, &vm.root_size),
             None => container_use(
                 &record.limits,
@@ -680,7 +680,22 @@ fn used(scope: &TenantScope, entries: &[Entry], except: Option<&str>) -> Use {
     total
 }
 
-fn workspace_use() -> Use {
+fn workspace_use(config: &ServiceConfig) -> Use {
+    if let Some(crate::service::ServiceBackend::Imported {
+        vcpu,
+        mem_mib,
+        bytes,
+        ..
+    }) = config.backend
+    {
+        return Use {
+            virtual_machines: 1,
+            cpu: vcpu.into(),
+            memory: u128::from(mem_mib) << 20,
+            disk: bytes.into(),
+            ..Use::default()
+        };
+    }
     Use {
         virtual_machines: 1,
         cpu: u128::from(crate::workspace::CPUS),
@@ -693,13 +708,13 @@ fn workspace_use() -> Use {
 pub(super) fn workspace_caps_refusal(
     scope: &TenantScope,
     entries: &[Entry],
-    name: &str,
+    config: &ServiceConfig,
 ) -> Option<CallError> {
     caps_exceeded(
         scope,
         used(scope, entries, None),
-        workspace_use(),
-        &format!("creating {name}"),
+        workspace_use(config),
+        &format!("creating {}", config.name),
     )
 }
 
@@ -1784,12 +1799,29 @@ impl ToolHandler for TenantHandler {
                         ))
                     })
                     .collect();
+                let imported: std::collections::BTreeSet<_> = service_entries(&entries)
+                    .into_iter()
+                    .filter(|(_, c)| {
+                        c.project == scope.project
+                            && matches!(
+                                c.backend,
+                                Some(crate::service::ServiceBackend::Imported { .. })
+                            )
+                    })
+                    .map(|(_, c)| c.instance)
+                    .collect();
                 let rows = tenant_instances(&self.cfg, read.as_ref(), &scope, &entries)?;
                 let mut instances: Vec<Value> = rows
                     .iter()
                     .filter_map(usage_row)
                     .map(|mut row| {
                         let record = row["name"].as_str().and_then(|name| records.get(name));
+                        if row["name"]
+                            .as_str()
+                            .is_some_and(|name| imported.contains(name))
+                        {
+                            row["provisional"] = json!(false);
+                        }
                         row["service"] = json!(record.map(|(service, _)| service));
                         if let Some(deploy) = record.and_then(|(_, deploy)| deploy.as_ref()) {
                             row["provisional"] = json!(true);

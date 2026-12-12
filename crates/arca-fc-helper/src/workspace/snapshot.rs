@@ -455,6 +455,7 @@ mod tests {
             images: dir.join("images"),
             uid_base: 1000,
             workspace_storage: Default::default(),
+            vm_import_max_bytes: None,
             gid: rustix::process::getegid().as_raw(),
         }
     }

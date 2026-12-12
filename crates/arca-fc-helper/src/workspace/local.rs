@@ -59,12 +59,21 @@ fn create_with_sync(
     }
     private_dir(&path)?;
     let dir = open_volume_dir(&path)?;
+    publish_disk(&dir, id, |file| file.set_len(SIZE), sync_publish)
+}
+
+fn publish_disk(
+    dir: &fs::File,
+    id: &str,
+    fill: impl FnOnce(&fs::File) -> std::io::Result<()>,
+    sync_publish: impl FnOnce(&fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     let name = format!("ws-{id}.img");
     let staging = format!(".ws-{id}.staging");
-    clear_staging(&dir, id).map_err(|error| error.to_string())?;
+    clear_staging(dir, id).map_err(|error| error.to_string())?;
     let file = fs::File::from(
         openat(
-            &dir,
+            dir,
             staging.as_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
@@ -73,24 +82,18 @@ fn create_with_sync(
     );
     let publish = (|| {
         fchmod(&file, Mode::RUSR | Mode::WUSR)?;
-        file.set_len(SIZE)?;
+        fill(&file)?;
         file.sync_all()?;
-        linkat(
-            &dir,
-            staging.as_str(),
-            &dir,
-            name.as_str(),
-            AtFlags::empty(),
-        )?;
+        linkat(dir, staging.as_str(), dir, name.as_str(), AtFlags::empty())?;
         Ok::<_, std::io::Error>(())
     })();
-    let unstaged = clear_staging(&dir, id);
+    let unstaged = clear_staging(dir, id);
     publish.map_err(|error| error.to_string())?;
-    if let Err(error) = unstaged.and_then(|()| sync_publish(&dir)) {
+    if let Err(error) = unstaged.and_then(|()| sync_publish(dir)) {
         // An exclusive link succeeded, so this is our disk to undo.
-        let cleanup = unlinkat(&dir, name.as_str(), AtFlags::empty())
+        let cleanup = unlinkat(dir, name.as_str(), AtFlags::empty())
             .map_err(std::io::Error::from)
-            .and_then(|()| clear_staging(&dir, id))
+            .and_then(|()| clear_staging(dir, id))
             .and_then(|()| dir.sync_all());
         return Err(match cleanup {
             Ok(()) => error.to_string(),
@@ -98,6 +101,27 @@ fn create_with_sync(
         });
     }
     Ok(())
+}
+
+pub(super) fn adopt(settings: &Settings, id: &str, image: &str, bytes: u64) -> std::io::Result<()> {
+    let imports = raw_image::directory(&settings.store, ".vm-imports")?;
+    let mut source = raw_image::source(&imports, image)?;
+    if source.metadata()?.len() != bytes {
+        return Err(std::io::Error::other("image size changed before adoption"));
+    }
+    let dir = raw_image::directory(&settings.store, ".workspace-data")?;
+    publish_disk(
+        &dir,
+        id,
+        |mut target| {
+            if rustix::fs::ioctl_ficlone(target, &source).is_err() {
+                std::io::copy(&mut source, &mut target)?;
+            }
+            Ok(())
+        },
+        fs::File::sync_all,
+    )
+    .map_err(std::io::Error::other)
 }
 
 pub(super) struct Disk {
@@ -118,16 +142,30 @@ impl Disk {
         let name = format!("ws-{id}.img");
         let dir = open_volume_dir(&path)?;
         clear_staging(&dir, id).map_err(|error| error.to_string())?;
-        let Some((file, meta)) = lock_volume(&dir, &name, required_mode)? else {
+        let Some((file, _meta)) = lock_volume(&dir, &name, required_mode)? else {
             return Ok(None);
         };
-        if required_mode.is_some() && meta.len() != SIZE {
-            return Err("workspace disk must be 20 GiB".into());
-        }
+
         Ok(Some(Self {
             file,
             path: path.join(name),
         }))
+    }
+
+    pub(super) fn for_boot(
+        settings: &Settings,
+        id: &str,
+        imported: bool,
+    ) -> Result<Option<Self>, String> {
+        let disk = Self::open(settings, id, Some(0o600))?;
+        if let Some(disk) = &disk {
+            if imported {
+                raw_image::validate(&disk.file).map_err(|e| e.to_string())?;
+            } else if disk.file.metadata().map_err(|e| e.to_string())?.len() != SIZE {
+                return Err("workspace disk must be 20 GiB".into());
+            }
+        }
+        Ok(disk)
     }
 
     pub(super) fn attach(&self, root: &Path, uid: u32, gid: u32) -> Result<(), String> {
@@ -137,7 +175,7 @@ impl Disk {
             Some(Gid::from_raw(gid)),
         )
         .map_err(|error| error.to_string())?;
-        fs::hard_link(&self.path, root.join(DATA_DISK)).map_err(|error| error.to_string())
+        fs::hard_link(&self.path, root).map_err(|error| error.to_string())
     }
 
     pub(super) fn restore(&self) -> Result<(), String> {
@@ -316,7 +354,7 @@ mod tests {
         } else {
             (original.uid(), original.gid())
         };
-        disk.attach(&root, uid, gid).unwrap();
+        disk.attach(&root.join(DATA_DISK), uid, gid).unwrap();
         assert_eq!(
             fs::metadata(root.join(DATA_DISK)).unwrap().ino(),
             original.ino()
