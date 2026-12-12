@@ -841,7 +841,7 @@ pub(super) fn remove_tenant_app(
 
 fn delete_tenant_app(
     kernel: &Mutex<Kernel>,
-    node: &Workloads,
+    node: &Arc<Workloads>,
     mut cfg: ServiceConfig,
     verb: &str,
     now: u64,
@@ -852,7 +852,7 @@ fn delete_tenant_app(
 
 fn park_app_for_removal(
     kernel: &Mutex<Kernel>,
-    node: &Workloads,
+    node: &Arc<Workloads>,
     cfg: &mut ServiceConfig,
     verb: &str,
     now: u64,
@@ -1352,7 +1352,7 @@ impl ServiceHandler {
     /// answer says it was rolled back. Every step is journalled in the update journal, which holds no secret.
     fn update_workload_app(
         &self,
-        node: &Workloads,
+        node: &Arc<Workloads>,
         target: Option<&(arca_kernel::desired::Entry, ServiceConfig)>,
         args: &Value,
         now: u64,
@@ -1788,7 +1788,7 @@ impl ServiceHandler {
     #[allow(clippy::too_many_arguments)]
     fn roll_back_app(
         &self,
-        node: &Workloads,
+        node: &Arc<Workloads>,
         old: &ServiceConfig,
         journal: &service_update::Journal,
         digest: &str,
@@ -1917,7 +1917,7 @@ impl ServiceHandler {
 
     fn switch_runtime(
         &self,
-        node: &Workloads,
+        node: &Arc<Workloads>,
         target: Option<&(arca_kernel::desired::Entry, ServiceConfig)>,
         args: &Value,
         now: u64,
@@ -5942,6 +5942,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_helper_end_releases_the_power_gate_at_the_stop_deadline() {
+        let rig = zero_rig(zero_policy(), false);
+        rig.create_tenant(TENANT_A).unwrap();
+        let tenant = tenant_caller(TENANT_A);
+        rig.result("service_create", app_args(TENANT_A, "web"), &tenant);
+        set_app_secret(&rig, TENANT_A, "fixture-value");
+        let target = json!({"tenant":TENANT_A,"service":"web"});
+        rig.result("instance_start", target.clone(), &tenant);
+        let id = service::entry_id(Some(TENANT_A), "web");
+        let (reached, resume) = rig.helper.gate("end");
+        let stop = rig.handler("instance_stop");
+        let stopped = tokio::task::spawn_blocking(move || stop.call(target, &tenant));
+        tokio::task::block_in_place(|| reached.recv_timeout(Duration::from_secs(3))).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(17), stopped)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.refusal().unwrap().1.contains("stop deadline"));
+        assert!(rig.kernel.lock().unwrap().write_gate().try_lock().is_ok());
+        drop(resume);
+        rig.node.with_app_io_held(&id, || ()).await;
+        assert!(rig.node.app_address(&id).is_none());
+        assert!(rig.helper.jails().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn standalone_tenant_ingress_wakes_idle_apps_and_denies_suppressed_or_stopped_apps() {
         use std::net::SocketAddr;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -6084,13 +6111,13 @@ mod tests {
             let mut restarting = tokio::task::spawn_blocking(move || {
                 restart.call(restart_args, &tenant_caller(TENANT_A))
             });
-            let restarted = tokio::time::timeout(Duration::from_secs(25), &mut restarting).await;
+            let restarted = tokio::time::timeout(Duration::from_secs(17), &mut restarting).await;
             if restarted.is_err() {
                 drop((sse, sse_upstream, ws, ws_upstream, upload, upload_upstream));
                 let _ = restarting.await;
                 panic!("tenant restart was held by open ingress streams after the grace period");
             }
-            assert_eq!(restarted.unwrap().unwrap().unwrap()["status"], "running");
+            assert!(restarted.unwrap().unwrap().unwrap_err().refusal().unwrap().1.contains("stop deadline"));
             assert!(started.elapsed() >= Duration::from_secs(15));
             assert!(rig.kernel.lock().unwrap().write_gate().try_lock().is_ok());
             sse.read_to_end(&mut buffered).await.unwrap();
@@ -6101,6 +6128,14 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), upload.read_to_end(&mut upload_reply)).await.unwrap().unwrap();
             assert!(upload_reply.is_empty() || upload_reply.starts_with(b"HTTP/1.1 503"));
             assert_eq!(upload_upstream.read(&mut [0; 1]).await.unwrap(), 0);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while rig.node.app_address(&id).is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                rig.node.with_app_io_held(&id, || ()).await;
+            }).await.unwrap();
+            assert!(rig.helper.jails().is_empty());
+            rig.result("instance_start", target.clone(), &tenant_caller(TENANT_A));
             rig.result("instance_stop", target, &tenant_caller(TENANT_A));
             request().await.read_exact(&mut status).await.unwrap();
             assert_eq!(&status, b"HTTP/1.1 503");
@@ -6800,6 +6835,63 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn divergent_route_move_from_a_pending_workspace_keeps_both_services_unresolved() {
+        use crate::kernel::PendingRoute;
+        let rig = zero_rig(zero_policy(), true);
+        write_workspace_template(&rig);
+        crate::workspace::TEST_HELPER.set(Some(rig.helper.clone()));
+        rig.create_tenant(TENANT_A).unwrap();
+        let tenant = tenant_caller(TENANT_A);
+        rig.result("service_create", json!({
+            "tenant":TENANT_A,"name":"workspace","template":crate::workspace::TEMPLATE,"start":false
+        }), &tenant);
+        rig.result("service_create", app_args(TENANT_A, "web"), &tenant);
+        let who = doctor();
+        let host = "workspace.example.com";
+        let add = |hostname: &str, instance: &str| {
+            json!({
+                "hostname":hostname,"tenant":TENANT_A,"instance":instance,"port":8080
+            })
+        };
+        rig.result("route_add", add(host, "workspace"), &who);
+        let existing = add("web.example.com", "web");
+        rig.result("route_add", existing.clone(), &who);
+        let rig = rig.reopen_with(zero_config(zero_policy(), true, "apps"));
+        let source = service::entry_id(Some(TENANT_A), "workspace");
+        let dest = service::entry_id(Some(TENANT_A), "web");
+        let changes = [&source, &dest].map(|id| {
+            let mut cfg = rig.record_of(id);
+            cfg.workload_routes.clear();
+            service_wiring::change(&cfg).unwrap()
+        });
+        {
+            let mut kernel = rig.kernel.lock().unwrap();
+            assert_eq!(kernel.unresolved_routes.len(), 1);
+            assert!(
+                kernel
+                    .unresolved_routes
+                    .contains_key(&PendingRoute::Workspace(source.clone()))
+            );
+            crate::desired_store::AFTER_RENAME_FAULTS.set(1);
+            assert!(kernel.propose(Vec::from(changes), UPDATE_NOW).is_err());
+            assert!(kernel.desired_disk_differs());
+        }
+        let refuses = |args| {
+            let error = rig.call("route_add", args, &who).unwrap_err();
+            assert!(error.refusal().unwrap().1.contains("unresolved"));
+        };
+        refuses(add(host, "web"));
+        let mut ids = vec![source, dest];
+        ids.sort();
+        assert_eq!(
+            rig.kernel.lock().unwrap().unresolved_routes[&PendingRoute::Host(host.into())],
+            ids
+        );
+        refuses(existing);
+        crate::workspace::TEST_HELPER.set(None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

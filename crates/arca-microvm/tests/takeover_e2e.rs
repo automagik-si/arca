@@ -914,9 +914,13 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
 }
 
 #[test]
-fn refused_external_boot_and_restore_demote_without_touching_the_jail() {
+fn external_launch_exit_status_controls_jail_rollback_before_demotion() {
     use arca_mvm_engine::helper::{ExecHelper, workspace::EXTERNAL_LAUNCH_REFUSED};
-    for ready in [true, false] {
+    for (ready, exit) in [
+        (true, EXTERNAL_LAUNCH_REFUSED),
+        (false, EXTERNAL_LAUNCH_REFUSED),
+        (false, 1),
+    ] {
         let dir = TestDir::new();
         let events = Events::default();
         let witness = Witness::new(&dir.0);
@@ -930,7 +934,9 @@ fn refused_external_boot_and_restore_demote_without_touching_the_jail() {
             r#"echo "$3" >> "$1"
 case "$3" in
   snapshot-ready) echo '{{"ready":{ready}}}' ;;
-  boot-device|restore) exit {EXTERNAL_LAUNCH_REFUSED} ;;
+  boot-device|restore) exit {exit} ;;
+  kill) echo false ;;
+  clean) rmdir "$1.jail" ;;
   *) exit 1 ;;
 esac"#
         );
@@ -942,17 +948,22 @@ esac"#
             calls.display().to_string(),
         ])
         .unwrap();
+        let jail = calls.with_extension("jail");
+        fs::create_dir(&jail).unwrap();
         let result = execute_takeover(&storage, &helper, plan(lease, None));
         assert!(
             matches!(result, Err(TakeoverError::Launch(_))),
             "{result:?}"
         );
-        let expected = if ready {
+        let expected = if exit != EXTERNAL_LAUNCH_REFUSED {
+            "snapshot-ready\nboot-device\nkill\nclean\n"
+        } else if ready {
             "snapshot-ready\nrestore\n"
         } else {
             "snapshot-ready\nboot-device\n"
         };
         assert_eq!(fs::read_to_string(calls).unwrap(), expected);
+        assert_eq!(jail.exists(), exit == EXTERNAL_LAUNCH_REFUSED);
         assert_eq!(events.take(), ["attach", "demote"]);
     }
 }

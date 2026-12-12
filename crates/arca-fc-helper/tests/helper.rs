@@ -157,7 +157,12 @@ fn workspace_disk_backend_collisions_are_refused_by_the_helper() {
 case "$1" in
   create) printf '%s' "$8" > "$FIXTURE" ;;
   ls) if [ -f "$FIXTURE" ]; then read -r image < "$FIXTURE"; printf '["%s"]' "$image"; else printf '[]'; fi ;;
-  device) printf '[]' ;;
+  device)
+    if [ "$ATTACHED" = yes ]; then
+      read -r image < "$FIXTURE"
+      printf '[{"pool":"incus","namespace":"arca-workspaces","name":"%s","snap":"-","device":"/dev/rbd7"}]' "$image"
+    else printf '[]'; fi ;;
+  image-meta) exit 1 ;;
   rm) /bin/rm "$FIXTURE" ;;
   *) exit 2 ;;
 esac
@@ -169,6 +174,14 @@ esac
             .env("ARCA_FC_HELPER_SETTINGS", &lab.settings)
             .env("PATH", lab.dir.join("bin"))
             .env("FIXTURE", &fixture)
+            .env(
+                "ATTACHED",
+                if matches!(args[0], "boot-device" | "restore") {
+                    "yes"
+                } else {
+                    "no"
+                },
+            )
             .arg("workspace")
             .args(args)
             .output()
@@ -223,12 +236,20 @@ esac
             refuses(&args, "refusing a local disk operation");
         }
         refuses(
-            &["boot-device", id, "vmlinux", "root.ext4", "/dev/drbd0", net],
+            &["boot-device", id, "vmlinux", "root.ext4", "/dev/rbd7", net],
             "refusing an external-device operation",
         );
         refuses(
-            &["restore", id, KEY, "/dev/drbd0", net],
+            &["restore", id, KEY, "/dev/rbd7", net],
             "refusing an external-device operation",
+        );
+        if legacy {
+            assert!(!marker.exists());
+        }
+        assert!(
+            !lab.settings()
+                .jail(&format!("ws-{}", id.trim_start_matches("svc_")))
+                .exists()
         );
         assert_eq!(fs::read_to_string(&fixture).unwrap(), image);
         assert!(!lab.store().join(".workspace-data").exists());
@@ -240,7 +261,7 @@ esac
         &["boot-device", id, "vmlinux", "root.ext4", "/dev/rbd0", net],
         "has a local disk",
     );
-    refuses(&["restore", id, KEY, "/dev/drbd0", net], "has a local disk");
+    refuses(&["restore", id, KEY, "/dev/rbd7", net], "has a local disk");
     let disk = lab
         .store()
         .join(".workspace-data")

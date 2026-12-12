@@ -21,6 +21,7 @@ const CREATE: &[&str] = &[
     "layering,exclusive-lock",
     "ws-vm",
 ];
+const OWNER: &[&str] = &["image-meta", "set", "ws-vm", "arca.owner", "arca-storage"];
 const ENABLE: &[&str] = &["mirror", "image", "enable", "ws-vm", "snapshot"];
 const SCHEDULE: &[&str] = &[
     "mirror",
@@ -93,7 +94,10 @@ fn validates_ceph_config_and_creates_with_exact_scope() {
             CephRbdBackend::new(config, memory_authority(2), FakeCommandRunner::new([])).is_err()
         );
     }
-    let runner = FakeCommandRunner::new([Invocation::ok("rbd", &scoped(CREATE), "")]);
+    let runner = FakeCommandRunner::new([
+        Invocation::ok("rbd", &scoped(CREATE), ""),
+        Invocation::ok("rbd", &scoped(OWNER), ""),
+    ]);
     let backend = backend(config(false), runner.clone());
     assert!(backend.create_volume(&id, &spec(Some("other"))).is_err());
     let handle = backend.create_volume(&id, &spec(Some("incus"))).unwrap();
@@ -118,9 +122,14 @@ fn validates_ceph_config_and_creates_with_exact_scope() {
 #[test]
 fn mirrored_create_enables_schedules_and_rolls_back_failures() {
     let id = volume("vm");
-    for failure in [None, Some("enable"), Some("schedule")] {
+    for failure in [None, Some("owner"), Some("enable"), Some("schedule")] {
         let mut script = vec![Invocation::ok("rbd", &scoped(CREATE), "")];
-        if failure == Some("enable") {
+        if failure != Some("owner") {
+            script.push(Invocation::ok("rbd", &scoped(OWNER), ""));
+        }
+        if failure == Some("owner") {
+            script.push(Invocation::failed("rbd", &scoped(OWNER)));
+        } else if failure == Some("enable") {
             script.push(Invocation::failed("rbd", &scoped(ENABLE)));
         } else {
             script.push(Invocation::ok("rbd", &scoped(ENABLE), ""));

@@ -253,6 +253,13 @@ impl ServiceHandler {
             if kernel.desired_disk_differs()
                 || (sync_rollback && kernel.restore_desired_disk().is_err())
             {
+                let mut ids = affected.to_vec();
+                ids.extend(pending.iter().flat_map(|(_, ids)| ids.iter().cloned()));
+                ids.sort_unstable();
+                ids.dedup();
+                kernel
+                    .unresolved_routes
+                    .insert(PendingRoute::Host(host.into()), ids);
                 return Err(standalone_unresolved());
             }
         }

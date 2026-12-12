@@ -219,6 +219,8 @@ struct Live {
     leases: usize,
     pinned: bool,
     retiring: bool,
+    /// An explicit stop owns retirement. Lease releases only update the count.
+    stopping: bool,
     ingress_idle_until: Option<tokio::time::Instant>,
     /// The runs of boots that failed and whose teardown failed too: no handle was kept, so [`Workloads::stop_app`] ends
     /// each before it says the app is stopped, and no boot of the app is admitted while one is left.
@@ -918,7 +920,7 @@ impl Workloads {
         id: &str,
         mut state: tokio::sync::OwnedMutexGuard<Live>,
     ) -> Result<(), String> {
-        if state.leases != 0 || (state.pinned && !state.retiring) {
+        if state.stopping || state.leases != 0 || (state.pinned && !state.retiring) {
             return Ok(());
         }
         if state.app.is_none() {
@@ -974,25 +976,54 @@ impl Workloads {
         ))
     }
 
-    pub(crate) fn stop_app(&self, id: &str) -> Result<(), String> {
+    pub(crate) fn stop_app(self: &Arc<Self>, id: &str) -> Result<(), String> {
         self.handle.block_on(self.stop_app_after(id, CONTROL))
     }
 
     /// Stops the app's instance, then ends every run failed boots of it left orphaned: an app is stopped only once all
     /// are torn down.
-    async fn stop_app_after(&self, id: &str, grace: Duration) -> Result<(), String> {
+    async fn stop_app_after(self: &Arc<Self>, id: &str, grace: Duration) -> Result<(), String> {
         let until = tokio::time::Instant::now() + grace;
         let live = self.live(id);
-        let Ok(mut state) = tokio::time::timeout_at(until, live.clone().lock_owned()).await else {
-            self.cancel_ingress(id);
-            self.router.force_drain_app(id);
-            return Err("the app was still busy when its stop deadline expired".into());
-        };
-        state.pinned = false;
-        state.retiring = true;
-        let stopped = self.stop_instance_after(id, state, until).await;
-        let orphans = self.end_orphans(&mut *live.lock().await).await;
-        stopped.and(orphans)
+        // Keep our place in the live mutex queue even when activation outlasts the caller.
+        let mut acquire = Box::pin(live.clone().lock_owned());
+        let acquired = tokio::time::timeout_at(until, &mut acquire).await;
+        let node = self.clone();
+        let app_id = id.to_owned();
+        let stop = self.handle.spawn(async move {
+            let mut state = match acquired {
+                Ok(state) => state,
+                Err(_) => acquire.await,
+            };
+            if state.stopping {
+                return Err("the app is already stopping".into());
+            }
+            state.pinned = false;
+            state.retiring = true;
+            state.stopping = true;
+            while state.leases != 0 {
+                drop(state);
+                node.router.reap_app(&app_id).await;
+                state = live.clone().lock_owned().await;
+                if state.leases != 0 {
+                    drop(state);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    state = live.clone().lock_owned().await;
+                }
+            }
+            state.stopping = false;
+            let stopped = node.retire_app(&app_id, state).await;
+            let orphans = node.end_orphans(&mut *live.lock().await).await;
+            stopped.and(orphans)
+        });
+        match tokio::time::timeout_at(until, stop).await {
+            Ok(result) => result.map_err(|error| error.to_string())?,
+            Err(_) => {
+                self.cancel_ingress(id);
+                self.router.force_drain_app(id);
+                Err("the app was still busy when its stop deadline expired".into())
+            }
+        }
     }
 
     /// Ends each run in `state.orphans`. A run ended is dropped from it, and so is one already ended by a later
@@ -1021,33 +1052,6 @@ impl Workloads {
             Some(error) => Err(format!(
                 "the instance a failed start left behind could not be torn down ({error})"
             )),
-        }
-    }
-
-    async fn stop_instance_after(
-        &self,
-        id: &str,
-        state: tokio::sync::OwnedMutexGuard<Live>,
-        until: tokio::time::Instant,
-    ) -> Result<(), String> {
-        self.retire_app(id, state).await?;
-        let live = self.live(id);
-        loop {
-            self.router.reap_app(id).await;
-            if live.lock().await.app.is_none() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= until {
-                self.cancel_ingress(id);
-                self.router.force_drain_app(id);
-                self.router.reap_app(id).await;
-                // Retry teardown if a route release was waiting on the guest or helper.
-                self.release_app(id, false, false).await?;
-                if live.lock().await.app.is_none() {
-                    return Ok(());
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -1893,14 +1897,22 @@ mod tests {
         assert!(node.router.unregister(&route.id));
         let grace = Duration::from_millis(30);
         let started = Instant::now();
-        tokio::time::timeout(
-            Duration::from_secs(2),
+        let error = tokio::time::timeout(
+            Duration::from_millis(500),
             node.stop_app_after("service-workit", grace),
         )
         .await
         .unwrap()
-        .unwrap();
+        .unwrap_err();
+        assert!(error.contains("stop deadline"));
         assert!(started.elapsed() >= grace);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while node.live("service-workit").lock().await.app.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(node.app_address("service-workit").is_none());
         assert!(helper.jails().is_empty());
         assert!(matches!(

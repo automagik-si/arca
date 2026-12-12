@@ -986,19 +986,38 @@ fn existing_mapping(image: &str) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
+fn backend_owner(image: &str) -> Result<String, String> {
+    let mut args = rbd_args("image-meta", image).to_vec();
+    args.insert(1, "get");
+    args.push("arca.owner");
+    capture("rbd", &args)
+}
+
 fn check_external_device(
     ownership: &DiskOwnership,
     id: &str,
     device: &Path,
     mapping: impl FnOnce(&str) -> Result<Option<PathBuf>, String>,
+    provenance: impl FnOnce(&str) -> Result<String, String>,
     read_device: impl Fn(&Path) -> Result<u64, String>,
 ) -> Result<u64, String> {
-    if matches!(ownership.owner()?, Some(DiskOwner::Rbd | DiskOwner::Helper)) {
+    let owner = ownership.owner()?;
+    if matches!(owner, Some(DiskOwner::Rbd | DiskOwner::Helper)) {
         return Err(
             "workspace has an RBD disk owner; refusing an external-device operation".into(),
         );
     }
-    let mapped = mapping(&format!("ws-{id}"))?;
+    let image = format!("ws-{id}");
+    let mapped = mapping(&image)?;
+    if mapped.is_some()
+        && owner.is_none()
+        && !provenance(&image).is_ok_and(|owner| owner.trim_end() == "arca-storage")
+    {
+        return Err(
+            "workspace RBD disk lacks backend provenance; refusing an external-device operation"
+                .into(),
+        );
+    }
     let rdev = read_device(device)?;
     if let Some(mapped) = mapped
         && read_device(&mapped)? != rdev
@@ -1022,6 +1041,7 @@ fn launch_external(
         id,
         device,
         existing_mapping,
+        backend_owner,
         external_rdev,
         |root, rdev| {
             let name = name(id);
@@ -1050,14 +1070,15 @@ fn with_external_jail(
     id: &str,
     device: &Path,
     mapping: impl FnOnce(&str) -> Result<Option<PathBuf>, String>,
+    provenance: impl FnOnce(&str) -> Result<String, String>,
     read_device: impl Fn(&Path) -> Result<u64, String>,
     launch: impl FnOnce(&Path, u64) -> Result<(), String>,
 ) -> Result<String, ExternalLaunchError<String>> {
     let name = name(id);
-    let (_ownership, root, _lock, rdev) = (|| {
+    let (_ownership, rdev) = (|| {
         let ownership = DiskOwnership::lock(settings, id)?;
         local::refuse_existing(settings, id)?;
-        let rdev = check_external_device(&ownership, id, device, mapping, read_device)?;
+        let rdev = check_external_device(&ownership, id, device, mapping, provenance, read_device)?;
         match fs::symlink_metadata(settings.jail(&name)) {
             Ok(_) => return Err(format!("the jail {name} exists already")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1065,10 +1086,10 @@ fn with_external_jail(
         }
         // Clean must recognize a backend jail even if the helper exits during its creation.
         ownership.set(DiskOwner::Backend)?;
-        let (root, lock) = new_jail(settings, MARK, &name)?;
-        Ok((ownership, root, lock, rdev))
+        Ok((ownership, rdev))
     })()
     .map_err(ExternalLaunchError::Refused)?;
+    let (root, _lock) = make_jail(settings, MARK, &name, || Ok(()), || ())?;
     launch(&root, rdev).map_err(ExternalLaunchError::Failed)?;
     Ok(json!({ "root": root }).to_string())
 }
@@ -1377,12 +1398,13 @@ mod tests {
                 {"pool":POOL, "namespace":NAMESPACE, "name":image, "snap":"-", "device":"/dev/rbd7"}
             ]).to_string(), true)
         };
-        let run = |device: &str| {
+        let run = |device: &str, owner: &str| {
             with_external_jail(
                 &settings,
                 id,
                 Path::new(device),
                 mapping,
+                |_| Ok(owner.into()),
                 |path| Ok(if path == Path::new("/dev/rbd7") { 7 } else { 8 }),
                 |root, rdev| {
                     assert!(root.is_dir());
@@ -1392,7 +1414,11 @@ mod tests {
             )
         };
         assert!(matches!(
-            run("/dev/rbd8"),
+            run("/dev/rbd8", "arca-storage"),
+            Err(ExternalLaunchError::Refused(_))
+        ));
+        assert!(matches!(
+            run("/dev/rbd7", ""),
             Err(ExternalLaunchError::Refused(_))
         ));
         assert!(
@@ -1403,11 +1429,55 @@ mod tests {
                 .is_none()
         );
         assert!(!settings.jail(&name(id)).exists());
-        run("/dev/rbd7").unwrap();
+        run("/dev/rbd7", "arca-storage").unwrap();
         assert!(matches!(
             DiskOwnership::lock(&settings, id).unwrap().owner(),
             Ok(Some(DiskOwner::Backend))
         ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_workspace_jail_is_cleaned_after_failed_compensation() {
+        let dir = std::env::temp_dir().join(format!("ws-partial-jail-{}", std::process::id()));
+        let settings = Settings {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            jails: dir.join("jails"),
+            store: dir.join("store"),
+            images: dir.join("images"),
+            uid_base: 1000,
+            workspace_storage: Default::default(),
+            gid: 1000,
+        };
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        let name = name(id);
+        let jail = settings.jail(&name);
+        fs::create_dir_all(&settings.jails).unwrap();
+        let parent = jail.parent().unwrap();
+        let error = make_jail(
+            &settings,
+            MARK,
+            &name,
+            || Ok(()),
+            || {
+                fs::create_dir(jail.join("root")).unwrap();
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
+            },
+        )
+        .unwrap_err();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(error, ExternalLaunchError::Failed(why) if why.contains("removing")));
+        assert!(jail.exists());
+        assert!(matches!(
+            make_jail(&settings, MARK, &name, || Ok(()), || ()),
+            Err(ExternalLaunchError::Refused(_))
+        ));
+        let cgroups = dir.join("cgroups");
+        fs::create_dir(&cgroups).unwrap();
+        fs::write(cgroups.join("cgroup.controllers"), "").unwrap();
+        clean_jail(&settings, &cgroups, id, |group| fs::remove_dir(group)).unwrap();
+        assert!(!jail.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

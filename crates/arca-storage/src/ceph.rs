@@ -208,6 +208,9 @@ impl StorageBackend for CephRbdBackend {
             "layering,exclusive-lock",
             &image,
         ])?;
+        if let Err(error) = self.rbd(&["image-meta", "set", &image, "arca.owner", "arca-storage"]) {
+            return Err(with_rollback(error, self.rbd(&["rm", &image]).map(|_| ())));
+        }
         if let Some(interval) = &self.config.mirror_interval {
             let setup = self
                 .rbd(&["mirror", "image", "enable", &image, "snapshot"])
