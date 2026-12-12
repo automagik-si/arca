@@ -1373,6 +1373,7 @@ async fn control_dial_defaults_to_mcp_and_admits_the_import_protocol_only_for_pa
                         let (mut send, mut recv) = c.accept_bi().await.unwrap();
                         let mut body = [0; 4];
                         recv.read_exact(&mut body).await.unwrap();
+                        assert!(recv.read(&mut [0; 1]).await.unwrap().is_none());
                         send.write_u8(b'I').await.unwrap();
                         send.write_all(&body).await.unwrap();
                         send.finish().unwrap();
@@ -1418,8 +1419,9 @@ async fn control_dial_defaults_to_mcp_and_admits_the_import_protocol_only_for_pa
             let (mut stream, reply) = dial(request).await;
             assert_eq!(reply, serde_json::json!({"ok":true}));
             stream.write_all(b"ping").await.unwrap();
+            stream.shutdown().await.unwrap();
             let mut body = [0; 5];
-            stream.read_exact(&mut body).await.unwrap();
+            stream.read_exact(&mut body).await.expect(request);
             assert_eq!(&body, expected);
         }
         let (_, denied) = dial(r#"{"dial":"absent","alpn":"arca/pair/1"}"#).await;

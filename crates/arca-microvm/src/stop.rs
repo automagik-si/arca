@@ -105,11 +105,8 @@ impl Workspace<'_> {
             .run(&Command::Workspace(WorkspaceCommand::Kill(self.id.into())))?;
         match answer.trim() {
             "true" => {
-                if !wait()? {
-                    return Err(LaunchError(
-                        "Firecracker is still alive after SIGKILL".into(),
-                    ));
-                }
+                // Clean rechecks the live cgroup under the jail lock, including after a timeout.
+                wait()?;
                 Ok(StopOutcome::Killed)
             }
             "false" => Ok(StopOutcome::Firecracker),

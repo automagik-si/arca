@@ -9,6 +9,9 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::time::timeout;
 
 use crate::{Does, Failure, config::NodeConfig};
 pub(crate) const ALPN: &[u8] = b"arca/vm-import/1";
@@ -38,10 +41,26 @@ pub(crate) fn protocol(node: &NodeConfig) -> Option<Protocol> {
                 .ok_or(arca_link::Error::Runtime("missing import stream"))?;
                 transfer(&helper, &mut recv, &mut send)
                     .await
-                    .map_err(|_| arca_link::Error::Runtime("VM import stream failed"))
+                    .map_err(|_| arca_link::Error::Runtime("VM import stream failed"))?;
+                // An admission refusal can finish before the peer half-closes its
+                // upload. Keep the receive stream alive until the reply is delivered.
+                let _ = timeout(Duration::from_secs(10), send.stopped()).await;
+                Ok(())
             })
         })),
     ))
+}
+
+/// Preserve the length prefix when passing a frame between QUIC and the helper.
+async fn frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    let len = reader.read_u32().await?;
+    if len as usize > raw_image::MAX_FRAME {
+        return Err(io::Error::other("import header too large"));
+    }
+    let mut bytes = vec![0; 4 + len as usize];
+    bytes[..4].copy_from_slice(&len.to_be_bytes());
+    reader.read_exact(&mut bytes[4..]).await?;
+    Ok(bytes)
 }
 
 async fn transfer(
@@ -49,6 +68,18 @@ async fn transfer(
     recv: &mut iroh::endpoint::RecvStream,
     send: &mut iroh::endpoint::SendStream,
 ) -> io::Result<()> {
+    let header = match timeout(Duration::from_secs(10), frame(recv)).await {
+        Ok(Ok(header)) => header,
+        _ => {
+            let mut error = Vec::new();
+            raw_image::write_frame(
+                &mut error,
+                &json!({"ok":false,"error":"invalid or incomplete import header"}),
+            )?;
+            send.write_all(&error).await?;
+            return send.finish().map_err(io::Error::other);
+        }
+    };
     let (program, args) = helper
         .split_first()
         .ok_or_else(|| io::Error::other("missing helper"))?;
@@ -61,9 +92,24 @@ async fn transfer(
         .spawn()?;
     let mut input = child.stdin.take().expect("piped stdin");
     let mut output = child.stdout.take().expect("piped stdout");
-    // Dropping stdin on disconnect lets the helper sync or discard its partial.
+    input.write_all(&header).await?;
+    // Rehashing the prefix of a large resume may take time. Start the body idle
+    // deadline only after forwarding the helper's admission reply.
+    let admission = frame(&mut output).await?;
+    send.write_all(&admission).await?;
     let upload = async {
-        let _ = tokio::io::copy(recv, &mut input).await;
+        let mut buffer = vec![0; 128 << 10];
+        while let Ok(Ok(n @ 1..)) = timeout(
+            Duration::from_secs(60),
+            AsyncReadExt::read(recv, &mut buffer),
+        )
+        .await
+        {
+            if input.write_all(&buffer[..n]).await.is_err() {
+                break;
+            }
+        }
+        // EOF lets the helper sync a resumable partial or discard it.
         drop(input);
     };
     let reply = async {
@@ -162,7 +208,11 @@ pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
         _ => return Err(usage()),
     };
     let flags = crate::parse_flags(flags, &["config"], &[])?;
-    let (_, cfg) = crate::load_node_config_to(&flags, does)?;
+    let (_, cfg) = if does == Does::Reads {
+        crate::load_config_to(&flags, does)
+    } else {
+        crate::load_node_config_to(&flags, does)
+    }?;
     let (_, helper) = crate::workspace::runner(&cfg)
         .map_err(|_| Failure::Config("missing Firecracker helper".into()))?;
     let reply = ExecHelper::new(helper.to_vec())

@@ -9,7 +9,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path};
 
 pub const MAX_BYTES: u64 = 512 << 30;
-const FRAME: usize = 4096;
+pub const MAX_FRAME: usize = 4096;
 const CHUNK: usize = 128 << 10;
 const PRIVATE: Mode = Mode::from_raw_mode(0o600);
 const DIRECTORY: OFlags = OFlags::DIRECTORY
@@ -51,7 +51,7 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> 
     let mut length = [0; 4];
     reader.read_exact(&mut length)?;
     let len = u32::from_be_bytes(length) as usize;
-    if len > FRAME {
+    if len > MAX_FRAME {
         return Err(invalid("import header too large"));
     }
     let mut body = vec![0; len];
@@ -61,7 +61,7 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> 
 
 pub fn write_frame(writer: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
-    if bytes.len() > FRAME {
+    if bytes.len() > MAX_FRAME {
         return Err(invalid("import header too large"));
     }
     writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
@@ -147,7 +147,11 @@ pub fn list(store: &Path) -> io::Result<Value> {
     let dir = directory(store, ".vm-imports")?;
     let mut result = Vec::new();
     for name in names(&dir)?.into_iter().filter(|name| name_ok(name)) {
-        let file = source(&dir, &name)?;
+        let file = match source(&dir, &name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         result.push((name, file.metadata()?.len()));
     }
     result.sort();
