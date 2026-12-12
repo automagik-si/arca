@@ -10,7 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Kind {
     Owned,
@@ -75,6 +75,7 @@ pub(crate) struct Policy {
     pub boot_grace_s: u64,
     pub zombie_grace_s: u64,
     pub scheduling_timeout_s: u64,
+    pub create_reconcile_s: u32,
     pub idle_stop_s: u64,
     pub drain_grace_s: u64,
     pub soft_sleep_idle_s: Option<u64>,
@@ -94,6 +95,7 @@ impl Default for Policy {
             boot_grace_s: 300,
             zombie_grace_s: 300,
             scheduling_timeout_s: 45,
+            create_reconcile_s: 60,
             idle_stop_s: 300,
             drain_grace_s: 30,
             soft_sleep_idle_s: None,
@@ -191,7 +193,11 @@ pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> 
     let parent = path.parent().ok_or("private file requires a filename")?;
     let name = path.file_name().ok_or("private file requires a filename")?;
     let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let dir_flags = flags | OFlags::DIRECTORY | OFlags::RDONLY;
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY;
+    let dir_flags = flags | OFlags::DIRECTORY | access;
     let mut dir =
         openat(CWD, ".", dir_flags, Mode::empty()).map_err(|_| "cannot open working directory")?;
     for component in parent.components() {
@@ -223,10 +229,12 @@ pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> 
 }
 
 pub(crate) fn token(path: &Path) -> Result<String> {
+    read_token(&private_file(path, FileUse::Credential)?.ok_or("missing credential")?)
+}
+
+fn read_token(file: &File) -> Result<String> {
     let mut s = String::new();
-    private_file(path, FileUse::Credential)?
-        .ok_or("missing credential")?
-        .take(8193)
+    file.take(8193)
         .read_to_string(&mut s)
         .map_err(|_| "invalid credential file")?;
     let t = s.trim_end_matches(['\r', '\n']);
@@ -234,6 +242,23 @@ pub(crate) fn token(path: &Path) -> Result<String> {
         return Err("invalid credential file");
     }
     Ok(t.into())
+}
+
+pub(crate) fn separate_files<'a>(
+    journal: &File,
+    paths: impl Iterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    let receipts = journal.metadata().map_err(|_| "cannot inspect journal")?;
+    for path in paths {
+        let credential = private_file(path, FileUse::Credential)?.ok_or("missing credential")?;
+        let key = credential
+            .metadata()
+            .map_err(|_| "cannot inspect credential file")?;
+        if (key.dev(), key.ino()) == (receipts.dev(), receipts.ino()) {
+            return Err("receipts and credentials require separate files");
+        }
+    }
+    Ok(())
 }
 
 impl Slot {
@@ -305,10 +330,16 @@ impl Slot {
 
 impl Config {
     pub fn load(path: &str) -> Result<Self> {
+        let cfg = Self::load_for_serve(path)?;
+        cfg.check_journal()?;
+        Ok(cfg)
+    }
+
+    pub fn load_for_serve(path: &str) -> Result<Self> {
         let bytes = fs::read(path).map_err(|_| "cannot read GPU fabric configuration")?;
         let cfg: Self =
             serde_json::from_slice(&bytes).map_err(|_| "invalid GPU fabric configuration")?;
-        cfg.validate()?;
+        cfg.validate_service()?;
         Ok(cfg)
     }
     pub fn is_mock(&self) -> bool {
@@ -318,7 +349,28 @@ impl Config {
                 .as_ref()
                 .is_none_or(|s| s.provider == Kind::Mock)
     }
+    #[cfg(test)]
     pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_service()?;
+        self.check_journal()
+    }
+
+    pub(crate) fn credential_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.tier1)
+            .chain(self.fallback.iter())
+            .filter_map(|s| s.token_file.as_ref())
+    }
+
+    fn check_journal(&self) -> Result<()> {
+        if let Some(mut file) = private_file(&self.receipts_path, FileUse::JournalCheck)? {
+            separate_files(&file, self.credential_paths())?;
+            crate::journal::valid_prefix(&mut file)
+                .map_err(|_| "cannot recover receipt journal")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_service(&self) -> Result<()> {
         if !self.admin_listen.unwrap_or(self.listen).ip().is_loopback() {
             return Err("admin listener must use loopback");
         }
@@ -328,18 +380,10 @@ impl Config {
             f.validate(false)?;
         }
         let slots = std::iter::once(&self.tier1).chain(self.fallback.iter());
-        let journal = private_file(&self.receipts_path, FileUse::JournalCheck)?;
         for path in slots.clone().filter_map(|s| s.token_file.as_ref()) {
             let credential = token(path)?;
             if slots.clone().any(|s| s.instance_id.contains(&credential)) {
                 return Err("invalid instance identifier");
-            }
-            if let Some(journal) = &journal {
-                let receipts = journal.metadata().map_err(|_| "cannot inspect journal")?;
-                let key = fs::metadata(path).map_err(|_| "cannot inspect credential file")?;
-                if key.dev() == receipts.dev() && key.ino() == receipts.ino() {
-                    return Err("receipts and credentials require separate files");
-                }
             }
         }
         if let Some(f) = &self.fallback
@@ -357,6 +401,7 @@ impl Config {
         if p.response_header_timeout_s == 0
             || p.stream_inactivity_s == 0
             || p.reconcile_interval_s == 0
+            || p.create_reconcile_s == 0
             || p.scheduling_timeout_s == 0
             || p.idle_stop_s == 0
             || p.tier0_slots == 0

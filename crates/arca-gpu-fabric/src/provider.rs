@@ -24,6 +24,7 @@ pub(crate) struct InspectionBudget {
 struct InspectError {
     message: &'static str,
     retry_after: Option<Duration>,
+    scope_limited: bool,
 }
 
 impl From<&'static str> for InspectError {
@@ -31,6 +32,7 @@ impl From<&'static str> for InspectError {
         Self {
             message,
             retry_after: None,
+            scope_limited: false,
         }
     }
 }
@@ -50,6 +52,7 @@ fn inspect_response(response: Response) -> std::result::Result<Response, Inspect
         return Err(InspectError {
             message: "provider inspection rate limited",
             retry_after,
+            scope_limited: true,
         });
     }
     response
@@ -85,6 +88,8 @@ impl ProviderStatus {
 pub(crate) struct Inspection {
     pub status: ProviderStatus,
     pub id: String,
+    pub receipt_id: String,
+    pub replacement_present: bool,
     pub rate: f64,
     pub gpu_util: Option<f64>,
     pub storage_cost: Option<f64>,
@@ -101,16 +106,25 @@ impl Inspection {
     }
 }
 
-pub(crate) trait ProviderClient {
-    async fn inspect(&self, slot: &Slot) -> Result<Inspection>;
-    async fn start(&self, slot: &Slot, prior: &Inspection) -> Result<()>;
-    async fn stop(&self, slot: &Slot, id: &str) -> Result<()>;
+pub(crate) enum InspectOutcome {
+    Observed(Inspection),
+    Deferred,
+}
+
+pub(crate) enum StartOutcome {
+    Acknowledged,
+    AmbiguousCreate,
+}
+
+fn create_marker(slot: &Slot, generation: u64) -> String {
+    format!("fabric-{}-{generation}", slot.instance_id)
 }
 
 pub(crate) struct Provider {
     http: Client,
     active: AtomicBool,
     budget: Arc<Mutex<InspectionBudget>>,
+    target_budget: Mutex<InspectionBudget>,
 }
 
 impl Provider {
@@ -118,13 +132,24 @@ impl Provider {
         Self {
             http,
             budget,
+            target_budget: Mutex::default(),
             active: AtomicBool::new(slot.mock_running || slot.provider == Kind::Owned),
         }
     }
 
     fn request(&self, slot: &Slot, method: reqwest::Method, path: &str) -> Result<RequestBuilder> {
-        let base = slot.api_base()?;
         let credential = token(slot.token_file.as_ref().ok_or("missing token file")?)?;
+        self.authenticated_request(slot, method, path, &credential)
+    }
+
+    fn authenticated_request(
+        &self,
+        slot: &Slot,
+        method: reqwest::Method,
+        path: &str,
+        credential: &str,
+    ) -> Result<RequestBuilder> {
+        let base = slot.api_base()?;
         Ok(self
             .http
             .request(method, format!("{base}{path}"))
@@ -144,16 +169,6 @@ impl Provider {
         }
         Ok(())
     }
-
-    async fn delete_compute_keep_volume(&self, slot: &Slot, id: &str) -> Result<()> {
-        self.action(
-            slot,
-            reqwest::Method::PUT,
-            "/instances",
-            json!({"id":id,"action":"delete","volume_ids":[],"delete_permanently":false}),
-        )
-        .await
-    }
 }
 
 async fn send(req: RequestBuilder) -> Result<Response> {
@@ -168,6 +183,8 @@ struct VastRecord {
     intended_status: Option<String>,
     gpu_util: Option<f64>,
     dph_total: Option<f64>,
+    dph_base: Option<f64>,
+    storage_cost: Option<f64>,
     storage_total_cost: Option<f64>,
 }
 
@@ -178,21 +195,13 @@ impl VastRecord {
         if [actual, current].contains(&"scheduling") {
             return ProviderStatus::Scheduling;
         }
-        if [actual, current].contains(&"offline") {
-            return ProviderStatus::Unknown;
-        }
-        let starting = [&self.next_state, &self.intended_status]
-            .into_iter()
-            .flatten()
-            .any(|s| matches!(s.as_str(), "running" | "loading" | "scheduling"));
-        if !starting
-            && !matches!(
-                ProviderStatus::parse(actual),
-                ProviderStatus::Running | ProviderStatus::Loading
-            )
-            && (current == "stopped"
-                || (self.intended_status.as_deref() == Some("stopped")
-                    && matches!(actual, "exited" | "stopped")))
+        let stopped = |s: &str| matches!(s, "stopped" | "exited");
+        if stopped(actual)
+            && stopped(current)
+            && [&self.next_state, &self.intended_status]
+                .into_iter()
+                .flatten()
+                .all(|s| s.is_empty() || stopped(s))
         {
             return ProviderStatus::Stopped;
         }
@@ -205,10 +214,17 @@ impl VastRecord {
 }
 
 impl Provider {
-    async fn inspect_raw(&self, slot: &Slot) -> std::result::Result<Inspection, InspectError> {
+    async fn inspect_raw(
+        &self,
+        slot: &Slot,
+        target: Option<&str>,
+        create_generation: Option<u64>,
+    ) -> std::result::Result<Inspection, InspectError> {
         let mut info = Inspection {
             status: ProviderStatus::Unknown,
             id: slot.instance_id.clone(),
+            receipt_id: slot.instance_id.clone(),
+            replacement_present: false,
             rate: slot.dph_usd,
             gpu_util: None,
             storage_cost: None,
@@ -229,37 +245,72 @@ impl Provider {
                 let v: VastRecord = serde_json::from_value(record.clone())
                     .map_err(|_| "invalid Vast instance record")?;
                 info.status = v.status();
-                info.rate = v.dph_total.filter(|r| *r > 0.0).unwrap_or(slot.dph_usd);
+                info.rate = v
+                    .dph_base
+                    .filter(|r| r.is_finite() && *r > 0.0)
+                    .or_else(|| {
+                        v.dph_total.filter(|r| *r >= 0.0).map(|total| {
+                            (total - v.storage_cost.unwrap_or_default().max(0.0)).max(0.0)
+                        })
+                    })
+                    .unwrap_or(slot.dph_usd);
                 info.gpu_util = v.gpu_util;
-                info.storage_cost = v.storage_total_cost;
+                info.storage_cost = v.storage_cost.or(v.storage_total_cost);
             }
             Kind::Verda => {
                 // IDs change on redeploy. The retained OS volume identifies this slot across restarts.
                 let deploy = slot.deployment.as_ref().ok_or("missing Verda deployment")?;
-                let response =
-                    send(self.request(slot, reqwest::Method::GET, "/instances")?).await?;
+                let credential = token(slot.token_file.as_ref().ok_or("missing token file")?)?;
+                let response = send(self.authenticated_request(
+                    slot,
+                    reqwest::Method::GET,
+                    "/instances",
+                    &credential,
+                )?)
+                .await?;
                 #[derive(Deserialize)]
                 struct Instance {
                     id: String,
                     os_volume_id: Option<String>,
                     status: String,
+                    description: Option<String>,
                 }
                 let records: Vec<Instance> = inspect_response(response)?
                     .json()
                     .await
                     .map_err(|_| "invalid active compute list")?;
-                let mut found = records.into_iter().filter(|r| {
-                    r.id == slot.instance_id
-                        || r.os_volume_id.as_ref() == Some(&deploy.os_volume_id)
+                let matches_volume =
+                    |r: &Instance| r.os_volume_id.as_deref() == Some(&deploy.os_volume_id);
+                let mut found = records.iter().filter(|r| match target {
+                    Some(id) => r.id == id,
+                    None => r.id == slot.instance_id || matches_volume(r),
                 });
+                info.replacement_present = target
+                    .is_some_and(|id| records.iter().any(|r| r.id != id && matches_volume(r)));
+                let receipt_id = |id: &str| {
+                    if id.contains(&credential) {
+                        "burst-slot".to_owned()
+                    } else {
+                        id.to_owned()
+                    }
+                };
+                if let Some(target) = target {
+                    info.receipt_id = receipt_id(target);
+                }
                 if let Some(r) = found.next() {
                     if !instance_id_valid(Kind::Verda, &r.id)
                         || found.next().is_some()
-                        || r.os_volume_id.as_ref() != Some(&deploy.os_volume_id)
+                        || !matches_volume(r)
+                        || create_generation.is_some_and(|g| {
+                            r.description
+                                .as_ref()
+                                .is_some_and(|d| d != &create_marker(slot, g))
+                        })
                     {
                         return Err("ambiguous Verda compute identity".into());
                     }
-                    info.id = r.id;
+                    info.id = r.id.clone();
+                    info.receipt_id = receipt_id(&r.id);
                     info.status = ProviderStatus::parse(&r.status);
                     if info.status == ProviderStatus::Deleted {
                         info.status = ProviderStatus::Unknown;
@@ -280,36 +331,59 @@ impl Provider {
     }
 }
 
-impl ProviderClient for Provider {
-    async fn inspect(&self, slot: &Slot) -> Result<Inspection> {
+impl Provider {
+    pub async fn inspect(
+        &self,
+        slot: &Slot,
+        target: Option<&str>,
+        create_generation: Option<u64>,
+    ) -> Result<InspectOutcome> {
         if !matches!(slot.provider, Kind::Vast | Kind::Verda) {
-            return self.inspect_raw(slot).await.map_err(|e| e.message);
+            return self
+                .inspect_raw(slot, target, create_generation)
+                .await
+                .map(InspectOutcome::Observed)
+                .map_err(|e| e.message);
         }
-        let mut budget = self.budget.lock().await;
-        if let Some(next) = budget.next {
-            if budget.failures > 0 && Instant::now() < next {
-                return Err("provider inspection backing off");
-            }
-            tokio::time::sleep_until(next).await;
+        let mut local = self.target_budget.lock().await;
+        let mut scope = self.budget.lock().await;
+        let now = Instant::now();
+        if [local.next, scope.next]
+            .into_iter()
+            .flatten()
+            .any(|next| now < next)
+        {
+            return Ok(InspectOutcome::Deferred);
         }
-        let result = self.inspect_raw(slot).await;
-        let delay = match &result {
+        let result = self.inspect_raw(slot, target, create_generation).await;
+        scope.next = Some(Instant::now() + Duration::from_secs(1));
+        match &result {
             Ok(_) => {
-                budget.failures = 0;
-                Duration::from_secs(1)
+                local.failures = 0;
+                scope.failures = 0;
             }
             Err(err) => {
+                let budget = if err.scope_limited {
+                    &mut *scope
+                } else {
+                    &mut *local
+                };
                 budget.failures = budget.failures.saturating_add(1);
-                Duration::from_secs(1 << budget.failures.min(6))
+                let delay = Duration::from_secs(1 << budget.failures.min(6))
                     .max(err.retry_after.unwrap_or_default())
+                    .min(Duration::from_secs(100 * 366 * 86400));
+                budget.next = Some(Instant::now() + delay);
             }
-        };
-        // Saturate unrepresentable HTTP dates at a horizon beyond the service lifetime.
-        budget.next = Some(Instant::now() + delay.min(Duration::from_secs(100 * 366 * 86400)));
-        result.map_err(|e| e.message)
+        }
+        result.map(InspectOutcome::Observed).map_err(|e| e.message)
     }
 
-    async fn start(&self, slot: &Slot, prior: &Inspection) -> Result<()> {
+    pub async fn start(
+        &self,
+        slot: &Slot,
+        prior: &Inspection,
+        generation: u64,
+    ) -> Result<StartOutcome> {
         match slot.provider {
             Kind::Vast => {
                 self.action(
@@ -322,7 +396,20 @@ impl ProviderClient for Provider {
             }
             Kind::Verda if prior.status == ProviderStatus::Deleted => {
                 let d = slot.deployment.as_ref().ok_or("missing Verda deployment")?;
-                self.action(slot,reqwest::Method::POST,"/instances",json!({"instance_type":d.instance_type,"hostname":d.hostname,"description":"GPU fabric","location_code":d.location_code,"image":d.os_volume_id,"ssh_key_ids":d.ssh_key_ids})).await
+                let request = self.request(slot, reqwest::Method::POST, "/instances")?.json(&json!({
+                    "instance_type":d.instance_type, "hostname":d.hostname,
+                    "description":create_marker(slot, generation), "location_code":d.location_code,
+                    "image":d.os_volume_id, "ssh_key_ids":d.ssh_key_ids
+                })).build().map_err(|_| "invalid create request")?;
+                return match self.http.execute(request).await {
+                    Ok(r) if r.status().is_success() && r.status() != StatusCode::MULTI_STATUS => {
+                        Ok(StartOutcome::Acknowledged)
+                    }
+                    Ok(r) if r.status().is_client_error() || r.status().is_server_error() => {
+                        Err("provider create refused")
+                    }
+                    _ => Ok(StartOutcome::AmbiguousCreate),
+                };
             }
             Kind::Verda => {
                 self.action(
@@ -339,24 +426,31 @@ impl ProviderClient for Provider {
             }
             Kind::Owned => Ok(()),
         }
+        .map(|()| StartOutcome::Acknowledged)
     }
-    async fn stop(&self, slot: &Slot, id: &str) -> Result<()> {
-        match slot.provider {
-            Kind::Vast => {
-                self.action(
-                    slot,
-                    reqwest::Method::PUT,
-                    &format!("/instances/{id}/"),
-                    json!({"state":"stopped"}),
-                )
-                .await
-            }
-            Kind::Verda => self.delete_compute_keep_volume(slot, id).await,
-            Kind::Mock | Kind::CloudRun => {
-                self.active.store(false, Ordering::Release);
-                Ok(())
-            }
-            Kind::Owned => Err("owned floor cannot be stopped"),
+
+    pub fn prepare_stop(&self, slot: &Slot, id: &str) -> Result<Option<reqwest::Request>> {
+        let (path, body) = match slot.provider {
+            Kind::Vast => (format!("/instances/{id}/"), json!({"state":"stopped"})),
+            Kind::Verda => (
+                "/instances".into(),
+                json!({"id":id,"action":"delete","volume_ids":[],"delete_permanently":false}),
+            ),
+            Kind::Mock | Kind::CloudRun => return Ok(None),
+            Kind::Owned => return Err("owned floor cannot be stopped"),
+        };
+        self.request(slot, reqwest::Method::PUT, &path)?
+            .json(&body)
+            .build()
+            .map(Some)
+            .map_err(|_| "invalid stop request")
+    }
+
+    pub async fn submit_stop(&self, request: Option<reqwest::Request>) {
+        if let Some(request) = request {
+            let _ = self.http.execute(request).await;
+        } else {
+            self.active.store(false, Ordering::Release);
         }
     }
 }

@@ -10,7 +10,10 @@ use axum::{
 use futures_util::stream;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, watch},
+};
 
 const STATUS: &str = "/_arca/fabric/status";
 
@@ -153,14 +156,37 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
     };
     let status = upstream.status();
     let headers = end_to_end(upstream.headers().clone());
-    // The lease is owned by the response body. Both upstream EOF and downstream cancellation release it.
     let inactivity = Duration::from_secs(f.cfg.policy.stream_inactivity_s.into());
-    let chunks = stream::try_unfold((upstream, lease), move |(mut upstream, lease)| async move {
-        let chunk = tokio::time::timeout(inactivity, upstream.chunk())
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let _lease = lease;
+        let mut upstream = upstream;
+        loop {
+            let chunk = tokio::select! {
+                _ = tx.closed() => return,
+                result = tokio::time::timeout(inactivity, upstream.chunk()) => result,
+            };
+            let chunk = match chunk {
+                Ok(Ok(chunk)) => chunk,
+                _ => return,
+            };
+            let eof = chunk.is_none();
+            if !matches!(
+                tokio::time::timeout(inactivity, tx.send(chunk)).await,
+                Ok(Ok(()))
+            ) || eof
+            {
+                return;
+            }
+        }
+    });
+    // Only upstream EOF sends the sentinel. A pump timeout truncates the HTTP body.
+    let chunks = stream::try_unfold(rx, |mut rx| async move {
+        let chunk = rx
+            .recv()
             .await
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
-            .map_err(std::io::Error::other)?;
-        Ok::<_, std::io::Error>(chunk.map(|chunk| (chunk, (upstream, lease))))
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        Ok::<_, std::io::Error>(chunk.map(|bytes| (bytes, rx)))
     });
     let mut response = Response::new(Body::from_stream(chunks));
     *response.status_mut() = status;
@@ -177,7 +203,7 @@ pub(super) fn inference_router(f: Arc<Fabric>, shared_admin: bool) -> Router {
 }
 
 pub async fn serve(cfg: Config) -> Result<()> {
-    cfg.validate()?;
+    cfg.validate_service()?;
     let public = TcpListener::bind(cfg.listen)
         .await
         .map_err(|_| "cannot bind inference listener")?;
@@ -190,7 +216,6 @@ pub async fn serve(cfg: Config) -> Result<()> {
         _ => None,
     };
     let f = Fabric::new(cfg)?;
-    f.initialize().await;
     let app = inference_router(f.clone(), admin.is_none());
     let (shutdown, rx) = watch::channel(false);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -225,7 +250,7 @@ pub async fn serve(cfg: Config) -> Result<()> {
         Ok(())
     };
     let lifecycle = async {
-        tokio::select! { result=f.run()=>result, _=signal=>Ok(()) }
+        tokio::select! { result=async {f.initialize().await; f.run().await}=>result, _=signal=>Ok(()) }
     };
     tokio::try_join!(listeners, lifecycle)?;
     Ok(())

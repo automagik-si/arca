@@ -94,6 +94,9 @@ fn assert_clean(value: &Value) {
     }
 }
 async fn step(f: &Fabric, watchdog: bool) {
+    if matches!(f.slot(0).provider, Kind::Verda | Kind::Vast) {
+        elapsed(1).await;
+    }
     f.tick(0, watchdog).await.unwrap();
 }
 async fn turn(client: &Client, url: &str) -> reqwest::Response {
@@ -290,10 +293,10 @@ async fn soft_sleep_bills_until_verified_stop_and_wakes_before_routing() {
                     let lose = lose_first_response.clone();
                     async move {
                         assert_eq!(body, json!({"level":"1"}));
-                        s.store(true, SeqCst);
                         if lose.swap(false, SeqCst) {
                             std::future::pending::<()>().await;
                         }
+                        s.store(true, SeqCst);
                         StatusCode::OK
                     }
                 }),
@@ -334,7 +337,7 @@ async fn soft_sleep_bills_until_verified_stop_and_wakes_before_routing() {
     for cycle in 0..2 {
         elapsed(3).await;
         step(&f, false).await;
-        assert!(sleeping.load(SeqCst));
+        assert_eq!(sleeping.load(SeqCst), cycle != 0);
         assert_eq!(
             f.status()["tier1"]["state"],
             if cycle == 0 {
@@ -346,6 +349,14 @@ async fn soft_sleep_bills_until_verified_stop_and_wakes_before_routing() {
         assert_eq!(f.status()["estimated_dph_usd"], 1.25);
         if cycle == 0 {
             assert!(f.admit(false).burst.is_none());
+            step(&f, false).await;
+            assert!(f.admit(true).burst.is_none());
+            sleeping.store(true, SeqCst); // The timed-out sleep settles after the first read.
+            step(&f, false).await;
+            assert!(!sleeping.load(SeqCst)); // An acknowledged wake preceded readiness.
+            sleeping.store(true, SeqCst);
+            step(&f, false).await;
+            assert!(f.admit(true).burst.is_none());
             step(&f, false).await;
             step(&f, false).await;
             assert!(!sleeping.load(SeqCst));
@@ -439,7 +450,8 @@ async fn scheduling_vast_slot_is_stopped_before_fallback_wakes() {
     let api=server(Router::new().route("/api/v0/instances/42/",
         get(move |headers:axum::http::HeaderMap|{let read=read.clone(); async move{
             assert_eq!(headers["authorization"],"Bearer fixture-provider-token");
-            Json(json!({"instances":{"actual_status":null,"cur_state":read.lock().unwrap().0,"dph_total":2.5,"gpu_util":3,"storage_total_cost":0.1}}))
+            let state_value = read.lock().unwrap().0.clone();
+            Json(json!({"instances":{"actual_status":state_value,"cur_state":state_value,"dph_total":2.5,"gpu_util":3,"storage_cost":0.1}}))
         }}).put(move |Json(body):Json<Value>|{let write=write.clone();async move{
             let mut s=write.lock().unwrap();
             let requested=body["state"].as_str().unwrap();
@@ -455,7 +467,12 @@ async fn scheduling_vast_slot_is_stopped_before_fallback_wakes() {
         Some(mock(&floor)),
     )
     .await;
-    let inspection = f.providers[0].inspect(f.slot(0)).await.unwrap();
+    elapsed(1).await;
+    let InspectOutcome::Observed(inspection) =
+        f.providers[0].inspect(f.slot(0), None, None).await.unwrap()
+    else {
+        panic!("expected observation")
+    };
     assert_eq!(inspection.gpu_util, Some(3.0));
     assert_eq!(inspection.storage_cost, Some(0.1));
     drop(f.admit(true));
@@ -466,6 +483,7 @@ async fn scheduling_vast_slot_is_stopped_before_fallback_wakes() {
     step(&f, false).await;
     step(&f, false).await;
     assert_eq!(state.lock().unwrap().1, ["running", "stopped"]);
+    assert_eq!(f.status()["recent_receipts"][0]["saved_dph_usd"], 2.4);
     assert_eq!(f.status()["generation"], 2);
     f.tick(1, false).await.unwrap();
     f.tick(1, false).await.unwrap();
@@ -542,7 +560,7 @@ async fn verda_waits_for_absence_then_reuses_os_volume_on_wake() {
     *listings.lock().unwrap() =
         json!([{"id":"opaque-token-shaped-string","os_volume_id":"volume","status":"running"}]);
     elapsed(2).await;
-    assert!(f.providers[0].inspect(f.slot(0)).await.is_err());
+    assert!(f.providers[0].inspect(f.slot(0), None, None).await.is_err());
     assert!(
         !f.status()
             .to_string()
@@ -552,7 +570,7 @@ async fn verda_waits_for_absence_then_reuses_os_volume_on_wake() {
     *listings.lock().unwrap() = json!([{"id":"00000000-0000-4000-8000-000000000002","os_volume_id":"volume","status":"running"}]);
     step(&f, false).await;
     assert_eq!(
-        f.lock().rentals[0].id,
+        f.lock().rentals[0].receipt_id,
         "00000000-0000-4000-8000-000000000002"
     );
     assert_eq!(f.status()["tier1"]["state"], "ready");
@@ -563,13 +581,38 @@ async fn verda_waits_for_absence_then_reuses_os_volume_on_wake() {
         actions.lock().unwrap()[2]["id"],
         "00000000-0000-4000-8000-000000000002"
     );
+    let target = "00000000-0000-4000-8000-000000000002";
+    let replacement = "00000000-0000-4000-8000-000000000003";
+    let record = |id| json!({"id":id,"os_volume_id":"volume","status":"running"});
+    *listings.lock().unwrap() = json!([record(replacement), record(target)]);
+    elapsed(11).await;
+    step(&f, false).await;
+    assert_eq!(actions.lock().unwrap()[3]["id"], target);
+    assert_eq!(f.status()["recent_receipts"].as_array().unwrap().len(), 1);
+    *listings.lock().unwrap() = json!([record(replacement)]);
+    step(&f, false).await;
+    assert_eq!(f.status()["recent_receipts"][1]["instance_id"], target);
+    assert_eq!(f.status()["tier1"]["billable"], true);
+    assert_eq!(actions.lock().unwrap().len(), 4);
+    // A rotated UUID-shaped bearer matches the adopted ID. It is still usable for
+    // provider actions, but both receipt destinations use the local slot identifier.
+    fs::write(f.slot(0).token_file.as_ref().unwrap(), replacement).unwrap();
+    step(&f, true).await;
+    elapsed(4).await;
+    step(&f, false).await;
+    step(&f, false).await;
+    assert_eq!(actions.lock().unwrap()[4]["id"], replacement);
     *listings.lock().unwrap() = json!([]);
     step(&f, false).await;
     assert_eq!(
-        f.status()["recent_receipts"][1]["instance_id"],
-        "00000000-0000-4000-8000-000000000002"
+        f.status()["recent_receipts"][2]["instance_id"],
+        "burst-slot"
     );
-    assert_clean(&f.status());
+    assert!(!f.status().to_string().contains(replacement));
+    drop(f);
+    let journal = fs::read_to_string(dir.0.join("journal")).unwrap();
+    assert!(journal.contains("burst-slot"));
+    assert!(!journal.contains(replacement));
 }
 
 #[tokio::test]
@@ -598,10 +641,13 @@ async fn dry_run_preserves_running_rental_and_appends_once() {
         "zombie_detected_dry_run"
     );
     assert_eq!(status["tier1"]["billable"], true);
-    assert_eq!(
-        f.providers[0].inspect(f.slot(0)).await.unwrap().status,
-        ProviderStatus::Running
-    );
+    assert!(matches!(
+        f.providers[0].inspect(f.slot(0), None, None).await,
+        Ok(InspectOutcome::Observed(Inspection {
+            status: ProviderStatus::Running,
+            ..
+        }))
+    ));
 }
 
 #[tokio::test]
@@ -696,12 +742,13 @@ async fn a_delayed_stopped_inspection_cannot_overwrite_a_new_generation() {
                     seen.notify_one();
                     gate.notified().await;
                 }
-                Json(json!({"cur_state":"stopped"}))
+                Json(json!({"actual_status":"exited","cur_state":"stopped"}))
             }
         }),
     ))
     .await;
     let f=fabric(&dir,&floor,json!({"provider":"vast","endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()}),json!({}),None).await;
+    elapsed(1).await;
     let worker = f.clone();
     let inspect = tokio::spawn(async move {
         worker.tick(0, true).await.unwrap();
@@ -722,7 +769,7 @@ async fn restart_adopts_a_scheduling_rental_without_issuing_start() {
     let (read, write) = (stopped.clone(), stopped.clone());
     let api=server(Router::new().route("/instances/42/",
         get(move ||{let flag=read.clone();async move{
-            Json(json!({"cur_state":if flag.load(SeqCst) {"stopped"} else {"scheduling"},"dph_total":1.0}))
+            Json(json!({"actual_status":if flag.load(SeqCst) {"exited"} else {"scheduling"},"cur_state":if flag.load(SeqCst) {"stopped"} else {"scheduling"},"dph_total":1.0}))
         }}).put(move|Json(body):Json<Value>|{let flag=write.clone();async move{
             assert_eq!(body,json!({"state":"stopped"}));flag.store(true,SeqCst);
         }}))).await;
@@ -796,15 +843,71 @@ async fn vast_contract_readback_is_required_to_clear_billing() {
         (json!({"cur_state":"stopped","next_state":"running"}), true),
         (
             json!({"actual_status":"exited","intended_status":"stopped"}),
+            true,
+        ),
+        (json!({"cur_state":"stopped"}), true),
+        (
+            json!({"actual_status":"exited","cur_state":"running","intended_status":"stopped"}),
+            true,
+        ),
+        (
+            json!({"actual_status":"frozen","cur_state":"stopped","intended_status":"stopped"}),
+            true,
+        ),
+        (
+            json!({"actual_status":"mystery","cur_state":"stopped"}),
+            true,
+        ),
+        (
+            json!({"actual_status":"stopped","cur_state":"mystery"}),
+            true,
+        ),
+        (
+            json!({"actual_status":"exited","cur_state":"stopped","next_state":"starting"}),
+            true,
+        ),
+        (
+            json!({"actual_status":"exited","cur_state":"stopped","intended_status":"starting"}),
+            true,
+        ),
+        (
+            json!({"actual_status":"exited","cur_state":"stopped","next_state":"unexpected"}),
+            true,
+        ),
+        (
+            json!({"actual_status":"exited","cur_state":"stopped","next_state":null}),
             false,
         ),
-        (json!({"cur_state":"stopped"}), false),
         (Value::Null, true),
     ] {
         *record.lock().unwrap() = data;
         elapsed(2).await;
         step(&f, true).await;
         assert_eq!(f.status()["tier1"]["billable"], billable);
+    }
+    for mask in 0..16 {
+        let field = |bit, value| (mask & (1 << bit) != 0).then_some(value);
+        *record.lock().unwrap() = json!({
+            "actual_status":field(0,"exited"), "cur_state":field(1,"stopped"),
+            "next_state":field(2,"stopped"), "intended_status":field(3,"stopped"),
+        });
+        elapsed(2).await;
+        step(&f, true).await;
+        assert_eq!(
+            f.status()["tier1"]["billable"],
+            mask & 3 != 3,
+            "nullable fields {mask}"
+        );
+    }
+    for (base, storage, rate) in [
+        (Some(2.0), Some(0.5), 2.0),
+        (None, Some(0.5), 2.5),
+        (Some(0.0), Some(4.0), 0.0),
+        (None, None, 3.0),
+    ] {
+        *record.lock().unwrap() = json!({"actual_status":"running","dph_total":3.0,"dph_base":base,"storage_cost":storage});
+        step(&f, true).await;
+        assert_eq!(f.status()["estimated_dph_usd"], rate);
     }
     assert_eq!(f.status()["recent_receipts"], json!([]));
 }
@@ -828,7 +931,7 @@ async fn shared_inspection_budget_honors_retry_after_and_transient_backoff() {
                 (
                     code,
                     [("retry-after", "10")],
-                    Json(json!({"cur_state":"stopped"})),
+                    Json(json!({"actual_status":"exited","cur_state":"stopped"})),
                 )
             }
         }),
@@ -844,14 +947,17 @@ async fn shared_inspection_budget_honors_retry_after_and_transient_backoff() {
     assert_eq!(calls.load(SeqCst), 1);
     elapsed(2).await;
     f.tick(1, true).await.unwrap();
-    elapsed(3).await;
-    step(&f, true).await;
     assert_eq!(calls.load(SeqCst), 2);
-    elapsed(2).await;
-    step(&f, true).await;
-    let start = Instant::now();
+    elapsed(1).await;
     f.tick(1, true).await.unwrap();
-    assert!(start.elapsed() >= Duration::from_millis(950));
+    assert_eq!(calls.load(SeqCst), 2);
+    f.tick(0, true).await.unwrap();
+    assert_eq!(calls.load(SeqCst), 3);
+    assert!(!f.lock().rentals[0].billable);
+    f.tick(0, true).await.unwrap();
+    assert!(!f.lock().rentals[0].billable);
+    elapsed(2).await;
+    f.tick(1, true).await.unwrap();
     assert_eq!(calls.load(SeqCst), 4);
 }
 
@@ -943,6 +1049,7 @@ async fn scheduling_during_a_burst_lease_defers_stop_until_release() {
         elapsed(3).await;
         step(&f, true).await;
     }
+    assert!(f.admit(true).burst.is_none());
     assert_eq!(*state.lock().unwrap(), "scheduling");
     assert_eq!(f.status()["active_streams"], 1);
     drop(lease);
@@ -1005,7 +1112,7 @@ async fn promotion_requires_discovery_even_without_configured_model() {
     *data.lock().unwrap() = json!([{"id":"other"}]);
     let mut slot = mock(&endpoint);
     slot["model"] = json!("missing");
-    assert!(!f.readiness(&serde_json::from_value(slot).unwrap()).await);
+    assert!(f.readiness(&serde_json::from_value(slot).unwrap()).await == Readiness::Unready);
     step(&f, false).await;
     assert_eq!(f.admit(false).burst, Some(0));
 }
@@ -1109,10 +1216,17 @@ async fn journal_repairs_torn_tail_and_write_failure_does_not_block_fallback() {
     let mut fallback = mock(&floor);
     fallback["instanceId"] = json!("alternative");
     let f = fabric(&dir, &floor, mock(&floor), json!({}), Some(fallback)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while f.status()["journal"]["state"] == "opening" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(fs::read(&path).unwrap(), prefix);
     // A read-only descriptor makes the actual write fail without affecting the host filesystem.
     let unwritable = fs::File::open(&path).unwrap();
-    let journal = Journal::writer(unwritable, prefix.len() as u64).unwrap();
+    let journal = Journal::writer(unwritable, prefix.len() as u64);
     {
         let mut s = f.lock();
         s.journal = journal;
@@ -1196,4 +1310,388 @@ fn config_preflights_private_paths_identities_rates_and_control_targets() {
     symlink(&journal, dir.0.join("alias")).unwrap();
     cfg["receiptsPath"] = json!(dir.0.join("alias"));
     assert!(validate(&cfg).is_err());
+}
+
+#[tokio::test]
+async fn recovered_scheduling_cancels_first_stop() {
+    let dir = Scratch::new();
+    let floor = ok_server().await;
+    let running = Arc::new(AtomicBool::new(false));
+    let read = running.clone();
+    let stops = Arc::new(AtomicUsize::new(0));
+    let count = stops.clone();
+    let api = server(
+        Router::new().route(
+            "/instances/42/",
+            get(move || {
+                let state = if read.load(SeqCst) {
+                    "running"
+                } else {
+                    "scheduling"
+                };
+                async move { Json(json!({"actual_status":state,"cur_state":state})) }
+            })
+            .put(move || {
+                count.fetch_add(1, SeqCst);
+                async { StatusCode::OK }
+            }),
+        ),
+    )
+    .await;
+    let slot = json!({"provider":"vast","endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()});
+    let f = fabric(&dir, &floor, slot, json!({"schedulingTimeoutS":1}), None).await;
+    step(&f, false).await;
+    assert_eq!(f.status()["tier1"]["state"], "stopping");
+    running.store(true, SeqCst);
+    step(&f, false).await;
+    step(&f, false).await;
+    assert_eq!(f.admit(false).burst, Some(0));
+    assert_eq!(stops.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn independent_control_scopes_and_target_failures_allow_fallback_inspections() {
+    let floor = ok_server().await;
+    for (code, shared) in [
+        (StatusCode::SERVICE_UNAVAILABLE, false),
+        (StatusCode::NOT_FOUND, true),
+    ] {
+        let dir = Scratch::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let fallback_route = get(move || {
+            seen.fetch_add(1, SeqCst);
+            async { Json(json!({"actual_status":"exited","cur_state":"stopped"})) }
+        });
+        let api = server(
+            Router::new()
+                .route("/instances/42/", get(move || async move { code }))
+                .route("/instances/43/", fallback_route.clone()),
+        )
+        .await;
+        let fallback_api = if shared {
+            api.clone()
+        } else {
+            server(Router::new().route("/instances/43/", fallback_route)).await
+        };
+        let slot = |id, base| json!({"provider":"vast","endpoint":floor,"instanceId":id,"apiBase":base,"tokenFile":dir.credential()});
+        let f = fabric(
+            &dir,
+            &floor,
+            slot("42", api),
+            json!({"reconcileIntervalS":1}),
+            Some(slot("43", fallback_api)),
+        )
+        .await;
+        if !shared {
+            assert_eq!(calls.load(SeqCst), 1);
+        }
+        // Drive the production scheduler through several shared pacing windows.
+        let worker = {
+            let f = f.clone();
+            tokio::spawn(async move { f.run().await })
+        };
+        tokio::time::timeout(Duration::from_secs(7), async {
+            while calls.load(SeqCst) < 2 || f.lock().rentals[1].billable {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.abort();
+        let _ = worker.await;
+        f.lock().rentals[1].failures = 7;
+        f.tick(1, true).await.unwrap();
+        let s = f.lock();
+        assert!(!s.rentals[1].billable);
+        assert_eq!(s.rentals[1].failures, 7);
+    }
+}
+
+#[tokio::test]
+async fn canary_requires_nonempty_completion_choices_without_an_error() {
+    let dir = Scratch::new();
+    let reply = Arc::new(Mutex::new(Value::Null));
+    let read = reply.clone();
+    let endpoint = server(
+        Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route("/v1/models", models())
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let response = read.lock().unwrap().clone();
+                    async move { Json(response) }
+                }),
+            ),
+    )
+    .await;
+    let mut slot = mock(&endpoint);
+    slot["canary"] = json!(true);
+    let f = fabric(&dir, &endpoint, slot, json!({}), None).await;
+    drop(f.admit(true));
+    step(&f, false).await;
+    for invalid in [
+        json!({"error":{"message":"fail"},"choices":{"0":{"message":{"content":"fake"}}}}),
+        json!({"choices":{"0":{"text":"fake"}}}),
+        json!({"error":{},"choices":[{"text":"fake"}]}),
+        json!({"choices":[{"text":" "},{"message":{"content":[{"type":"text","text":" "}]}}]}),
+    ] {
+        *reply.lock().unwrap() = invalid;
+        step(&f, false).await;
+        assert!(f.admit(false).burst.is_none());
+    }
+    *reply.lock().unwrap() =
+        json!({"error":null,"choices":[{},{"message":{"content":[{"type":"text","text":"OK"}]}}]});
+    step(&f, false).await;
+    assert_eq!(f.admit(false).burst, Some(0));
+}
+
+#[tokio::test]
+async fn downstream_backpressure_expires_a_lease_with_the_client_still_connected() {
+    let dir = Scratch::new();
+    let health = Arc::new(AtomicBool::new(true));
+    let read = health.clone();
+    let endpoint = server(
+        Router::new()
+            .route(
+                "/health",
+                get(move || {
+                    let ok = read.load(SeqCst);
+                    async move {
+                        if ok {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    }
+                }),
+            )
+            .route("/v1/models", models())
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    let chunks = futures_util::stream::unfold(
+                        Bytes::from(vec![b'x'; 65536]),
+                        |bytes| async move {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            Some((Ok::<_, Infallible>(bytes.clone()), bytes))
+                        },
+                    );
+                    Body::from_stream(chunks)
+                }),
+            ),
+    )
+    .await;
+    let mut slot = mock(&endpoint);
+    slot["mockRunning"] = json!(true);
+    let f = fabric(
+        &dir,
+        &endpoint,
+        slot,
+        json!({"streamInactivityS":1,"zombieGraceS":0,"bootGraceS":0}),
+        None,
+    )
+    .await;
+    step(&f, true).await;
+    let gateway = server(inference_router(f.clone(), true)).await;
+    let mut client = turn(&f.upstream, &gateway).await;
+    assert!(!client.chunk().await.unwrap().unwrap().is_empty());
+    health.store(false, SeqCst);
+    step(&f, true).await;
+    assert_eq!(f.status()["tier1"]["active_streams"], 1);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while f.status()["active_streams"] != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        step(&f, true).await;
+    }
+    assert_eq!(
+        f.status()["recent_receipts"][0]["event"],
+        "zombie_auto_stopped"
+    );
+    drop(client);
+}
+
+#[tokio::test]
+async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility() {
+    let floor = ok_server().await;
+    for (reject_first, invisible_polls) in [(true, 0), (false, 0), (false, 2)] {
+        let dir = Scratch::new();
+        let submitted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let empty = Arc::new(AtomicUsize::new(0));
+        let (read, write) = (submitted.clone(), submitted.clone());
+        let api = server(
+            Router::new().route(
+                "/instances",
+                get(move || {
+                    let markers = read.lock().unwrap();
+                    let visible = markers.len() > usize::from(reject_first)
+                        && empty.fetch_add(1, SeqCst) >= invisible_polls;
+                    let records = if visible {
+                        json!([{"id":"00000000-0000-4000-8000-000000000002","os_volume_id":"volume",
+                    "description":markers.last().unwrap(),"status":"running"}])
+                    } else {
+                        json!([])
+                    };
+                    async move { Json(records) }
+                })
+                .post(move |Json(body): Json<Value>| {
+                    let attempts = write.clone();
+                    async move {
+                        let count = {
+                            let mut attempts = attempts.lock().unwrap();
+                            attempts.push(body["description"].as_str().unwrap().to_owned());
+                            attempts.len()
+                        };
+                        if reject_first && count == 1 {
+                            return StatusCode::UNPROCESSABLE_ENTITY;
+                        }
+                        if !reject_first {
+                            std::future::pending::<()>().await;
+                        }
+                        StatusCode::CREATED
+                    }
+                }),
+            ),
+        )
+        .await;
+        let slot = json!({"provider":"verda","instanceId":"00000000-0000-4000-8000-000000000001","endpoint":floor,
+            "dphUsd":1.0,"tokenFile":dir.credential(),"apiBase":api,"deployment":{"osVolumeId":"volume",
+            "instanceType":"gpu","locationCode":"zone","hostname":"burst"}});
+        let f = fabric(&dir, &floor, slot, json!({"createReconcileS":2}), None).await;
+        drop(f.admit(true));
+        step(&f, false).await;
+        if reject_first {
+            step(&f, false).await;
+            assert_eq!(submitted.lock().unwrap().len(), 1);
+        }
+        for _ in 0..6 {
+            step(&f, false).await;
+        }
+        let actions = submitted.lock().unwrap();
+        assert_eq!(actions.len(), if reject_first { 2 } else { 1 });
+        assert!(
+            actions
+                .iter()
+                .all(|marker| *marker == format!("fabric-{}-1", f.slot(0).instance_id))
+        );
+        assert_eq!(f.status()["generation"], 1);
+        assert_eq!(f.admit(false).burst, Some(0));
+    }
+}
+
+#[tokio::test]
+async fn journal_startup_corruption_keeps_floor_serving_and_fails_preflight() {
+    let dir = Scratch::new();
+    let endpoint = ok_server().await;
+    let journal = dir.0.join("journal");
+    fs::write(&journal, b"broken\n{}\n").unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    let path = dir.0.join("config");
+    let addr = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    fs::write(&path,json!({"listen":addr,"receiptsPath":journal,"tier0":{"provider":"owned","endpoint":endpoint},
+        "tier1":mock(&endpoint)}).to_string()).unwrap();
+    assert!(Config::load(path.to_str().unwrap()).is_err());
+    let cfg = Config::load_for_serve(path.to_str().unwrap()).unwrap();
+    let service = tokio::spawn(crate::serve(cfg));
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = Client::builder().no_proxy().build().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let ready = client.get(format!("http://{addr}/ready")).send().await;
+            if ready.is_ok_and(|r| r.status().is_success()) {
+                let status: Value = client
+                    .get(format!("http://{addr}/_arca/fabric/status"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if status["journal"]["state"] == "degraded" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    service.abort();
+    assert_eq!(fs::read(&journal).unwrap(), b"broken\n{}\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn traverse_only_ancestors_and_hardlinked_credentials_are_checked_by_descriptor() {
+    use crate::config::{FileUse, private_file, separate_files};
+    let dir = Scratch::new();
+    let credential = dir.credential();
+    let journal = dir.0.join("journal");
+    fs::hard_link(&credential, &journal).unwrap();
+    for mode in [0o711, 0o111] {
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(mode)).unwrap();
+        let opened = private_file(&journal, FileUse::JournalCheck)
+            .unwrap()
+            .unwrap();
+        assert!(separate_files(&opened, std::iter::once(&credential)).is_err());
+    }
+    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn floor_serves_inference_while_initial_provider_read_is_pending() {
+    let dir = Scratch::new();
+    let entered = Arc::new(Notify::new());
+    let seen = entered.clone();
+    let api = server(Router::new().route(
+        "/instances/42/",
+        get(move || {
+            seen.notify_one();
+            std::future::pending::<StatusCode>()
+        }),
+    ))
+    .await;
+    let floor = server(
+        Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route("/v1/chat/completions", post(|| async { "floor" })),
+    )
+    .await;
+    let addr = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let cfg:Config=serde_json::from_value(json!({"listen":addr,"receiptsPath":dir.0.join("journal"),
+        "tier0":{"provider":"owned","endpoint":floor},"tier1":{"provider":"vast","apiBase":api,"instanceId":"42",
+        "tokenFile":dir.credential(),"endpoint":floor}})).unwrap();
+    let service = tokio::spawn(crate::serve(cfg));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        entered.notified().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        assert_eq!(
+            client
+                .get(format!("{base}/ready"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(turn(&client, &base).await.text().await.unwrap(), "floor");
+    })
+    .await
+    .unwrap();
+    service.abort();
 }

@@ -10,8 +10,12 @@ pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
     }
     let flags = parse_flags(rest, &["config", "mode"], &[])
         .map_err(|_| Failure::Usage("invalid gpu-fabric option".into()))?;
-    let config = arca_gpu_fabric::Config::load(flags.required("config")?)
-        .map_err(|msg| Failure::Config(msg.into()))?;
+    let load = if action == "serve" {
+        arca_gpu_fabric::Config::load_for_serve
+    } else {
+        arca_gpu_fabric::Config::load
+    };
+    let config = load(flags.required("config")?).map_err(|msg| Failure::Config(msg.into()))?;
     match flags.value("mode") {
         None => {}
         Some("mock") if config.is_mock() => {}
