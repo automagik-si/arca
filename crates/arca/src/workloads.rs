@@ -1834,7 +1834,9 @@ mod tests {
             action: ActionKind::InstanceStart,
             kernel,
             clock: Arc::new(|| 0),
-            lifecycle: None,
+            lifecycle: Some(Arc::new(
+                crate::lifecycle::InstanceLifecycle::without_incus(&state),
+            )),
         };
         let started = tokio::task::block_in_place(|| {
             handler.call(

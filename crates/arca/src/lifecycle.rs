@@ -1396,6 +1396,9 @@ impl ToolHandler for LifecycleHandler {
                 verb: self.action.as_str().to_string(),
             });
         }
+        let Some(lifecycle) = &self.lifecycle else {
+            return Err(disabled());
+        };
         if let Some(answer) = crate::handlers::workload_handlers::power(
             &self.kernel,
             self.action,
@@ -1405,9 +1408,6 @@ impl ToolHandler for LifecycleHandler {
         )? {
             return Ok(answer);
         }
-        let Some(lifecycle) = &self.lifecycle else {
-            return Err(disabled());
-        };
         lifecycle.require_workspace(&args, self.action.as_str())?;
         if lifecycle.changer.is_none() {
             crate::handlers::workload_handlers::caller_allowed(

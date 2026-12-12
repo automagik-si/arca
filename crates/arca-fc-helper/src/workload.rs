@@ -211,7 +211,13 @@ pub(crate) fn provision(
 }
 
 pub(crate) fn remove(settings: &Settings, pool: &str, name: &str) -> Result<String, String> {
-    remove_checked(settings, pool, name, Path::new("/sys/block"))
+    remove_checked(
+        settings,
+        pool,
+        name,
+        Path::new("/sys/block"),
+        crate::loop_status::backing_identity,
+    )
 }
 
 fn remove_checked(
@@ -219,6 +225,7 @@ fn remove_checked(
     pool: &str,
     name: &str,
     sys_block: &Path,
+    probe: impl Fn(&OsStr) -> io::Result<Option<(u64, u64)>>,
 ) -> Result<String, String> {
     let _lock = start_lock(settings)?;
     if !crate::pool_ranges(settings)?.contains_key(pool) {
@@ -259,7 +266,7 @@ fn remove_checked(
     }
     flock(&volume, FlockOperation::NonBlockingLockExclusive)
         .map_err(|err| format!("could not lock the workload volume exclusively: {err}"))?;
-    check_loop_backing(sys_block, &meta)?;
+    check_loop_backing(sys_block, &meta, probe)?;
     let named = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|err| err.to_string())?;
     if named.st_dev != meta.dev()
         || named.st_ino != meta.ino()
@@ -274,27 +281,21 @@ fn remove_checked(
     Ok(String::new())
 }
 
-fn check_loop_backing(sys_block: &Path, volume: &Metadata) -> Result<(), String> {
+fn check_loop_backing(
+    sys_block: &Path,
+    volume: &Metadata,
+    probe: impl Fn(&OsStr) -> io::Result<Option<(u64, u64)>>,
+) -> Result<(), String> {
     let unknown = |err| format!("could not verify workload volume loop attachments: {err}");
     for device in fs::read_dir(sys_block).map_err(unknown)? {
-        let device = device.map_err(unknown)?;
-        if !device.file_name().as_bytes().starts_with(b"loop") {
+        let device = device.map_err(unknown)?.file_name();
+        let Some(number) = device.as_bytes().strip_prefix(b"loop") else {
+            continue;
+        };
+        if number.is_empty() || !number.iter().all(u8::is_ascii_digit) {
             continue;
         }
-        let loop_dir = device.path().join("loop");
-        match fs::metadata(&loop_dir) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue, // Unbound loop device.
-            result => result.map_err(unknown)?,
-        };
-        let backing = fs::read(loop_dir.join("backing_file")).map_err(unknown)?;
-        let path = Path::new(OsStr::from_bytes(
-            backing.strip_suffix(b"\n").unwrap_or(&backing),
-        ));
-        if !path.is_absolute() {
-            return Err("could not resolve a loop backing file to an absolute path".into());
-        }
-        let backing = fs::metadata(path).map_err(unknown)?;
-        if (backing.dev(), backing.ino()) == (volume.dev(), volume.ino()) {
+        if probe(&device).map_err(unknown)? == Some((volume.dev(), volume.ino())) {
             return Err("the workload volume backs a loop device".into());
         }
     }
@@ -513,35 +514,47 @@ mod tests {
         fs::write(&other, b"other volume").unwrap();
         fs::remove_file(second).unwrap();
         let sys_block = lab.join("sys/block");
-        let loop_dir = sys_block.join("loop0/loop");
-        fs::create_dir_all(&loop_dir).unwrap();
-        let remove = |sys_block: &Path| remove_checked(&settings, "test", "data.ext4", sys_block);
+        fs::create_dir_all(sys_block.join("loop0")).unwrap();
+        let identity = |file: &File| {
+            let meta = file.metadata().unwrap();
+            (meta.dev(), meta.ino())
+        };
+        let remove = |sys_block: &Path, status: io::Result<Option<(u64, u64)>>| {
+            remove_checked(&settings, "test", "data.ext4", sys_block, |device| {
+                assert_eq!(device, "loop0");
+                status.as_ref().copied().map_err(|err| err.kind().into())
+            })
+        };
         let held = File::open(&volume).unwrap();
         flock(&held, FlockOperation::LockShared).unwrap();
-        assert!(remove(&sys_block).unwrap_err().contains("exclusively"));
-        assert_eq!(fs::read(&volume).unwrap(), b"persistent data");
-        drop(held);
-        fs::write(
-            loop_dir.join("backing_file"),
-            format!("{}\n", volume.display()),
-        )
-        .unwrap();
         assert!(
-            remove(&sys_block)
+            remove(&sys_block, Ok(None))
+                .unwrap_err()
+                .contains("exclusively")
+        );
+        assert_eq!(fs::read(&volume).unwrap(), b"persistent data");
+        let target = identity(&held);
+        drop(held);
+        assert!(
+            remove(&sys_block, Ok(Some(target)))
                 .unwrap_err()
                 .contains("backs a loop device")
         );
+        assert!(
+            remove(&sys_block, Err(io::ErrorKind::PermissionDenied.into()))
+                .unwrap_err()
+                .contains("could not verify workload volume loop attachments")
+        );
         assert_eq!(fs::read(&volume).unwrap(), b"persistent data");
-        assert!(remove(&lab.join("missing")).is_err());
+        assert!(remove(&lab.join("missing"), Ok(None)).is_err());
         assert!(volume.is_file());
-        fs::write(
-            loop_dir.join("backing_file"),
-            format!("{}\n", other.display()),
-        )
-        .unwrap();
-        remove(&sys_block).unwrap();
-        remove(&sys_block).unwrap();
+        // An unrelated loop keeps its inode alive after the backing filename disappears.
+        let unrelated = File::open(&other).unwrap();
+        fs::remove_file(&other).unwrap();
+        assert!(!other.exists());
+        assert_ne!(identity(&unrelated), target);
+        remove(&sys_block, Ok(Some(identity(&unrelated)))).unwrap();
+        remove(&sys_block, Ok(None)).unwrap();
         assert!(!volume.exists());
-        assert_eq!(fs::read(other).unwrap(), b"other volume");
     }
 }

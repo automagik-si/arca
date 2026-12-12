@@ -54,6 +54,7 @@ struct World {
     fail_app_starts: u32,
     app_starts: Vec<(String, AppStart)>,
     workspace_starts: Vec<WorkspaceStart>,
+    workspace_update_checks: Vec<String>,
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
     gate: Option<(String, mpsc::Sender<Command>, mpsc::Receiver<()>)>,
@@ -196,6 +197,10 @@ impl FakeHelper {
 
     pub fn workspace_starts(&self) -> Vec<WorkspaceStart> {
         lock(&self.world).workspace_starts.clone()
+    }
+
+    pub fn workspace_update_checks(&self) -> Vec<String> {
+        lock(&self.world).workspace_update_checks.clone()
     }
 
     /// The exit code of a runner with no fake GitHub.
@@ -528,6 +533,13 @@ impl Guest for FakeAgent {
 
     fn workspace_ready(&self) -> bool {
         self.state().started
+    }
+
+    fn workspace_update_now(&self) -> Result<(), String> {
+        lock(&self.world)
+            .workspace_update_checks
+            .push(self.name.clone());
+        Ok(())
     }
 
     fn cx_identified(&self) -> bool {

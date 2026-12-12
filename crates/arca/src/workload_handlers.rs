@@ -2672,10 +2672,12 @@ mod tests {
         .chain(crate::lifecycle::handlers(
             kernel.clone(),
             Arc::new(|| UPDATE_NOW),
-            Some(Arc::new(
-                crate::lifecycle::InstanceLifecycle::without_incus(&dir)
-                    .with_workspace(cfg.clone(), kernel.clone()),
-            )),
+            (!node_only_looks(&cfg)).then(|| {
+                Arc::new(
+                    crate::lifecycle::InstanceLifecycle::without_incus(&dir)
+                        .with_workspace(cfg.clone(), kernel.clone()),
+                )
+            }),
         ))
         .collect();
         UpdateRig {
@@ -5808,6 +5810,41 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_only_incus_node_refuses_retained_firecracker_app_power() {
+        let rig = zero_rig(zero_policy(), false);
+        rig.create_tenant(TENANT_A).unwrap();
+        let who = tenant_caller(TENANT_A);
+        rig.result("service_create", app_args(TENANT_A, "web"), &who);
+        set_app_secret(&rig, TENANT_A, "fixture-value");
+
+        let rig = rig.reopen_with(|dir, node| {
+            zero_config(zero_policy(), false, "apps")(dir, node);
+            node["incus"] = json!({"socket": dir.join("incus.sock")});
+        });
+        assert!(node_only_looks(&rig.cfg));
+        let power = json!({"tenant":TENANT_A,"service":"web"});
+        let (_, retained) = power_target(&rig.kernel.lock().unwrap(), &power).unwrap();
+        assert!(!retained.start);
+        let desired = rig.cfg.state_dir.join(crate::desired_store::STATE_FILE);
+        let before = fs::read(&desired).unwrap();
+        let commands = rig.helper.commands();
+        for verb in ["instance_start", "instance_stop", "instance_restart"] {
+            let error = rig.call(verb, power.clone(), &who).unwrap_err();
+            assert_eq!(
+                error.refusal(),
+                Some((
+                    "InstanceLifecycleDisabled",
+                    arca_mcp::jsonrpc::ONLY_LOOKS_NOTE
+                )),
+                "{verb}: {error:?}"
+            );
+        }
+        assert_eq!(fs::read(desired).unwrap(), before);
+        assert!(!rig.record_of(&retained.entry_id()).start);
+        assert_eq!(rig.helper.commands(), commands);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zero_incus_app_pool_change_preserves_the_record_and_disk() {
         let rig = rig_on_config(false, zero_config(zero_policy(), false, "apps-a"));
         rig.create_tenant(TENANT_A).unwrap();
@@ -6340,6 +6377,42 @@ mod tests {
         )));
         let status = rig.result("service_status", named.clone(), &who);
         assert_eq!(status["settings"]["publicUrl"], public_url);
+        let update = json!({"tenant":TENANT_A,"name":"workspace","updateNow":true});
+        let queued = rig.result("service_update", update.clone(), &who);
+        assert_eq!(queued["scheduled"], true);
+        assert_eq!(queued["updated"], false);
+        let checks = rig.helper.workspace_update_checks();
+        let entry = service::entry_id(Some(TENANT_A), "workspace");
+        let workspace = rig.record_of(&entry);
+        assert_eq!(checks, [format!("ws-{}", workspace.id.as_deref().unwrap())]);
+        let error = rig
+            .call(
+                "service_update",
+                json!({"tenant":TENANT_A,"name":"workspace","follow":true}),
+                &who,
+            )
+            .unwrap_err();
+        assert!(error.refusal().unwrap().1.contains("use updateNow"));
+        let mut mixed = update.clone();
+        mixed["follow"] = json!(true);
+        assert!(matches!(
+            rig.call("service_update", mixed, &who),
+            Err(CallError::Invalid(_))
+        ));
+        let mut app_card = update.clone();
+        app_card["workload"] = json!({"id":"fixture-app","image":"fixture-image"});
+        assert!(
+            rig.call("service_update", app_card, &who)
+                .unwrap_err()
+                .refusal()
+                .unwrap()
+                .1
+                .contains("the card names a Firecracker app")
+        );
+        assert!(matches!(
+            rig.call("service_update", update.clone(), &tenant_caller(TENANT_B)),
+            Err(CallError::Forbidden { .. })
+        ));
         let list = rig.result("service_list", json!({"tenant":TENANT_A}), &who);
         assert_eq!(list["services"][0]["state"], "running");
         assert!(
@@ -6370,8 +6443,6 @@ mod tests {
             rig.result("instance_stop", power.clone(), &who)["status"],
             "Stopped"
         );
-        let entry = service::entry_id(Some(TENANT_A), "workspace");
-        let workspace = rig.record_of(&entry);
         let directory = rig.cfg.state_dir.join("secrets").join(&entry);
         let disk = rig
             .cfg
@@ -6402,10 +6473,7 @@ mod tests {
         for (verb, args) in [
             ("instance_start", power.clone()),
             ("instance_restart", power),
-            (
-                "service_update",
-                json!({"tenant":TENANT_A,"name":"workspace","updateNow":true}),
-            ),
+            ("service_update", update),
             (
                 "service_secret_set",
                 json!({"tenant":TENANT_A,"name":"workspace","key":"APP_TOKEN","value":"fixture-new"}),
@@ -6421,6 +6489,7 @@ mod tests {
                 "{verb}: {error:?}"
             );
         }
+        assert_eq!(rig.helper.workspace_update_checks(), checks);
         assert_eq!(secret(), "fixture-value");
         fs::remove_dir(&disk).unwrap();
         fs::rename(saved_disk, &disk).unwrap();
@@ -6443,24 +6512,33 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zero_incus_node_metrics_reports_a_real_local_pool() {
         let rig = zero_rig(zero_policy(), false);
-        let (mut sampler, _) = new_sampler(&rig.cfg);
-        sampler.sample(UPDATE_NOW);
-        let row = arca_metrics::node_metrics(&sampler, None, UPDATE_NOW);
+        let missing = rig.cfg.state_dir.join("missing-settings.json");
+        let (mut sampler, _) = new_sampler_with_helper_settings(&rig.cfg, false, None, |path| {
+            assert_eq!(path, Path::new(arca_mvm_engine::helper::SETTINGS_PATH));
+            fs::read(missing)
+        });
+        let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
         let pool = &row["latest"]["pools"][0];
         let total = pool["totalBytes"].as_u64().unwrap();
         let used = pool["usedBytes"].as_u64().unwrap();
         assert!(total > 0 && used <= total);
-        assert!(pool["name"].as_str().is_some_and(|name| !name.is_empty()));
+        assert_eq!(pool["name"], "local");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn zero_incus_node_metrics_uses_the_helper_store_and_keeps_missing_capacity_unknown() {
-        let rig = zero_rig(zero_policy(), false);
-        let store = rig.cfg.state_dir.join("workload-store");
-        fs::create_dir(&store).unwrap();
-        let helper = rig.cfg.state_dir.join("helper.json");
+    fn sampled_node_metrics(sampler: &mut Sampler<UnixIncus>, at: u64) -> Value {
+        let published = Published::default();
+        published.publish(vec![sampler.sample(at).clone()]);
+        MetricsHandler {
+            published,
+            node: "node".into(),
+        }
+        .call(json!({}), &doctor())
+        .unwrap()
+    }
+
+    fn write_helper_settings(path: &Path, store: &Path) {
         fs::write(
-            &helper,
+            path,
             json!({
                 "store":store,"firecracker":"firecracker","jailer":"jailer","jails":"jails",
                 "images":"images","uidBase":200000,"gid":200000
@@ -6468,16 +6546,59 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (mut sampler, _) = new_sampler_with_helper_config(&rig.cfg, Some(&helper));
-        sampler.sample(UPDATE_NOW);
-        let row = arca_metrics::node_metrics(&sampler, None, UPDATE_NOW);
-        let pool = &row["latest"]["pools"][0];
-        let stat = rustix::fs::statvfs(&store).unwrap();
-        assert_eq!(pool["name"], "arca-engine");
-        assert_eq!(pool["totalBytes"], stat.f_blocks * stat.f_frsize);
-        fs::remove_dir(&store).unwrap();
-        sampler.sample(UPDATE_NOW + 5_000);
-        let row = arca_metrics::node_metrics(&sampler, None, UPDATE_NOW + 5_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_node_metrics_uses_effective_helper_settings_and_keeps_missing_capacity_unknown()
+     {
+        let rig = zero_rig(zero_policy(), false);
+        let system_store = rig.cfg.state_dir.join("workload-store");
+        fs::create_dir(&system_store).unwrap();
+        let override_store = Path::new("/dev/shm");
+        let capacity = |path: &Path| {
+            let stat = rustix::fs::statvfs(path).unwrap();
+            stat.f_blocks * stat.f_frsize
+        };
+        assert_ne!(capacity(&system_store), capacity(override_store));
+
+        let system = rig.cfg.state_dir.join("system-settings.json");
+        let override_file = rig.cfg.state_dir.join("private-settings.json");
+        write_helper_settings(&system, &system_store);
+        write_helper_settings(&override_file, override_store);
+        let mut sudo = (*rig.cfg).clone();
+        sudo.workloads
+            .as_mut()
+            .unwrap()
+            .app
+            .as_mut()
+            .unwrap()
+            .settings
+            .helper = vec!["/usr/bin/sudo".into(), "-n".into(), "arca-fc-helper".into()];
+
+        let system_path = Path::new(arca_mvm_engine::helper::SETTINGS_PATH);
+        for (cfg, root, expected, store) in [
+            (&*rig.cfg, false, override_file.as_path(), override_store),
+            (&*rig.cfg, true, system_path, system_store.as_path()),
+            (&sudo, false, system_path, system_store.as_path()),
+        ] {
+            let (mut sampler, _) = new_sampler_with_helper_settings(
+                cfg,
+                root,
+                Some(override_file.clone().into_os_string()),
+                |path| {
+                    assert_eq!(path, expected);
+                    fs::read(if path == system_path { &system } else { path })
+                },
+            );
+            let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
+            let pool = &row["latest"]["pools"][0];
+            assert_eq!(pool["name"], "arca-engine");
+            assert_eq!(pool["totalBytes"], capacity(store));
+        }
+        let (mut sampler, _) =
+            new_sampler_with_helper_settings(&sudo, false, None, |_| fs::read(&system));
+        fs::remove_dir(&system_store).unwrap();
+        let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
         let pool = &row["latest"]["pools"][0];
         assert_eq!(pool["name"], "arca-engine");
         assert!(pool["totalBytes"].is_null() && pool["usedBytes"].is_null());

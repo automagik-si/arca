@@ -216,6 +216,7 @@ dependencies = [
 name = "arca-fc-helper"
 version = "0.127.0"
 dependencies = [
+ "linux-raw-sys",
  "rustix",
  "serde",
  "serde_json",

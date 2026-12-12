@@ -231,7 +231,12 @@ impl ServiceHandler {
             cfg.ensure_not_removing().map_err(service_refused)?;
         }
         if self.verb == "service_update" {
-            return Ok(None);
+            if args.get("updateNow").is_none() {
+                return Err(workspace::refused(
+                    "Firecracker workspaces take updates from the Automagik server lane; use updateNow",
+                ));
+            }
+            return self.call_update(args, &[entry], false).map(Some);
         }
         let _write = if matches!(self.verb, "service_secret_set" | "service_remove") {
             let write = self.writes.lock().map_err(|_| internal())?;

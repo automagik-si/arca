@@ -5,10 +5,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
-
 use arca_fc_helper::{
-    Command, SETTINGS_PATH, Settings, execute, set_umask, settings_file_is_roots,
+    Command, Settings, execute, set_umask, settings_file_is_roots, settings_override, settings_path,
 };
 
 fn main() {
@@ -23,10 +21,7 @@ fn main() {
         }
     };
     let root = rustix::process::geteuid().is_root();
-    let path = match std::env::var_os("ARCA_FC_HELPER_SETTINGS") {
-        Some(path) if !root => PathBuf::from(path),
-        _ => PathBuf::from(SETTINGS_PATH),
-    };
+    let path = settings_path(root, settings_override());
     if root && let Err(why) = settings_file_is_roots(&path) {
         eprintln!("arca-fc-helper: refused: {why}");
         std::process::exit(2);

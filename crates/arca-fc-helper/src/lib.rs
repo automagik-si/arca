@@ -6,11 +6,10 @@
 //! outside the private ranges, a slot the subnet does not hold). [`Command::args`] is its inverse, which the launcher
 //! uses. The helper's paths and the jail's user come from its own root-owned settings file ([`Settings`]), never from
 //! its arguments. [`execute`] does the work as root; the binary `arca-fc-helper` is `parse` then `execute`. It is a
-//! crate of its own, with four dependencies, so the program that runs as root is small and builds static.
-
-#![forbid(unsafe_code)]
+//! crate of its own so the program that runs as root is small and builds static.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
@@ -21,6 +20,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 mod digest_cache;
+#[allow(unsafe_code)]
+mod loop_status;
 mod workload;
 pub mod workspace;
 pub use workload::{WORKLOAD_DATA_DISK, WorkloadData, WorkloadImage, WorkloadImageFormat};
@@ -35,6 +36,20 @@ use sha2::{Digest as _, Sha256};
 
 /// Where the helper's settings are.
 pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
+
+/// Resolves the helper settings for its effective privilege. A root helper, including one launched via sudo,
+/// always uses the system file. A directly launched unprivileged helper can select a private settings file.
+pub fn settings_path(privileged: bool, override_path: Option<OsString>) -> PathBuf {
+    if !privileged && let Some(path) = override_path {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(SETTINGS_PATH)
+}
+
+/// The settings override shared by the unprivileged helper and the metrics sampler.
+pub fn settings_override() -> Option<OsString> {
+    std::env::var_os("ARCA_FC_HELPER_SETTINGS")
+}
 /// Where the host's cgroup v2 hierarchy is mounted.
 pub const CGROUPS: &str = "/sys/fs/cgroup";
 /// Where the host's kernel lists its network devices, a tap among them.

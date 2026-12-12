@@ -195,13 +195,19 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// with the reason it was chosen. The mode is resolved once, here, from the server the socket reaches: the explicit
 /// `incus.local` wins, then the Incus server name against the local host name, then the socket path rule.
 pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeChoice>>) {
-    let helper_config = std::env::var_os("ARCA_FC_HELPER_CONFIG").map(PathBuf::from);
-    new_sampler_with_helper_config(cfg, helper_config.as_deref())
+    new_sampler_with_helper_settings(
+        cfg,
+        rustix::process::geteuid().is_root(),
+        arca_mvm_engine::helper::settings_override(),
+        |path| std::fs::read(path),
+    )
 }
 
-fn new_sampler_with_helper_config(
+fn new_sampler_with_helper_settings(
     cfg: &NodeConfig,
-    helper_config: Option<&Path>,
+    root: bool,
+    override_path: Option<std::ffi::OsString>,
+    read_settings: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
 ) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeChoice>>) {
     let (reader, choice, pools, retry) = if let Some(incus) = &cfg.incus {
         let reader = UnixIncus::new(incus.socket.clone());
@@ -255,9 +261,17 @@ fn new_sampler_with_helper_config(
         PathBuf::from("/dev/disk/by-id"),
     );
     let sampler = if cfg.incus.is_none() {
-        use arca_mvm_engine::helper::{SETTINGS_PATH, Settings};
-        let path = helper_config.unwrap_or_else(|| Path::new(SETTINGS_PATH));
-        match std::fs::read(path) {
+        use arca_mvm_engine::helper::{SETTINGS_PATH, Settings, settings_path};
+        // A helper command with a prefix (sudo -n in production) uses the system settings.
+        let wrapped_app = cfg
+            .workloads
+            .as_ref()
+            .and_then(|node| node.app.as_ref())
+            .is_some_and(|app| app.settings.helper.len() > 1);
+        let wrapped_workspace = cfg.kernel.workspace_microvm.is_some()
+            && crate::workspace::runner(cfg).is_ok_and(|(_, helper)| helper.len() > 1);
+        let path = settings_path(root || wrapped_app || wrapped_workspace, override_path);
+        match read_settings(&path) {
             Ok(raw) => match serde_json::from_slice::<Settings>(&raw) {
                 Ok(settings) if settings.store.is_absolute() => {
                     sampler.with_local_pool("arca-engine".into(), settings.store)
@@ -265,7 +279,8 @@ fn new_sampler_with_helper_config(
                 _ => sampler,
             },
             Err(error)
-                if helper_config.is_none() && error.kind() == std::io::ErrorKind::NotFound =>
+                if path == Path::new(SETTINGS_PATH)
+                    && error.kind() == std::io::ErrorKind::NotFound =>
             {
                 sampler.with_local_pool("local".into(), cfg.state_dir.clone())
             }

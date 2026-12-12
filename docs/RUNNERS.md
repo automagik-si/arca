@@ -478,7 +478,13 @@ store on the same file system, the image folder, the first jail user `uidBase` a
 its command line; a settings file another user may write is refused, and so is a jail, store or image folder (or the
 jailer's own folder in the jail folder, `<jails>/firecracker`) that anyone but root, or the helper's own user, may
 write, or any folder above them that others may write. A root-owned sticky folder such as `/tmp` may be above them,
-never one of them. `keep` takes
+never one of them.
+
+On nodes without Incus, `node_metrics` measures the filesystem of the store in the helper's settings file. Root helpers,
+including those launched through `sudo -n`, always use `/etc/arca/firecracker.json`. For local tests, a directly launched
+unprivileged helper and the sampler both honor `ARCA_FC_HELPER_SETTINGS` when set. Both otherwise use the system file.
+
+`keep` takes
 only plain files with no other name: a link the jail's user planted in its folder is refused, never followed. Every argument is checked against its
 shape (a machine name that starts with the pool's name, a tap name of the pool, a `/30` inside the pool's subnet, a
 key of 16 hex digits, a file name with no `/`, a subnet inside the private ranges, a slot the subnet holds) and
