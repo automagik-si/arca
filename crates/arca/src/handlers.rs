@@ -263,14 +263,10 @@ fn new_sampler_with_helper_settings(
     let sampler = if cfg.incus.is_none() {
         use arca_mvm_engine::helper::{SETTINGS_PATH, Settings, settings_path};
         // A helper command with a prefix (sudo -n in production) uses the system settings.
-        let wrapped_app = cfg
-            .workloads
-            .as_ref()
-            .and_then(|node| node.app.as_ref())
-            .is_some_and(|app| app.settings.helper.len() > 1);
-        let wrapped_workspace = cfg.kernel.workspace_microvm.is_some()
-            && crate::workspace::runner(cfg).is_ok_and(|(_, helper)| helper.len() > 1);
-        let path = settings_path(root || wrapped_app || wrapped_workspace, override_path);
+        // Workspaces reuse a runner or app helper, so their command is included among the pools.
+        let privileged =
+            root || crate::runners::firecracker_pools(cfg).any(|(_, helper)| helper.len() > 1);
+        let path = settings_path(privileged, override_path);
         match read_settings(&path) {
             Ok(raw) => match serde_json::from_slice::<Settings>(&raw) {
                 Ok(settings) if settings.store.is_absolute() => {

@@ -6565,8 +6565,9 @@ mod tests {
         let override_file = rig.cfg.state_dir.join("private-settings.json");
         write_helper_settings(&system, &system_store);
         write_helper_settings(&override_file, override_store);
-        let mut sudo = (*rig.cfg).clone();
-        sudo.workloads
+        let mut sudo_app = (*rig.cfg).clone();
+        sudo_app
+            .workloads
             .as_mut()
             .unwrap()
             .app
@@ -6574,12 +6575,18 @@ mod tests {
             .unwrap()
             .settings
             .helper = vec!["/usr/bin/sudo".into(), "-n".into(), "arca-fc-helper".into()];
+        let mut sudo_function = sudo_app.clone();
+        let pools = sudo_function.workloads.as_mut().unwrap();
+        pools.function = pools.app.take();
+        sudo_function.kernel.tenants = None;
+        crate::config::check(&sudo_function).unwrap();
 
         let system_path = Path::new(arca_mvm_engine::helper::SETTINGS_PATH);
         for (cfg, root, expected, store) in [
             (&*rig.cfg, false, override_file.as_path(), override_store),
             (&*rig.cfg, true, system_path, system_store.as_path()),
-            (&sudo, false, system_path, system_store.as_path()),
+            (&sudo_app, false, system_path, system_store.as_path()),
+            (&sudo_function, false, system_path, system_store.as_path()),
         ] {
             let (mut sampler, _) = new_sampler_with_helper_settings(
                 cfg,
@@ -6595,8 +6602,23 @@ mod tests {
             assert_eq!(pool["name"], "arca-engine");
             assert_eq!(pool["totalBytes"], capacity(store));
         }
+        for cfg in [&sudo_app, &sudo_function] {
+            let (mut sampler, _) = new_sampler_with_helper_settings(
+                cfg,
+                false,
+                Some(override_file.clone().into_os_string()),
+                |path| {
+                    assert_eq!(path, system_path);
+                    Err(std::io::ErrorKind::NotFound.into())
+                },
+            );
+            let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
+            let pool = &row["latest"]["pools"][0];
+            assert_eq!(pool["name"], "local");
+            assert_eq!(pool["totalBytes"], capacity(&cfg.state_dir));
+        }
         let (mut sampler, _) =
-            new_sampler_with_helper_settings(&sudo, false, None, |_| fs::read(&system));
+            new_sampler_with_helper_settings(&sudo_app, false, None, |_| fs::read(&system));
         fs::remove_dir(&system_store).unwrap();
         let row = sampled_node_metrics(&mut sampler, UPDATE_NOW);
         let pool = &row["latest"]["pools"][0];

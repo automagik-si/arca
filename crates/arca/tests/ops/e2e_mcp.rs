@@ -881,6 +881,158 @@ fn incus_free_node_refuses_incus_verbs_and_proposals() {
 }
 
 #[test]
+fn validated_watch_only_node_refuses_retained_firecracker_app_power() {
+    let scratch = Scratch::new("watch-app");
+    let rig = rig(&scratch);
+    let hash_dir = scratch.at("tokens");
+    fs::create_dir(&hash_dir).unwrap();
+    fs::set_permissions(&hash_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let watch_config = write_config(&scratch, rig.shim.socket(), &hash_dir);
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&watch_config).unwrap()).unwrap();
+    cfg.as_object_mut().unwrap().remove("incus");
+    cfg["kernel"]["serviceCidr"] = json!("192.0.2.0/24");
+    cfg["kernel"]["tenants"] = json!({
+        "capacity": {"instances": 4, "cpu": 8, "memory": "16GiB", "disk": "64GiB"},
+        "maxTenants": 2,
+        "defaultCaps": {"instances": 2, "containers": 0, "virtualMachines": 2,
+                        "cpu": 4, "memory": "8GiB", "disk": "32GiB"},
+        "createRate": {"count": 2, "perSeconds": 3600}
+    });
+    cfg["update"] = json!({"automatic": false});
+    let helper = scratch.at("helper");
+    fs::write(
+        &helper,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/helper.log\"\nprintf '[]\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    cfg["workloads"] = json!({
+        "listen": listen,
+        "app": {"name": "apps", "settings": {
+            "subnet": format!("{}/28", std::net::Ipv4Addr::new(10, 245, 0, 0)),
+            "uidRange": 21, "dns": ["203.0.113.53"],
+            "egress": ["203.0.113.53"], "kernel": "vmlinux", "supervisor": "workload.ext4",
+            "scratch": "empty.ext4", "helper": [helper], "maxInstances": 2
+        }}
+    });
+    let kernel_config = scratch.at("kernel.json");
+    fs::write(&kernel_config, cfg.to_string()).unwrap();
+    let templates = scratch.at("state/templates");
+    fs::create_dir(&templates).unwrap();
+    fs::set_permissions(&templates, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        templates.join("workit.json"),
+        include_str!("../../../../templates/workit.json"),
+    )
+    .unwrap();
+
+    let mint = |id: &str, scope, tools: &[&str], limits| {
+        let tools: Vec<_> = tools.iter().map(ToString::to_string).collect();
+        let (secret, hash) = arca_mcp::auth::mint_limited(scope, Some(&tools), &limits);
+        let path = hash_dir.join(format!("{id}.hash"));
+        fs::write(&path, hash).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+        bearer(&secret)
+    };
+    let tenant = "aaaaaaaa";
+    let operator = mint(
+        "tenant-creator",
+        arca_api::Scope::Operator,
+        &["tenant_create"],
+        Default::default(),
+    );
+    let doctor = mint(
+        "tenant-doctor",
+        arca_api::Scope::Doctor,
+        &[
+            "service_create",
+            "instance_start",
+            "instance_stop",
+            "instance_restart",
+        ],
+        arca_mcp::auth::Limits {
+            tenant: Some(tenant.into()),
+            ..Default::default()
+        },
+    );
+    let socket = scratch.at("arca.sock");
+    let mut serve = start_serve(&kernel_config);
+    wait_for_server(&mut serve, &socket);
+    let (status, text) = post(
+        &socket,
+        &[operator],
+        &call(
+            1,
+            "tenant_create",
+            json!({"id": tenant, "label": "Example"}),
+        ),
+    );
+    assert_eq!(status, 200, "{text}");
+    let _ = tool_result(&text);
+    let (status, text) = post(
+        &socket,
+        std::slice::from_ref(&doctor),
+        &call(
+            2,
+            "service_create",
+            json!({
+                "tenant": tenant, "name": "web", "template": "workit", "start": false
+            }),
+        ),
+    );
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(tool_result(&text)["name"], "web", "{text}");
+    assert!(serve.terminate().success());
+    let commands = scratch.at("helper.log");
+    let before_commands = fs::read(&commands).unwrap();
+
+    let watch = arca::config::load(&watch_config).expect("validate watch-only configuration");
+    assert!(watch.workloads.is_none() && watch.incus.is_some() && watch.kernel.projects.is_empty());
+    let mut serve = start_serve(&watch_config);
+    wait_for_server(&mut serve, &socket);
+    let desired = watch.state_dir.join(arca::desired_store::STATE_FILE);
+    let before = fs::read(&desired).unwrap();
+    let state: Value = serde_json::from_slice(&before).unwrap();
+    let entry = arca::service::entry_id(Some(tenant), "web");
+    assert!(
+        state["current"]["document"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| {
+                record["id"] == entry
+                    && record["config"]["runtime"] == "firecracker"
+                    && record["config"]["start"] == false
+            })
+    );
+    for verb in ["instance_start", "instance_stop", "instance_restart"] {
+        let (status, text) = post(
+            &socket,
+            std::slice::from_ref(&doctor),
+            &call(3, verb, json!({"tenant": tenant, "service": "web"})),
+        );
+        assert_eq!(status, 200, "{verb}: {text}");
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            reply["error"]["data"]["refusal"], "InstanceLifecycleDisabled",
+            "{verb}: {reply}"
+        );
+        assert_eq!(
+            reply["error"]["message"],
+            arca_mcp::jsonrpc::ONLY_LOOKS_NOTE,
+            "{verb}: {reply}"
+        );
+        assert_eq!(fs::read(&desired).unwrap(), before, "{verb}");
+        assert_eq!(fs::read(&commands).unwrap(), before_commands, "{verb}");
+    }
+    assert!(serve.terminate().success());
+}
+
+#[test]
 fn a_hanging_incus_does_not_hold_up_serve_or_node_metrics() {
     // The Incus socket accepts a connection and never answers. `serve` must listen at once, and `node_metrics` must answer
     // from the samples it has, which is none yet, so no call waits on Incus.

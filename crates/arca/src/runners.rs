@@ -361,26 +361,37 @@ fn remove_gone_pools_with(
             eprintln!("arca: runners: {line}");
         }
     }
-    let firecracker: Vec<_> = configured
+    let firecracker = firecracker_pools(cfg)
+        .map(|(name, helper)| (name.to_owned(), helper.to_vec()))
+        .collect();
+    reconcile_firecracker(&cfg.state_dir, firecracker, |program, command| {
+        ExecHelper::new(program.to_vec())?.run(command).map(|_| ())
+    })
+}
+
+pub(crate) fn firecracker_pools(cfg: &NodeConfig) -> impl Iterator<Item = (&str, &[String])> {
+    cfg.runners
         .iter()
+        .flat_map(|runners| &runners.pools)
         .filter(|pool| pool.launcher == LauncherKind::Firecracker)
-        .filter_map(|pool| Some((pool.name.clone(), pool.firecracker.as_ref()?.helper.clone())))
+        .filter_map(|pool| {
+            Some((
+                pool.name.as_str(),
+                pool.firecracker.as_ref()?.helper.as_slice(),
+            ))
+        })
         .chain(
             cfg.cx
                 .iter()
                 .flat_map(|cx| cx.pools.iter())
-                .map(|(name, pool)| (name.clone(), pool.backend.helper.clone())),
+                .map(|(name, pool)| (name.as_str(), pool.backend.helper.as_slice())),
         )
         .chain(
             cfg.workloads
                 .iter()
                 .flat_map(|cfg| cfg.app.iter().chain(&cfg.function))
-                .map(|pool| (pool.name.clone(), pool.settings.helper.clone())),
+                .map(|pool| (pool.name.as_str(), pool.settings.helper.as_slice())),
         )
-        .collect();
-    reconcile_firecracker(&cfg.state_dir, firecracker, |program, command| {
-        ExecHelper::new(program.to_vec())?.run(command).map(|_| ())
-    })
 }
 
 /// Remembers how to reach the helper even after the last Firecracker pool is removed.
