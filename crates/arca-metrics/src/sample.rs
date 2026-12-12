@@ -594,7 +594,11 @@ impl<R: IncusRead> Sampler<R> {
         let pools = match (&self.incus, &self.local_pool) {
             (Some(incus), _) => incus::read_pools(incus, &self.cfg.pools),
             (None, Some((name, path))) => {
-                let pool = rustix::fs::statvfs(path).ok().map_or_else(
+                let stats = path
+                    .is_dir()
+                    .then(|| rustix::fs::statvfs(path).ok())
+                    .flatten();
+                let pool = stats.map_or_else(
                     || Pool::unread(name.clone()),
                     |stat| {
                         let total = stat.f_blocks.saturating_mul(stat.f_frsize);

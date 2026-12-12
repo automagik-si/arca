@@ -228,6 +228,9 @@ impl InstanceLifecycle {
         let Some(record) = current_record()? else {
             return Ok(());
         };
+        if record.removing {
+            return Ok(());
+        }
         let lifecycle = take_lifecycle();
         let intent = self.workspace_intent(&record).map_err(workspace::refused)?;
         for id in intent.superseded {
@@ -708,6 +711,11 @@ impl InstanceLifecycle {
             let record = self
                 .workspace_record(project, instance)?
                 .ok_or_else(|| refused("InstanceUnknown", "the workspace was removed"))?;
+            if action != StateAction::Stop {
+                record
+                    .ensure_not_removing()
+                    .map_err(crate::workspace::refused)?;
+            }
             let (node, _) = self.workspace.as_ref().expect("workspace record");
             crate::workspace::import::check_lifecycle(node, &record)?;
             record.backend.is_some().then_some(record)

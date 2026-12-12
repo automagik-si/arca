@@ -109,14 +109,28 @@ pub(super) fn matches(config: &ServiceConfig, scope: Option<&tenants::TenantScop
         && scope.is_none_or(|scope| scope.project == config.project)
 }
 
-pub(super) fn remove(
+pub(super) fn remove_storage_and_secrets(
     node: &NodeConfig,
     kernel: &Mutex<Kernel>,
     config: &ServiceConfig,
     now: u64,
 ) -> Result<(), CallError> {
-    workspace::stop(node, config)?;
     let id = config.entry_id();
+    let mut removing = config.clone();
+    removing.start = false;
+    removing.removing = true;
+    {
+        let mut kernel = lock(kernel)?;
+        let outcomes = kernel
+            .propose(vec![service_wiring::change(&removing)?], now)
+            .map_err(|_| internal())?;
+        if service_wiring::failed_for(&outcomes, &[&id]) || kernel.desired_disk_differs() {
+            return Err(service_refused(
+                "the workspace removal could not be recorded",
+            ));
+        }
+    }
+    workspace::remove(node, config)?;
     match std::fs::remove_dir_all(node.state_dir.join("secrets").join(&id)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -126,7 +140,17 @@ pub(super) fn remove(
             ));
         }
     }
-    workspace::remove(node, config)?;
+    Ok(())
+}
+
+pub(super) fn remove(
+    node: &NodeConfig,
+    kernel: &Mutex<Kernel>,
+    config: &ServiceConfig,
+    now: u64,
+) -> Result<(), CallError> {
+    remove_storage_and_secrets(node, kernel, config, now)?;
+    let id = config.entry_id();
     let outcomes = lock(kernel)?
         .propose(
             vec![crate::desired_store::EntryChange::Remove(EntryId(
@@ -182,7 +206,11 @@ impl ServiceHandler {
         }
         if !matches!(
             self.verb,
-            "service_status" | "service_logs" | "service_secret_set" | "service_remove"
+            "service_status"
+                | "service_logs"
+                | "service_secret_set"
+                | "service_remove"
+                | "service_update"
         ) {
             return Ok(None);
         }
@@ -199,6 +227,10 @@ impl ServiceHandler {
             return Ok(None);
         };
         workload_handlers::caller_allowed(self.verb, args, caller)?;
+        if self.verb == "service_update" {
+            cfg.ensure_not_removing().map_err(service_refused)?;
+            return Ok(None);
+        }
         let _write = if matches!(self.verb, "service_secret_set" | "service_remove") {
             let write = self.writes.lock().map_err(|_| internal())?;
             (entry, cfg) = target()?

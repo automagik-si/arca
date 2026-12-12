@@ -171,6 +171,7 @@ pub(super) fn app_update_target(
     cfg: &ServiceConfig,
     args: &Value,
 ) -> Result<(String, Value), CallError> {
+    cfg.ensure_not_removing().map_err(service_refused)?;
     let name = &cfg.name;
     if cfg.function.is_some() {
         return Err(service_refused(format!(
@@ -733,6 +734,10 @@ pub(crate) fn power(
             service_refused("the app changed during the request. Nothing was changed")
         })?;
     let kind = verb.strip_prefix("instance_").expect("instance action");
+    if action != ActionKind::InstanceStop {
+        cfg.ensure_not_removing().map_err(service_refused)?;
+        node.app_pool_for(&cfg).map_err(service_refused)?;
+    }
     if cfg.tenant.is_some() && args.get("approval").is_none() {
         crate::lifecycle::require_tenant_tool(caller, verb)?;
     }
@@ -805,15 +810,7 @@ pub(super) fn app_view(node: &Workloads, cfg: &ServiceConfig) -> Value {
     view
 }
 
-pub(super) fn app_state(node: Option<&Workloads>, cfg: &ServiceConfig) -> &'static str {
-    state(
-        cfg,
-        node.and_then(|node| node.app_address(&cfg.entry_id()))
-            .is_some(),
-    )
-}
-
-fn state(cfg: &ServiceConfig, running: bool) -> &'static str {
+pub(super) fn state(cfg: &ServiceConfig, running: bool) -> &'static str {
     if running {
         "running"
     } else if cfg.start {
@@ -846,12 +843,34 @@ fn delete_tenant_app(
     verb: &str,
     now: u64,
 ) -> Result<(), CallError> {
+    park_app_for_removal(kernel, node, &mut cfg, verb, now)?;
+    finish_app_removal(kernel, node, &cfg, now)
+}
+
+fn park_app_for_removal(
+    kernel: &Mutex<Kernel>,
+    node: &Workloads,
+    cfg: &mut ServiceConfig,
+    verb: &str,
+    now: u64,
+) -> Result<(), CallError> {
+    node.app_pool_for(cfg).map_err(service_refused)?;
     let id = cfg.entry_id();
     cfg.start = false;
-    put_recovered(&mut *lock(kernel)?, node, &cfg, verb, now)?;
+    cfg.removing = true;
+    put_recovered(&mut *lock(kernel)?, node, cfg, verb, now)?;
     node.sync();
-    node.stop_app(&id).map_err(service_refused)?;
-    node.delete_app_volume(&cfg).map_err(service_refused)?;
+    node.stop_app(&id).map_err(service_refused)
+}
+
+fn finish_app_removal(
+    kernel: &Mutex<Kernel>,
+    node: &Workloads,
+    cfg: &ServiceConfig,
+    now: u64,
+) -> Result<(), CallError> {
+    let id = cfg.entry_id();
+    node.delete_app_volume(cfg).map_err(service_refused)?;
     match std::fs::remove_dir_all(node.state_dir().join("secrets").join(&id)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1027,8 +1046,15 @@ impl ServiceHandler {
                 if args.get("approval").is_some() && bound != *args {
                     return Err(template_not_bound(&content.template.name));
                 }
+                let mut cfg = app_record(args, &content, &latest, scope.as_ref(), now)?;
+                cfg.workload_pool = Some(
+                    node.app_pool_for(&cfg)
+                        .map_err(service_refused)?
+                        .name()
+                        .into(),
+                );
                 let cfg =
-                    self.create_workload_app(args, &content, &latest, scope.as_ref(), caller, now)?;
+                    self.create_workload_app(args, &content, cfg, scope.as_ref(), caller, now)?;
                 let mut view = app_view(&node, &cfg);
                 for key in [
                     "id",
@@ -1147,6 +1173,7 @@ impl ServiceHandler {
             }
             "service_secret_set" | "function_secret_set" => {
                 let (_, cfg) = target.ok_or_else(|| service_not_found("unknown workload"))?;
+                cfg.ensure_not_removing().map_err(service_refused)?;
                 let mut cfg = cfg.clone();
                 let key = args["key"].as_str().ok_or_else(internal)?;
                 let keys = match (&cfg.workload_app, &cfg.function, self.verb) {
@@ -1228,13 +1255,12 @@ impl ServiceHandler {
                         return Err(service_refused("the function run is still stopping"));
                     }
                 } else {
-                    cfg.start = false;
-                    put_recovered(&mut *lock(&self.kernel)?, &node, &cfg, self.verb, now)?;
-                    node.sync();
-                    node.stop_app(&entry.id.0).map_err(service_refused)?;
+                    park_app_for_removal(&self.kernel, &node, &mut cfg, self.verb, now)?;
                     for host in cfg.workload_routes.keys().cloned().collect::<Vec<_>>() {
                         self.remove_workload_route(&node, &mut cfg, &host, caller, now)?;
                     }
+                    finish_app_removal(&self.kernel, &node, &cfg, now)?;
+                    return Ok(Some(json!({"removed":true})));
                 }
                 lock(&self.kernel)?
                     .propose(
@@ -1269,12 +1295,11 @@ impl ServiceHandler {
         &self,
         args: &Value,
         content: &TemplateContent,
-        entries: &[arca_kernel::desired::Entry],
+        mut cfg: ServiceConfig,
         scope: Option<&tenants::TenantScope>,
         caller: &Caller,
         now: u64,
     ) -> Result<ServiceConfig, CallError> {
-        let mut cfg = app_record(args, content, entries, scope, now)?;
         let mut kernel = lock(&self.kernel)?;
         if scope.is_some() && args.get("approval").is_none() {
             crate::lifecycle::require_tenant_tool(caller, self.verb)?;
@@ -1890,6 +1915,7 @@ impl ServiceHandler {
         now: u64,
     ) -> Result<Value, CallError> {
         let (entry, cfg) = target.ok_or_else(|| service_not_found("unknown workload"))?;
+        cfg.ensure_not_removing().map_err(service_refused)?;
         let runtime: Runtime = serde_json::from_value(args["runtime"].clone())
             .map_err(|_| CallError::Invalid("runtime is required".into()))?;
         if cfg.runtime == runtime {
@@ -1953,6 +1979,12 @@ impl ServiceHandler {
                 ));
             }
             updated.workload_app = Some(app);
+            updated.workload_pool = Some(
+                node.app_pool_for(cfg)
+                    .map_err(service_refused)?
+                    .name()
+                    .into(),
+            );
         } else {
             updated.start = false;
             put(&mut *lock(&self.kernel)?, &updated, now)?;
@@ -2541,7 +2573,10 @@ mod tests {
         let helper = arca_mvm_engine::fake::FakeHelper::new(&dir.join("fc"));
         let pool = Arc::new(
             Pool::new(
-                "apps".into(),
+                cfg.workloads
+                    .as_ref()
+                    .and_then(|workloads| workloads.app.as_ref())
+                    .map_or_else(|| "apps".into(), |app| app.name.clone()),
                 serde_json::from_value(json!({
                     "subnet": "10.218.0.0/28", "uidRange": 21, "dns": ["192.0.2.53"],
                     "egress": ["192.0.2.53"], "kernel": "vmlinux", "supervisor": "workload.ext4",
@@ -2654,6 +2689,10 @@ mod tests {
     impl UpdateRig {
         /// The same node after a daemon restart: everything in memory is let go, the state directory kept.
         fn reopen(self) -> UpdateRig {
+            self.reopen_with(|_, _| {})
+        }
+
+        fn reopen_with(self, configure: impl FnOnce(&std::path::Path, &mut Value)) -> UpdateRig {
             let UpdateRig {
                 _scratch: scratch,
                 incus,
@@ -2666,7 +2705,7 @@ mod tests {
             drop(handlers);
             drop(node);
             drop(kernel);
-            rig_at(scratch, incus, |_, _| {})
+            rig_at(scratch, incus, configure)
         }
 
         fn handler(&self, verb: &str) -> Arc<dyn ToolHandler> {
@@ -5663,7 +5702,15 @@ mod tests {
     }
 
     fn zero_rig(policy: Value, workspace: bool) -> UpdateRig {
-        rig_on_config(false, |_, node| {
+        rig_on_config(false, zero_config(policy, workspace, "apps"))
+    }
+
+    fn zero_config(
+        policy: Value,
+        workspace: bool,
+        pool: &'static str,
+    ) -> impl FnOnce(&std::path::Path, &mut Value) {
+        move |_, node| {
             node["kernel"]["serviceCidr"] = json!("192.0.2.0/24");
             node["kernel"]["tenants"] = policy;
             if workspace {
@@ -5676,7 +5723,8 @@ mod tests {
                     "scratch": "empty.ext4", "helper": ["true"], "maxInstances": 2
                 }}
             });
-        })
+            node["workloads"]["app"]["name"] = json!(pool);
+        }
     }
 
     fn tenant_caller(tenant: &str) -> Caller {
@@ -5726,7 +5774,8 @@ mod tests {
             let volume = self
                 .helper
                 .store()
-                .join(".workload-data/apps")
+                .join(".workload-data")
+                .join(app.workload_pool.as_deref().unwrap_or("apps"))
                 .join(format!("{}.ext4", app.id.unwrap()));
             (secret, volume)
         }
@@ -5747,6 +5796,112 @@ mod tests {
             "service_secret_set",
             json!({"tenant":tenant,"name":"web","key":APP_SECRET,"value":value}),
             &tenant_caller(tenant),
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_app_pool_change_preserves_the_record_and_disk() {
+        let rig = rig_on_config(false, zero_config(zero_policy(), false, "apps-a"));
+        rig.create_tenant(TENANT_A).unwrap();
+        let who = tenant_caller(TENANT_A);
+        let service = json!({"tenant":TENANT_A,"name":"web"});
+        let power = json!({"tenant":TENANT_A,"service":"web"});
+        rig.result("service_create", app_args(TENANT_A, "web"), &who);
+        set_app_secret(&rig, TENANT_A, "fixture-value");
+        rig.result("instance_start", power.clone(), &who);
+        let entry = service::entry_id(Some(TENANT_A), "web");
+        let original = rig.record_of(&entry);
+        assert_eq!(original.workload_pool.as_deref(), Some("apps-a"));
+        let (secret, volume) = rig.app_paths(TENANT_A, "web");
+        assert!(secret.is_file() && volume.is_file());
+        rig.result("instance_stop", power.clone(), &who);
+        let rig = rig.reopen_with(zero_config(zero_policy(), false, "apps-b"));
+        for error in [
+            rig.call("instance_start", power, &who).unwrap_err(),
+            rig.execute("service_remove", service.clone()).unwrap_err(),
+        ] {
+            let message = error.refusal().unwrap().1;
+            assert!(
+                message.contains("apps-a") && message.contains("apps-b"),
+                "{message}"
+            );
+        }
+        assert_eq!(rig.record_of(&entry).id, original.id);
+        assert!(secret.is_file() && volume.is_file());
+        let rig = rig.reopen_with(zero_config(zero_policy(), false, "apps-a"));
+        assert_eq!(
+            rig.execute("service_remove", service).unwrap()["removed"],
+            true
+        );
+        assert!(!secret.exists() && !volume.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_app_removal_tombstone_blocks_writes_after_disk_deletion() {
+        let rig = zero_rig(zero_policy(), false);
+        rig.create_tenant(TENANT_A).unwrap();
+        let who = tenant_caller(TENANT_A);
+        rig.result("service_create", app_args(TENANT_A, "web"), &who);
+        set_app_secret(&rig, TENANT_A, "fixture-value");
+        let power = json!({"tenant":TENANT_A,"service":"web"});
+        rig.result("instance_start", power.clone(), &who);
+        let service = json!({"tenant":TENANT_A,"name":"web"});
+        let entry = service::entry_id(Some(TENANT_A), "web");
+        let original_id = rig.record_of(&entry).id;
+        let (secret, volume) = rig.app_paths(TENANT_A, "web");
+        let directory = secret.parent().unwrap();
+        assert!(secret.is_file() && volume.is_file());
+        fs::remove_dir_all(directory).unwrap();
+        fs::write(directory, []).unwrap();
+        let error = rig.execute("service_remove", service.clone()).unwrap_err();
+        assert!(
+            error
+                .refusal()
+                .unwrap()
+                .1
+                .contains("workload secrets could not be removed")
+        );
+        assert!(!volume.exists());
+
+        let rig = rig.reopen_with(zero_config(zero_policy(), false, "apps"));
+        let record = rig.record_of(&entry);
+        assert_eq!(record.id, original_id);
+        assert!(record.removing);
+        for (verb, args) in [
+            ("instance_start", power.clone()),
+            ("instance_restart", power),
+            (
+                "service_update",
+                json!({"tenant":TENANT_A,"name":"web","digest":NEW_DIGEST}),
+            ),
+            (
+                "service_secret_set",
+                json!({"tenant":TENANT_A,"name":"web","key":APP_SECRET,"value":"fixture-new"}),
+            ),
+        ] {
+            let error = rig.call(verb, args, &who).unwrap_err();
+            assert!(
+                error
+                    .refusal()
+                    .unwrap()
+                    .1
+                    .contains("service is being removed"),
+                "{verb}: {error:?}"
+            );
+        }
+        assert!(!volume.exists());
+        fs::remove_file(directory).unwrap();
+        assert_eq!(
+            rig.execute("service_remove", service).unwrap()["removed"],
+            true
+        );
+        assert!(
+            !rig.kernel
+                .lock()
+                .unwrap()
+                .entries()
+                .iter()
+                .any(|held| held.id.0 == entry)
         );
     }
 
@@ -5786,16 +5941,23 @@ mod tests {
             rig.result("instance_start", power.clone(), &who)["status"],
             "running"
         );
-        assert_eq!(
-            rig.result("tenant_status", tenant.clone(), &who)["instances"],
-            1
-        );
-        let usage = rig.result("tenant_usage", tenant.clone(), &who);
+        let entry_id = service::entry_id(Some(TENANT_A), "web");
+        let address = rig.node.app_address(&entry_id).unwrap().to_string();
+        let usage = rig
+            .node
+            .with_app_io_held(&entry_id, || {
+                assert_eq!(
+                    rig.result("tenant_status", tenant.clone(), &who)["instances"],
+                    1
+                );
+                rig.result("tenant_usage", tenant.clone(), &who)
+            })
+            .await;
         assert_eq!(
             usage["instances"][0],
             json!({
                 "name":format!("web-{TENANT_A}"),"service":"web","kind":"vm","state":"running",
-                "limitsCpu":"1","limitsMemory":"256MiB","rootDiskSize":"10GiB",
+                "limitsCpu":"1","limitsMemory":"256MiB","rootDiskSize":"10GiB","ipv4":address,
                 "provisional":true,"deploy":"first"
             })
         );
@@ -5839,6 +6001,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(update["updated"], true);
+        assert_eq!(
+            rig.record_of(&entry_id).workload_pool.as_deref(),
+            Some("apps")
+        );
         assert_eq!(
             rig.execute("instance_restart", power.clone()).unwrap()["status"],
             "running"
@@ -6191,7 +6357,7 @@ mod tests {
             "Running"
         );
         assert_eq!(
-            rig.result("instance_stop", power, &who)["status"],
+            rig.result("instance_stop", power.clone(), &who)["status"],
             "Stopped"
         );
         let entry = service::entry_id(Some(TENANT_A), "workspace");
@@ -6201,24 +6367,65 @@ mod tests {
             .cfg
             .state_dir
             .join("fc/workspace-disks")
-            .join(format!("ws-{}", workspace.id.unwrap()));
-        fs::remove_dir_all(&directory).unwrap();
-        fs::write(&directory, []).unwrap();
+            .join(format!("ws-{}", workspace.id.as_deref().unwrap()));
+        let secret = || {
+            arca_providers::incus::read_entry_secret(
+                &rig.cfg.state_dir.join("secrets"),
+                &EntryId(entry.clone()),
+                &workspace.secret_refs["APP_TOKEN"],
+            )
+            .unwrap()
+        };
+        let saved_disk = disk.with_extension("saved");
+        fs::rename(&disk, &saved_disk).unwrap();
+        fs::create_dir(&disk).unwrap(); // The fake RBD removal fails while this obstacle is in place.
         let error = rig.execute("service_remove", named.clone()).unwrap_err();
         assert!(
-            error
-                .refusal()
-                .unwrap()
-                .1
-                .contains("workspace secrets could not be removed")
+            error.refusal().unwrap().1.contains("Is a directory"),
+            "{error:?}"
         );
-        assert!(disk.is_file());
-        fs::remove_file(&directory).unwrap();
-        // A prior attempt may have deleted the disk before saving the desired removal.
-        fs::remove_file(disk).unwrap();
+        assert_eq!(secret(), "fixture-value");
+        assert!(saved_disk.is_file());
+        let record = rig.record_of(&entry);
+        assert!(record.removing);
+        assert_eq!(record.id, workspace.id);
+        for (verb, args) in [
+            ("instance_start", power.clone()),
+            ("instance_restart", power),
+            (
+                "service_update",
+                json!({"tenant":TENANT_A,"name":"workspace","updateNow":true}),
+            ),
+            (
+                "service_secret_set",
+                json!({"tenant":TENANT_A,"name":"workspace","key":"APP_TOKEN","value":"fixture-new"}),
+            ),
+        ] {
+            let error = rig.call(verb, args, &who).unwrap_err();
+            assert!(
+                error
+                    .refusal()
+                    .unwrap()
+                    .1
+                    .contains("service is being removed"),
+                "{verb}: {error:?}"
+            );
+        }
+        assert_eq!(secret(), "fixture-value");
+        fs::remove_dir(&disk).unwrap();
+        fs::rename(saved_disk, &disk).unwrap();
         assert_eq!(
             rig.execute("service_remove", named).unwrap()["removed"],
             true
+        );
+        assert!(!disk.exists() && !directory.exists());
+        assert!(
+            !rig.kernel
+                .lock()
+                .unwrap()
+                .entries()
+                .iter()
+                .any(|held| held.id.0 == entry)
         );
         crate::workspace::TEST_HELPER.set(None);
     }
@@ -6234,5 +6441,35 @@ mod tests {
         let used = pool["usedBytes"].as_u64().unwrap();
         assert!(total > 0 && used <= total);
         assert!(pool["name"].as_str().is_some_and(|name| !name.is_empty()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_incus_node_metrics_uses_the_helper_store_and_keeps_missing_capacity_unknown() {
+        let rig = zero_rig(zero_policy(), false);
+        let store = rig.cfg.state_dir.join("workload-store");
+        fs::create_dir(&store).unwrap();
+        let helper = rig.cfg.state_dir.join("helper.json");
+        fs::write(
+            &helper,
+            json!({
+                "store":store,"firecracker":"firecracker","jailer":"jailer","jails":"jails",
+                "images":"images","uidBase":200000,"gid":200000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (mut sampler, _) = new_sampler_with_helper_config(&rig.cfg, Some(&helper));
+        sampler.sample(UPDATE_NOW);
+        let row = arca_metrics::node_metrics(&sampler, None, UPDATE_NOW);
+        let pool = &row["latest"]["pools"][0];
+        let stat = rustix::fs::statvfs(&store).unwrap();
+        assert_eq!(pool["name"], "arca-engine");
+        assert_eq!(pool["totalBytes"], stat.f_blocks * stat.f_frsize);
+        fs::remove_dir(&store).unwrap();
+        sampler.sample(UPDATE_NOW + 5_000);
+        let row = arca_metrics::node_metrics(&sampler, None, UPDATE_NOW + 5_000);
+        let pool = &row["latest"]["pools"][0];
+        assert_eq!(pool["name"], "arca-engine");
+        assert!(pool["totalBytes"].is_null() && pool["usedBytes"].is_null());
     }
 }

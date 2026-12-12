@@ -424,6 +424,7 @@ pub(crate) fn start(
     config: &ServiceConfig,
     lock: File,
 ) -> Result<Starting, CallError> {
+    config.ensure_not_removing().map_err(refused)?;
     let Some(ServiceBackend::Firecracker { rootfs }) = &config.backend else {
         return Err(refused("the service has no Firecracker root image"));
     };
@@ -523,15 +524,19 @@ pub(crate) fn stop_locked(
 }
 
 pub(crate) fn update_now(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
+    config.ensure_not_removing().map_err(refused)?;
     import::check_lifecycle(node, config)?;
     with(node, config, |workspace| workspace.update_now())
 }
 
 pub(crate) fn remove(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
-    let _lock = start_lock(node, config)?;
-    with(node, config, |workspace| workspace.remove())?;
-    let _ = fs::remove_dir_all(state_dir(node, config));
-    Ok(())
+    let lock = start_lock(node, config)?;
+    let removed = with(node, config, |workspace| workspace.remove());
+    if removed.is_ok() {
+        let _ = fs::remove_dir_all(state_dir(node, config));
+    }
+    let unlocked = lock.unlock().map_err(refused);
+    removed.and(unlocked)
 }
 
 pub(crate) fn log_text(node: &NodeConfig, config: &ServiceConfig) -> String {

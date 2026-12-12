@@ -195,6 +195,14 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// with the reason it was chosen. The mode is resolved once, here, from the server the socket reaches: the explicit
 /// `incus.local` wins, then the Incus server name against the local host name, then the socket path rule.
 pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeChoice>>) {
+    let helper_config = std::env::var_os("ARCA_FC_HELPER_CONFIG").map(PathBuf::from);
+    new_sampler_with_helper_config(cfg, helper_config.as_deref())
+}
+
+fn new_sampler_with_helper_config(
+    cfg: &NodeConfig,
+    helper_config: Option<&Path>,
+) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeChoice>>) {
     let (reader, choice, pools, retry) = if let Some(incus) = &cfg.incus {
         let reader = UnixIncus::new(incus.socket.clone());
         let probe = reader.clone().with_timeout(MODE_PROBE_TIMEOUT);
@@ -247,11 +255,21 @@ pub fn new_sampler(cfg: &NodeConfig) -> (Sampler<UnixIncus>, Arc<Mutex<HostModeC
         PathBuf::from("/dev/disk/by-id"),
     );
     let sampler = if cfg.incus.is_none() {
-        let engine = Path::new("/var/lib/arca-engine");
-        if engine.is_dir() {
-            sampler.with_local_pool("arca-engine".into(), engine.to_path_buf())
-        } else {
-            sampler.with_local_pool("local".into(), cfg.state_dir.clone())
+        use arca_mvm_engine::helper::{SETTINGS_PATH, Settings};
+        let path = helper_config.unwrap_or_else(|| Path::new(SETTINGS_PATH));
+        match std::fs::read(path) {
+            Ok(raw) => match serde_json::from_slice::<Settings>(&raw) {
+                Ok(settings) if settings.store.is_absolute() => {
+                    sampler.with_local_pool("arca-engine".into(), settings.store)
+                }
+                _ => sampler,
+            },
+            Err(error)
+                if helper_config.is_none() && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                sampler.with_local_pool("local".into(), cfg.state_dir.clone())
+            }
+            Err(_) => sampler,
         }
     } else {
         sampler
@@ -8069,6 +8087,7 @@ pub(crate) fn adopted_config(
     Some(crate::service::ServiceConfig {
         runtime: crate::service::Runtime::Incus,
         workload_app: None,
+        workload_pool: None,
         workload_routes: BTreeMap::new(),
         id: None,
         name: name.to_string(),
@@ -8102,6 +8121,7 @@ pub(crate) fn adopted_config(
         start: false,
         adopted: true,
         creating: false,
+        removing: false,
         vm: None,
         backend: None,
         tenant: None,
@@ -8444,6 +8464,7 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
     Ok(crate::service::ServiceConfig {
         runtime: crate::service::Runtime::Incus,
         workload_app: None,
+        workload_pool: None,
         workload_routes: BTreeMap::new(),
         id: Some(crate::service::fresh_id().map_err(|_| internal())?),
         name: parts.name.to_string(),
@@ -8477,6 +8498,7 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
         start,
         adopted: false,
         creating: false,
+        removing: false,
         vm: None,
         backend: None,
         tenant: None,
@@ -8537,6 +8559,7 @@ fn vm_service_config(
     Ok(crate::service::ServiceConfig {
         runtime: crate::service::Runtime::Incus,
         workload_app: None,
+        workload_pool: None,
         workload_routes: BTreeMap::new(),
         id: Some(crate::service::fresh_id().map_err(|_| internal())?),
         name: name.to_string(),
@@ -8568,6 +8591,7 @@ fn vm_service_config(
         start: template.secrets.is_empty(),
         adopted: false,
         creating: false,
+        removing: false,
         vm: Some(crate::service::Vm {
             root_size,
             mac,
@@ -9934,15 +9958,17 @@ impl ServiceHandler {
                         lock(&self.kernel)?.entries(),
                         &config.project,
                         &config.instance,
-                    );
-                    if current.as_ref().and_then(|current| current.id.as_ref())
-                        != config.id.as_ref()
-                    {
-                        return Err(service_not_found(format!(
-                            "service {name}: its record changed"
-                        )));
-                    }
-                    crate::workspace::remove(&self.cfg, &config)?;
+                    )
+                    .filter(|current| current.id == config.id)
+                    .ok_or_else(|| {
+                        service_not_found(format!("service {name}: its record changed"))
+                    })?;
+                    workspace_services::remove_storage_and_secrets(
+                        &self.cfg,
+                        &self.kernel,
+                        &current,
+                        now,
+                    )?;
                 }
                 let service_id = lock(&self.kernel)?.service_id(&id, &config);
                 let removal = lock(&self.kernel)?

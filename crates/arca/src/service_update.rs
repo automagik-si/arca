@@ -1146,6 +1146,12 @@ impl ServiceHandler {
         approved: bool,
     ) -> Result<Value, CallError> {
         let name = service_name(args)?;
+        if let Some((_, config)) = service_entries(entries)
+            .into_iter()
+            .find(|(_, config)| config.name == name)
+        {
+            config.ensure_not_removing().map_err(refused)?;
+        }
         // Bound only to a Firecracker app's card: one that reaches this container path names an app that is gone.
         if args.get("workload").is_some() {
             return Err(refused(format!(

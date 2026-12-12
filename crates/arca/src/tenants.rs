@@ -1800,13 +1800,19 @@ impl ToolHandler for TenantHandler {
                     .collect();
                 instances.extend(tenant_apps(&entries, &scope).map(|app| {
                     let resource = crate::workloads::resources(&app);
+                    let address = workloads
+                        .as_ref()
+                        .and_then(|node| node.app_address(&app.entry_id()));
                     let mut row = json!({
                         "name": app.instance, "service": app.name, "kind": "vm",
-                        "state": workload_handlers::app_state(workloads.as_deref(), &app),
+                        "state": workload_handlers::state(&app, address.is_some()),
                         "limitsCpu": resource.cpu.to_string(),
                         "limitsMemory": format!("{}MiB", resource.memory_mib),
                         "rootDiskSize": app.data.as_ref().and_then(|data| data.size.as_deref())
                     });
+                    if let Some(address) = address {
+                        row["ipv4"] = json!(address.to_string());
+                    }
                     if let Some((_, Some(deploy))) = records.get(&app.instance) {
                         row["provisional"] = json!(true);
                         row["deploy"] = json!(deploy);
@@ -2032,7 +2038,13 @@ impl TenantHandler {
                 entries,
                 &scope.project,
                 &crate::service::instance_name(Some(&scope.id), &name),
-            ) && crate::workspace::remove(&self.cfg, &config).is_err()
+            ) && workspace_services::remove_storage_and_secrets(
+                &self.cfg,
+                &self.kernel,
+                &config,
+                now,
+            )
+            .is_err()
             {
                 left.push(name);
                 continue;
@@ -2321,7 +2333,13 @@ impl TenantHandler {
         };
         for (_, config) in service_entries(&entries) {
             if config.project == scope.project && config.backend.is_some() {
-                crate::workspace::remove(&self.cfg, &config).map_err(|error| {
+                workspace_services::remove_storage_and_secrets(
+                    &self.cfg,
+                    &self.kernel,
+                    &config,
+                    now,
+                )
+                .map_err(|error| {
                     partial(
                         error
                             .refusal()
