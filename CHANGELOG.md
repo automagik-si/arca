@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.129.0 (2026-12-12)
+
+- feat(gpu-fabric): add streaming inference gateway and GPU rental watchdog (#554)
+
 ## 0.128.0 (2026-12-12)
 
 - feat(arca): support tenants on Firecracker-only nodes (#548)
