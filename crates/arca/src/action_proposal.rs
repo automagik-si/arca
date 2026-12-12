@@ -432,9 +432,9 @@ impl ActionKind {
     /// The verb's own params schema, with the inline `approval` field removed: the proposal is what replaces that field.
     /// The door's `confirm` and the direct workspace release check are also outside the proposal.
     pub fn params_schema(self) -> Value {
-        let mut schema = (verb(self.as_str())
-            .expect("every allowed action is a verb in the table")
-            .params)();
+        let mut schema = arca_api::verbs::action_verb_params(
+            verb(self.as_str()).expect("every allowed action is a verb in the table"),
+        );
         if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
             required.retain(|name| name.as_str() != Some("approval"));
         }

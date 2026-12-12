@@ -5912,6 +5912,19 @@ const ACTION_EXAMPLES: [(&str, &str); 41] = [
 /// is the value of the sibling field it names.
 pub const BRANCH_BY: &str = "x-arca-by";
 
+/// Base parameters for an owner proposal. Tenant route mutations use the direct doctor-token
+/// API; existing node-edge proposals keep the fields shown on their approval cards.
+pub fn action_verb_params(verb: &Verb) -> Value {
+    let mut schema = (verb.params)();
+    if matches!(verb.name, "route_add" | "route_remove") {
+        schema["properties"]
+            .as_object_mut()
+            .expect("route parameters")
+            .remove("tenant");
+    }
+    schema
+}
+
 /// The `args` of `action_propose`: one branch per action, titled with the action's name, with the fields of the verb it
 /// proposes (less `approval`, which the proposal replaces; a destructive verb's `confirm` stays, as the proposal drops
 /// `true` and refuses `false`), what each does, and an example. The door holds `args` to the branch `action` names
@@ -5921,7 +5934,7 @@ fn action_args() -> Value {
         .iter()
         .map(|name| {
             let verb = verb(name).expect("every action is a verb in the table");
-            let mut schema = (verb.params)();
+            let mut schema = action_verb_params(verb);
             if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
                 required.retain(|field| field.as_str() != Some("approval"));
             }
