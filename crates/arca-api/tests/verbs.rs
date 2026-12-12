@@ -2370,8 +2370,8 @@ fn the_text_of_a_watch_report_a_service_list_and_a_status_carries_the_answer() {
 }
 
 /// `action_propose` describes each action's `args`: one branch per action, titled with its name, holding the fields
-/// of the verb it proposes (less `approval`) and an example that the branch takes. An assistant reads
-/// what each action takes from the tool's own schema, not from refusals. Issue 113.
+/// for the approval card and an example that the branch takes. Direct-only inputs are exercised
+/// against the verb's own schema. Issue 113.
 #[test]
 fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() {
     let params = (verb("action_propose").expect("the verb").params)();
@@ -2403,6 +2403,16 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
         }
         if *action == "service_update" {
             fields.remove("updateNow");
+        }
+        if matches!(*action, "route_add" | "route_remove") {
+            assert!(fields.remove("tenant").is_some(), "{action}");
+            let mut direct = branch["examples"][0].clone();
+            direct["tenant"] = json!("aaaaaaaa");
+            assert_eq!(
+                conforms(&(verb(action).expect("a verb").params)(), &direct),
+                Ok(())
+            );
+            assert!(conforms(branch, &direct).is_err());
         }
         for field in kernel_filled(action) {
             let said = fields[*field]["description"]

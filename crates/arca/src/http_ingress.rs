@@ -478,7 +478,7 @@ mod tests {
             "tokens":{"hashDir":dir.0.join("tokens")},
             "kernel":{"projects":[],"droiddProjects":[]},
             "workloads": {"listen":"127.0.0.1:8088", "app":{"name":"apps","settings":{
-                "subnet":"10.218.0.0/28", "uidRange":21, "dns":["192.0.2.53"], "egress":["192.0.2.53"],
+                "subnet":"192.0.2.0/28", "uidRange":21, "dns":["192.0.2.53"], "egress":["192.0.2.53"],
                 "kernel":"vmlinux", "supervisor":"workload.ext4", "scratch":"empty.ext4", "maxInstances":2,
                 "helper":["sh","-c",r#"if test -f "$0"; then printf '{"root":"/","running":true}'; else printf '{"root":"/","running":false}'; fi"#,dir.0.join("running")]
             }}}
