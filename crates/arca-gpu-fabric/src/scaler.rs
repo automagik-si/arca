@@ -29,7 +29,7 @@ enum Phase {
     Stopped,
     Unready,
     Waking,
-    PendingSleep,
+    RecoveringSleep { asleep_observed: bool },
     CreatePending { since: Instant, empty_reads: u32 },
     Ready,
     Draining(Instant),
@@ -43,7 +43,7 @@ impl Phase {
         match self {
             Self::Stopped => "stopped",
             Self::Unready => "unready",
-            Self::Waking | Self::PendingSleep | Self::CreatePending { .. } => "waking",
+            Self::Waking | Self::RecoveringSleep { .. } | Self::CreatePending { .. } => "waking",
             Self::Ready => "ready",
             Self::Draining(_) => "draining",
             Self::Sleeping => "draining",
@@ -541,6 +541,11 @@ impl Fabric {
         }
     }
 
+    fn wake_horizon(&self) -> Duration {
+        let policy = &self.cfg.policy;
+        Duration::from_secs(policy.boot_grace_s.max(policy.scheduling_timeout_s))
+    }
+
     async fn tick(&self, idx: usize, watchdog: bool) -> Result<bool> {
         let slot = self.slot(idx);
         let (phase, generation, activity, idle_stop_due, target, watchdog) = {
@@ -550,6 +555,9 @@ impl Fabric {
             let p = &self.cfg.policy;
             let was_draining = matches!(r.phase, Phase::Draining(_));
             match r.phase {
+                Phase::RecoveringSleep { .. } if r.boot.elapsed() >= self.wake_horizon() => {
+                    r.phase = Phase::Stopping(Stop::SleepRecovery);
+                }
                 Phase::Ready | Phase::SoftSleeping
                     if idle >= Duration::from_secs(p.idle_stop_s) =>
                 {
@@ -583,7 +591,9 @@ impl Fabric {
                 None => {
                     r.phase = Phase::SoftSleeping;
                     r.wake();
-                    r.phase = Phase::PendingSleep;
+                    r.phase = Phase::RecoveringSleep {
+                        asleep_observed: false,
+                    };
                 }
             }
             r.wake_from_sleep = slept != Some(false);
@@ -597,7 +607,7 @@ impl Fabric {
             && !matches!(
                 phase,
                 Phase::Waking
-                    | Phase::PendingSleep
+                    | Phase::RecoveringSleep { .. }
                     | Phase::CreatePending { .. }
                     | Phase::Stopping(_)
             )
@@ -656,7 +666,7 @@ impl Fabric {
                 && !matches!(
                     phase,
                     Phase::Waking
-                        | Phase::PendingSleep
+                        | Phase::RecoveringSleep { .. }
                         | Phase::CreatePending { .. }
                         | Phase::Stopping(_)
                 )
@@ -676,26 +686,21 @@ impl Fabric {
                 self.stopping(idx, reason, &info, phase, generation, activity)
                     .await?
             }
-            Phase::PendingSleep => {
-                // A false snapshot cannot order a wake after the timed-out sleep.
-                // Wait for positive settlement, or recycle compute if it never arrives.
-                if self.is_sleeping(slot).await == Some(true) {
-                    self.lock().rentals[idx].phase = Phase::Waking;
-                    self.waking(idx, &info, generation).await;
-                } else {
-                    let mut s = self.lock();
-                    let r = &mut s.rentals[idx];
-                    if r.boot.elapsed()
-                        >= Duration::from_secs(
-                            self.cfg
-                                .policy
-                                .boot_grace_s
-                                .max(self.cfg.policy.scheduling_timeout_s),
-                        )
-                    {
-                        r.phase = Phase::Stopping(Stop::SleepRecovery);
-                        r.wake_pending = true;
+            Phase::RecoveringSleep { asleep_observed } => {
+                let remaining = self
+                    .wake_horizon()
+                    .saturating_sub(self.lock().rentals[idx].boot.elapsed());
+                let recover = async {
+                    // A false snapshot cannot order a wake after the timed-out sleep.
+                    if asleep_observed || self.is_sleeping(slot).await == Some(true) {
+                        self.lock().rentals[idx].phase = Phase::RecoveringSleep {
+                            asleep_observed: true,
+                        };
+                        self.waking(idx, &info, generation).await;
                     }
+                };
+                if remaining.is_zero() || tokio::time::timeout(remaining, recover).await.is_err() {
+                    self.lock().rentals[idx].phase = Phase::Stopping(Stop::SleepRecovery);
                 }
             }
             Phase::CreatePending { since, empty_reads }
@@ -773,7 +778,8 @@ impl Fabric {
         if info.status == ProviderStatus::Scheduling {
             let mut s = self.lock();
             let r = &mut s.rentals[idx];
-            if r.active_streams == 0
+            if r.phase == Phase::Waking
+                && r.active_streams == 0
                 && r.scheduling_since
                     .get_or_insert_with(Instant::now)
                     .elapsed()
@@ -791,6 +797,11 @@ impl Fabric {
         };
         let mut s = self.lock();
         let r = &mut s.rentals[idx];
+        let expired = r.boot.elapsed() >= self.wake_horizon();
+        if expired && matches!(r.phase, Phase::RecoveringSleep { .. }) {
+            r.phase = Phase::Stopping(Stop::SleepRecovery);
+            return;
+        }
         match readiness {
             Readiness::Sleeping => {
                 r.wake_from_sleep = true;
@@ -801,14 +812,7 @@ impl Fabric {
                 r.wake_from_sleep = false;
             }
             Readiness::Unready => {
-                if r.boot.elapsed()
-                    >= Duration::from_secs(
-                        self.cfg
-                            .policy
-                            .boot_grace_s
-                            .max(self.cfg.policy.scheduling_timeout_s),
-                    )
-                {
+                if expired {
                     r.phase = Phase::Unready;
                 }
             }

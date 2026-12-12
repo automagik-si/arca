@@ -371,6 +371,124 @@ async fn soft_sleep_bills_until_verified_stop_and_wakes_before_routing() {
 }
 
 #[tokio::test]
+async fn ambiguous_sleep_recycles_vast_if_wake_or_readiness_never_recovers() {
+    let floor = ok_server().await;
+    for acknowledge_wake in [false, true] {
+        let dir = Scratch::new();
+        let sleeping = Arc::new(AtomicBool::new(false));
+        let apply_sleep = Arc::new(Notify::new());
+        let applied = Arc::new(Notify::new());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let (sleep, apply, done) = (sleeping.clone(), apply_sleep.clone(), applied.clone());
+        let wake = wakes.clone();
+        let endpoint = server(
+            Router::new()
+                .route("/v1/models", models())
+                .route("/health", get(|| async { StatusCode::OK }))
+                .route(
+                    "/sleep",
+                    post(move || {
+                        let (sleep, apply, done) = (sleep.clone(), apply.clone(), done.clone());
+                        tokio::spawn(async move {
+                            apply.notified().await;
+                            sleep.store(true, SeqCst);
+                            done.notify_one();
+                        });
+                        std::future::pending::<StatusCode>()
+                    }),
+                )
+                .route(
+                    "/is_sleeping",
+                    get(move || {
+                        let asleep = sleeping.load(SeqCst);
+                        async move { Json(json!({"is_sleeping":asleep})) }
+                    }),
+                )
+                .route(
+                    "/wake_up",
+                    post(move || {
+                        wake.fetch_add(1, SeqCst);
+                        async move {
+                            if acknowledge_wake {
+                                StatusCode::OK
+                            } else {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let (read, write) = (stopped.clone(), stops.clone());
+        let api = server(Router::new().route("/instances/42/",
+            get(move || {
+                let state = if read.load(SeqCst) { "stopped" } else { "running" };
+                async move { Json(json!({"instances":{"actual_status":state,"cur_state":state,"dph_base":1.0}})) }
+            }).put(move |Json(body): Json<Value>| {
+                assert_eq!(body["state"], "stopped");
+                write.fetch_add(1, SeqCst);
+                async { StatusCode::OK }
+            })
+        )).await;
+        let slot = json!({"provider":"vast","endpoint":endpoint,"instanceId":"42","apiBase":api,
+            "tokenFile":dir.credential(),"sleepModeEnabled":true,"devSleepUrl":endpoint});
+        let f = fabric(
+            &dir,
+            &floor,
+            slot,
+            json!({"softSleepIdleS":2,"idleStopS":60,
+            "bootGraceS":0,"schedulingTimeoutS":6,"zombieGraceS":0}),
+            None,
+        )
+        .await;
+        step(&f, true).await;
+        assert_eq!(f.status()["tier1"]["state"], "ready");
+        elapsed(2).await;
+        step(&f, false).await;
+        assert_eq!(f.status()["tier1"]["state"], "waking");
+        apply_sleep.notify_one(); // The backend applies sleep after the control timeout.
+        applied.notified().await;
+        for _ in 0..8 {
+            assert!(f.admit(false).burst.is_none());
+            step(&f, false).await;
+            if stops.load(SeqCst) > 0 {
+                break;
+            }
+        }
+        assert!(wakes.load(SeqCst) >= 2);
+        assert_eq!(stops.load(SeqCst), 1);
+        let status = f.status();
+        assert_eq!(status["tier1"]["state"], "stopping");
+        assert_eq!(status["tier1"]["billable"], true);
+        assert_eq!(status["recent_receipts"], json!([]));
+
+        stopped.store(true, SeqCst);
+        step(&f, false).await;
+        let status = f.status();
+        assert_eq!(status["tier1"]["state"], "stopped");
+        assert_eq!(status["tier1"]["billable"], false);
+        assert_eq!(status["estimated_dph_usd"], 0.0);
+        let receipt = &status["recent_receipts"][0];
+        assert_eq!(receipt["event"], "sleep_recovery_stopped");
+        assert_eq!(receipt["billable"], false);
+        assert_eq!(receipt["saved_dph_usd"], 1.0);
+        assert!(f.admit(true).burst.is_none());
+        assert_eq!(
+            f.status()["generation"].as_u64().unwrap(),
+            status["generation"].as_u64().unwrap() + 1
+        );
+        drop(f);
+        let journal = fs::read_to_string(dir.0.join("journal")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(journal.trim()).unwrap(),
+            *receipt
+        );
+    }
+}
+
+#[tokio::test]
 async fn zombie_needs_continuous_failure_outside_boot_grace_and_verified_stop() {
     let dir = Scratch::new();
     let floor = ok_server().await;
@@ -451,7 +569,7 @@ async fn scheduling_vast_slot_is_stopped_before_fallback_wakes() {
         get(move |headers:axum::http::HeaderMap|{let read=read.clone(); async move{
             assert_eq!(headers["authorization"],"Bearer fixture-provider-token");
             let state_value = read.lock().unwrap().0.clone();
-            Json(json!({"instances":{"actual_status":state_value,"cur_state":state_value,"dph_total":2.5,"gpu_util":3,"storage_cost":0.1}}))
+            Json(json!({"instances":{"actual_status":state_value,"cur_state":state_value,"dph_total":2.5,"gpu_util":3,"storage_cost":0.1,"storage_total_cost":0.1}}))
         }}).put(move |Json(body):Json<Value>|{let write=write.clone();async move{
             let mut s=write.lock().unwrap();
             let requested=body["state"].as_str().unwrap();
@@ -899,17 +1017,76 @@ async fn vast_contract_readback_is_required_to_clear_billing() {
             "nullable fields {mask}"
         );
     }
-    for (base, storage, rate) in [
-        (Some(2.0), Some(0.5), 2.0),
-        (None, Some(0.5), 2.5),
-        (Some(0.0), Some(4.0), 0.0),
-        (None, None, 3.0),
-    ] {
-        *record.lock().unwrap() = json!({"actual_status":"running","dph_total":3.0,"dph_base":base,"storage_cost":storage});
-        step(&f, true).await;
-        assert_eq!(f.status()["estimated_dph_usd"], rate);
-    }
     assert_eq!(f.status()["recent_receipts"], json!([]));
+}
+
+#[tokio::test]
+async fn vast_compute_estimate_and_stop_receipt_use_hourly_disk_cost() {
+    let floor = ok_server().await;
+    let disk_hour = 0.002074074074074074;
+    let disk_rate = 0.14933333333333335;
+    let total = 1.0020740740740741;
+    for (prices, expected) in [
+        (
+            json!({"storage_total_cost":disk_hour,"storage_cost":disk_rate}),
+            1.0,
+        ),
+        (json!({"storage_total_cost":disk_hour}), 1.0),
+        (
+            json!({"dph_base":0.75,"storage_total_cost":disk_hour}),
+            0.75,
+        ),
+        (json!({"storage_cost":disk_rate}), total),
+        (json!({"dph_base":0.0,"storage_total_cost":2.0}), 0.0),
+        (json!({"storage_total_cost":-1.0}), 0.5),
+    ] {
+        let dir = Scratch::new();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let read = stopped.clone();
+        let api = server(
+            Router::new().route(
+                "/instances/42/",
+                get(move || {
+                    let mut record = prices.clone();
+                    let state = if read.load(SeqCst) {
+                        "stopped"
+                    } else {
+                        "running"
+                    };
+                    record["actual_status"] = json!(state);
+                    record["cur_state"] = json!(state);
+                    record["dph_total"] = json!(total);
+                    async move { Json(json!({"instances":record})) }
+                })
+                .put(move |Json(body): Json<Value>| {
+                    assert_eq!(body["state"], "stopped");
+                    stopped.store(true, SeqCst);
+                    async { StatusCode::OK }
+                }),
+            ),
+        )
+        .await;
+        let slot = json!({"provider":"vast","endpoint":floor,"instanceId":"42",
+            "apiBase":api,"tokenFile":dir.credential(),"dphUsd":0.5});
+        let f = fabric(
+            &dir,
+            &floor,
+            slot,
+            json!({"idleStopS":3,"drainGraceS":0}),
+            None,
+        )
+        .await;
+        step(&f, true).await;
+        assert!((f.status()["estimated_dph_usd"].as_f64().unwrap() - expected).abs() < 1e-9);
+        elapsed(3).await;
+        for _ in 0..3 {
+            step(&f, false).await;
+        }
+        let status = f.status();
+        let receipt = &status["recent_receipts"][0];
+        assert_eq!(receipt["event"], "tier1_auto_stopped");
+        assert!((receipt["saved_dph_usd"].as_f64().unwrap() - expected).abs() < 1e-9);
+    }
 }
 
 #[tokio::test]
@@ -1520,7 +1697,26 @@ async fn downstream_backpressure_expires_a_lease_with_the_client_still_connected
 #[tokio::test]
 async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility() {
     let floor = ok_server().await;
-    for (reject_first, invisible_polls) in [(true, 0), (false, 0), (false, 2)] {
+    for (response, invisible_polls) in [
+        (Some(StatusCode::BAD_REQUEST), 0),
+        (Some(StatusCode::UNPROCESSABLE_ENTITY), 0),
+        (Some(StatusCode::TOO_MANY_REQUESTS), 0),
+        (None, 0),
+        (None, 2),
+        (Some(StatusCode::REQUEST_TIMEOUT), 4),
+        (Some(StatusCode::INTERNAL_SERVER_ERROR), 4),
+        (Some(StatusCode::BAD_GATEWAY), 4),
+        (Some(StatusCode::SERVICE_UNAVAILABLE), 4),
+        (Some(StatusCode::GATEWAY_TIMEOUT), 4),
+    ] {
+        let reject_first = matches!(
+            response,
+            Some(
+                StatusCode::BAD_REQUEST
+                    | StatusCode::UNPROCESSABLE_ENTITY
+                    | StatusCode::TOO_MANY_REQUESTS
+            )
+        );
         let dir = Scratch::new();
         let submitted = Arc::new(Mutex::new(Vec::<String>::new()));
         let empty = Arc::new(AtomicUsize::new(0));
@@ -1548,11 +1744,11 @@ async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility
                             attempts.push(body["description"].as_str().unwrap().to_owned());
                             attempts.len()
                         };
-                        if reject_first && count == 1 {
-                            return StatusCode::UNPROCESSABLE_ENTITY;
-                        }
-                        if !reject_first {
-                            std::future::pending::<()>().await;
+                        if count == 1 {
+                            match response {
+                                Some(status) => return status,
+                                None => return std::future::pending().await,
+                            }
                         }
                         StatusCode::CREATED
                     }
@@ -1563,7 +1759,7 @@ async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility
         let slot = json!({"provider":"verda","instanceId":"00000000-0000-4000-8000-000000000001","endpoint":floor,
             "dphUsd":1.0,"tokenFile":dir.credential(),"apiBase":api,"deployment":{"osVolumeId":"volume",
             "instanceType":"gpu","locationCode":"zone","hostname":"burst"}});
-        let f = fabric(&dir, &floor, slot, json!({"createReconcileS":2}), None).await;
+        let f = fabric(&dir, &floor, slot, json!({"createReconcileS":15}), None).await;
         drop(f.admit(true));
         step(&f, false).await;
         if reject_first {
@@ -1579,6 +1775,10 @@ async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility
             actions
                 .iter()
                 .all(|marker| *marker == format!("fabric-{}-1", f.slot(0).instance_id))
+        );
+        assert_eq!(
+            f.lock().rentals[0].receipt_id,
+            "00000000-0000-4000-8000-000000000002"
         );
         assert_eq!(f.status()["generation"], 1);
         assert_eq!(f.admit(false).burst, Some(0));

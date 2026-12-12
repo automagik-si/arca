@@ -189,6 +189,18 @@ struct VastRecord {
 }
 
 impl VastRecord {
+    fn compute_rate(&self) -> Option<f64> {
+        if let Some(base) = self.dph_base.filter(|r| r.is_finite() && *r > 0.0) {
+            return Some(base);
+        }
+        let total = self.dph_total.filter(|r| r.is_finite() && *r >= 0.0)?;
+        match self.storage_total_cost {
+            Some(disk) if disk.is_finite() && disk >= 0.0 => Some((total - disk).max(0.0)),
+            None if self.dph_base.is_none() => Some(total),
+            _ => None,
+        }
+    }
+
     fn status(&self) -> ProviderStatus {
         let actual = self.actual_status.as_deref().unwrap_or("");
         let current = self.cur_state.as_deref().unwrap_or("");
@@ -245,15 +257,7 @@ impl Provider {
                 let v: VastRecord = serde_json::from_value(record.clone())
                     .map_err(|_| "invalid Vast instance record")?;
                 info.status = v.status();
-                info.rate = v
-                    .dph_base
-                    .filter(|r| r.is_finite() && *r > 0.0)
-                    .or_else(|| {
-                        v.dph_total.filter(|r| *r >= 0.0).map(|total| {
-                            (total - v.storage_cost.unwrap_or_default().max(0.0)).max(0.0)
-                        })
-                    })
-                    .unwrap_or(slot.dph_usd);
+                info.rate = v.compute_rate().unwrap_or(slot.dph_usd);
                 info.gpu_util = v.gpu_util;
                 info.storage_cost = v.storage_cost.or(v.storage_total_cost);
             }
@@ -405,7 +409,10 @@ impl Provider {
                     Ok(r) if r.status().is_success() && r.status() != StatusCode::MULTI_STATUS => {
                         Ok(StartOutcome::Acknowledged)
                     }
-                    Ok(r) if r.status().is_client_error() || r.status().is_server_error() => {
+                    Ok(r)
+                        if r.status().is_client_error()
+                            && r.status() != StatusCode::REQUEST_TIMEOUT =>
+                    {
                         Err("provider create refused")
                     }
                     _ => Ok(StartOutcome::AmbiguousCreate),
