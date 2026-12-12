@@ -25,6 +25,27 @@ pub enum StopOutcome {
 }
 
 impl Workspace<'_> {
+    pub fn stop_imported(&self) -> Result<StopOutcome, LaunchError> {
+        let live = self.inspect()?;
+        let outcome = if live.running {
+            self.stop_through_firecracker(&live.root, || {
+                let answer =
+                    self.helper
+                        .run(&Command::Workspace(WorkspaceCommand::WaitImported(
+                            self.id.into(),
+                        )))?;
+                answer
+                    .trim()
+                    .parse()
+                    .map_err(|_| LaunchError("invalid imported VM wait response".into()))
+            })?
+        } else {
+            StopOutcome::AlreadyStopped
+        };
+        self.command(WorkspaceCommand::Clean(self.id.into(), self.storage))?;
+        Ok(outcome)
+    }
+
     pub fn stop(&self) -> Result<StopOutcome, LaunchError> {
         self.stop_with_guest_timeout(GUEST_STOP_TIMEOUT)
     }
@@ -48,7 +69,7 @@ impl Workspace<'_> {
         {
             StopOutcome::Guest
         } else {
-            self.stop_through_firecracker(&live.root)?
+            self.stop_through_firecracker(&live.root, || self.wait_for_exit())?
         };
         let clean = self.command(WorkspaceCommand::Clean(self.id.into(), self.storage));
         match (outcome, clean) {
@@ -63,7 +84,11 @@ impl Workspace<'_> {
         self.helper.wait_for_workspace_exit(self.id)
     }
 
-    fn stop_through_firecracker(&self, root: &Path) -> Result<StopOutcome, LaunchError> {
+    fn stop_through_firecracker(
+        &self,
+        root: &Path,
+        wait: impl Fn() -> Result<bool, LaunchError>,
+    ) -> Result<StopOutcome, LaunchError> {
         // A lost API response can still mean Firecracker received the request.
         let _ = api::call_waiting(
             &root.join(API_SOCKET),
@@ -72,7 +97,7 @@ impl Workspace<'_> {
             Some(&json!({"action_type": "SendCtrlAltDel"})),
             FIRECRACKER_ACTION_TIMEOUT,
         );
-        if self.wait_for_exit()? {
+        if wait()? {
             return Ok(StopOutcome::Firecracker);
         }
         let answer = self
@@ -80,7 +105,11 @@ impl Workspace<'_> {
             .run(&Command::Workspace(WorkspaceCommand::Kill(self.id.into())))?;
         match answer.trim() {
             "true" => {
-                self.wait_for_exit()?;
+                if !wait()? {
+                    return Err(LaunchError(
+                        "Firecracker is still alive after SIGKILL".into(),
+                    ));
+                }
                 Ok(StopOutcome::Killed)
             }
             "false" => Ok(StopOutcome::Firecracker),

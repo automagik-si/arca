@@ -716,7 +716,7 @@ async fn control(
         if let Ok(request) = serde_json::from_slice::<Dial>(&text) {
             let result: Result<_> = async {
                 let alpn = request.alpn.as_str();
-                if !matches!(alpn, "arca/mcp/1" | "arca/http/1") {
+                if !matches!(alpn, "arca/mcp/1" | "arca/http/1" | "arca/vm-import/1") {
                     return Err(Error::Config("unsupported dial ALPN"));
                 }
                 let addr = named.dial(&request.dial, state.peer_addr(&request.dial)?);

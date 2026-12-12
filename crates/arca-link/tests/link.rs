@@ -1337,7 +1337,7 @@ async fn gossip_dial_requires_cached_pairing_and_updates_seen() {
 }
 
 #[tokio::test]
-async fn control_dial_defaults_to_mcp_and_only_accepts_the_two_alpns() {
+async fn control_dial_defaults_to_mcp_and_admits_the_import_protocol_only_for_paired_peers() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
@@ -1358,7 +1358,7 @@ async fn control_dial_defaults_to_mcp_and_only_accepts_the_two_alpns() {
                 stream.write_all(&body).await.unwrap();
             });
         }
-        let host = Link::start(
+        let host = Link::start_with_protocols(
             a.state(),
             Config {
                 name: Some("host".into()),
@@ -1366,10 +1366,34 @@ async fn control_dial_defaults_to_mcp_and_only_accepts_the_two_alpns() {
                 ..Default::default()
             },
             Network::local(),
+            [(
+                &b"arca/vm-import/1"[..],
+                arca_link::Handler::Connection(std::sync::Arc::new(|c| {
+                    Box::pin(async move {
+                        let (mut send, mut recv) = c.accept_bi().await.unwrap();
+                        let mut body = [0; 4];
+                        recv.read_exact(&mut body).await.unwrap();
+                        send.write_u8(b'I').await.unwrap();
+                        send.write_all(&body).await.unwrap();
+                        send.finish().unwrap();
+                        Ok(())
+                    })
+                })),
+            )],
         )
         .await
         .unwrap();
         let guest = node(&b, "guest", false).await;
+        // An unpaired endpoint can know the address and negotiate TLS; it cannot use the handler.
+        if let Ok(connection) = guest
+            .endpoint()
+            .connect(addr(&host), b"arca/vm-import/1")
+            .await
+            && let Ok((mut send, mut recv)) = connection.open_bi().await
+            && send.write_all(b"ping").await.is_ok()
+        {
+            assert!(recv.read_exact(&mut [0; 5]).await.is_err());
+        }
         paired(&a, &host, &guest).await;
 
         let dial = |request: &'static str| {
@@ -1388,6 +1412,7 @@ async fn control_dial_defaults_to_mcp_and_only_accepts_the_two_alpns() {
         };
         for (request, expected) in [
             (r#"{"dial":"host"}"#, b"Mping"),
+            (r#"{"dial":"host","alpn":"arca/vm-import/1"}"#, b"Iping"),
             (r#"{"dial":"host","alpn":"arca/http/1"}"#, b"Hping"),
         ] {
             let (mut stream, reply) = dial(request).await;

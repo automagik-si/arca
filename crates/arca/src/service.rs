@@ -594,6 +594,13 @@ pub struct WorkloadApp {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ServiceBackend {
+    #[serde(rename_all = "camelCase")]
+    Imported {
+        vcpu: u32,
+        mem_mib: u64,
+        disk_image: String,
+        bytes: u64,
+    },
     Firecracker {
         rootfs: String,
         #[serde(default)]
@@ -749,7 +756,7 @@ impl ServiceConfig {
     }
 
     fn is_automagik_workspace(&self) -> bool {
-        self.backend.is_some()
+        matches!(self.backend, Some(ServiceBackend::Firecracker { .. }))
             || matches!(
                 self.template.as_str(),
                 "automagik-workspace" | "cloud-automagik-workspace"
@@ -2314,6 +2321,20 @@ pub struct TemplateContent {
 }
 
 impl TemplateContent {
+    /// Built into the standalone backend. The source image and actual capacity are bound at creation.
+    pub(crate) fn imported() -> Self {
+        let text = r#"{"name":"cloud-imported-vm","kind":"virtual-machine","image":"local:imported","rootSize":"1GiB","limits":{"cpu":"2","memory":"4GiB"},"autostart":true,"settings":{"vcpu":2,"memMib":4096,"diskImage":""},"createSettings":["vcpu","memMib","diskImage"]}"#;
+        Self {
+            template: serde_json::from_str(text).expect("imported VM template"),
+            scripts: BTreeMap::new(),
+            digest: Some(template_digest(
+                crate::workspace::IMPORTED,
+                text,
+                &BTreeMap::new(),
+            )),
+        }
+    }
+
     /// The entrypoint, from the scripts read with the template ([`entrypoint`]).
     pub fn entrypoint(&self) -> Result<Option<String>, TemplateError> {
         entrypoint_with(&self.template, &mut |file| self.script(file))

@@ -69,7 +69,7 @@ use crate::cgroup_tree::{PinnedDir, Refused};
 use crate::config::NodeConfig;
 use crate::handlers::iso_utc;
 use crate::kernel::Kernel;
-use crate::service::{ServiceBackend, ServiceConfig};
+use crate::service::ServiceConfig;
 
 /// The verb's name.
 pub const VERB: &str = "replica_signals";
@@ -1093,7 +1093,7 @@ enum Backend {
 impl Backend {
     fn of(config: &ServiceConfig) -> Backend {
         match (&config.backend, &config.vm) {
-            (Some(ServiceBackend::Firecracker { .. }), _) => Backend::Firecracker,
+            (Some(_), _) => Backend::Firecracker,
             (None, Some(_)) => Backend::VirtualMachine,
             (None, None) => Backend::Container,
         }

@@ -74,6 +74,7 @@ pub mod page_gate;
 mod passkey_change;
 pub mod peer_sync;
 pub mod postgres_ha;
+mod raw_import;
 pub(crate) mod reach;
 pub mod registry;
 pub mod replica_signals;
@@ -112,6 +113,9 @@ const USAGE: &str = "usage: arca <command>
   status [--json | --security] [--config <file>] [--token-file <file>]
   watch --once --json [--config <file>]
   metrics --json [--sample-for <seconds, 0 to 60>] [--config <file>]
+  vm-import push <peer> <local-path> --name <name> [--resume] [--config <file>]
+  vm-import list [--config <file>]
+  vm-import remove <name> [--config <file>]
   link serve [--config <file>] (forwards arca/mcp/1 to listen.unix by default)
   link pair [--config <file>] [--minutes <n>]
   link join [--] <link> [--config <file>]
@@ -612,6 +616,7 @@ const COMMANDS: &[&str] = &[
     "watch",
     "metrics",
     "link",
+    "vm-import",
     "gpu-fabric",
     "fabric",
     "witness",
@@ -668,6 +673,7 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
         )?),
         "call" => cmd_call::call(rest),
         "host-network" => cmd_host_network::host_network(rest),
+        "vm-import" => raw_import::command(rest),
         "link" => cmd_link::link(rest),
         "gpu-fabric" => cmd_gpu_fabric::command(rest),
         "fabric" => cmd_fabric::fabric(rest),

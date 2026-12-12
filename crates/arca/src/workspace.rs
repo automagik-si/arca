@@ -27,6 +27,7 @@ use crate::service::{ServiceBackend, ServiceConfig};
 
 pub(crate) mod import;
 
+pub(crate) const IMPORTED: &str = "cloud-imported-vm";
 pub(crate) const TEMPLATE: &str = "cloud-automagik-workspace";
 pub(crate) const CPUS: u32 = 2;
 pub(crate) const MEMORY: &str = "4GiB";
@@ -122,6 +123,7 @@ fn with<T>(
     let (kernel, args) = runner(node)?;
     let storage = match config.backend {
         Some(ServiceBackend::Firecracker { storage, .. }) => storage,
+        Some(ServiceBackend::Imported { .. }) => WorkspaceStorage::Local,
         None => WorkspaceStorage::Rbd,
     };
     #[cfg(test)]
@@ -246,8 +248,68 @@ fn configured_storage(
     })
 }
 
+pub(crate) fn configure_imported(
+    node: &NodeConfig,
+    config: &mut ServiceConfig,
+) -> Result<(), CallError> {
+    let vm = config
+        .vm
+        .as_ref()
+        .ok_or_else(|| refused("missing VM record"))?;
+    let settings = vm
+        .guest_settings()
+        .ok_or_else(|| refused("missing VM settings"))?;
+    let disk = settings["diskImage"]
+        .as_str()
+        .filter(|name| arca_mvm_engine::helper::raw_image::name_ok(name))
+        .ok_or_else(|| refused("diskImage must be an ext4 basename"))?;
+    let vcpu = settings["vcpu"]
+        .as_u64()
+        .filter(|n| (1..=32).contains(n))
+        .ok_or_else(|| refused("vcpu must be an integer from 1 to 32"))? as u32;
+    let mem_mib = settings["memMib"]
+        .as_u64()
+        .filter(|n| (512..=65536).contains(n))
+        .ok_or_else(|| refused("memMib must be an integer from 512 to 65536"))?;
+    let bytes: u64 = with(node, config, |w| {
+        w.helper
+            .run(&Command::Workspace(WorkspaceCommand::ImageSize(
+                disk.into(),
+            )))
+    })?
+    .trim()
+    .parse()
+    .map_err(refused)?;
+    let limits = config
+        .limits
+        .as_mut()
+        .ok_or_else(|| refused("missing VM limits"))?;
+    limits.cpu = Some(vcpu.to_string());
+    limits.memory = Some(format!("{mem_mib}MiB"));
+    config.vm.as_mut().expect("VM record").root_size = format!("{bytes}B");
+    config.backend = Some(ServiceBackend::Imported {
+        vcpu,
+        mem_mib,
+        disk_image: disk.into(),
+        bytes,
+    });
+    Ok(())
+}
+
 pub(crate) fn create(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
-    with(node, config, |workspace| workspace.create())
+    with(node, config, |workspace| match &config.backend {
+        Some(ServiceBackend::Imported {
+            disk_image, bytes, ..
+        }) => workspace
+            .helper
+            .run(&Command::Workspace(WorkspaceCommand::AdoptImage {
+                id: workspace.id.into(),
+                image: disk_image.clone(),
+                bytes: *bytes,
+            }))
+            .map(|_| ()),
+        _ => workspace.create(),
+    })
 }
 
 pub(crate) fn running(node: &NodeConfig, config: &ServiceConfig) -> Result<bool, CallError> {
@@ -282,6 +344,9 @@ pub(crate) fn readiness(
     node: &NodeConfig,
     config: &ServiceConfig,
 ) -> Result<Option<bool>, CallError> {
+    if matches!(config.backend, Some(ServiceBackend::Imported { .. })) {
+        return Ok(running(node, config)?.then_some(true));
+    }
     with(node, config, |workspace| {
         workspace.readiness(Duration::from_secs(30))
     })
@@ -294,7 +359,9 @@ pub(crate) fn live(node: &NodeConfig, config: &ServiceConfig) -> Result<Value, C
 pub(crate) fn status(node: &NodeConfig, config: &ServiceConfig) -> Result<Value, CallError> {
     let inspection = with(node, config, |workspace| workspace.inspect())?;
     let mut live = live_row(node, config, inspection.running);
-    if let Some(release) = inspection.running_release() {
+    if !matches!(config.backend, Some(ServiceBackend::Imported { .. }))
+        && let Some(release) = inspection.running_release()
+    {
         live["runningRelease"] = match release {
             Ok(record) => json!(record),
             Err(problem) => json!({ "problem": problem }),
@@ -305,14 +372,27 @@ pub(crate) fn status(node: &NodeConfig, config: &ServiceConfig) -> Result<Value,
 
 fn live_row(node: &NodeConfig, config: &ServiceConfig, running: bool) -> Value {
     let started = fs::read_to_string(state_dir(node, config).join("started")).ok();
+    let (cpu, memory, disk) = match config.backend {
+        Some(ServiceBackend::Imported {
+            vcpu,
+            mem_mib,
+            bytes,
+            ..
+        }) => (
+            vcpu,
+            format!("{mem_mib}MiB"),
+            format!("{}GiB", bytes as f64 / (1u64 << 30) as f64),
+        ),
+        _ => (CPUS, MEMORY.to_string(), ROOT_DISK.to_string()),
+    };
     json!({
         "name": config.instance,
         "project": config.project,
         "type": crate::service::VM_KIND,
         "status": if running { "Running" } else { "Stopped" },
         "last_used_at": started,
-        "config": { "limits.cpu": CPUS.to_string(), "limits.memory": MEMORY },
-        "devices": { "root": { "type": "disk", "path": "/", "size": ROOT_DISK } }
+        "config": { "limits.cpu": cpu.to_string(), "limits.memory": memory },
+        "devices": { "root": { "type": "disk", "path": "/", "size": disk } }
     })
 }
 
@@ -440,15 +520,21 @@ fn start_progress(path: &std::path::Path, answers: &str) -> Result<(), CallError
 /// The VM accepted WorkspaceStart. The lock stays held until readiness and its
 /// result have been recorded, even while the node's gates are released.
 pub(crate) struct Starting {
-    guest: arca_microvm::start::Starting,
+    guest: Option<GuestStart>,
+    _lock: File,
+}
+
+struct GuestStart {
+    handle: arca_microvm::start::Starting,
     rootfs: Option<String>,
     progress: PathBuf,
-    _lock: File,
 }
 
 impl Starting {
     pub(crate) fn wait(&self) -> Result<(), CallError> {
-        self.guest.wait().map_err(refused)
+        self.guest
+            .as_ref()
+            .map_or(Ok(()), |guest| guest.handle.wait().map_err(refused))
     }
 
     /// Record the outcome under the node's write gate. Re-read the record so
@@ -459,8 +545,11 @@ impl Starting {
         config: &ServiceConfig,
         ready: Result<(), CallError>,
     ) -> Result<(), CallError> {
+        let Some(guest) = self.guest else {
+            return ready;
+        };
         let result = ready.and_then(|()| {
-            if let Some(rootfs) = self.rootfs {
+            if let Some(rootfs) = guest.rootfs {
                 let unsaved = || refused("the workspace root image could not be saved");
                 let mut kernel = kernel.lock().map_err(|_| unsaved())?;
                 let mut current = record(kernel.entries(), &config.project, &config.instance)
@@ -482,7 +571,7 @@ impl Starting {
             Ok(())
         });
         let answers = if result.is_ok() { "done" } else { "failed" };
-        let progress = start_progress(&self.progress, answers);
+        let progress = start_progress(&guest.progress, answers);
         result.and(progress)
     }
 }
@@ -494,6 +583,18 @@ pub(crate) fn start(
     lock: File,
 ) -> Result<Starting, CallError> {
     config.ensure_not_removing().map_err(refused)?;
+    if let Some(ServiceBackend::Imported { vcpu, mem_mib, .. }) = config.backend {
+        let rules = network(node, config, None)?;
+        let dir = state_dir(node, config);
+        set_intended_running(node, config, &lock, true)?;
+        with(node, config, |w| w.start_imported(vcpu, mem_mib, rules))?;
+        fs::write(dir.join("started"), iso_utc(now_ms())).map_err(refused)?;
+        return Ok(Starting {
+            guest: None,
+
+            _lock: lock,
+        });
+    }
     let Some(ServiceBackend::Firecracker { rootfs, .. }) = &config.backend else {
         return Err(refused("the service has no Firecracker root image"));
     };
@@ -570,9 +671,11 @@ pub(crate) fn start(
     });
     match result {
         Ok((guest, rootfs)) => Ok(Starting {
-            guest,
-            rootfs,
-            progress,
+            guest: Some(GuestStart {
+                handle: guest,
+                rootfs,
+                progress,
+            }),
             _lock: lock,
         }),
         Err(error) => {
@@ -597,7 +700,13 @@ pub(crate) fn stop_locked(
     config: &ServiceConfig,
     _lock: &File,
 ) -> Result<arca_microvm::stop::StopOutcome, CallError> {
-    with(node, config, |workspace| workspace.stop())
+    with(node, config, |w| {
+        if matches!(config.backend, Some(ServiceBackend::Imported { .. })) {
+            w.stop_imported()
+        } else {
+            w.stop()
+        }
+    })
 }
 
 pub(crate) fn update_now(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
@@ -608,7 +717,19 @@ pub(crate) fn update_now(node: &NodeConfig, config: &ServiceConfig) -> Result<()
 
 pub(crate) fn remove(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
     let lock = start_lock(node, config)?;
-    let removed = with(node, config, |workspace| workspace.remove());
+    let removed = if matches!(config.backend, Some(ServiceBackend::Imported { .. })) {
+        stop_locked(node, config, &lock)?;
+        with(node, config, |w| {
+            w.helper
+                .run(&Command::Workspace(WorkspaceCommand::Remove(
+                    w.id.into(),
+                    w.storage,
+                )))
+                .map(|_| ())
+        })
+    } else {
+        with(node, config, |workspace| workspace.remove())
+    };
     if removed.is_ok() {
         let _ = fs::remove_dir_all(state_dir(node, config));
     }
@@ -616,8 +737,14 @@ pub(crate) fn remove(node: &NodeConfig, config: &ServiceConfig) -> Result<(), Ca
     removed.and(unlocked)
 }
 
-pub(crate) fn log_text(node: &NodeConfig, config: &ServiceConfig) -> String {
-    fs::read_to_string(state_dir(node, config).join("progress")).unwrap_or_default()
+pub(crate) fn log_text(node: &NodeConfig, config: &ServiceConfig) -> Result<String, CallError> {
+    if matches!(config.backend, Some(ServiceBackend::Imported { .. })) {
+        return with(node, config, |w| {
+            w.helper
+                .run(&Command::Workspace(WorkspaceCommand::Console(w.id.into())))
+        });
+    }
+    Ok(fs::read_to_string(state_dir(node, config).join("progress")).unwrap_or_default())
 }
 
 #[cfg(test)]

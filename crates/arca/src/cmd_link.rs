@@ -78,6 +78,7 @@ pub fn link(args: &[String]) -> Result<Option<Value>, Failure> {
             "with fleet.enabled, arca serve owns the link endpoint".to_owned(),
         ));
     }
+    let protocol = crate::raw_import::protocol(&config);
     let mut link_config = config.link_config();
     if command == "serve" {
         crate::http_ingress::register_forward(&config, &mut link_config);
@@ -165,7 +166,7 @@ pub fn link(args: &[String]) -> Result<Option<Value>, Failure> {
             .map_err(|_| Failure::Runtime("cannot register link stop signal".to_string()))?;
         let mut interrupt = signal(SignalKind::interrupt())
             .map_err(|_| Failure::Runtime("cannot register link stop signal".to_string()))?;
-        let mut node = Link::start(state, link_config, network)
+        let mut node = Link::start_with_protocols(state, link_config, network, protocol)
             .await
             .map_err(failure)?;
         tokio::select! {

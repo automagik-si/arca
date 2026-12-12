@@ -7,7 +7,10 @@ use arca_kernel::desired::Entry;
 pub(super) fn is_create(node: &NodeConfig, args: &Value) -> bool {
     node.incus.is_none()
         && node.kernel.workspace_microvm.is_some()
-        && args["template"] == workspace::TEMPLATE
+        && matches!(
+            args["template"].as_str(),
+            Some(workspace::TEMPLATE | workspace::IMPORTED)
+        )
 }
 
 pub(super) fn prepare_create(
@@ -50,9 +53,27 @@ pub(super) fn prepare_create(
     if instance_name_taken(entries, Some(&scope.id), &name) {
         return Err(name_taken("service", &name));
     }
-    let content =
+    let imported = args["template"] == workspace::IMPORTED;
+    let content = if imported {
+        if args.get("start").is_some_and(|v| !v.is_boolean()) {
+            return Err(CallError::Invalid("start must be a boolean".into()));
+        }
+        if node
+            .kernel
+            .workspace_microvm
+            .as_ref()
+            .and_then(|w| w.tenant.as_ref())
+            .is_some_and(|tenant| tenant != &scope.id)
+        {
+            return Err(workspace::refused(
+                "Firecracker is unavailable for this tenant",
+            ));
+        }
+        service::TemplateContent::imported()
+    } else {
         service::load_template_content(&node.state_dir.join("templates"), workspace::TEMPLATE)
-            .map_err(service_template_error)?;
+            .map_err(service_template_error)?
+    };
     let template = &content.template;
     if !template.is_vm()
         || template.lan.is_some()
@@ -84,15 +105,21 @@ pub(super) fn prepare_create(
         String::new(),
         now,
     )?;
-    config.backend = Some(
-        workspace::select(node, Some(&scope.id), &config).ok_or_else(|| {
-            workspace::refused("the Firecracker workspace is not enabled for this tenant and reach")
-        })?,
-    );
+    if imported {
+        workspace::configure_imported(node, &mut config)?;
+    } else {
+        config.backend = Some(
+            workspace::select(node, Some(&scope.id), &config).ok_or_else(|| {
+                workspace::refused(
+                    "the Firecracker workspace is not enabled for this tenant and reach",
+                )
+            })?,
+        );
+    }
     config.bridge.clear();
     config.start &= args["start"] != false;
     config.autostart &= args["start"] != false;
-    if let Some(refusal) = tenants::workspace_caps_refusal(&scope, entries, &name) {
+    if let Some(refusal) = tenants::workspace_caps_refusal(&scope, entries, &config) {
         return Err(refusal);
     }
     let mut bound = args.clone();
@@ -171,8 +198,33 @@ impl ServiceHandler {
         args: &Value,
         caller: &Caller,
     ) -> Result<Option<Value>, CallError> {
+        if self.verb == "service_create"
+            && args["template"] == workspace::IMPORTED
+            && !is_create(&self.cfg, args)
+        {
+            return Err(workspace::refused(
+                "imported VMs need a standalone Firecracker node",
+            ));
+        }
         if self.cfg.incus.is_some() {
             return Ok(None);
+        }
+        if self.verb == "service_list"
+            && self.cfg.kernel.workspace_microvm.is_some()
+            && lock(&self.kernel)?.workloads.is_none()
+        {
+            workload_handlers::caller_allowed(self.verb, args, caller)?;
+            let entries = lock(&self.kernel)?.entries().to_vec();
+            let scope = tenants::tenant_arg(&self.cfg, args, &entries)?;
+            let mut services = Vec::new();
+            for (entry, cfg) in service_entries(&entries) {
+                if matches(&cfg, scope.as_ref()) {
+                    let live = workspace::live(&self.cfg, &cfg)?;
+                    services.push(lock(&self.kernel)?.service_view(&entry.id, &cfg, Some(&live)));
+                }
+            }
+            services.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            return Ok(Some(json!({"services":services})));
         }
         let now = (self.clock)();
         if self.verb == "service_create" && is_create(&self.cfg, args) {
@@ -182,7 +234,7 @@ impl ServiceHandler {
             let (bound, mut config, scope) = prepare_create(&self.cfg, &entries, args, now)?;
             if args.get("approval").is_some() {
                 if bound != *args {
-                    return Err(template_not_bound(workspace::TEMPLATE));
+                    return Err(template_not_bound(&config.template));
                 }
                 workload_handlers::gate(&mut *lock(&self.kernel)?, self.verb, args)?;
             } else {
@@ -229,6 +281,11 @@ impl ServiceHandler {
         };
         workload_handlers::caller_allowed(self.verb, args, caller)?;
         if matches!(self.verb, "service_update" | "service_secret_set") {
+            if matches!(cfg.backend, Some(service::ServiceBackend::Imported { .. })) {
+                return Err(workspace::refused(
+                    "imported VMs are managed inside the guest",
+                ));
+            }
             cfg.ensure_not_removing().map_err(service_refused)?;
         }
         if self.verb == "service_update" {
@@ -264,7 +321,7 @@ impl ServiceHandler {
                 view
             }
             "service_logs" => {
-                let text = workspace::log_text(&self.cfg, &cfg);
+                let text = workspace::log_text(&self.cfg, &cfg)?;
                 let secrets = service_secret_values(&self.cfg.state_dir.join("secrets"));
                 let lines = service::log_tail(
                     &text,

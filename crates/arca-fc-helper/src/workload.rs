@@ -499,6 +499,7 @@ mod tests {
             firecracker: "firecracker".into(),
             jailer: "jailer".into(),
             workspace_storage: Default::default(),
+            vm_import_max_bytes: None,
             uid_base: 200000,
             gid: 200000,
         };

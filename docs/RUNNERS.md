@@ -490,6 +490,25 @@ for older RBD disks that predate the ownership markers. Each new
 workspace records its selected backend and continues to use it for boot and removal
 after the setting changes. Older workspace records default to RBD.
 
+A standalone node with `kernel.workspaceMicrovm` can also run an imported Linux
+root filesystem. Push a raw unpartitioned ext4 image from a paired node with
+`arca vm-import push <peer> <local-path> --name linux.ext4 --resume`. Repeating
+the command after an interruption sends the remaining bytes. The receiving helper
+checks the full SHA-256 and publishes the image in `<store>/.vm-imports`.
+Set `vmImportMaxBytes` in the helper settings to lower the default 512 GiB limit.
+On the receiver, `arca vm-import list` lists published images and
+`arca vm-import remove linux.ext4` removes the import.
+
+Use `service_create` with a tenant, service name, template `cloud-imported-vm`
+and `settings.diskImage` set to the published name. Optional integer settings
+`vcpu` and `memMib` default to 2 and 4096. Each VM receives its own persistent
+writable copy. Inside a guest using systemd-networkd, configure eth0 with
+`KeepConfiguration=static` and a default route with `Gateway=169.254.1.1` and
+`GatewayOnLink=yes` to retain the kernel-assigned /32 address and reach the host
+gateway. `service_logs` reads the latest 256 KiB of serial output for the current
+boot. Stopping a VM preserves its root disk and console. Removing the service
+deletes both.
+
 On nodes without Incus, `node_metrics` asks each distinct configured Firecracker helper for its store. Root helpers,
 including those launched through `sudo -n`, always use `/etc/arca/firecracker.json`. Unprivileged helpers honor
 `ARCA_FC_HELPER_SETTINGS` when set. If a helper fails to run or reply, the sampler reads only the system settings.

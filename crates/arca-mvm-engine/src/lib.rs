@@ -687,10 +687,11 @@ pub fn cold_boot_with(
         boot_args,
         tap,
         |put| {
-            put(
-                "/drives/rootfs",
-                json!({ "drive_id": "rootfs", "path_on_host": ROOT_DISK, "is_root_device": true, "is_read_only": data_disk.is_some() }),
-            )?;
+            let mut rootfs = json!({ "drive_id": "rootfs", "path_on_host": ROOT_DISK, "is_root_device": true, "is_read_only": data_disk.is_some() });
+            if data_disk.is_none() {
+                rootfs["cache_type"] = json!("Writeback");
+            }
+            put("/drives/rootfs", rootfs)?;
             if let Some(disk) = data_disk {
                 put(
                     "/drives/data",

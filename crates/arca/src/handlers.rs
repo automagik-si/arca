@@ -7388,7 +7388,12 @@ fn service_update(
     service: &crate::service::ServiceConfig,
 ) -> Option<Value> {
     // An adopted instance has no version of Arca's making, so its template is not read at all.
-    if service.adopted {
+    if service.adopted
+        || matches!(
+            service.backend,
+            Some(crate::service::ServiceBackend::Imported { .. })
+        )
+    {
         return None;
     }
     let template = templates
@@ -8792,13 +8797,13 @@ impl ServiceHandler {
     ) -> Result<Value, CallError> {
         crate::workspace::create(&self.cfg, config)?;
         let saved = lock(&self.kernel)?.propose(changes, now);
-        if saved.is_err() {
-            let id = config.entry_id();
+        let id = config.entry_id();
+        if !saved.is_ok_and(|outcomes| !service_wiring::failed_for(&outcomes, &[&id])) {
             let recorded = lock(&self.kernel)?
                 .entries()
                 .iter()
                 .any(|entry| entry.id.0 == id);
-            if !recorded {
+            if !recorded && !lock(&self.kernel)?.desired_disk_differs() {
                 crate::workspace::remove(&self.cfg, config)?;
             }
             return Err(internal());
@@ -9856,7 +9861,7 @@ impl ServiceHandler {
                     return Err(service_not_found(format!("service {name}: not found")));
                 };
                 if config.backend.is_some() {
-                    let text = crate::workspace::log_text(&self.cfg, &config);
+                    let text = crate::workspace::log_text(&self.cfg, &config)?;
                     let secrets = service_secret_values(&self.cfg.state_dir.join("secrets"));
                     let lines = crate::service::log_tail(&text, &secrets, false, lines as usize);
                     return Ok(json!({ "lines": lines, "source": "console" }));

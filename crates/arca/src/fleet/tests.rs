@@ -765,7 +765,7 @@ impl TestNode {
             ..arca_link::Config::default()
         };
         self.fleet
-            .start(self.state.clone(), config, network, &self.dir.0)
+            .start(self.state.clone(), config, network, &self.dir.0, None)
             .await
             .unwrap()
     }

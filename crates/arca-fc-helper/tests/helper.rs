@@ -274,6 +274,46 @@ esac
     succeeds(&["remove", id, "local"]);
 }
 
+#[test]
+fn imported_disk_adoption_checks_size_and_preserves_both_existing_files() {
+    let lab = Lab::user();
+    let settings = lab.settings();
+    let mut bytes = vec![0; 4096];
+    bytes[1080..1082].copy_from_slice(&[0x53, 0xef]);
+    let images = settings.store.join(".vm-imports");
+    fs::create_dir(&images).unwrap();
+    fs::set_permissions(&images, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = images.join("linux.ext4");
+    fs::write(&source, &bytes).unwrap();
+    let id = "svc_0123456789abcdef0123456789abcdef";
+    let adopt = |size: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
+            .env("ARCA_FC_HELPER_SETTINGS", &lab.settings)
+            .env("PATH", lab.dir.join("bin"))
+            .args(["workspace", "adopt-image", id, "linux.ext4", size])
+            .output()
+            .unwrap()
+    };
+    assert!(!adopt("2048").status.success());
+    let result = adopt("4096");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let disk = settings
+        .store
+        .join(".workspace-data")
+        .join(format!("ws-{id}.img"));
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+    assert_eq!(mode(&disk), 0o600);
+    bytes[0] = 42;
+    fs::write(&disk, &bytes).unwrap();
+    assert!(!adopt("4096").status.success());
+    assert_eq!(fs::read(disk).unwrap(), bytes);
+    assert_eq!(fs::read(source).unwrap()[0], 0);
+}
+
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).expect("metadata").mode() & 0o7777
 }

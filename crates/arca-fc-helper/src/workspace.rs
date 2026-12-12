@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 
 mod import;
 mod local;
+pub use serial::capture as capture_console;
+pub(crate) mod serial;
 mod snapshot;
 
 pub const DATA_DISK: &str = "data";
@@ -15,6 +17,22 @@ const NAMESPACE: &str = "arca-workspaces";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCommand {
+    ReceiveImage,
+    ListImages,
+    ImageSize(String),
+    RemoveImage(String),
+    AdoptImage {
+        id: String,
+        image: String,
+        bytes: u64,
+    },
+    BootImported {
+        id: String,
+        kernel: String,
+        network: WorkspaceNetwork,
+        mib: u64,
+    },
+    Console(String),
     Storage,
     Create(String, WorkspaceStorage),
     Import {
@@ -75,6 +93,7 @@ pub enum WorkspaceCommand {
     Inspect(String),
     Network(String, WorkspaceNetwork),
     Wait(String),
+    WaitImported(String),
     Kill(String),
     Clean(String, WorkspaceStorage),
     Remove(String, WorkspaceStorage),
@@ -144,6 +163,30 @@ impl WorkspaceCommand {
             Ok::<_, String>(text.to_owned())
         };
         Ok(match words {
+            ["receive-image"] => Self::ReceiveImage,
+            ["list-images"] => Self::ListImages,
+            ["image-size", image] if raw_image::name_ok(image) => Self::ImageSize((*image).into()),
+            ["remove-image", image] if raw_image::name_ok(image) => {
+                Self::RemoveImage((*image).into())
+            }
+            ["adopt-image", name, image, bytes] if raw_image::name_ok(image) => Self::AdoptImage {
+                id: id(name)?,
+                image: (*image).into(),
+                bytes: number(bytes, "image size")?,
+            },
+            ["boot-imported", name, kernel, net, mib] => {
+                let mib = number(mib, "memory size")?;
+                if !(512..=65536).contains(&mib) {
+                    return Err("invalid imported VM memory size".into());
+                }
+                Self::BootImported {
+                    id: id(name)?,
+                    kernel: file_ok(kernel)?,
+                    network: network(net)?,
+                    mib,
+                }
+            }
+            ["console", name] => Self::Console(id(name)?),
             ["storage"] => Self::Storage,
             ["create", name] => Self::Create(id(name)?, WorkspaceStorage::Rbd),
             ["create", name, "local"] => Self::Create(id(name)?, WorkspaceStorage::Local),
@@ -205,6 +248,7 @@ impl WorkspaceCommand {
             ["snapshot-ready", key] => Self::SnapshotReady { key: key_ok(key)? },
             ["inspect", name] => Self::Inspect(id(name)?),
             ["network", name, net] => Self::Network(id(name)?, network(net)?),
+            ["wait", name, "35"] => Self::WaitImported(id(name)?),
             ["wait", name] => Self::Wait(id(name)?),
             ["kill", name] => Self::Kill(id(name)?),
             ["clean", name] => Self::Clean(id(name)?, WorkspaceStorage::Rbd),
@@ -224,6 +268,29 @@ impl WorkspaceCommand {
             words
         };
         match self {
+            Self::ReceiveImage => vec!["receive-image".into()],
+            Self::ListImages => vec!["list-images".into()],
+            Self::ImageSize(image) => args("image-size", image),
+            Self::RemoveImage(image) => args("remove-image", image),
+            Self::Console(id) => args("console", id),
+            Self::AdoptImage { id, image, bytes } => vec![
+                "adopt-image".into(),
+                id.clone(),
+                image.clone(),
+                bytes.to_string(),
+            ],
+            Self::BootImported {
+                id,
+                kernel,
+                network,
+                mib,
+            } => vec![
+                "boot-imported".into(),
+                id.clone(),
+                kernel.clone(),
+                json!(network).to_string(),
+                mib.to_string(),
+            ],
             Self::Storage => vec!["storage".into()],
             Self::Create(id, storage) => with_storage(args("create", id), *storage),
             Self::Import { id, source, ticket } => {
@@ -310,6 +377,7 @@ impl WorkspaceCommand {
                 words.push(json!(network).to_string());
                 words
             }
+            Self::WaitImported(id) => vec!["wait".into(), id.clone(), "35".into()],
             Self::Wait(id) => args("wait", id),
             Self::Kill(id) => args("kill", id),
             Self::Clean(id, storage) => with_storage(args("clean", id), *storage),
@@ -902,34 +970,10 @@ fn boot(
     rootfs: &str,
     net: &WorkspaceNetwork,
 ) -> Result<String, String> {
-    let ownership = DiskOwnership::lock(settings, id)?;
     if storage == WorkspaceStorage::Local {
-        ownership.require_local(id)?;
-        let disk =
-            local::Disk::open(settings, id, Some(0o600))?.ok_or("workspace disk is missing")?;
-        let jail_name = name(id);
-        let (root, _lock) = new_jail(settings, MARK, &jail_name)?;
-        let uid = workspace_uid(settings.uid_base, net.address);
-        let result = install_cold_images(settings, &root, kernel, rootfs)
-            .and_then(|()| disk.attach(&root, uid, settings.gid))
-            .and_then(|()| launch(settings, &root, id, net, uid));
-        if let Err(cause) = result {
-            let cleanup = end_locked(
-                settings,
-                Path::new(CGROUPS),
-                Path::new(NET_DEVICES),
-                IP,
-                MARK,
-                &jail_name,
-            )
-            .and_then(|()| disk.restore());
-            return Err(match cleanup {
-                Ok(()) => cause,
-                Err(cleanup) => format!("{cause}; cleaning workspace jail: {cleanup}"),
-            });
-        }
-        return Ok(json!({ "root": root }).to_string());
+        return boot_local(settings, id, kernel, Some(rootfs), net, None);
     }
+    let ownership = DiskOwnership::lock(settings, id)?;
     ownership.require_rbd(settings, id)?;
     let image = format!("ws-{id}");
     let jail_name = name(id);
@@ -950,6 +994,46 @@ fn boot(
     install_disk(&root, rdev, uid, settings.gid)?;
     launch(settings, &root, id, net, uid)?;
     Ok(json!({ "root": root }).to_string())
+}
+
+fn boot_local(
+    settings: &Settings,
+    id: &str,
+    kernel: &str,
+    rootfs: Option<&str>,
+    net: &WorkspaceNetwork,
+    mib: Option<u64>,
+) -> Result<String, String> {
+    let ownership = DiskOwnership::lock(settings, id)?;
+    ownership.require_local(id)?;
+    let disk = local::Disk::for_boot(settings, id, rootfs.is_none())?
+        .ok_or("workspace disk is missing")?;
+    let jail_name = name(id);
+    let (root, _lock) = new_jail(settings, MARK, &jail_name)?;
+    let uid = workspace_uid(settings.uid_base, net.address);
+    let result = match rootfs {
+        Some(rootfs) => install_cold_images(settings, &root, kernel, rootfs)
+            .and_then(|()| disk.attach(&root.join(DATA_DISK), uid, settings.gid)),
+        None => link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))
+            .and_then(|()| disk.attach(&root.join(ROOT_DISK), uid, settings.gid)),
+    }
+    .and_then(|()| launch_with_console(settings, &root, id, net, uid, mib));
+    if let Err(cause) = result {
+        let cleanup = end_locked(
+            settings,
+            Path::new(CGROUPS),
+            Path::new(NET_DEVICES),
+            IP,
+            MARK,
+            &jail_name,
+        )
+        .and_then(|()| disk.restore());
+        return Err(match cleanup {
+            Ok(()) => cause,
+            Err(cleanup) => format!("{cause}; cleaning workspace jail: {cleanup}"),
+        });
+    }
+    Ok(json!({"root":root}).to_string())
 }
 
 /// An external disk or jail preflight refused before this attempt acquired a jail.
@@ -1162,6 +1246,17 @@ fn launch(
     net: &WorkspaceNetwork,
     uid: u32,
 ) -> Result<(), String> {
+    launch_with_console(settings, root, id, net, uid, None)
+}
+
+fn launch_with_console(
+    settings: &Settings,
+    root: &Path,
+    id: &str,
+    net: &WorkspaceNetwork,
+    uid: u32,
+    mib: Option<u64>,
+) -> Result<(), String> {
     let name = name(id);
     chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
     setup_tap(
@@ -1171,7 +1266,7 @@ fn launch(
         net,
         uid,
     )?;
-    start_jail(
+    start_jail_with_console(
         settings,
         Path::new(CGROUPS),
         Path::new(NET_DEVICES),
@@ -1179,6 +1274,7 @@ fn launch(
         MARK,
         &name,
         uid,
+        mib.map(|mib| (id, mib)),
     )
 }
 
@@ -1213,6 +1309,37 @@ pub fn execute(
 ) -> Result<String, ExternalLaunchError<String>> {
     let cgroups = Path::new(CGROUPS);
     let answer: Result<_, String> = match command {
+        WorkspaceCommand::ReceiveImage => raw_image::receive(
+            &settings.store,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+            settings.vm_import_max_bytes.unwrap_or(raw_image::MAX_BYTES),
+        )
+        .map(|()| String::new())
+        .map_err(|e| e.to_string()),
+        WorkspaceCommand::ListImages => raw_image::list(&settings.store)
+            .map(|v| v.to_string())
+            .map_err(|e| e.to_string()),
+        WorkspaceCommand::RemoveImage(name) => raw_image::remove(&settings.store, name)
+            .map(|()| String::new())
+            .map_err(|e| e.to_string()),
+        WorkspaceCommand::ImageSize(name) => raw_image::directory(&settings.store, ".vm-imports")
+            .and_then(|dir| raw_image::source(&dir, name)?.metadata())
+            .map(|meta| meta.len().to_string())
+            .map_err(|e| e.to_string()),
+        WorkspaceCommand::Console(id) => serial::read(settings, id),
+        WorkspaceCommand::AdoptImage { id, image, bytes } => {
+            let owner = DiskOwnership::lock(settings, id)?;
+            owner.require_local(id)?;
+            local::adopt(settings, id, image, *bytes).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
+        WorkspaceCommand::BootImported {
+            id,
+            kernel,
+            network,
+            mib,
+        } => boot_local(settings, id, kernel, None, network, Some(*mib)),
         WorkspaceCommand::Storage => Ok(json!(settings.workspace_storage).to_string()),
         WorkspaceCommand::Create(id, storage) => {
             let ownership = DiskOwnership::lock(settings, id)?;
@@ -1317,6 +1444,12 @@ pub fn execute(
             Ok(String::new())
         }
         WorkspaceCommand::Wait(id) => wait(cgroups, id, Instant::now() + Duration::from_secs(30)),
+        WorkspaceCommand::WaitImported(id) => wait_for_exit(
+            cgroups,
+            &cgroup(cgroups, &name(id)),
+            Instant::now() + Duration::from_secs(35),
+        )
+        .map(|exited| exited.to_string()),
         WorkspaceCommand::Kill(id) => Ok(kill(settings, cgroups, id)?.to_string()),
         WorkspaceCommand::Clean(id, storage) | WorkspaceCommand::Remove(id, storage) => {
             let ownership = DiskOwnership::lock(settings, id)?;
@@ -1325,6 +1458,7 @@ pub fn execute(
                 clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
                 if matches!(command, WorkspaceCommand::Remove(..)) {
                     local::remove(settings, id)?;
+                    serial::remove(settings, id)?;
                 } else if let Some(disk) = local::Disk::open(settings, id, None)? {
                     disk.restore()?;
                 }
@@ -1439,6 +1573,7 @@ mod tests {
             images: dir.join("images"),
             uid_base: 1000,
             workspace_storage: Default::default(),
+            vm_import_max_bytes: None,
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
@@ -1509,6 +1644,7 @@ mod tests {
             images: dir.join("images"),
             uid_base: 1000,
             workspace_storage: Default::default(),
+            vm_import_max_bytes: None,
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
@@ -1553,6 +1689,7 @@ mod tests {
             images: dir.join("images"),
             uid_base: 1000,
             workspace_storage: Default::default(),
+            vm_import_max_bytes: None,
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
@@ -1696,6 +1833,7 @@ mod tests {
             images: dir.join("images"),
             uid_base: 1000,
             workspace_storage: Default::default(),
+            vm_import_max_bytes: None,
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
@@ -1728,6 +1866,7 @@ mod tests {
             images: dir.join("images"),
             uid_base: 1000,
             workspace_storage: Default::default(),
+            vm_import_max_bytes: None,
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";

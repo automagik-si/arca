@@ -142,6 +142,7 @@ impl Fleet {
         config: arca_link::Config,
         network: Network,
         state_dir: &Path,
+        import: Option<crate::raw_import::Protocol>,
     ) -> arca_link::Result<(Link, Running)> {
         let (ready, gossip) = watch::channel(None::<Gossip>);
         let handler: ConnectionHandler = Arc::new({
@@ -166,7 +167,9 @@ impl Fleet {
             state,
             config.clone(),
             network,
-            [(ALPN, Handler::Connection(handler))],
+            [(ALPN, Handler::Connection(handler))]
+                .into_iter()
+                .chain(import),
         )
         .await?;
         let boot = next_boot(state_dir)

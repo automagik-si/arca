@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 mod digest_cache;
 #[allow(unsafe_code)]
 mod loop_status;
+pub mod raw_image;
 mod workload;
 pub mod workspace;
 pub use workload::{WORKLOAD_DATA_DISK, WorkloadData, WorkloadImage, WorkloadImageFormat};
@@ -191,6 +192,9 @@ pub struct Settings {
     pub images: PathBuf,
     #[serde(default)]
     pub workspace_storage: WorkspaceStorage,
+    /// Maximum bytes accepted in one raw disk import, up to 512 GiB.
+    #[serde(default)]
+    pub vm_import_max_bytes: Option<u64>,
     /// The first jail user. Reserve `uidBase` through `uidBase + JAIL_USERS + WORKSPACE_USERS`
     /// for the helper, including the original workspace UID at `uidBase + JAIL_USERS`.
     pub uid_base: u32,
@@ -202,6 +206,12 @@ impl Settings {
     /// and closed to writes by anyone else (a root-owned sticky folder such as `/tmp` aside), as the jailer's guide
     /// asks; and a jail user range clear of root and system users.
     pub fn check(&self) -> Result<(), String> {
+        if self
+            .vm_import_max_bytes
+            .is_some_and(|bytes| !(2048..=raw_image::MAX_BYTES).contains(&bytes))
+        {
+            return Err("vmImportMaxBytes must be between 2048 bytes and 512 GiB".into());
+        }
         let jail_users = JAIL_USERS + 1 + WORKSPACE_USERS;
         if self.uid_base < 1000
             || self
@@ -1224,6 +1234,15 @@ pub fn jailer_command(
     name: &str,
     uid: u32,
 ) -> Result<std::process::Command, String> {
+    jailer_output(settings, name, uid, None)
+}
+
+fn jailer_output(
+    settings: &Settings,
+    name: &str,
+    uid: u32,
+    console: Option<Stdio>,
+) -> Result<std::process::Command, String> {
     // The jailer's own errors go to the helper (`run_jailer`, capped). With `--daemonize` the jailer gives Firecracker
     // /dev/null for all three, so a serial console the guest turned on is written nowhere; Firecracker's log goes to
     // the jail's FIFO, which holds at most a pipe's 64 KiB.
@@ -1253,8 +1272,11 @@ pub fn jailer_command(
             "--parent-cgroup",
             &format!("{PARENT_CGROUP}/{name}"),
             "--new-pid-ns",
-            "--daemonize",
-        ])
+        ]);
+    if console.is_none() {
+        jailer.arg("--daemonize");
+    }
+    jailer
         .args([
             "--",
             "--api-sock",
@@ -1265,7 +1287,7 @@ pub fn jailer_command(
             "Warning",
         ])
         .stdin(Stdio::null())
-        .stdout(output)
+        .stdout(console.unwrap_or_else(|| Stdio::from(output)))
         .stderr(Stdio::piped())
         .process_group(0);
     Ok(jailer)
@@ -1286,6 +1308,20 @@ pub fn start_jail(
     name: &str,
     uid: u32,
 ) -> Result<(), String> {
+    start_jail_with_console(settings, cgroups, net, ip, pool, name, uid, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_jail_with_console(
+    settings: &Settings,
+    cgroups: &Path,
+    net: &Path,
+    ip: &str,
+    pool: &str,
+    name: &str,
+    uid: u32,
+    imported: Option<(&str, u64)>,
+) -> Result<(), String> {
     folder(&cgroups.join(PARENT_CGROUP), FOLDER_MODE)?;
     let group = cgroup(cgroups, name);
     if pool == workspace::MARK {
@@ -1293,8 +1329,11 @@ pub fn start_jail(
     }
     folder(&group, FOLDER_MODE)?;
     if pool == workspace::MARK {
-        fs::write(group.join("memory.max"), (5_u64 << 30).to_string())
-            .map_err(|error| format!("workspace cgroup memory limit: {error}"))?;
+        fs::write(
+            group.join("memory.max"),
+            ((imported.map_or(4096, |(_, mib)| mib) + 1024) << 20).to_string(),
+        )
+        .map_err(|error| format!("workspace cgroup memory limit: {error}"))?;
     }
     let left = procs(&group)?;
     if !left.is_empty() {
@@ -1304,7 +1343,15 @@ pub fn start_jail(
             pids(&left)
         ));
     }
-    let command = jailer_command(settings, name, uid)?;
+    let command = match imported {
+        Some((id, _)) => jailer_output(
+            settings,
+            name,
+            uid,
+            Some(workspace::serial::output(settings, id, uid)?),
+        )?,
+        None => jailer_command(settings, name, uid)?,
+    };
     // The jail's sockets are made by Firecracker under this mask: its user and the jails' group only. The jailer
     // inherits it when it is spawned; the helper's own mask is put back once it has run, on every path.
     let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(JAIL_UMASK));
@@ -2593,6 +2640,7 @@ table inet arca_fc_f01f564 {
             images: dir.clone(),
             uid_base: 200_000,
             workspace_storage: Default::default(),
+            vm_import_max_bytes: None,
             gid: rustix::process::getegid().as_raw(),
         };
         let jail = settings.jail("legacy-job");
@@ -2631,6 +2679,7 @@ table inet arca_fc_f01f564 {
             images: dir.clone(),
             uid_base: 200_000,
             workspace_storage: Default::default(),
+            vm_import_max_bytes: None,
             gid: rustix::process::getegid().as_raw(),
         };
         reserve_pool(&settings, "original", 0).expect("original reservation");
