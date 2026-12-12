@@ -15,7 +15,7 @@ use arca_kernel::KernelError;
 use arca_kernel::canon::Digest;
 use arca_kernel::desired::{
     Applied, DesiredStateGate, DocRefusal, Document, Entry, EntryId, PluginId, SignedDocument,
-    Target, sign_document,
+    Target, instant_ms, sign_document,
 };
 use arca_kernel::identity::{NodeId, NodeKey};
 use serde::{Deserialize, Serialize};
@@ -71,7 +71,7 @@ impl StateFile {
 }
 
 /// One retained entry: the plugin that owned it and the digest of the declined plan.
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetainedRecord {
     entry: EntryId,
@@ -204,6 +204,26 @@ impl DesiredStore {
         converged: Vec<Entry>,
         now_ms: u64,
     ) -> Result<SignedDocument, KernelError> {
+        let signed = sign_document(self.next_document(changes, now_ms)?, &self.key);
+        let applied = self.verify_next(&signed, now_ms)?;
+        let mut next = StateFile {
+            current: Some(signed.clone()),
+            converged,
+            retained: records(&self.retained),
+        };
+        next.prune_converged();
+        self.persist(&next)?;
+        self.converged = next.converged;
+        self.current = Some(signed.clone());
+        self.applied = Some(applied);
+        Ok(signed)
+    }
+
+    fn next_document(
+        &self,
+        changes: Vec<EntryChange>,
+        now_ms: u64,
+    ) -> Result<Document, KernelError> {
         let mut named = BTreeSet::new();
         for change in &changes {
             if !named.insert(change.id().0.as_str()) {
@@ -240,36 +260,52 @@ impl DesiredStore {
                 },
             }
         }
-        let document = Document {
+        Ok(Document {
             node: NodeId::of_public(&self.signer()),
             seq,
             prev,
             issued_at: iso_utc(now_ms),
             expires_at: iso_utc(now_ms.saturating_add(DOCUMENT_TTL_MS)),
             entries,
-        };
-        let signed = sign_document(document, &self.key);
+        })
+    }
+
+    fn verify_next(&self, signed: &SignedDocument, now_ms: u64) -> Result<Applied, KernelError> {
         let mut gate = DesiredStateGate::new(self.signer(), self.applied.clone());
-        let applied = match gate.accept(&signed, now_ms) {
-            Ok(Target::Apply(applied)) => applied,
-            Ok(Target::Hold { .. }) => {
-                return Err(KernelError::Refused(DocRefusal::Malformed(
-                    "the document is already expired".to_string(),
-                )));
-            }
-            Err(refusal) => return Err(KernelError::Refused(refusal)),
+        match gate.accept(signed, now_ms) {
+            Ok(Target::Apply(applied)) => Ok(applied),
+            Ok(Target::Hold { .. }) => Err(KernelError::Refused(DocRefusal::Malformed(
+                "the document is already expired".to_string(),
+            ))),
+            Err(refusal) => Err(KernelError::Refused(refusal)),
+        }
+    }
+
+    /// Confirm a renamed inverse against the same full document the proposal would have built.
+    /// Its original issue time survives a retry at a later time.
+    pub(crate) fn adopt_renamed_inverse(
+        &mut self,
+        changes: Vec<EntryChange>,
+        now_ms: u64,
+    ) -> Result<Option<SignedDocument>, KernelError> {
+        let state = read_state(&self.dir.join(STATE_FILE))?;
+        let Some(signed) = state.current else {
+            return Ok(None);
         };
-        let mut next = StateFile {
-            current: Some(signed.clone()),
-            converged,
-            retained: records(&self.retained),
+        let Some(issued_at) = instant_ms(&signed.document.issued_at) else {
+            return Ok(None);
         };
-        next.prune_converged();
-        self.persist(&next)?;
-        self.converged = next.converged;
+        if signed.document != self.next_document(changes, issued_at)?
+            || state.converged != self.converged
+            || state.retained != records(&self.retained)
+        {
+            return Ok(None);
+        }
+        let applied = self.verify_next(&signed, now_ms)?;
+        self.sync_directory()?;
         self.current = Some(signed.clone());
         self.applied = Some(applied);
-        Ok(signed)
+        Ok(Some(signed))
     }
 
     /// Binding facts are already durable. Publish the repaired in-memory record
@@ -397,6 +433,10 @@ impl DesiredStore {
         drop(file);
         let path = self.dir.join(STATE_FILE);
         fs::rename(&temp, &path).map_err(|error| io_error(&path, &error))?;
+        self.sync_directory()
+    }
+
+    fn sync_directory(&mut self) -> Result<(), KernelError> {
         #[cfg(test)]
         if AFTER_RENAME_FAULTS.with(|left| {
             let failing = left.get() > 0;

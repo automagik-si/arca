@@ -9,6 +9,7 @@
 //! Route writes take a doctor token or run from a proposal the owner approved (`action_propose`).
 //! Configuring the tailnet listener takes a doctor token. `route_list` is a read.
 use super::*;
+use crate::desired_store::EntryChange;
 use crate::kernel::{PendingRoute, RouteBeforeChange, RouteRecovery};
 use crate::route::{self, CloudflareIngress, EdgeRecord, Reach, Route, TailnetEdge};
 use crate::service::{ServiceConfig, ServiceGrant};
@@ -403,14 +404,7 @@ pub(crate) fn recover_standalone_routes(
         .collect::<Result<Vec<_>, _>>()?;
     {
         let mut kernel = lock(kernel_mutex)?;
-        if kernel.desired_disk_differs()
-            || pending.iter().any(|(key, recovery)| {
-                if let (PendingRoute::Host(host), Some(prior)) = (key, &recovery.rollback) {
-                    return !restore_route(&mut kernel, host, prior, true, now);
-                }
-                false
-            })
-        {
+        if !recover_route_inverses(&mut kernel, &pending, now) {
             if let Some(host) = host {
                 let mut ids = affected.to_vec();
                 ids.extend(
@@ -441,6 +435,42 @@ pub(crate) fn recover_standalone_routes(
     Ok(true)
 }
 
+fn recover_route_inverses(
+    kernel: &mut Kernel,
+    pending: &[(PendingRoute, RouteRecovery)],
+    now: u64,
+) -> bool {
+    let mut inverses = pending.iter().filter_map(|(key, recovery)| match key {
+        PendingRoute::Host(host) => Some((host, recovery.rollback.as_deref()?)),
+        PendingRoute::Workspace(_) => None,
+    });
+    let mut adopted = None;
+    if kernel.desired_disk_differs() {
+        // Until an inverse accounts for the entire signed successor, leave the file intact.
+        for (host, prior) in inverses.clone() {
+            let Ok(changes) = route_inverse(kernel, host, prior) else {
+                return false;
+            };
+            if changes.is_empty() {
+                continue;
+            }
+            match kernel.adopt_renamed_inverse(changes, now) {
+                Ok(None) => continue,
+                Ok(Some(outcomes)) if route_restored(kernel, prior, &outcomes) => {
+                    adopted = Some(host);
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        if adopted.is_none() {
+            return false;
+        }
+    }
+    inverses
+        .all(|(host, prior)| Some(host) == adopted || restore_route(kernel, host, prior, true, now))
+}
+
 fn restore_route(
     kernel: &mut Kernel,
     host: &str,
@@ -448,6 +478,31 @@ fn restore_route(
     confirm_write: bool,
     now: u64,
 ) -> bool {
+    let Ok(changes) = route_inverse(kernel, host, prior) else {
+        return false;
+    };
+    if changes.is_empty() {
+        return (!confirm_write && !kernel.desired_disk_differs())
+            || kernel.restore_desired_disk().is_ok();
+    }
+    kernel
+        .propose(changes, now)
+        .is_ok_and(|outcomes| route_restored(kernel, prior, &outcomes))
+}
+
+fn route_restored(kernel: &Kernel, prior: &[RouteBeforeChange], outcomes: &[Outcome]) -> bool {
+    let ids = prior
+        .iter()
+        .map(|old| old.entry_id.as_str())
+        .collect::<Vec<_>>();
+    !service_wiring::failed_for(outcomes, &ids) && !kernel.desired_disk_differs()
+}
+
+fn route_inverse(
+    kernel: &Kernel,
+    host: &str,
+    prior: &[RouteBeforeChange],
+) -> Result<Vec<EntryChange>, CallError> {
     let mut changes = Vec::new();
     for (entry, mut cfg) in service_entries(kernel.entries()) {
         let Some(old) = prior.iter().find(|old| {
@@ -463,23 +518,9 @@ fn restore_route(
         } else {
             cfg.workload_routes.remove(host);
         }
-        let Ok(change) = service_wiring::change(&cfg) else {
-            return false;
-        };
-        changes.push(change);
+        changes.push(service_wiring::change(&cfg)?);
     }
-    if changes.is_empty() {
-        return (!confirm_write && !kernel.desired_disk_differs())
-            || kernel.restore_desired_disk().is_ok();
-    }
-    let ids = prior
-        .iter()
-        .map(|old| old.entry_id.as_str())
-        .collect::<Vec<_>>();
-    kernel
-        .propose(changes, now)
-        .is_ok_and(|outcomes| !service_wiring::failed_for(&outcomes, &ids))
-        && !kernel.desired_disk_differs()
+    Ok(changes)
 }
 
 fn standalone_unresolved() -> CallError {

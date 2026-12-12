@@ -7105,6 +7105,106 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn route_retry_adopts_only_the_renamed_inverse_before_replaying_grants() {
+        use crate::desired_store::{AFTER_RENAME_FAULTS, STATE_FILE};
+        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
+
+        let (rig, power, tenant) = running_route_workspace();
+        refuse_workspace_route(&rig);
+        fs::remove_dir(rig.cfg.state_dir.join("desired.json.tmp")).unwrap();
+        let path = rig.cfg.state_dir.join(STATE_FILE);
+        let intents = rig.cfg.state_dir.join("route-intents.json");
+        let pending = fs::read(&intents).unwrap();
+        let calls = rig.helper.commands().len();
+        let seq = rig.kernel.lock().unwrap().applied_seq().unwrap();
+        let id = service::entry_id(Some(TENANT_A), "workspace");
+        let retry = || {
+            rig.call(
+                "route_remove",
+                json!({"tenant":TENANT_A,"hostname":REFUSED_HOST}),
+                &doctor(),
+            )
+        };
+
+        AFTER_RENAME_FAULTS.set(1);
+        let refusal = retry().unwrap_err();
+        assert!(refusal.refusal().unwrap().1.contains("unresolved"));
+        assert_eq!(AFTER_RENAME_FAULTS.get(), 0);
+        assert!(rig.kernel.lock().unwrap().desired_disk_differs());
+        let renamed = fs::read(&path).unwrap();
+
+        // A valid successor at the same sequence with a different prior port must stay untouched.
+        let mut other = rig.record_of(&id);
+        other.workload_routes.remove(REFUSED_HOST);
+        other
+            .workload_routes
+            .get_mut("prior.example.com")
+            .unwrap()
+            .port = 4999;
+        let mut kernel = rig.kernel.lock().unwrap();
+        AFTER_RENAME_FAULTS.set(1);
+        assert!(
+            kernel
+                .propose(vec![service_wiring::change(&other).unwrap()], UPDATE_NOW)
+                .is_err()
+        );
+        drop(kernel);
+        let unrelated = fs::read(&path).unwrap();
+
+        let original: Value = serde_json::from_slice(&renamed).unwrap();
+        let mut forged = original.clone();
+        forged["current"]["signature"] = json!("00".repeat(64));
+        for document in [unrelated, serde_json::to_vec(&forged).unwrap()] {
+            fs::write(&path, &document).unwrap();
+            let file = fs::File::open(&path).unwrap();
+            AFTER_RENAME_FAULTS.set(1);
+            assert_eq!(retry().unwrap_err().refusal(), refusal.refusal());
+            assert_eq!(AFTER_RENAME_FAULTS.replace(0), 1);
+            assert_eq!(fs::read(&path).unwrap(), document);
+            assert_eq!(
+                fs::metadata(&path).unwrap().ino(),
+                file.metadata().unwrap().ino()
+            );
+        }
+        fs::write(&path, &renamed).unwrap();
+        // An ongoing directory-sync failure keeps the journal pending and withholds the grant.
+        AFTER_RENAME_FAULTS.set(1);
+        assert_eq!(retry().unwrap_err().refusal(), refusal.refusal());
+        assert_eq!(AFTER_RENAME_FAULTS.get(), 0);
+        assert_eq!(rig.kernel.lock().unwrap().applied_seq(), Some(seq));
+        assert_eq!(fs::read(&intents).unwrap(), pending);
+        assert_eq!(rig.helper.commands().len(), calls);
+
+        assert_eq!(retry().unwrap()["removed"], false);
+        let settled: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(settled["current"], original["current"]);
+        let kernel = rig.kernel.lock().unwrap();
+        assert_eq!(kernel.applied_seq(), Some(seq + 1));
+        assert!(!kernel.desired_disk_differs());
+        assert!(kernel.unresolved_routes.is_empty());
+        drop(kernel);
+        let routes = rig.record_of(&id).workload_routes;
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes["prior.example.com"].port, 4000);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(intents).unwrap()).unwrap(),
+            json!({})
+        );
+        let grants: Vec<_> = rig.helper.commands()[calls..]
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::Workspace(WorkspaceCommand::Network(_, network)) => {
+                    Some(network.routed_tcp_ports.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(grants, [vec![4000]]);
+        rig.result("instance_stop", power, &tenant);
+        crate::workspace::TEST_HELPER.set(None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn workspace_restart_recovers_refused_route_before_boot() {
         use arca_mvm_engine::helper::{Command, WorkspaceCommand};
         let (rig, power, tenant) = running_route_workspace();

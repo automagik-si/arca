@@ -1238,8 +1238,26 @@ impl Kernel {
         mut changes: Vec<EntryChange>,
         now_ms: u64,
     ) -> Result<Vec<Outcome>, KernelError> {
+        self.prepare_changes(&mut changes)?;
+        let signed = self.store.propose(changes, now_ms)?;
+        self.reconcile_proposal(&signed, now_ms)
+    }
+
+    pub(crate) fn adopt_renamed_inverse(
+        &mut self,
+        mut changes: Vec<EntryChange>,
+        now_ms: u64,
+    ) -> Result<Option<Vec<Outcome>>, KernelError> {
+        self.prepare_changes(&mut changes)?;
+        self.store
+            .adopt_renamed_inverse(changes, now_ms)?
+            .map(|signed| self.reconcile_proposal(&signed, now_ms))
+            .transpose()
+    }
+
+    fn prepare_changes(&self, changes: &mut [EntryChange]) -> Result<(), KernelError> {
         // Migrate only the service record this normal write already changes. Reads and unrelated writes do nothing.
-        for change in &mut changes {
+        for change in changes {
             if let EntryChange::Put(entry) = change
                 && entry.plugin.0 == "arca.service"
                 && let Ok(config) =
@@ -1261,7 +1279,14 @@ impl Kernel {
                     Digest::of(arca_kernel::canon::canonical_json(&entry.config)?.as_bytes());
             }
         }
-        let signed = self.store.propose(changes, now_ms)?;
+        Ok(())
+    }
+
+    fn reconcile_proposal(
+        &mut self,
+        signed: &arca_kernel::desired::SignedDocument,
+        now_ms: u64,
+    ) -> Result<Vec<Outcome>, KernelError> {
         if let Some(routes) = &self.http_routes {
             routes.publish(&signed.document.entries);
         }
@@ -1269,7 +1294,7 @@ impl Kernel {
         // A tenant the document adds is in the family before its entry applies; one it removes stays until its removal
         // has left nothing in the journal.
         self.refresh_tenants();
-        let outcomes = self.reconciler.reconcile(&signed, now_ms);
+        let outcomes = self.reconciler.reconcile(signed, now_ms);
         self.refresh_tenants();
         self.save()?;
         Ok(outcomes)
