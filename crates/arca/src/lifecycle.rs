@@ -690,7 +690,12 @@ impl InstanceLifecycle {
         proposal: Option<&str>,
         now_ms: u64,
     ) -> Result<Value, CallError> {
-        let writes = if self.workspace_record(project, instance)?.is_some() {
+        let writes = if let Some(record) = self.workspace_record(project, instance)? {
+            if action != StateAction::Stop {
+                record
+                    .ensure_not_removing()
+                    .map_err(crate::workspace::refused)?;
+            }
             let (_, kernel) = self.workspace.as_ref().expect("workspace record");
             Some(
                 kernel

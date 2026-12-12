@@ -719,6 +719,9 @@ pub(crate) fn power(
     };
     let verb = action.as_str();
     caller_allowed(verb, args, caller)?;
+    if action != ActionKind::InstanceStop {
+        cfg.ensure_not_removing().map_err(service_refused)?;
+    }
     // The app's claim first, then the write gate, in the order an update takes them: a call that arrives while an update
     // of the app fetches, swaps or rolls back is refused at once, never run once the update lets go.
     // The entry key is reused by an app made again under the name; its stable id is not.
@@ -985,6 +988,11 @@ impl ServiceHandler {
         let node = node
             .ok_or_else(|| service_refused("the node has no Firecracker workload configuration"))?;
         let now = (self.clock)();
+        if self.verb == "service_secret_set"
+            && let Some((_, cfg)) = target
+        {
+            cfg.ensure_not_removing().map_err(service_refused)?;
+        }
         // A removal binds the workload it looked up, app or function, before the write gate, and a removal of an app
         // takes the app's claim there, in the order an update takes them: one that arrives while an update of the app
         // swaps or rolls back is refused at once, never run once the update lets go.
@@ -5867,6 +5875,7 @@ mod tests {
         let record = rig.record_of(&entry);
         assert_eq!(record.id, original_id);
         assert!(record.removing);
+        let claim = claim_app(&rig.node, &record).unwrap();
         for (verb, args) in [
             ("instance_start", power.clone()),
             ("instance_restart", power),
@@ -5889,6 +5898,7 @@ mod tests {
                 "{verb}: {error:?}"
             );
         }
+        drop(claim);
         assert!(!volume.exists());
         fs::remove_file(directory).unwrap();
         assert_eq!(

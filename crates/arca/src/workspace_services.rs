@@ -227,8 +227,10 @@ impl ServiceHandler {
             return Ok(None);
         };
         workload_handlers::caller_allowed(self.verb, args, caller)?;
-        if self.verb == "service_update" {
+        if matches!(self.verb, "service_update" | "service_secret_set") {
             cfg.ensure_not_removing().map_err(service_refused)?;
+        }
+        if self.verb == "service_update" {
             return Ok(None);
         }
         let _write = if matches!(self.verb, "service_secret_set" | "service_remove") {
