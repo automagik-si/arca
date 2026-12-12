@@ -1454,6 +1454,42 @@ fn a_method_whose_params_object_is_open_fails_the_check() {
 }
 
 #[test]
+fn route_inventory_summaries_show_the_configured_edges_and_counts() {
+    let summary = verb("route_list").unwrap().summary_text;
+    let edge = json!({"name":"arca-router","address":"127.0.0.1:8088","ipv4":"127.0.0.1"});
+    let link = json!({"tenant":"aaaaaaaa"});
+    let node = json!({"hostname":"node.example.com"});
+    for (value, expected) in [
+        (
+            json!({"edge":edge,"routes":[]}),
+            "0 route(s) on the edge arca-router",
+        ),
+        (
+            json!({"edge":edge,"routes":[],"linkRoutes":0}),
+            "0 route(s) on arca-link, 0 on the edge arca-router",
+        ),
+        (
+            json!({"edge":null,"routes":[],"linkRoutes":0}),
+            "0 route(s) on arca-link",
+        ),
+        (
+            json!({"edge":null,"routes":[link,link],"linkRoutes":2}),
+            "2 route(s) on arca-link",
+        ),
+        (
+            json!({"edge":edge,"routes":[node]}),
+            "1 route(s) on the edge arca-router",
+        ),
+        (
+            json!({"edge":edge,"routes":[link,node,node],"linkRoutes":1}),
+            "1 route(s) on arca-link, 2 on the edge arca-router",
+        ),
+    ] {
+        assert_eq!(summary(&value), expected);
+    }
+}
+
+#[test]
 fn the_document_is_the_generated_schema_file() {
     let text = pretty(&openrpc());
     if std::env::var_os("ARCA_UPDATE_SCHEMA").is_some() {
@@ -2370,8 +2406,8 @@ fn the_text_of_a_watch_report_a_service_list_and_a_status_carries_the_answer() {
 }
 
 /// `action_propose` describes each action's `args`: one branch per action, titled with its name, holding the fields
-/// of the verb it proposes (less `approval`) and an example that the branch takes. An assistant reads
-/// what each action takes from the tool's own schema, not from refusals. Issue 113.
+/// for the approval card and an example that the branch takes. Direct-only inputs are exercised
+/// against the verb's own schema. Issue 113.
 #[test]
 fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() {
     let params = (verb("action_propose").expect("the verb").params)();
@@ -2403,6 +2439,16 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
         }
         if *action == "service_update" {
             fields.remove("updateNow");
+        }
+        if matches!(*action, "route_add" | "route_remove") {
+            assert!(fields.remove("tenant").is_some(), "{action}");
+            let mut direct = branch["examples"][0].clone();
+            direct["tenant"] = json!("aaaaaaaa");
+            assert_eq!(
+                conforms(&(verb(action).expect("a verb").params)(), &direct),
+                Ok(())
+            );
+            assert!(conforms(branch, &direct).is_err());
         }
         for field in kernel_filled(action) {
             let said = fields[*field]["description"]

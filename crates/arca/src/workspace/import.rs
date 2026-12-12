@@ -173,6 +173,16 @@ pub(crate) fn cutover(
             "expected a managed Cloud workspace with a Ceph root disk",
         ));
     }
+    if phase == "prepare" {
+        if config.backend.is_some() {
+            return Err(refused("the workspace already uses Firecracker"));
+        }
+        if configured_storage(node, &config)? != WorkspaceStorage::Rbd {
+            return Err(refused(
+                "RBD workspace import requires workspaceStorage=rbd",
+            ));
+        }
+    }
 
     let project = &config.project;
     let instance = &config.instance;
@@ -213,7 +223,7 @@ pub(crate) fn cutover(
     let configured_backend = || {
         let backend = select(node, Some(tenant), &config)
             .ok_or_else(|| refused("configure a Firecracker root image for this workspace"))?;
-        let ServiceBackend::Firecracker { rootfs } = &backend;
+        let ServiceBackend::Firecracker { rootfs, .. } = &backend;
         with(node, &config, |workspace| {
             let answer =
                 workspace
@@ -231,9 +241,6 @@ pub(crate) fn cutover(
 
     match phase {
         "prepare" => {
-            if config.backend.is_some() {
-                return Err(refused("the workspace already uses Firecracker"));
-            }
             configured_backend()?;
             let cutover = match cutover {
                 Some(cutover) if cutover.phase == Phase::Copying => cutover,

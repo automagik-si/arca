@@ -1919,7 +1919,7 @@ static VERBS: [Verb; 126] = [
         output_key: None,
         summary_text: summary_route_list,
         cut: no_cut,
-        params: on_node!(empty_params),
+        params: on_node!(route_list_params),
         result: route_list_result,
         target: Target::Node,
     },
@@ -2496,6 +2496,7 @@ fn route_add_params() -> Value {
         "additionalProperties": false,
         "properties": {
             "hostname": hostname_schema(),
+            "tenant": tenant_schema(),
             "pathPrefix": { "type": "string", "maxLength": 1024, "pattern": "^/", "description": "HTTP path prefix for a Firecracker workload route." },
             "adopt_unmanaged_dns": {
                 "description": "With public reach and a configured Cloudflare tunnel, adopt an unmanaged CNAME for this exact hostname once.",
@@ -2547,8 +2548,15 @@ fn ingress_sync_params() -> Value {
 fn route_remove_params() -> Value {
     json!({
         "additionalProperties": false,
-        "properties": { "hostname": hostname_schema() },
+        "properties": { "hostname": hostname_schema(), "tenant": tenant_schema() },
         "required": ["hostname"],
+        "type": "object"
+    })
+}
+fn route_list_params() -> Value {
+    json!({
+        "additionalProperties": false,
+        "properties": { "tenant": tenant_schema() },
         "type": "object"
     })
 }
@@ -2885,7 +2893,8 @@ fn route_list_result() -> Value {
                 "required": ["name", "address", "ipv4"],
                 "type": ["object", "null"]
             },
-            "routes": { "items": route_view_schema(), "type": "array" }
+            "routes": { "items": route_view_schema(), "type": "array" },
+            "linkRoutes": { "type": "integer", "minimum": 0 }
         },
         "required": ["edge", "routes"],
         "type": "object"
@@ -2933,6 +2942,27 @@ fn summary_route_remove(v: &Value) -> String {
 }
 fn summary_route_list(v: &Value) -> String {
     let routes = v["routes"].as_array().map_or(0, Vec::len);
+    let link_routes = v["linkRoutes"]
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .or_else(|| {
+            let rows = v["routes"].as_array()?;
+            let count = rows
+                .iter()
+                .filter(|route| route["tenant"].is_string())
+                .count();
+            (count != 0).then_some(count)
+        });
+    if let Some(link_routes) = link_routes {
+        let other = routes.saturating_sub(link_routes);
+        return match v["edge"]["name"].as_str() {
+            Some(edge) => {
+                format!("{link_routes} route(s) on arca-link, {other} on the edge {edge}")
+            }
+            None if other == 0 => format!("{link_routes} route(s) on arca-link"),
+            None => format!("{routes} route(s), {link_routes} on arca-link"),
+        };
+    }
     match v["edge"]["name"].as_str() {
         Some(edge) => format!("{routes} route(s) on the edge {edge}"),
         None => "no edge on this node".into(),
@@ -5904,6 +5934,19 @@ const ACTION_EXAMPLES: [(&str, &str); 41] = [
 /// is the value of the sibling field it names.
 pub const BRANCH_BY: &str = "x-arca-by";
 
+/// Base parameters for an owner proposal. Tenant route mutations use the direct doctor-token
+/// API; existing node-edge proposals keep the fields shown on their approval cards.
+pub fn action_verb_params(verb: &Verb) -> Value {
+    let mut schema = (verb.params)();
+    if matches!(verb.name, "route_add" | "route_remove") {
+        schema["properties"]
+            .as_object_mut()
+            .expect("route parameters")
+            .remove("tenant");
+    }
+    schema
+}
+
 /// The `args` of `action_propose`: one branch per action, titled with the action's name, with the fields of the verb it
 /// proposes (less `approval`, which the proposal replaces; a destructive verb's `confirm` stays, as the proposal drops
 /// `true` and refuses `false`), what each does, and an example. The door holds `args` to the branch `action` names
@@ -5913,7 +5956,7 @@ fn action_args() -> Value {
         .iter()
         .map(|name| {
             let verb = verb(name).expect("every action is a verb in the table");
-            let mut schema = (verb.params)();
+            let mut schema = action_verb_params(verb);
             if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
                 required.retain(|field| field.as_str() != Some("approval"));
             }

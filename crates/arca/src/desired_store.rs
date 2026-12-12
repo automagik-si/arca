@@ -359,11 +359,16 @@ impl DesiredStore {
         let Ok(state) = read_state(&self.dir.join(STATE_FILE)) else {
             return true;
         };
-        state
-            .current
-            .as_ref()
-            .map(|signed| signed.document.digest())
-            != self.current.as_ref().map(|signed| signed.document.digest())
+        state.current != self.current
+    }
+
+    /// Rewrites the last accepted signed document after a failed replacement.
+    pub(crate) fn restore_current(&mut self) -> Result<(), KernelError> {
+        self.persist(&StateFile {
+            current: self.current.clone(),
+            converged: self.converged.clone(),
+            retained: records(&self.retained),
+        })
     }
 
     /// Writes `state` to a new file, makes it durable, and renames it over the state file. A failure before the rename

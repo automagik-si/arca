@@ -165,6 +165,15 @@ fn folder(path: &Path, mode: u32) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Backing storage for workspace data disks managed by the helper.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceStorage {
+    #[default]
+    Rbd,
+    Local,
+}
+
 /// The helper's settings, from its root-owned file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -180,6 +189,8 @@ pub struct Settings {
     pub store: PathBuf,
     /// The kernels and root files a pool names.
     pub images: PathBuf,
+    #[serde(default)]
+    pub workspace_storage: WorkspaceStorage,
     /// The first jail user. Reserve `uidBase` through `uidBase + JAIL_USERS + WORKSPACE_USERS`
     /// for the helper, including the original workspace UID at `uidBase + JAIL_USERS`.
     pub uid_base: u32,
@@ -2107,7 +2118,8 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
     match command {
         Command::Store => serde_json::to_string(&HelperStore::configured(settings.store.clone()))
             .map_err(|error| error.to_string()),
-        Command::Workspace(command) => workspace::execute(settings, command),
+        Command::Workspace(command) => workspace::execute(settings, command)
+            .map_err(workspace::ExternalLaunchError::into_inner),
         Command::NetUp {
             pool,
             subnet,
@@ -2568,6 +2580,7 @@ table inet arca_fc_f01f564 {
             store: dir.clone(),
             images: dir.clone(),
             uid_base: 200_000,
+            workspace_storage: Default::default(),
             gid: rustix::process::getegid().as_raw(),
         };
         let jail = settings.jail("legacy-job");
@@ -2605,6 +2618,7 @@ table inet arca_fc_f01f564 {
             store: dir.clone(),
             images: dir.clone(),
             uid_base: 200_000,
+            workspace_storage: Default::default(),
             gid: rustix::process::getegid().as_raw(),
         };
         reserve_pool(&settings, "original", 0).expect("original reservation");

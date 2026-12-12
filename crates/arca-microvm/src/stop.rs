@@ -50,7 +50,7 @@ impl Workspace<'_> {
         } else {
             self.stop_through_firecracker(&live.root)?
         };
-        let clean = self.command(WorkspaceCommand::Clean(self.id.into()));
+        let clean = self.command(WorkspaceCommand::Clean(self.id.into(), self.storage));
         match (outcome, clean) {
             (StopOutcome::Killed, Err(error)) => Err(LaunchError(format!(
                 "sent SIGKILL to Firecracker; workspace cleanup failed: {error}"
@@ -186,6 +186,7 @@ mod tests {
         let workspace = Workspace {
             helper: &helper,
             id: "test-id",
+            storage: Default::default(),
             kernel: "vmlinux",
         };
         let (result, elapsed) = std::thread::scope(|scope| {

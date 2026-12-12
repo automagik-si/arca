@@ -52,10 +52,20 @@ pub(crate) enum BindingCommitFailure {
     Unconfirmed,
 }
 
+/// A route transaction or a workspace firewall awaiting confirmation after startup.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PendingRoute {
+    Host(String),
+    Workspace(String),
+}
+
 /// The kernel of one node: its desired-state store, its reconciler, the approval verifier for delete plans, and the inert
 /// action proposals an owner may approve with a passkey.
 pub struct Kernel {
     pub(crate) workloads: Option<Arc<crate::workloads::Workloads>>,
+    http_routes: Option<crate::http_ingress::Routes>,
+    /// Standalone route transactions whose signed state or workspace firewall was not confirmed.
+    pub(crate) unresolved_routes: std::collections::BTreeMap<PendingRoute, Vec<String>>,
     state_dir: PathBuf,
     store: DesiredStore,
     applied_seq: AppliedSeq,
@@ -236,8 +246,23 @@ impl Kernel {
         store.save_applied(converged, retained_entries)?;
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
+        // Recovery runs off the listener thread. An identical add can arrive first.
+        let unresolved_routes = store
+            .current()
+            .into_iter()
+            .flat_map(|signed| crate::handlers::service_entries(&signed.document.entries))
+            .filter(|(_, cfg)| cfg.backend.is_some() && !cfg.workload_routes.is_empty())
+            .map(|(entry, _)| {
+                (
+                    PendingRoute::Workspace(entry.id.0.clone()),
+                    vec![entry.id.0],
+                )
+            })
+            .collect();
         Ok(Kernel {
             workloads: None,
+            http_routes: None,
+            unresolved_routes,
             state_dir: state_dir.to_path_buf(),
             store,
             applied_seq,
@@ -269,11 +294,22 @@ impl Kernel {
         self.store.disk_differs()
     }
 
+    pub(crate) fn restore_desired_disk(&mut self) -> Result<(), KernelError> {
+        self.store.restore_current()
+    }
+
     /// The entries in the current desired-state document, in application order.
     pub fn entries(&self) -> &[arca_kernel::desired::Entry] {
         self.store
             .current()
             .map_or(&[], |s| s.document.entries.as_slice())
+    }
+
+    pub(crate) fn http_routes(&mut self) -> crate::http_ingress::Routes {
+        let routes = crate::http_ingress::Routes::default();
+        routes.publish(self.entries());
+        self.http_routes = Some(routes.clone());
+        routes
     }
 
     /// Identity from the newest live class-B instance effect, never from the desired record or a fresh Incus listing.
@@ -1139,6 +1175,9 @@ impl Kernel {
             }
         }
         let signed = self.store.propose(changes, now_ms)?;
+        if let Some(routes) = &self.http_routes {
+            routes.publish(&signed.document.entries);
+        }
         self.applied_seq.publish(Some(signed.document.seq));
         // A tenant the document adds is in the family before its entry applies; one it removes stays until its removal
         // has left nothing in the journal.

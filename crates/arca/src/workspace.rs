@@ -14,6 +14,7 @@ use arca_microvm::Workspace;
 use arca_netproject::tenant::{PolicyRule, Purpose};
 use arca_runners::firecracker::helper::{
     Command, ExecHelper, WORKSPACE_GATEWAY, WorkspaceCommand, WorkspaceNetwork, WorkspaceRule,
+    WorkspaceStorage,
 };
 use arca_runners::launcher::LaunchError;
 use serde_json::{Value, json};
@@ -46,6 +47,7 @@ fn selected(
         })
         .map(|cfg| ServiceBackend::Firecracker {
             rootfs: cfg.rootfs.clone(),
+            storage: WorkspaceStorage::Rbd,
         })
 }
 
@@ -118,12 +120,17 @@ fn with<T>(
     action: impl FnOnce(Workspace<'_>) -> Result<T, LaunchError>,
 ) -> Result<T, CallError> {
     let (kernel, args) = runner(node)?;
+    let storage = match config.backend {
+        Some(ServiceBackend::Firecracker { storage, .. }) => storage,
+        None => WorkspaceStorage::Rbd,
+    };
     #[cfg(test)]
     if let Some(helper) = TEST_HELPER.with(|helper| helper.borrow().clone()) {
         return action(Workspace {
             helper: &helper,
             kernel,
             id: id(config)?,
+            storage,
         })
         .map_err(refused);
     }
@@ -132,6 +139,7 @@ fn with<T>(
         helper: &helper,
         kernel,
         id: id(config)?,
+        storage,
     })
     .map_err(refused)
 }
@@ -215,6 +223,29 @@ pub(crate) fn start_lock(node: &NodeConfig, config: &ServiceConfig) -> Result<Fi
     Ok(file)
 }
 
+pub(crate) fn bind_storage(node: &NodeConfig, config: &mut ServiceConfig) -> Result<(), CallError> {
+    if let Some(ServiceBackend::Firecracker { .. }) = config.backend {
+        let selected = configured_storage(node, config)?;
+        if let Some(ServiceBackend::Firecracker { storage, .. }) = &mut config.backend {
+            *storage = selected;
+        }
+    }
+    Ok(())
+}
+
+fn configured_storage(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+) -> Result<WorkspaceStorage, CallError> {
+    with(node, config, |workspace| {
+        let answer = workspace
+            .helper
+            .run(&Command::Workspace(WorkspaceCommand::Storage))?;
+        serde_json::from_str(&answer)
+            .map_err(|error| LaunchError(format!("workspace storage selection: {error}")))
+    })
+}
+
 pub(crate) fn create(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
     with(node, config, |workspace| workspace.create())
 }
@@ -223,6 +254,27 @@ pub(crate) fn running(node: &NodeConfig, config: &ServiceConfig) -> Result<bool,
     with(node, config, |workspace| {
         workspace.inspect().map(|state| state.running)
     })
+}
+
+/// Read the helper's live state without holding any workspace lock. Cancellation by the HTTP
+/// listener drops the child process as well as its wait.
+pub(crate) async fn inspect_running(node: &NodeConfig, config: &ServiceConfig) -> Option<bool> {
+    let (_, helper) = runner(node).ok()?;
+    let (program, prefix) = helper.split_first()?;
+    let inspect = Command::Workspace(WorkspaceCommand::Inspect(id(config).ok()?.into()));
+    let output = tokio::process::Command::new(program)
+        .args(prefix)
+        .args(inspect.args())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let state: Value = serde_json::from_slice(&output.stdout).ok()?;
+    state["running"].as_bool()
 }
 
 /// Wait briefly for a surviving VM. A stopped VM has no guest to ask.
@@ -347,6 +399,17 @@ fn network(
         address: config.ipv4.parse().map_err(refused)?,
         dns,
         standalone,
+        routed_tcp_ports: if standalone {
+            config
+                .workload_routes
+                .values()
+                .map(|route| route.port)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        },
         ingress: rules(policy.ingress),
         egress: rules(policy.egress),
     })
@@ -403,7 +466,13 @@ impl Starting {
                 let mut current = record(kernel.entries(), &config.project, &config.instance)
                     .filter(|current| current.id == config.id)
                     .ok_or_else(unsaved)?;
-                current.backend = Some(ServiceBackend::Firecracker { rootfs });
+                let Some(ServiceBackend::Firecracker {
+                    rootfs: recorded, ..
+                }) = &mut current.backend
+                else {
+                    return Err(unsaved());
+                };
+                *recorded = rootfs;
                 let value = serde_json::to_value(&current).map_err(refused)?;
                 let entry = service_entry(&current.entry_id(), "arca.service", value);
                 kernel
@@ -425,7 +494,7 @@ pub(crate) fn start(
     lock: File,
 ) -> Result<Starting, CallError> {
     config.ensure_not_removing().map_err(refused)?;
-    let Some(ServiceBackend::Firecracker { rootfs }) = &config.backend else {
+    let Some(ServiceBackend::Firecracker { rootfs, .. }) = &config.backend else {
         return Err(refused("the service has no Firecracker root image"));
     };
     let settings = config
@@ -447,8 +516,16 @@ pub(crate) fn start(
             .map_err(|why| refused(format!("could not read workspace secret {key}: {why}")))
         })
         .collect::<Result<_, _>>()?;
-    let edge = edge(kernel.lock().map_err(refused)?.entries());
-    let rules = network(node, config, edge.as_ref())?;
+    let (edge, current) = {
+        let kernel = kernel.lock().map_err(refused)?;
+        let entries = kernel.entries();
+        let current = record(entries, &config.project, &config.instance)
+            .filter(|current| current.id == config.id)
+            .ok_or_else(|| refused("workspace changed before starting"))?;
+        (edge(entries), current)
+    };
+    current.ensure_not_removing().map_err(refused)?;
+    let rules = network(node, &current, edge.as_ref())?;
     let mut seed = [0; 64];
     getrandom::fill(&mut seed).map_err(refused)?;
     let identity = Identity {
@@ -556,7 +633,8 @@ mod tests {
         assert_eq!(
             selected(Some(&cfg), Some("aaaaaaaa"), TEMPLATE, Some("cloud")),
             Some(ServiceBackend::Firecracker {
-                rootfs: cfg.rootfs.clone()
+                rootfs: cfg.rootfs.clone(),
+                storage: WorkspaceStorage::Rbd,
             })
         );
         assert_eq!(

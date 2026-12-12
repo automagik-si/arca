@@ -144,6 +144,115 @@ impl Drop for Lab {
     }
 }
 
+#[test]
+fn workspace_disk_backend_collisions_are_refused_by_the_helper() {
+    let lab = Lab::user();
+    let id = "svc_0123456789abcdef0123456789abcdef";
+    let image = format!("ws-{id}");
+    let fixture = lab.dir.join("rbd-image");
+    let rbd = lab.dir.join("bin/rbd");
+    write_stub(
+        &rbd,
+        r#"#!/bin/sh
+case "$1" in
+  create) printf '%s' "$8" > "$FIXTURE" ;;
+  ls) if [ -f "$FIXTURE" ]; then read -r image < "$FIXTURE"; printf '["%s"]' "$image"; else printf '[]'; fi ;;
+  device) printf '[]' ;;
+  rm) /bin/rm "$FIXTURE" ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    fs::set_permissions(&rbd, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
+            .env("ARCA_FC_HELPER_SETTINGS", &lab.settings)
+            .env("PATH", lab.dir.join("bin"))
+            .env("FIXTURE", &fixture)
+            .arg("workspace")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let succeeds = |args: &[&str]| {
+        let output = run(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let refuses = |args: &[&str], message: &str| {
+        let output = run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(if matches!(args[0], "boot-device" | "restore") {
+                arca_fc_helper::workspace::EXTERNAL_LAUNCH_REFUSED
+            } else {
+                1
+            }),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let net = r#"{"address":"192.0.2.2","dns":"192.0.2.53","ingress":[],"egress":[]}"#;
+    succeeds(&["create", id]);
+    succeeds(&["clean", id]);
+    let marker = lab.dir.join("jails/arca-workspace-disks").join(id);
+    assert_eq!(fs::read(&marker).unwrap(), b"rbd");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&lab.settings).unwrap()).unwrap();
+    settings["workspaceStorage"] = serde_json::json!("local");
+    fs::write(&lab.settings, settings.to_string()).unwrap();
+
+    for legacy in [false, true] {
+        if legacy {
+            // A disk made by an older helper may never have had a marker.
+            fs::remove_file(&marker).unwrap();
+        }
+        for args in [
+            vec!["remove", id, "local"],
+            vec!["create", id, "local"],
+            vec!["boot", id, "vmlinux", "root.ext4", net, "local"],
+        ] {
+            refuses(&args, "refusing a local disk operation");
+        }
+        refuses(
+            &["boot-device", id, "vmlinux", "root.ext4", "/dev/drbd0", net],
+            "refusing an external-device operation",
+        );
+        refuses(
+            &["restore", id, KEY, "/dev/drbd0", net],
+            "refusing an external-device operation",
+        );
+        assert_eq!(fs::read_to_string(&fixture).unwrap(), image);
+        assert!(!lab.store().join(".workspace-data").exists());
+    }
+    succeeds(&["remove", id]);
+    succeeds(&["remove", id]);
+    succeeds(&["create", id, "local"]);
+    refuses(
+        &["boot-device", id, "vmlinux", "root.ext4", "/dev/rbd0", net],
+        "has a local disk",
+    );
+    refuses(&["restore", id, KEY, "/dev/drbd0", net], "has a local disk");
+    let disk = lab
+        .store()
+        .join(".workspace-data")
+        .join(format!("{image}.img"));
+    assert!(disk.is_file());
+    // Positive deletion of a present disk is covered with fake loop devices in
+    // the local disk tests. Exercise the retry after deletion without runner devices.
+    fs::remove_file(disk).unwrap();
+    succeeds(&["remove", id, "local"]);
+    succeeds(&["remove", id, "local"]);
+}
+
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).expect("metadata").mode() & 0o7777
 }

@@ -45,7 +45,10 @@ rsa.workspace = true
 rustls.workspace = true
 rustix.workspace = true
 webpki-roots.workspace = true
+arc-swap.workspace = true
 axum.workspace = true
+hyper = { workspace = true, features = ["client", "server", "http1"] }
+hyper-util.workspace = true
 base64.workspace = true
 getrandom.workspace = true
 serde.workspace = true
@@ -54,6 +57,7 @@ serde_path_to_error.workspace = true
 serde_urlencoded.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
 
 iroh.workspace = true
 blake3.workspace = true

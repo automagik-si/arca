@@ -773,7 +773,7 @@ fn workspace_rig() -> Rig {
         "classes": [{"labels": ["test"], "cpu": 2, "memory": "2GiB", "max": 1}],
         "firecracker": {
             "kernel": "vmlinux", "rootfs": "runner.ext4", "subnet": subnet,
-            "helper": ["sh", "-c", "case \"$2 $3\" in 'workspace create') exit 0;; 'workspace inspect') cat \"$1\";; *) exit 1;; esac", "helper", inspection]
+            "helper": ["sh", "-c", "case \"$2 $3\" in 'workspace storage') printf '\"rbd\"';; 'workspace create') exit 0;; 'workspace inspect') cat \"$1\";; *) exit 1;; esac", "helper", inspection]
         }
     }]});
     let mut template = vm_template();

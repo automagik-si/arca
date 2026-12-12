@@ -153,12 +153,17 @@ pub(super) fn copy(
     {
         return Err("the workspace copy must be run by the host root operator".into());
     }
+    let ownership = DiskOwnership::lock(settings, id)?;
+    ownership.require_rbd(settings, id)?;
 
     let mut status = admin_args(&["status"], source);
     status.extend(["--format", "json"]);
     let status = json_value(&capture("rbd", &status)?)?;
     if !status["watchers"].as_array().is_some_and(Vec::is_empty) {
         return Err("the source disk has watchers or its watcher state is unknown".into());
+    }
+    if ownership.owner()?.is_none() {
+        ownership.set(DiskOwner::Rbd)?;
     }
     let snapshot = format!("{source}@arca-import-{ticket}");
     let image = format!("ws-{id}");

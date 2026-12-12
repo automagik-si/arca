@@ -261,6 +261,19 @@ impl InstanceLifecycle {
         drop(lifecycle);
         drop(write);
 
+        if node.incus.is_none() {
+            // A surviving VM may have kept an nftables transaction from before a daemon crash.
+            // Restore its host-facing ports from the signed record while boot and route edits are excluded.
+            let result = workspace::sync_network(node, &record, None);
+            let id = record.entry_id();
+            let key = crate::kernel::PendingRoute::Workspace(id.clone());
+            let mut kernel = kernel.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(error) = result {
+                kernel.unresolved_routes.insert(key, vec![id]);
+                return Err(error);
+            }
+            kernel.unresolved_routes.remove(&key);
+        }
         let ready = if pending.is_empty() {
             if workspace::running(node, &record)? {
                 return Ok(());
@@ -1616,6 +1629,88 @@ mod tests {
             )
             .unwrap();
         (incus, node, kernel, record)
+    }
+
+    #[test]
+    fn workspace_import_prepare_with_local_storage_leaves_the_source_running() {
+        let dir = std::env::temp_dir().join(format!("arca-ws-import-{}", std::process::id()));
+        let helper = r#"case "$2 $3" in
+            'workspace storage') printf '"local"';;
+            'workspace rootfs-exists') printf true;;
+            *) exit 1;;
+        esac"#;
+        let (incus, mut node, mut kernel, mut record) = workspace_fixture(&dir, helper);
+        node.kernel.workspace_microvm = Some(WorkspaceMicrovm {
+            tenant: None,
+            rootfs: "workspace.ext4".into(),
+        });
+        let tenant = "aaaaaaaa";
+        record.name = "legacy".into();
+        record.instance = "legacy".into();
+        record.id = Some(crate::service::fresh_id().unwrap());
+        record.pool = "incus".into();
+        record.backend = None;
+        record.tenant = Some(crate::service::TenantRef {
+            id: tenant.into(),
+            block: "192.0.2.0/29".into(),
+            front: None,
+            deploy: None,
+        });
+        let id = record.entry_id();
+        kernel
+            .propose(
+                vec![EntryChange::Put(service_entry(
+                    &id,
+                    "arca.service",
+                    json!(record),
+                ))],
+                now_ms(),
+            )
+            .unwrap();
+        incus.add_instance(json!({
+            "project":record.project, "name":record.instance, "type":"virtual-machine", "status":"Running",
+            "config": {
+                (arca_kernel::ownership::KERNEL_ENTRY_KEY): id,
+                (crate::service::TEMPLATE_KEY): record.template,
+                (crate::service::ADDRESS_KEY): record.ipv4,
+                "boot.autostart": "true"
+            },
+            "devices": {"root":{"type":"disk","pool":"incus","path":"/"}}
+        }));
+        let family = ProjectFamily::new([record.project.as_str()], []).unwrap();
+        let changer = StateChanger::new(incus.socket().into(), family.clone());
+        let lifecycle = InstanceLifecycle::new(
+            incus.socket().into(),
+            family,
+            || Ok(Default::default()),
+            &dir,
+        )
+        .with_workspace(Arc::new(node), Arc::new(Mutex::new(kernel)));
+        let handler = crate::workspace::import::Import(Some(Arc::new(lifecycle)));
+        let error = handler
+            .call(
+                json!({"tenant":tenant,"name":record.name,"phase":"prepare"}),
+                &Caller {
+                    token_id: "admin".into(),
+                    scope: arca_api::Scope::Admin,
+                    tools: None,
+                    limits: Default::default(),
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .refusal()
+                .unwrap()
+                .1
+                .contains("requires workspaceStorage=rbd")
+        );
+        assert!(!dir.join(format!("workspace-import-{id}.json")).exists());
+        let source = changer.read(&record.project, &record.instance).unwrap();
+        assert_eq!(source.status, "Running");
+        assert_eq!(source.own_config["boot.autostart"], "true");
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

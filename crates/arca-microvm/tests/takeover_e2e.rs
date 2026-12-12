@@ -43,8 +43,7 @@ use tokio::{
 const ID: &str = "svc_0123456789abcdef0123456789abcdef";
 const SNAPSHOT: &str = "0011223344556677";
 const CLUSTER: &str = "takeover-test";
-const RESOURCE: &str = "workspace:takeover";
-const DEVICE: &str = "/dev/drbd7";
+const DEVICE: &str = "/dev/rbd7";
 const RETRY_WINDOW: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const OK_PRIMARY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nA";
@@ -171,7 +170,7 @@ impl Witness {
             node,
             WitnessRequest::Claim {
                 cluster_id: CLUSTER.into(),
-                resource_id: RESOURCE.into(),
+                resource_id: format!("workspace:{ID}"),
                 expected_epoch: epoch,
                 holder_node_id: None,
                 fence_target_node_id: fence.map(ToString::to_string),
@@ -283,7 +282,7 @@ impl Helper for JailHelper {
                 }
                 return Ok(String::new());
             }
-            WorkspaceCommand::Clean(id) => {
+            WorkspaceCommand::Clean(id, _) => {
                 assert_eq!(id, ID);
                 self.events.add("clean");
                 if self.fail == Some("clean") {
@@ -319,7 +318,7 @@ fn test_settings() -> WorkspaceStart {
 fn plan(lease: SignedLease, dead_node: Option<NodeId>) -> TakeoverPlan {
     TakeoverPlan {
         workspace_id: ID.into(),
-        volume_id: VolumeId::new("takeover").unwrap(),
+        volume_id: VolumeId::new(ID).unwrap(),
         dead_node,
         lease,
         kernel: "kernel".into(),
@@ -329,6 +328,7 @@ fn plan(lease: SignedLease, dead_node: Option<NodeId>) -> TakeoverPlan {
             address: Ipv4Addr::new(192, 0, 2, 10),
             dns: Ipv4Addr::new(192, 0, 2, 53),
             standalone: false,
+            routed_tcp_ports: vec![],
             ingress: vec![],
             egress: vec![],
         },
@@ -625,7 +625,7 @@ async fn crash_takeover_fences_the_old_writer_and_retries_without_a_502() {
     let lease_expiry = Instant::now() + Duration::from_millis(first.ttl_ms);
     assert_eq!(first.epoch, 1);
     clock.set(first.issued_at_ms);
-    let volume = VolumeId::new("takeover").unwrap();
+    let volume = VolumeId::new(ID).unwrap();
     primary.attach_primary(&volume, &first).unwrap();
 
     let primary_listener = TcpListener::bind(loopback()).await.unwrap();
@@ -910,6 +910,50 @@ async fn golden_boot_only_sends_hello_and_a_missing_snapshot_cold_boots_with_rol
             }
         }
         assert_eq!(events.take(), expected);
+    }
+}
+
+#[test]
+fn refused_external_boot_and_restore_demote_without_touching_the_jail() {
+    use arca_mvm_engine::helper::{ExecHelper, workspace::EXTERNAL_LAUNCH_REFUSED};
+    for ready in [true, false] {
+        let dir = TestDir::new();
+        let events = Events::default();
+        let witness = Witness::new(&dir.0);
+        let node = SecretKey::from_bytes(&[4; 32]).public();
+        let lease = witness.claim(node, 0, None, 10_000);
+        let clock = Arc::new(FakeClock::default());
+        clock.set(lease.issued_at_ms);
+        let storage = witness.storage(node, clock, events.clone());
+        let calls = dir.0.join("commands");
+        let script = format!(
+            r#"echo "$3" >> "$1"
+case "$3" in
+  snapshot-ready) echo '{{"ready":{ready}}}' ;;
+  boot-device|restore) exit {EXTERNAL_LAUNCH_REFUSED} ;;
+  *) exit 1 ;;
+esac"#
+        );
+        let helper = ExecHelper::new(vec![
+            "sh".into(),
+            "-c".into(),
+            script,
+            "helper".into(),
+            calls.display().to_string(),
+        ])
+        .unwrap();
+        let result = execute_takeover(&storage, &helper, plan(lease, None));
+        assert!(
+            matches!(result, Err(TakeoverError::Launch(_))),
+            "{result:?}"
+        );
+        let expected = if ready {
+            "snapshot-ready\nrestore\n"
+        } else {
+            "snapshot-ready\nboot-device\n"
+        };
+        assert_eq!(fs::read_to_string(calls).unwrap(), expected);
+        assert_eq!(events.take(), ["attach", "demote"]);
     }
 }
 
