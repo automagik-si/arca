@@ -87,6 +87,13 @@ impl Rental {
             dry_reported: false,
         }
     }
+    // Adopt an in-progress provider wake after restart without issuing another start.
+    fn adopt_scheduling(&mut self) {
+        self.phase = Phase::Waking;
+        self.started = true;
+        self.scheduling_since = Some(Instant::now());
+        self.reset_failures();
+    }
     fn reset_failures(&mut self) {
         self.failed_since = None;
         self.failures = 0;
@@ -384,6 +391,8 @@ impl Fabric {
                 r.id = info.id;
                 if !r.billable {
                     r.phase = Phase::Stopped;
+                } else if info.status == ProviderStatus::Scheduling {
+                    r.adopt_scheduling();
                 }
             }
         }
@@ -478,6 +487,12 @@ impl Fabric {
                     r.boot = Instant::now();
                 }
                 r.billable = true;
+                if info.status == ProviderStatus::Scheduling
+                    && matches!(phase, Phase::Stopped | Phase::Unready | Phase::Ready)
+                {
+                    r.adopt_scheduling();
+                    return Ok(());
+                }
             } else if !matches!(phase, Phase::Waking | Phase::Stopping(_)) {
                 r.billable = false;
                 r.phase = Phase::Stopped;

@@ -657,3 +657,37 @@ async fn a_delayed_stopped_inspection_cannot_overwrite_a_new_generation() {
     assert_eq!(f.status()["generation"], 1);
     assert_eq!(f.status()["tier1"]["state"], "waking");
 }
+
+#[tokio::test]
+async fn restart_adopts_a_scheduling_rental_without_issuing_start() {
+    let dir = Scratch::new();
+    let floor = ok_server().await;
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (read, write) = (stopped.clone(), stopped.clone());
+    let api=server(Router::new().route("/instances/42/",
+        get(move ||{let flag=read.clone();async move{
+            Json(json!({"actual_status":if flag.load(SeqCst) {"stopped"} else {"scheduling"},"dph_total":1.0}))
+        }}).put(move|Json(body):Json<Value>|{let flag=write.clone();async move{
+            assert_eq!(body,json!({"state":"stopped"}));flag.store(true,SeqCst);
+        }}))).await;
+    let slot = json!({"provider":"vast","instanceId":"42","endpoint":floor,"tokenFile":dir.credential(),"apiBase":api});
+    let f = fabric(
+        &dir,
+        &floor,
+        slot,
+        json!({"schedulingTimeoutS":2}),
+        Some(mock(&floor)),
+    )
+    .await;
+    assert_eq!(f.status()["tier1"]["state"], "waking");
+    elapsed(3).await;
+    for _ in 0..3 {
+        step(&f, false).await;
+    }
+    assert!(stopped.load(SeqCst));
+    assert_eq!(
+        f.status()["recent_receipts"][0]["event"],
+        "slot_unschedulable"
+    );
+    assert_eq!(f.lock().selected, 1);
+}
