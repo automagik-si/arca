@@ -57,6 +57,8 @@ pub(crate) enum BindingCommitFailure {
 pub struct Kernel {
     pub(crate) workloads: Option<Arc<crate::workloads::Workloads>>,
     http_routes: Option<crate::http_ingress::Routes>,
+    /// Standalone route transactions whose signed state or workspace firewall was not confirmed.
+    pub(crate) unresolved_routes: std::collections::BTreeMap<String, Vec<String>>,
     state_dir: PathBuf,
     store: DesiredStore,
     applied_seq: AppliedSeq,
@@ -240,6 +242,7 @@ impl Kernel {
         Ok(Kernel {
             workloads: None,
             http_routes: None,
+            unresolved_routes: Default::default(),
             state_dir: state_dir.to_path_buf(),
             store,
             applied_seq,

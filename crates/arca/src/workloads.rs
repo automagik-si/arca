@@ -19,12 +19,14 @@ use arca_router::{Activator, Operation, RouteEntry, Router, ServiceBackend};
 use axum::body::{Body, Bytes};
 use serde::Deserialize;
 use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::NodeConfig;
 use crate::kernel::Kernel;
 use crate::service::{self, Runtime, ServiceConfig};
 
 const CONTROL: Duration = Duration::from_secs(15);
+pub(crate) const APP_IDLE: Duration = Duration::from_secs(30);
 /// How long a request's wake of an idle app may take, image fetch and boot together, so a client never waits longer.
 pub(crate) const ACTIVATION: Duration = Duration::from_secs(60);
 /// How long an explicit app start has for boot and health checks after the image is ready.
@@ -205,6 +207,7 @@ pub(crate) struct Workloads {
     /// Each has a marker under `<state>/suppressed-routes`, written before the update changes anything, so a restart
     /// keeps the routes off too; it is cleared once a later write of the record is confirmed.
     suppressed: Mutex<BTreeSet<String>>,
+    ingress_streams: Mutex<BTreeMap<String, CancellationToken>>,
     listen: SocketAddr,
     pub(crate) router: Router,
     images: ImageSource,
@@ -216,6 +219,7 @@ struct Live {
     leases: usize,
     pinned: bool,
     retiring: bool,
+    ingress_idle_until: Option<tokio::time::Instant>,
     /// The runs of boots that failed and whose teardown failed too: no handle was kept, so [`Workloads::stop_app`] ends
     /// each before it says the app is stopped, and no boot of the app is admitted while one is left.
     orphans: Vec<OrphanToken>,
@@ -227,6 +231,7 @@ pub(crate) struct IngressAppLease {
     node: Arc<Workloads>,
     id: String,
     pub(crate) address: std::net::Ipv4Addr,
+    pub(crate) cancel: CancellationToken,
 }
 
 impl Drop for IngressAppLease {
@@ -234,7 +239,7 @@ impl Drop for IngressAppLease {
         let node = self.node.clone();
         let id = std::mem::take(&mut self.id);
         self.node.handle.spawn(async move {
-            if let Err(error) = node.release_app(&id, true, false).await {
+            if let Err(error) = node.release_ingress_app(&id).await {
                 eprintln!("arca: could not release an HTTP ingress app: {error}");
             }
         });
@@ -337,6 +342,7 @@ impl Workloads {
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
             listen: config.listen,
             router: Router::new(Arc::new(Activate(weak.clone())))
                 .with_edge_peers(config.edge_peers.clone()),
@@ -365,6 +371,7 @@ impl Workloads {
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
             listen,
             router,
             images: registry_images(),
@@ -389,6 +396,7 @@ impl Workloads {
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
             listen: "127.0.0.1:8088".parse().expect("test listen address"),
             router: Router::new(Arc::new(Activate(weak.clone()))),
             images,
@@ -587,10 +595,11 @@ impl Workloads {
             let _ = std::fs::remove_file(&temporary);
             return Err(failed(error));
         }
-        self.suppressed
-            .lock()
-            .expect("route suppression lock")
-            .insert(id.into());
+        {
+            let mut suppressed = self.suppressed.lock().expect("route suppression lock");
+            suppressed.insert(id.into());
+            self.cancel_ingress(id);
+        }
         #[cfg(test)]
         if fault == Some(SuppressFault::SyncAfterRename) {
             return Err(failed(std::io::Error::other("injected sync failure")));
@@ -853,6 +862,45 @@ impl Workloads {
             state.pinned = false;
         }
         state.retiring |= !route || failed;
+        self.retire_app(id, state).await
+    }
+
+    async fn release_ingress_app(&self, id: &str) -> Result<(), String> {
+        let live = self.live(id);
+        let mut state = live.clone().lock_owned().await;
+        state.leases = state.leases.saturating_sub(1);
+        if state.retiring {
+            return self.retire_app(id, state).await;
+        }
+        if state.leases != 0 || state.pinned {
+            return Ok(());
+        }
+        let mut until = tokio::time::Instant::now() + APP_IDLE;
+        if state.ingress_idle_until.replace(until).is_some() {
+            return Ok(());
+        }
+        loop {
+            drop(state);
+            tokio::time::sleep_until(until).await;
+            state = live.clone().lock_owned().await;
+            until = state
+                .ingress_idle_until
+                .expect("this task owns the idle timer");
+            if tokio::time::Instant::now() >= until {
+                state.ingress_idle_until = None;
+                if state.leases == 0 && !state.pinned {
+                    return self.retire_app(id, state).await;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    async fn retire_app(
+        &self,
+        id: &str,
+        mut state: tokio::sync::OwnedMutexGuard<Live>,
+    ) -> Result<(), String> {
         if state.leases != 0 || (state.pinned && !state.retiring) {
             return Ok(());
         }
@@ -956,6 +1004,7 @@ impl Workloads {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= until {
+                self.cancel_ingress(id);
                 self.router.force_drain_app(id);
                 self.router.reap_app(id).await;
                 // Retry teardown if a route release was waiting on the guest or helper.
@@ -980,6 +1029,17 @@ impl Workloads {
         self.app_address(id).filter(|_| !self.is_suppressed(id))
     }
 
+    fn cancel_ingress(&self, id: &str) {
+        if let Some(token) = self
+            .ingress_streams
+            .lock()
+            .expect("ingress stream lock")
+            .remove(id)
+        {
+            token.cancel();
+        }
+    }
+
     pub(crate) async fn lease_ingress_app(
         self: &Arc<Self>,
         expected: &ServiceConfig,
@@ -991,9 +1051,22 @@ impl Workloads {
         // registered and its lease released even when the result has no receiver.
         tokio::spawn(async move {
             let current = node.record(&id).ok()?;
-            if current.id != expected_id || !current.start || node.is_suppressed(&id) {
+            if current.id != expected_id || !current.start {
                 return None;
             }
+            let cancel = {
+                // Admit under the same lock as suppression, before activation or upstream I/O.
+                let suppressed = node.suppressed.lock().expect("route suppression lock");
+                if suppressed.contains(&id) {
+                    return None;
+                }
+                node.ingress_streams
+                    .lock()
+                    .expect("ingress stream lock")
+                    .entry(id.clone())
+                    .or_default()
+                    .clone()
+            };
             let IpAddr::V4(address) = node
                 .wake_app(
                     current,
@@ -1006,7 +1079,13 @@ impl Workloads {
             else {
                 unreachable!("Firecracker apps have IPv4 addresses");
             };
-            Some(IngressAppLease { node, id, address })
+            let lease = IngressAppLease {
+                node,
+                id,
+                address,
+                cancel,
+            };
+            (!lease.cancel.is_cancelled()).then_some(lease)
         })
         .await
         .ok()?
@@ -1732,6 +1811,7 @@ mod tests {
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
             listen: address,
             router: Router::new(Arc::new(StreamingApp {
                 node: node.clone(),
@@ -1743,8 +1823,7 @@ mod tests {
             app: Some(instance),
             leases: 1,
             pinned: true,
-            retiring: false,
-            orphans: Vec::new(),
+            ..Live::default()
         };
         let route = RouteEntry {
             id: "workit.example.com".into(),
@@ -1858,6 +1937,7 @@ mod tests {
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
             listen: "127.0.0.1:8088".parse().unwrap(),
             router: Router::new(Arc::new(Activate(weak.clone()))),
             images: registry_images(),

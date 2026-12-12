@@ -23,11 +23,12 @@ use tokio::net::{TcpStream, UnixListener};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::NodeConfig;
 use crate::route::{Reach, dns_label_ok, hostname_ok};
 use crate::service::{Runtime, ServiceConfig};
-use crate::workloads::{IngressAppLease, Workloads};
+use crate::workloads::Workloads;
 
 pub(crate) const SOCKET: &str = ".http-ingress.sock";
 pub(crate) const ALPN: &str = "arca/http/1";
@@ -123,7 +124,7 @@ struct Proxy {
 #[derive(Clone)]
 struct TestUpstream {
     address: SocketAddrV4,
-    connected: Arc<dyn Fn() + Send + Sync>,
+    before_dispatch: Arc<dyn Fn() + Send + Sync>,
 }
 
 pub(crate) struct Ingress {
@@ -188,11 +189,11 @@ impl Ingress {
     pub(crate) fn set_test_upstream(
         &mut self,
         address: SocketAddrV4,
-        connected: impl Fn() + Send + Sync + 'static,
+        before_dispatch: impl Fn() + Send + Sync + 'static,
     ) {
         self.proxy.test_upstream = Some(TestUpstream {
             address,
-            connected: Arc::new(connected),
+            before_dispatch: Arc::new(before_dispatch),
         });
     }
 
@@ -208,7 +209,9 @@ impl Ingress {
                     let permit = Arc::new(permit);
                     let proxy = self.proxy.clone();
                     connections.spawn(async move {
-                        let _ = hyper::server::conn::http1::Builder::new()
+                        let close_client = CancellationToken::new();
+                        let client = close_client.clone();
+                        let connection = hyper::server::conn::http1::Builder::new()
                             .max_buf_size(MAX_HEADERS)
                             .half_close(true)
                             .timer(TokioTimer::new())
@@ -216,10 +219,15 @@ impl Ingress {
                             .serve_connection(TokioIo::new(stream), service_fn(move |request| {
                                 let proxy = proxy.clone();
                                 let permit = permit.clone();
-                                async move { Ok::<_, std::convert::Infallible>(proxy.forward(request, permit).await) }
+                                let client = client.clone();
+                                async move { Ok::<_, std::convert::Infallible>(proxy.forward(request, permit, client).await) }
                             }))
-                            .with_upgrades()
-                            .await;
+                            .with_upgrades();
+                        tokio::select! {
+                            biased;
+                            () = close_client.cancelled() => {}
+                            _ = connection => {}
+                        }
                     });
                 }
             }
@@ -318,7 +326,7 @@ fn response(status: StatusCode) -> Response<Body> {
 struct ProxyBody {
     body: Incoming,
     uploaded: Option<oneshot::Sender<()>>,
-    _app: Option<Arc<IngressAppLease>>,
+    _activity: Arc<oneshot::Sender<()>>,
 }
 
 impl HttpBody for ProxyBody {
@@ -372,6 +380,7 @@ impl Proxy {
         &self,
         mut request: Request<Incoming>,
         permit: Arc<OwnedSemaphorePermit>,
+        close_client: CancellationToken,
     ) -> Response<Body> {
         let Some(host) = hostname(request.headers()) else {
             return response(StatusCode::BAD_REQUEST);
@@ -399,6 +408,10 @@ impl Proxy {
         let Some(ip) = ip else {
             return response(StatusCode::SERVICE_UNAVAILABLE);
         };
+        let cancel = app
+            .as_ref()
+            .map(|lease| lease.cancel.clone())
+            .unwrap_or_default();
         let still_routable = || {
             self.routes.contains(&host, &target)
                 && (target.service.backend.is_some()
@@ -417,13 +430,14 @@ impl Proxy {
             .test_upstream
             .as_ref()
             .map_or(upstream, |test| test.address);
-        let Ok(Ok(stream)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(upstream)).await else {
-            return response(StatusCode::BAD_GATEWAY);
+        let stream = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return response(StatusCode::SERVICE_UNAVAILABLE),
+            stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(upstream)) => match stream {
+                Ok(Ok(stream)) => stream,
+                _ => return response(StatusCode::BAD_GATEWAY),
+            },
         };
-        #[cfg(test)]
-        if let Some(test) = &self.test_upstream {
-            (test.connected)();
-        }
         if !still_routable() {
             return response(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -439,22 +453,51 @@ impl Proxy {
             .map_or("/", |part| part.as_str())
             .parse()
             .expect("valid HTTP path");
-        let Ok((mut sender, connection)) = hyper::client::conn::http1::Builder::new()
-            .max_buf_size(MAX_HEADERS)
-            .handshake(TokioIo::new(stream))
-            .await
-        else {
-            return response(StatusCode::BAD_GATEWAY);
+        #[cfg(test)]
+        if let Some(test) = &self.test_upstream {
+            (test.before_dispatch)();
+        }
+        let (mut sender, connection) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return response(StatusCode::SERVICE_UNAVAILABLE),
+            connection = hyper::client::conn::http1::Builder::new()
+                .max_buf_size(MAX_HEADERS)
+                .handshake(TokioIo::new(stream)) => match connection {
+                    Ok(connection) => connection,
+                    Err(_) => return response(StatusCode::BAD_GATEWAY),
+                },
         };
-        tokio::spawn(connection.with_upgrades());
+        let (activity, mut finished) = oneshot::channel();
+        let activity = Arc::new(activity);
+        let cancel_connection = cancel.clone();
+        let close_on_cancel = close_client.clone();
+        tokio::spawn(async move {
+            // The connection task owns the lease, so ending it also releases a
+            // backpressured response or an upload that never supplies another byte.
+            let mut connection = std::pin::pin!(connection.with_upgrades());
+            tokio::select! {
+                biased;
+                _ = &mut finished => {
+                    drop(app);
+                    let _ = connection.await;
+                }
+                () = cancel_connection.cancelled() => close_on_cancel.cancel(),
+                _ = &mut connection => {
+                    tokio::select! {
+                        biased;
+                        _ = finished => {}
+                        () = cancel_connection.cancelled() => close_on_cancel.cancel(),
+                    }
+                }
+            }
+        });
         let (uploaded, upload) = oneshot::channel();
-        let mut app = app.map(Arc::new);
         let request = request.map(|body| {
             let uploaded = (!body.is_end_stream()).then_some(uploaded);
             ProxyBody {
                 body,
                 uploaded,
-                _app: app.clone(),
+                _activity: activity.clone(),
             }
         });
         let deadline = async {
@@ -463,6 +506,11 @@ impl Proxy {
             sleep(HEADER_TIMEOUT).await;
         };
         let mut answer = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                close_client.cancel();
+                return response(StatusCode::SERVICE_UNAVAILABLE);
+            }
             answer = sender.send_request(request) => match answer {
                 Ok(answer) => answer,
                 Err(_) => return response(StatusCode::BAD_GATEWAY),
@@ -475,16 +523,21 @@ impl Proxy {
                 return response(StatusCode::BAD_GATEWAY);
             };
             let upstream = hyper::upgrade::on(&mut answer);
-            let app = app.take();
+            let activity = activity.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let _app = app;
-                if let Ok((client, upstream)) = tokio::try_join!(client, upstream) {
-                    let _ = tokio::io::copy_bidirectional(
-                        &mut TokioIo::new(client),
-                        &mut TokioIo::new(upstream),
-                    )
-                    .await;
+                let _activity = activity;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    () = async {
+                        if let Ok((client, upstream)) = tokio::try_join!(client, upstream) {
+                            let _ = tokio::io::copy_bidirectional(
+                                &mut TokioIo::new(client),
+                                &mut TokioIo::new(upstream),
+                            ).await;
+                        }
+                    } => {}
                 }
             });
         }
@@ -493,7 +546,7 @@ impl Proxy {
             Body::new(ProxyBody {
                 body,
                 uploaded: None,
-                _app: app,
+                _activity: activity,
             })
         })
     }

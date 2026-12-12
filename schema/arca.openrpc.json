@@ -21659,6 +21659,10 @@
                 "null"
               ]
             },
+            "linkRoutes": {
+              "minimum": 0,
+              "type": "integer"
+            },
             "routes": {
               "items": {
                 "properties": {

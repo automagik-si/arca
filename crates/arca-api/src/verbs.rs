@@ -2893,7 +2893,8 @@ fn route_list_result() -> Value {
                 "required": ["name", "address", "ipv4"],
                 "type": ["object", "null"]
             },
-            "routes": { "items": route_view_schema(), "type": "array" }
+            "routes": { "items": route_view_schema(), "type": "array" },
+            "linkRoutes": { "type": "integer", "minimum": 0 }
         },
         "required": ["edge", "routes"],
         "type": "object"
@@ -2941,15 +2942,24 @@ fn summary_route_remove(v: &Value) -> String {
 }
 fn summary_route_list(v: &Value) -> String {
     let routes = v["routes"].as_array().map_or(0, Vec::len);
-    let link_routes = v["routes"].as_array().map_or(0, |rows| {
-        rows.iter()
-            .filter(|route| route["tenant"].is_string())
-            .count()
-    });
-    if link_routes != 0 {
+    let link_routes = v["linkRoutes"]
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .or_else(|| {
+            let rows = v["routes"].as_array()?;
+            let count = rows
+                .iter()
+                .filter(|route| route["tenant"].is_string())
+                .count();
+            (count != 0).then_some(count)
+        });
+    if let Some(link_routes) = link_routes {
+        let other = routes.saturating_sub(link_routes);
         return match v["edge"]["name"].as_str() {
-            Some(edge) => format!("{routes} route(s) across arca-link and {edge}"),
-            None if routes == link_routes => format!("{routes} route(s) on arca-link"),
+            Some(edge) => {
+                format!("{link_routes} route(s) on arca-link, {other} on the edge {edge}")
+            }
+            None if other == 0 => format!("{link_routes} route(s) on arca-link"),
             None => format!("{routes} route(s), {link_routes} on arca-link"),
         };
     }

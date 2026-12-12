@@ -39,6 +39,14 @@ fn clear_staging(dir: &fs::File, id: &str) -> std::io::Result<()> {
 }
 
 pub(super) fn create(settings: &Settings, id: &str) -> Result<(), String> {
+    create_with_sync(settings, id, fs::File::sync_all)
+}
+
+fn create_with_sync(
+    settings: &Settings,
+    id: &str,
+    sync_publish: impl FnOnce(&fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     let path = directory(settings);
     match fs::DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => {
@@ -63,7 +71,7 @@ pub(super) fn create(settings: &Settings, id: &str) -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?,
     );
-    let result = (|| {
+    let publish = (|| {
         fchmod(&file, Mode::RUSR | Mode::WUSR)?;
         file.set_len(SIZE)?;
         file.sync_all()?;
@@ -76,11 +84,20 @@ pub(super) fn create(settings: &Settings, id: &str) -> Result<(), String> {
         )?;
         Ok::<_, std::io::Error>(())
     })();
-    let cleanup = clear_staging(&dir, id);
-    result
-        .and(cleanup)
-        .and_then(|()| dir.sync_all())
-        .map_err(|error| error.to_string())
+    let unstaged = clear_staging(&dir, id);
+    publish.map_err(|error| error.to_string())?;
+    if let Err(error) = unstaged.and_then(|()| sync_publish(&dir)) {
+        // An exclusive link succeeded, so this is our disk to undo.
+        let cleanup = unlinkat(&dir, name.as_str(), AtFlags::empty())
+            .map_err(std::io::Error::from)
+            .and_then(|()| clear_staging(&dir, id))
+            .and_then(|()| dir.sync_all());
+        return Err(match cleanup {
+            Ok(()) => error.to_string(),
+            Err(cleanup) => format!("{error}; undoing workspace disk publication: {cleanup}"),
+        });
+    }
+    Ok(())
 }
 
 pub(super) struct Disk {
@@ -187,6 +204,16 @@ mod tests {
             .unwrap();
         // A killed creator can leave a private partial file. Nothing can boot it.
         fs::File::create(&staged).unwrap();
+        assert!(!volume.exists());
+        let failure = create_with_sync(&settings, id, |_| {
+            assert_eq!(fs::metadata(&volume).unwrap().len(), SIZE);
+            assert!(!staged.exists());
+            Err(rustix::io::Errno::IO.into())
+        });
+        assert_eq!(
+            failure.unwrap_err(),
+            std::io::Error::from(rustix::io::Errno::IO).to_string()
+        );
         assert!(!volume.exists());
         execute(
             &settings,

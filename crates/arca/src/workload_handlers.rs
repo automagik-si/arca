@@ -5869,7 +5869,11 @@ mod tests {
         }
         let listed = rig.result("route_list", json!({}), &who);
         let summary = arca_api::verb("route_list").unwrap().summary_text;
-        assert_eq!(summary(&listed), "1 route(s) on arca-link");
+        assert_eq!(listed["edge"]["name"], "arca-router");
+        assert_eq!(
+            summary(&listed),
+            "1 route(s) on arca-link, 0 on the edge arca-router"
+        );
         assert_eq!(listed["routes"][0]["tenant"], TENANT_A);
     }
 
@@ -5877,10 +5881,18 @@ mod tests {
     async fn standalone_tenant_ingress_wakes_idle_apps_and_denies_suppressed_or_stopped_apps() {
         use std::net::SocketAddr;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, UnixStream};
 
-        tokio::time::timeout(Duration::from_secs(30), async {
+        async fn head(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(stream.read_u8().await.unwrap());
+            }
+            bytes
+        }
+
+        tokio::time::timeout(Duration::from_secs(85), async {
             let rig = zero_rig(zero_policy(), false);
             rig.create_tenant(TENANT_A).unwrap();
             let mut args = app_args(TENANT_A, "web");
@@ -5918,17 +5930,15 @@ mod tests {
                 }
             });
             let serving = tokio::spawn(async move { ingress.serve().await.unwrap() });
-            let request = || async {
+            let send = |message: &'static [u8]| async {
                 let mut client = UnixStream::connect(&path).await.unwrap();
-                client.write_all(b"GET / HTTP/1.1\r\nHost: web.example.com\r\nConnection: close\r\n\r\n").await.unwrap();
+                client.write_all(message).await.unwrap();
                 client
             };
+            let request = || send(b"GET / HTTP/1.1\r\nHost: web.example.com\r\nConnection: close\r\n\r\n");
             let mut client = request().await;
             let (mut upstream, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(upstream.read_u8().await.unwrap());
-            }
+            assert!(head(&mut upstream).await.starts_with(b"GET / "));
             upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nfirst").await.unwrap();
             let mut status = [0; 12];
             client.read_exact(&mut status).await.unwrap();
@@ -5941,8 +5951,23 @@ mod tests {
             client.read_to_string(&mut response).await.unwrap();
             assert!(response.ends_with("first!"));
             drop(upstream);
+
+            let pulled = rig.pulled.lock().unwrap().len();
+            assert_eq!(pulled, 1);
+            // Wait long enough for the first release to run before asking for another turn.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(rig.node.app_address(&id).is_some());
+            let mut client = request().await;
+            let (mut upstream, _) = listener.accept().await.unwrap();
+            assert!(head(&mut upstream).await.starts_with(b"GET / "));
+            upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond").await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.ends_with("second"));
+            assert_eq!(rig.pulled.lock().unwrap().len(), pulled);
+            drop(upstream);
             while rig.node.app_address(&id).is_some() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
 
             let target = json!({"tenant":TENANT_A,"service":"web"});
@@ -5958,6 +5983,60 @@ mod tests {
             assert_eq!(&status, b"HTTP/1.1 503");
             assert!(tokio::time::timeout(Duration::from_millis(25), listener.accept()).await.is_err());
             rig.node.unsuppress_routes(&id).unwrap();
+
+            let open_sse = || async {
+                let mut client = request().await;
+                let (mut upstream, _) = listener.accept().await.unwrap();
+                head(&mut upstream).await;
+                upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: 1\n\n\r\n").await.unwrap();
+                assert!(head(&mut client).await.starts_with(b"HTTP/1.1 200"));
+                (client, upstream)
+            };
+            let (mut suppressed, mut suppressed_upstream) = open_sse().await;
+            rig.node.suppress_routes(&id).unwrap();
+            let mut buffered = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), suppressed.read_to_end(&mut buffered)).await.unwrap().unwrap();
+            assert_eq!(suppressed_upstream.read(&mut [0; 1]).await.unwrap(), 0);
+            rig.node.unsuppress_routes(&id).unwrap();
+
+            let (mut sse, mut sse_upstream) = open_sse().await;
+            let mut ws = send(b"GET / HTTP/1.1\r\nHost: web.example.com\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n").await;
+            let (mut ws_upstream, _) = listener.accept().await.unwrap();
+            head(&mut ws_upstream).await;
+            ws_upstream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+            assert!(head(&mut ws).await.starts_with(b"HTTP/1.1 101"));
+            ws.write_all(b"live").await.unwrap();
+            let mut relayed = [0; 4];
+            ws_upstream.read_exact(&mut relayed).await.unwrap();
+            assert_eq!(&relayed, b"live");
+            let mut upload = send(b"POST / HTTP/1.1\r\nHost: web.example.com\r\nContent-Length: 10\r\n\r\nx").await;
+            let (mut upload_upstream, _) = listener.accept().await.unwrap();
+            assert!(head(&mut upload_upstream).await.starts_with(b"POST / "));
+            assert_eq!(upload_upstream.read_u8().await.unwrap(), b'x');
+
+            let restart = rig.handler("instance_restart");
+            let restart_args = target.clone();
+            let started = tokio::time::Instant::now();
+            let mut restarting = tokio::task::spawn_blocking(move || {
+                restart.call(restart_args, &tenant_caller(TENANT_A))
+            });
+            let restarted = tokio::time::timeout(Duration::from_secs(25), &mut restarting).await;
+            if restarted.is_err() {
+                drop((sse, sse_upstream, ws, ws_upstream, upload, upload_upstream));
+                let _ = restarting.await;
+                panic!("tenant restart was held by open ingress streams after the grace period");
+            }
+            assert_eq!(restarted.unwrap().unwrap().unwrap()["status"], "running");
+            assert!(started.elapsed() >= Duration::from_secs(15));
+            assert!(rig.kernel.lock().unwrap().write_gate().try_lock().is_ok());
+            sse.read_to_end(&mut buffered).await.unwrap();
+            assert_eq!(sse_upstream.read(&mut [0; 1]).await.unwrap(), 0);
+            assert_eq!(ws.read(&mut [0; 1]).await.unwrap(), 0);
+            assert_eq!(ws_upstream.read(&mut [0; 1]).await.unwrap(), 0);
+            let mut upload_reply = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), upload.read_to_end(&mut upload_reply)).await.unwrap().unwrap();
+            assert!(upload_reply.is_empty() || upload_reply.starts_with(b"HTTP/1.1 503"));
+            assert_eq!(upload_upstream.read(&mut [0; 1]).await.unwrap(), 0);
             rig.result("instance_stop", target, &tenant_caller(TENANT_A));
             request().await.read_exact(&mut status).await.unwrap();
             assert_eq!(&status, b"HTTP/1.1 503");
@@ -6687,7 +6766,7 @@ mod tests {
         let route = rig.result("route_add", add.clone(), &who);
         let seq = rig.kernel.lock().unwrap().applied_seq();
         let calls = rig.helper.commands().len();
-        assert_eq!(rig.result("route_add", add, &who), route);
+        assert_eq!(rig.result("route_add", add.clone(), &who), route);
         assert_eq!(rig.kernel.lock().unwrap().applied_seq(), seq);
         assert_eq!(rig.helper.commands().len(), calls);
 
@@ -6715,6 +6794,40 @@ mod tests {
             })
             .collect();
         assert_eq!(updates, [vec![], vec![4000]]);
+
+        let calls = rig.helper.commands().len();
+        crate::desired_store::AFTER_RENAME_FAULTS.set(2);
+        let error = rig
+            .call(
+                "route_remove",
+                json!({"hostname":host,"tenant":TENANT_A}),
+                &who,
+            )
+            .unwrap_err();
+        assert!(error.refusal().unwrap().1.contains("unresolved"));
+        assert_eq!(crate::desired_store::AFTER_RENAME_FAULTS.get(), 0);
+        assert!(!rig.kernel.lock().unwrap().desired_disk_differs());
+        let last_ports = || {
+            rig.helper
+                .commands()
+                .into_iter()
+                .skip(calls)
+                .rev()
+                .find_map(|cmd| match cmd {
+                    Command::Workspace(WorkspaceCommand::Network(_, network)) => {
+                        Some(network.routed_tcp_ports)
+                    }
+                    _ => None,
+                })
+                .expect("network update")
+        };
+        assert!(last_ports().is_empty());
+        assert_eq!(rig.result("route_add", add.clone(), &who), route);
+        assert_eq!(last_ports(), [4000]);
+        assert_eq!(rig.kernel.lock().unwrap().applied_seq(), seq);
+        let calls = rig.helper.commands().len();
+        assert_eq!(rig.result("route_add", add, &who), route);
+        assert_eq!(rig.helper.commands().len(), calls);
         rig.result("instance_stop", power, &tenant);
         crate::workspace::TEST_HELPER.set(None);
         let rig = rig.reopen_with(zero_config(zero_policy(), true, "apps"));

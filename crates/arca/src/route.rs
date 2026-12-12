@@ -1493,7 +1493,6 @@ impl WorkloadRoute {
         pool: &str,
     ) -> arca_router::RouteEntry {
         use arca_router::ServiceBackend;
-        use std::time::Duration;
 
         let id = service.entry_id();
         let backend = if service.function.is_some() {
@@ -1510,7 +1509,7 @@ impl WorkloadRoute {
             target_port: self.port,
             edge_only: self.reach != Reach::Private,
             activation_deadline: crate::workloads::ACTIVATION,
-            idle_timeout: Duration::from_secs(30),
+            idle_timeout: crate::workloads::APP_IDLE,
             max_queue_depth: 32,
             max_concurrent: if service.function.is_some() { 1 } else { 32 },
         }

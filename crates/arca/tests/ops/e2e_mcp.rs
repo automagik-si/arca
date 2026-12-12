@@ -822,7 +822,7 @@ fn incus_free_node_serves_status_and_canvas() {
     assert_eq!(status, 200);
     let routes = tool_result(&text);
     conforming("route_list", &routes);
-    assert_eq!(routes, json!({"edge":null,"routes":[]}));
+    assert_eq!(routes, json!({"edge":null,"routes":[],"linkRoutes":0}));
     let ingress = scratch.at("state/.http-ingress.sock");
     let meta = fs::symlink_metadata(&ingress).unwrap();
     assert!(meta.file_type().is_socket());

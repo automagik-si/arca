@@ -1454,6 +1454,42 @@ fn a_method_whose_params_object_is_open_fails_the_check() {
 }
 
 #[test]
+fn route_inventory_summaries_show_the_configured_edges_and_counts() {
+    let summary = verb("route_list").unwrap().summary_text;
+    let edge = json!({"name":"arca-router","address":"127.0.0.1:8088","ipv4":"127.0.0.1"});
+    let link = json!({"tenant":"aaaaaaaa"});
+    let node = json!({"hostname":"node.example.com"});
+    for (value, expected) in [
+        (
+            json!({"edge":edge,"routes":[]}),
+            "0 route(s) on the edge arca-router",
+        ),
+        (
+            json!({"edge":edge,"routes":[],"linkRoutes":0}),
+            "0 route(s) on arca-link, 0 on the edge arca-router",
+        ),
+        (
+            json!({"edge":null,"routes":[],"linkRoutes":0}),
+            "0 route(s) on arca-link",
+        ),
+        (
+            json!({"edge":null,"routes":[link,link],"linkRoutes":2}),
+            "2 route(s) on arca-link",
+        ),
+        (
+            json!({"edge":edge,"routes":[node]}),
+            "1 route(s) on the edge arca-router",
+        ),
+        (
+            json!({"edge":edge,"routes":[link,node,node],"linkRoutes":1}),
+            "1 route(s) on arca-link, 2 on the edge arca-router",
+        ),
+    ] {
+        assert_eq!(summary(&value), expected);
+    }
+}
+
+#[test]
 fn the_document_is_the_generated_schema_file() {
     let text = pretty(&openrpc());
     if std::env::var_os("ARCA_UPDATE_SCHEMA").is_some() {

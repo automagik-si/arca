@@ -484,7 +484,9 @@ never one of them.
 It defaults to `"rbd"` when omitted. Set it to `"local"` on a standalone host to keep
 sparse 20 GiB workspace disks in the private `<store>/.workspace-data` directory.
 The store and the jails must share the same XFS filesystem so the helper can hard-link
-each workspace disk into its jail. Local workspaces use no RBD commands. Each new
+each workspace disk into its jail. Local workspaces need no RBD tooling on a
+standalone host without Ceph. Where RBD tooling is installed, the helper checks
+for older RBD disks that predate the ownership markers. Each new
 workspace records its selected backend and continues to use it for boot and removal
 after the setting changes. Older workspace records default to RBD.
 

@@ -377,29 +377,51 @@ fn remove_image(image: &str) -> Result<(), String> {
     sh("rbd", &rbd_args("rm", image)).or_else(|error| {
         // A prior removal may have deleted the image before its caller could
         // save the result. Require a successful listing to confirm absence.
-        let listed = capture(
-            "rbd",
-            &[
-                "ls",
-                "--pool",
-                POOL,
-                "--namespace",
-                NAMESPACE,
-                "--id",
-                NAMESPACE,
-                "--format",
-                "json",
-            ],
-        );
-        if listed.is_ok_and(|text| {
-            serde_json::from_str::<Vec<String>>(&text)
-                .is_ok_and(|images| !images.iter().any(|name| name == image))
-        }) {
+        if rbd_image_exists(image, false) == Ok(false) {
             Ok(())
         } else {
             Err(error)
         }
     })
+}
+
+fn rbd_image_exists(image: &str, standalone: bool) -> Result<bool, String> {
+    let output = std::process::Command::new("rbd")
+        .args([
+            "ls",
+            "--pool",
+            POOL,
+            "--namespace",
+            NAMESPACE,
+            "--id",
+            NAMESPACE,
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::null())
+        .output();
+    let output = match output {
+        Err(error)
+            if standalone
+                && error.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("CEPH_CONF").is_none()
+                && !Path::new("/etc/ceph/ceph.conf")
+                    .try_exists()
+                    .map_err(|error| error.to_string())? =>
+        {
+            return Ok(false);
+        }
+        result => result.map_err(|error| format!("checking workspace RBD inventory: {error}"))?,
+    };
+    if !output.status.success() {
+        return Err(format!(
+            "checking workspace RBD inventory: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let images: Vec<String> = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("reading workspace RBD inventory: {error}"))?;
+    Ok(images.iter().any(|name| name == image))
 }
 
 fn mapped(image: &str) -> Result<Option<PathBuf>, String> {
@@ -771,12 +793,13 @@ fn kill(settings: &Settings, cgroups: &Path, id: &str) -> Result<bool, String> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskOwner {
+    Rbd,
     Helper,
     Backend,
 }
 
-// Kept outside the jail so repeated Clean, including the Clean before Remove, can
-// distinguish a backend-owned device from a mapping created by Boot.
+// Kept across Clean so a stopped disk retains its backend and an external
+// device remains distinguishable from an RBD mapping created by Boot.
 struct DiskOwnership {
     marker: PathBuf,
     _lock: fs::File,
@@ -802,6 +825,7 @@ impl DiskOwnership {
 
     fn owner(&self) -> Result<Option<DiskOwner>, String> {
         match fs::read(&self.marker) {
+            Ok(value) if value == b"rbd" => Ok(Some(DiskOwner::Rbd)),
             Ok(value) if value == b"helper" => Ok(Some(DiskOwner::Helper)),
             Ok(value) if value == b"backend" => Ok(Some(DiskOwner::Backend)),
             Ok(_) => Err("invalid workspace disk ownership marker".into()),
@@ -810,8 +834,8 @@ impl DiskOwnership {
         }
     }
 
-    fn require_local(&self) -> Result<(), String> {
-        if self.owner()?.is_some() {
+    fn require_local(&self, id: &str) -> Result<(), String> {
+        if self.owner()?.is_some() || rbd_image_exists(&format!("ws-{id}"), true)? {
             return Err(
                 "workspace has a block-device owner; refusing a local disk operation".into(),
             );
@@ -819,9 +843,18 @@ impl DiskOwnership {
         Ok(())
     }
 
+    fn require_rbd(&self, settings: &Settings, id: &str) -> Result<(), String> {
+        local::refuse_existing(settings, id)?;
+        if self.owner()? == Some(DiskOwner::Backend) {
+            return Err("workspace has an external disk owner; refusing an RBD operation".into());
+        }
+        Ok(())
+    }
+
     fn set(&self, owner: DiskOwner) -> Result<(), String> {
         use std::io::Write as _;
         let value = match owner {
+            DiskOwner::Rbd => b"rbd".as_slice(),
             DiskOwner::Helper => b"helper".as_slice(),
             DiskOwner::Backend => b"backend".as_slice(),
         };
@@ -831,14 +864,18 @@ impl DiskOwnership {
             file.write_all(value)?;
             file.sync_all()?;
             fs::rename(&part, &self.marker)?;
-            fs::File::open(self.marker.parent().expect("ownership directory"))?.sync_all()
+            let dir = self.marker.parent().expect("ownership directory");
+            fs::File::open(dir)?.sync_all()?;
+            fs::File::open(dir.parent().expect("jails directory"))?.sync_all()
         })()
         .map_err(|error: std::io::Error| format!("saving workspace disk ownership: {error}"))
     }
 
     fn clear(&self) -> Result<(), String> {
         match fs::remove_file(&self.marker) {
-            Ok(()) => Ok(()),
+            Ok(()) => fs::File::open(self.marker.parent().expect("ownership directory"))
+                .and_then(|dir| dir.sync_all())
+                .map_err(|error| error.to_string()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.to_string()),
         }
@@ -855,7 +892,7 @@ fn boot(
 ) -> Result<String, String> {
     let ownership = DiskOwnership::lock(settings, id)?;
     if storage == WorkspaceStorage::Local {
-        ownership.require_local()?;
+        ownership.require_local(id)?;
         let disk =
             local::Disk::open(settings, id, Some(0o600))?.ok_or("workspace disk is missing")?;
         let jail_name = name(id);
@@ -881,7 +918,7 @@ fn boot(
         }
         return Ok(json!({ "root": root }).to_string());
     }
-    local::refuse_existing(settings, id)?;
+    ownership.require_rbd(settings, id)?;
     let image = format!("ws-{id}");
     let jail_name = name(id);
     let (root, _lock) = new_jail(settings, MARK, &jail_name)?;
@@ -911,6 +948,18 @@ fn launch_external(
     install_images: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<String, String> {
     let ownership = DiskOwnership::lock(settings, id)?;
+    local::refuse_existing(settings, id)?;
+    match ownership.owner()? {
+        Some(DiskOwner::Rbd | DiskOwner::Helper) => {
+            return Err(
+                "workspace has an RBD disk owner; refusing an external-device operation".into(),
+            );
+        }
+        None if rbd_image_exists(&format!("ws-{id}"), true)? => {
+            return Err("workspace has an RBD disk; refusing an external-device operation".into());
+        }
+        _ => {}
+    }
     let name = name(id);
     if fs::symlink_metadata(settings.jail(&name)).is_ok() {
         return Err(format!("the jail {name} exists already"));
@@ -1005,11 +1054,15 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
         WorkspaceCommand::Create(id, storage) => {
             let ownership = DiskOwnership::lock(settings, id)?;
             if *storage == WorkspaceStorage::Local {
-                ownership.require_local()?;
+                ownership.require_local(id)?;
                 local::create(settings, id)?;
                 return Ok(String::new());
             }
-            local::refuse_existing(settings, id)?;
+            ownership.require_rbd(settings, id)?;
+            if ownership.owner()?.is_none() {
+                // Record the backend before RBD can create a disk, including an interrupted create.
+                ownership.set(DiskOwner::Rbd)?;
+            }
             let image = format!("ws-{id}");
             let mut args = rbd_args("create", &image).to_vec();
             args.extend(["--size", "20G", "--image-feature", "layering"]);
@@ -1025,7 +1078,11 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             import::copy(settings, id, source, ticket)?;
             Ok(String::new())
         }
-        WorkspaceCommand::ImportReady(id) => import::ready(id),
+        WorkspaceCommand::ImportReady(id) => {
+            let ownership = DiskOwnership::lock(settings, id)?;
+            ownership.require_rbd(settings, id)?;
+            import::ready(id)
+        }
         WorkspaceCommand::RootfsExists(rootfs) => {
             Ok(settings.images.join(rootfs).is_file().to_string())
         }
@@ -1097,14 +1154,13 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
         WorkspaceCommand::Clean(id, storage) | WorkspaceCommand::Remove(id, storage) => {
             let ownership = DiskOwnership::lock(settings, id)?;
             if *storage == WorkspaceStorage::Local {
-                ownership.require_local()?;
+                ownership.require_local(id)?;
                 clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
                 if matches!(command, WorkspaceCommand::Remove(..)) {
                     local::remove(settings, id)?;
                 } else if let Some(disk) = local::Disk::open(settings, id, None)? {
                     disk.restore()?;
                 }
-                ownership.clear()?;
                 return Ok(String::new());
             }
             local::refuse_existing(settings, id)?;
@@ -1130,8 +1186,10 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
                 })?;
                 if remove {
                     remove_image(&image)?;
+                    ownership.clear()?;
+                } else {
+                    ownership.set(DiskOwner::Rbd)?;
                 }
-                ownership.clear()?;
             }
             Ok(String::new())
         }

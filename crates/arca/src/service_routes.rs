@@ -90,14 +90,17 @@ impl ServiceHandler {
             if tenant.is_none()
                 && let Some(node) = &workloads
             {
-                let node_routes = super::workload_handlers::workload_route_rows(node, &records);
-                if !node_routes.is_empty() {
-                    edge = super::workload_handlers::edge_row(node);
-                }
-                routes.extend(node_routes);
+                edge = super::workload_handlers::edge_row(node);
+                routes.extend(super::workload_handlers::workload_route_rows(
+                    node, &records,
+                ));
             }
             routes.sort_by(|a, b| a["hostname"].as_str().cmp(&b["hostname"].as_str()));
-            return Ok(json!({"edge":edge, "routes":routes}));
+            let link_routes = routes
+                .iter()
+                .filter(|row| row["tenant"].is_string())
+                .count();
+            return Ok(json!({"edge":edge, "routes":routes, "linkRoutes":link_routes}));
         }
 
         let tenant = tenant
@@ -129,6 +132,10 @@ impl ServiceHandler {
             previous = Some(cfg);
         }
 
+        let mut affected = previous
+            .iter()
+            .map(|cfg| cfg.entry_id())
+            .collect::<Vec<_>>();
         let mut updates = Vec::new();
         let mut reply = if self.verb == "route_remove" {
             if let Some(before) = previous {
@@ -169,6 +176,7 @@ impl ServiceHandler {
                 ));
             }
             before.ensure_not_removing().map_err(service_refused)?;
+            affected.push(before.entry_id());
             let port = args["port"]
                 .as_u64()
                 .and_then(|port| u16::try_from(port).ok())
@@ -194,15 +202,67 @@ impl ServiceHandler {
             }
             standalone_row(&host, before, port, workloads.as_deref())
         };
-        self.save_standalone_routes(updates)?;
+        self.recover_standalone_routes(&host, &affected, &records)?;
+        self.save_standalone_routes(&host, updates)?;
         reply["edge"] = json!({"name":"arca-link", "address":crate::http_ingress::ALPN});
         reply["applied"] = json!(true);
         reply["reloaded"] = json!(true);
         Ok(reply)
     }
 
+    fn recover_standalone_routes(
+        &self,
+        host: &str,
+        affected: &[String],
+        records: &[(Entry, ServiceConfig)],
+    ) -> Result<(), CallError> {
+        let pending = {
+            let kernel = lock(&self.kernel)?;
+            kernel
+                .unresolved_routes
+                .iter()
+                .filter(|(pending, ids)| {
+                    pending.as_str() == host || ids.iter().any(|id| affected.contains(id))
+                })
+                .map(|(host, ids)| (host.clone(), ids.clone()))
+                .collect::<Vec<_>>()
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let workspaces = records
+            .iter()
+            .filter(|(_, cfg)| {
+                cfg.backend.is_some()
+                    && pending.iter().any(|(_, ids)| ids.contains(&cfg.entry_id()))
+            })
+            .map(|(_, cfg)| cfg)
+            .collect::<Vec<_>>();
+        let _starts = workspaces
+            .iter()
+            .map(|cfg| crate::workspace::start_lock(&self.cfg, cfg))
+            .collect::<Result<Vec<_>, _>>()?;
+        {
+            let mut kernel = lock(&self.kernel)?;
+            // Identical bytes do not prove the rollback rename was synced.
+            if kernel.desired_disk_differs() || kernel.restore_desired_disk().is_err() {
+                return Err(standalone_unresolved());
+            }
+        }
+        for cfg in workspaces {
+            crate::workspace::sync_network(&self.cfg, cfg, None)
+                .map_err(|_| standalone_unresolved())?;
+        }
+        let mut kernel = lock(&self.kernel)?;
+        for (host, _) in pending {
+            kernel.unresolved_routes.remove(&host);
+        }
+        Ok(())
+    }
+
     fn save_standalone_routes(
         &self,
+        host: &str,
         updates: Vec<(&ServiceConfig, ServiceConfig)>,
     ) -> Result<(), CallError> {
         if updates.is_empty() {
@@ -226,16 +286,11 @@ impl ServiceHandler {
             .iter()
             .map(|(_, cfg)| cfg.entry_id())
             .collect::<Vec<_>>();
-        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
-        let unresolved = || {
-            service_refused(
-                "the standalone route change is unresolved; inspect the desired state and workspace firewall before retrying",
-            )
-        };
+        let record_ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
         let prior = {
             let kernel = lock(&self.kernel)?;
             if kernel.desired_disk_differs() {
-                return Err(unresolved());
+                return Err(standalone_unresolved());
             }
             kernel.entries().to_vec()
         };
@@ -262,7 +317,9 @@ impl ServiceHandler {
                 let outcomes = kernel
                     .propose(changes, (self.clock)())
                     .map_err(|error| service_wiring::state_not_saved(self.verb, &error))?;
-                if kernel.desired_disk_differs() || service_wiring::failed_for(&outcomes, &ids) {
+                if kernel.desired_disk_differs()
+                    || service_wiring::failed_for(&outcomes, &record_ids)
+                {
                     return Err(service_refused(
                         "the standalone route record did not reconcile",
                     ));
@@ -283,12 +340,12 @@ impl ServiceHandler {
                 } else {
                     let inverse = prior
                         .into_iter()
-                        .filter(|entry| ids.contains(&entry.id.0.as_str()))
+                        .filter(|entry| record_ids.contains(&entry.id.0.as_str()))
                         .map(EntryChange::Put)
                         .collect();
                     kernel
                         .propose(inverse, (self.clock)())
-                        .is_ok_and(|outcomes| !service_wiring::failed_for(&outcomes, &ids))
+                        .is_ok_and(|outcomes| !service_wiring::failed_for(&outcomes, &record_ids))
                 };
                 restored && !kernel.desired_disk_differs()
             };
@@ -301,14 +358,22 @@ impl ServiceHandler {
                 network_restored &=
                     crate::workspace::sync_network(&self.cfg, &restored, None).is_ok();
             }
-            return Err(if confirmed && network_restored {
-                error
-            } else {
-                unresolved()
-            });
+            if confirmed && network_restored {
+                return Err(error);
+            }
+            lock(&self.kernel)?
+                .unresolved_routes
+                .insert(host.into(), ids);
+            return Err(standalone_unresolved());
         }
         Ok(())
     }
+}
+
+fn standalone_unresolved() -> CallError {
+    service_refused(
+        "the standalone route change is unresolved; inspect the desired state and workspace firewall before retrying",
+    )
 }
 
 fn standalone_row(

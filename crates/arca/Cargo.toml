@@ -57,6 +57,7 @@ serde_path_to_error.workspace = true
 serde_urlencoded.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
 
 iroh.workspace = true
 blake3.workspace = true

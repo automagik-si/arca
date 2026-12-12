@@ -224,19 +224,26 @@ pub(crate) fn start_lock(node: &NodeConfig, config: &ServiceConfig) -> Result<Fi
 }
 
 pub(crate) fn bind_storage(node: &NodeConfig, config: &mut ServiceConfig) -> Result<(), CallError> {
-    if config.backend.is_some() {
-        let selected = with(node, config, |workspace| {
-            let answer = workspace
-                .helper
-                .run(&Command::Workspace(WorkspaceCommand::Storage))?;
-            serde_json::from_str(&answer)
-                .map_err(|error| LaunchError(format!("workspace storage selection: {error}")))
-        })?;
+    if let Some(ServiceBackend::Firecracker { .. }) = config.backend {
+        let selected = configured_storage(node, config)?;
         if let Some(ServiceBackend::Firecracker { storage, .. }) = &mut config.backend {
             *storage = selected;
         }
     }
     Ok(())
+}
+
+fn configured_storage(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+) -> Result<WorkspaceStorage, CallError> {
+    with(node, config, |workspace| {
+        let answer = workspace
+            .helper
+            .run(&Command::Workspace(WorkspaceCommand::Storage))?;
+        serde_json::from_str(&answer)
+            .map_err(|error| LaunchError(format!("workspace storage selection: {error}")))
+    })
 }
 
 pub(crate) fn create(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
