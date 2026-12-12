@@ -21,6 +21,7 @@ arca-cx = { path = "crates/arca-cx" }
 arca-fc-agent = { path = "crates/arca-fc-agent" }
 arca-fc-helper = { path = "crates/arca-fc-helper" }
 arca-fc-migrate = { path = "crates/arca-fc-migrate" }
+arca-gpu-fabric = { path = "crates/arca-gpu-fabric" }
 arca-hostnet = { path = "crates/arca-hostnet" }
 arca-incus = { path = "crates/arca-incus" }
 arca-kernel = { path = "crates/arca-kernel" }

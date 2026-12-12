@@ -3639,3 +3639,46 @@ fn witness_is_standalone_and_status_and_verify_are_read_only() {
         false
     );
 }
+
+#[test]
+fn gpu_fabric_check_requires_private_admin_and_strict_config() {
+    let dir = Scratch::new("gpu-fabric");
+    let config = dir.at("fabric.json");
+    let mut settings = json!({
+        "listen":"127.0.0.1:8090","receiptsPath":dir.at("receipts.jsonl"),
+        "tier0":{"provider":"owned","endpoint":"http://127.0.0.1:8000"},
+        "tier1":{"provider":"mock","instanceId":"burst","endpoint":"http://127.0.0.1:8001"}
+    });
+    let check = |settings: &Value| {
+        fs::write(&config, settings.to_string()).unwrap();
+        arca()
+            .args(["gpu-fabric", "check", "--mode", "mock", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    assert!(check(&settings).status.success());
+    let journal = dir.at("receipts.jsonl");
+    assert!(!journal.exists());
+    fs::write(&journal, b"unfinished record").unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(check(&settings).status.code(), Some(2));
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(check(&settings).status.success());
+    assert_eq!(fs::read(&journal).unwrap(), b"unfinished record");
+
+    settings["listen"] = json!("0.0.0.0:8090");
+    assert_eq!(check(&settings).status.code(), Some(2));
+    settings["adminListen"] = json!("127.0.0.1:8091");
+    assert!(check(&settings).status.success());
+    settings["tier1"]["devSleepUrl"] = json!("http://example.invalid");
+    assert_eq!(check(&settings).status.code(), Some(2));
+    settings["tier1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("devSleepUrl");
+    settings["policy"] = json!({"misspelledPolicy":"private-fixture"});
+    let failure = check(&settings);
+    assert_eq!(failure.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&failure.stderr).contains("private-fixture"));
+}

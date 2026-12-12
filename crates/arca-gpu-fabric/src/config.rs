@@ -1,0 +1,458 @@
+use crate::Result;
+use reqwest::Url;
+use rustix::fs::{CWD, Mode, OFlags, openat};
+use serde::Deserialize;
+use std::{
+    fs::{self, File},
+    io::Read,
+    net::{IpAddr, SocketAddr},
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Kind {
+    Owned,
+    Mock,
+    Vast,
+    Verda,
+    CloudRun,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Owned => "owned",
+            Self::Mock => "mock",
+            Self::Vast => "vast",
+            Self::Verda => "verda",
+            Self::CloudRun => "cloud_run",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Deployment {
+    pub instance_type: String,
+    pub location_code: String,
+    pub hostname: String,
+    pub os_volume_id: String,
+    #[serde(default)]
+    pub ssh_key_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Slot {
+    pub provider: Kind,
+    pub endpoint: String,
+    #[serde(default)]
+    pub instance_id: String,
+    pub api_base: Option<String>,
+    pub token_file: Option<PathBuf>,
+    pub deployment: Option<Deployment>,
+    pub model: Option<String>,
+    pub heartbeat_url: Option<String>,
+    pub dev_sleep_url: Option<String>,
+    #[serde(default)]
+    pub sleep_mode_enabled: bool,
+    #[serde(default)]
+    pub canary: bool,
+    #[serde(default)]
+    pub dph_usd: f64,
+    #[serde(default)]
+    pub mock_running: bool,
+    #[serde(default)]
+    pub min_instances: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub(crate) struct Policy {
+    pub reconcile_interval_s: u64,
+    pub boot_grace_s: u64,
+    pub zombie_grace_s: u64,
+    pub scheduling_timeout_s: u64,
+    pub create_reconcile_s: u32,
+    pub idle_stop_s: u64,
+    pub drain_grace_s: u64,
+    pub soft_sleep_idle_s: Option<u64>,
+    pub tier0_slots: usize,
+    pub wake_concurrency: Option<usize>,
+    pub wake_queue_ms: u64,
+    pub tier0_max_context: usize,
+    pub response_header_timeout_s: u32,
+    pub stream_inactivity_s: u32,
+    pub dry_run: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            reconcile_interval_s: 60,
+            boot_grace_s: 300,
+            zombie_grace_s: 300,
+            scheduling_timeout_s: 45,
+            create_reconcile_s: 60,
+            idle_stop_s: 300,
+            drain_grace_s: 30,
+            soft_sleep_idle_s: None,
+            tier0_slots: 2,
+            wake_concurrency: None,
+            wake_queue_ms: 100,
+            tier0_max_context: 8192,
+            response_header_timeout_s: 30,
+            stream_inactivity_s: 60,
+            dry_run: false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub(crate) listen: SocketAddr,
+    pub(crate) admin_listen: Option<SocketAddr>,
+    pub(crate) receipts_path: PathBuf,
+    pub(crate) tier0: Slot,
+    pub(crate) tier1: Slot,
+    pub(crate) fallback: Option<Slot>,
+    #[serde(default)]
+    pub(crate) policy: Policy,
+}
+
+fn private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            v.is_loopback()
+                || v.is_private()
+                || (v.octets()[0] == 100 && (64..128).contains(&v.octets()[1]))
+        }
+        IpAddr::V6(v) => v.is_loopback(),
+    }
+}
+
+fn endpoint(raw: &str, private: bool, credential: bool) -> Result<()> {
+    let url = Url::parse(raw).map_err(|_| "invalid endpoint URL")?;
+    let ip = url
+        .host_str()
+        .and_then(|s| s.trim_matches(['[', ']']).parse().ok());
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (private && !ip.is_some_and(private_ip))
+        || (credential && url.scheme() != "https" && !ip.is_some_and(|ip: IpAddr| ip.is_loopback()))
+    {
+        return Err("endpoint URL violates transport or address requirements");
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !["secret", "api_key", "sk-"]
+            .iter()
+            .any(|s| id.to_ascii_lowercase().contains(s))
+}
+
+pub(crate) fn instance_id_valid(kind: Kind, id: &str) -> bool {
+    match kind {
+        Kind::Vast => id
+            .parse::<u64>()
+            .is_ok_and(|n| n > 0 && n.to_string() == id),
+        Kind::Verda => {
+            id.len() == 36
+                && id.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
+                    }
+                })
+        }
+        _ => valid_id(id),
+    }
+}
+
+pub(crate) enum FileUse {
+    Credential,
+    JournalCheck,
+    JournalAppend,
+}
+
+pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> {
+    let parent = path.parent().ok_or("private file requires a filename")?;
+    let name = path.file_name().ok_or("private file requires a filename")?;
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY;
+    let dir_flags = flags | OFlags::DIRECTORY | access;
+    let mut dir =
+        openat(CWD, ".", dir_flags, Mode::empty()).map_err(|_| "cannot open working directory")?;
+    for component in parent.components() {
+        if component == Component::CurDir {
+            continue;
+        }
+        dir = openat(&dir, component.as_os_str(), dir_flags, Mode::empty())
+            .map_err(|_| "cannot open private file parent")?;
+    }
+    let access = match usage {
+        FileUse::Credential => OFlags::RDONLY,
+        FileUse::JournalCheck => OFlags::RDWR,
+        FileUse::JournalAppend => OFlags::RDWR | OFlags::APPEND | OFlags::CREATE,
+    };
+    let f = match openat(&dir, name, flags | access, Mode::RUSR | Mode::WUSR) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) if matches!(usage, FileUse::JournalCheck) => return Ok(None),
+        Err(_) => return Err("cannot open private file"),
+    };
+    let m = f.metadata().map_err(|_| "cannot inspect private file")?;
+    let mode = m.mode() & 0o7777;
+    if !m.is_file()
+        || m.uid() != rustix::process::geteuid().as_raw()
+        || !(mode == 0o600 || (matches!(usage, FileUse::Credential) && mode == 0o400))
+    {
+        return Err("private file requires owner-only permissions");
+    }
+    Ok(Some(f))
+}
+
+pub(crate) fn token(path: &Path) -> Result<String> {
+    read_token(&private_file(path, FileUse::Credential)?.ok_or("missing credential")?)
+}
+
+fn read_token(file: &File) -> Result<String> {
+    let mut s = String::new();
+    file.take(8193)
+        .read_to_string(&mut s)
+        .map_err(|_| "invalid credential file")?;
+    let t = s.trim_end_matches(['\r', '\n']);
+    if s.len() > 8192 || t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("invalid credential file");
+    }
+    Ok(t.into())
+}
+
+pub(crate) fn separate_files<'a>(
+    journal: &File,
+    paths: impl Iterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    let receipts = journal.metadata().map_err(|_| "cannot inspect journal")?;
+    for path in paths {
+        let credential = private_file(path, FileUse::Credential)?.ok_or("missing credential")?;
+        let key = credential
+            .metadata()
+            .map_err(|_| "cannot inspect credential file")?;
+        if (key.dev(), key.ino()) == (receipts.dev(), receipts.ino()) {
+            return Err("receipts and credentials require separate files");
+        }
+    }
+    Ok(())
+}
+
+impl Slot {
+    pub(crate) fn api_base(&self) -> Result<String> {
+        let raw = self.api_base.as_deref().unwrap_or(match self.provider {
+            Kind::Vast => "https://console.vast.ai/api/v0",
+            Kind::Verda => "https://api.verda.com/v1",
+            _ => return Ok(String::new()),
+        });
+        Ok(Url::parse(raw)
+            .map_err(|_| "invalid provider API base")?
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned())
+    }
+
+    fn validate(&self, floor: bool) -> Result<()> {
+        endpoint(&self.endpoint, false, false)?;
+        if let Some(raw) = &self.dev_sleep_url {
+            endpoint(raw, true, false)?;
+        }
+        if let Some(raw) = &self.heartbeat_url {
+            endpoint(raw, false, false)?;
+        }
+        if self.sleep_mode_enabled && self.dev_sleep_url.is_none() {
+            return Err("sleep mode requires devSleepUrl");
+        }
+        if floor != (self.provider == Kind::Owned)
+            || !self.dph_usd.is_finite()
+            || self.dph_usd < 0.0
+            || (floor && self.dph_usd != 0.0)
+            || self.min_instances != 0
+        {
+            return Err("invalid tier provider, rate or minimum instances");
+        }
+        if !floor && !instance_id_valid(self.provider, &self.instance_id) {
+            return Err("invalid instance identifier");
+        }
+        if let Some(base) = &self.api_base {
+            endpoint(base, false, true)?;
+        }
+        if matches!(self.provider, Kind::Vast | Kind::Verda) != self.token_file.is_some() {
+            return Err("Vast and Verda require tokenFile");
+        }
+        if self.mock_running && self.provider != Kind::Mock {
+            return Err("mockRunning requires a mock provider");
+        }
+        if self.provider == Kind::Verda {
+            if self.dph_usd <= 0.0 {
+                return Err("Verda requires positive dphUsd");
+            }
+            let d = self
+                .deployment
+                .as_ref()
+                .ok_or("Verda requires a deployment with an existing OS volume")?;
+            if d.instance_type.is_empty()
+                || d.location_code.is_empty()
+                || d.hostname.is_empty()
+                || !valid_id(&d.os_volume_id)
+            {
+                return Err("incomplete Verda deployment");
+            }
+        } else if self.deployment.is_some() {
+            return Err("deployment requires a Verda slot");
+        }
+        Ok(())
+    }
+}
+
+impl Config {
+    pub fn load(path: &str) -> Result<Self> {
+        let cfg = Self::load_for_serve(path)?;
+        cfg.check_journal()?;
+        Ok(cfg)
+    }
+
+    pub fn load_for_serve(path: &str) -> Result<Self> {
+        let bytes = fs::read(path).map_err(|_| "cannot read GPU fabric configuration")?;
+        let cfg: Self =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid GPU fabric configuration")?;
+        cfg.validate_service()?;
+        Ok(cfg)
+    }
+    pub fn is_mock(&self) -> bool {
+        self.tier1.provider == Kind::Mock
+            && self
+                .fallback
+                .as_ref()
+                .is_none_or(|s| s.provider == Kind::Mock)
+    }
+    #[cfg(test)]
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_service()?;
+        self.check_journal()
+    }
+
+    pub(crate) fn credential_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.tier1)
+            .chain(self.fallback.iter())
+            .filter_map(|s| s.token_file.as_ref())
+    }
+
+    fn check_journal(&self) -> Result<()> {
+        if let Some(mut file) = private_file(&self.receipts_path, FileUse::JournalCheck)? {
+            separate_files(&file, self.credential_paths())?;
+            crate::journal::valid_prefix(&mut file)
+                .map_err(|_| "cannot recover receipt journal")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_service(&self) -> Result<()> {
+        if !self.admin_listen.unwrap_or(self.listen).ip().is_loopback() {
+            return Err("admin listener must use loopback");
+        }
+        self.tier0.validate(true)?;
+        self.tier1.validate(false)?;
+        if let Some(f) = &self.fallback {
+            f.validate(false)?;
+        }
+        let slots = std::iter::once(&self.tier1).chain(self.fallback.iter());
+        for path in slots.clone().filter_map(|s| s.token_file.as_ref()) {
+            let credential = token(path)?;
+            if slots.clone().any(|s| s.instance_id.contains(&credential)) {
+                return Err("invalid instance identifier");
+            }
+        }
+        if let Some(f) = &self.fallback
+            && f.provider == self.tier1.provider
+            && ((f.api_base()? == self.tier1.api_base()?
+                && f.instance_id == self.tier1.instance_id)
+                || f.deployment
+                    .as_ref()
+                    .zip(self.tier1.deployment.as_ref())
+                    .is_some_and(|(a, b)| a.os_volume_id.eq_ignore_ascii_case(&b.os_volume_id)))
+        {
+            return Err("fallback requires a distinct instance");
+        }
+        let p = &self.policy;
+        if p.response_header_timeout_s == 0
+            || p.stream_inactivity_s == 0
+            || p.reconcile_interval_s == 0
+            || p.create_reconcile_s == 0
+            || p.scheduling_timeout_s == 0
+            || p.idle_stop_s == 0
+            || p.tier0_slots == 0
+            || p.tier0_slots > tokio::sync::Semaphore::MAX_PERMITS
+            || p.wake_concurrency == Some(0)
+            || p.soft_sleep_idle_s.is_some_and(|s| s >= p.idle_stop_s)
+        {
+            return Err("invalid GPU fabric policy");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn sleep_endpoint_requires_a_private_literal() {
+        for host in [
+            "127.0.0.1",
+            "[::1]",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.0.1",
+            "100.64.0.0",
+            "100.127.255.255",
+        ] {
+            assert!(endpoint(&format!("http://{host}:8000"), true, false).is_ok());
+        }
+        for url in [
+            "http://100.128.0.0",
+            "http://100.63.255.255",
+            "http://192.0.2.1",
+            "http://backend.invalid",
+            "file:///tmp",
+            "http://user@127.0.0.1",
+            "http://[::]",
+        ] {
+            assert!(endpoint(url, true, false).is_err());
+        }
+    }
+    #[test]
+    fn credential_permissions_checked_on_the_open_descriptor() {
+        let path = std::env::temp_dir().join(format!("fabric-credential-{}", std::process::id()));
+        fs::write(&path, "fixture-token\n").unwrap();
+        for mode in [0o600, 0o400, 0o644, 0o640, 0o700] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(token(&path).is_ok(), matches!(mode, 0o600 | 0o400));
+        }
+        fs::remove_file(path).unwrap();
+    }
+}

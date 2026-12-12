@@ -1,0 +1,24 @@
+[package]
+name = "arca-gpu-fabric"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Streaming inference gateway and GPU rental lifecycle reconciler"
+
+[dependencies]
+axum.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+futures-util.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rustix.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net", "signal"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
