@@ -425,15 +425,27 @@ fn rbd_image_exists(image: &str, standalone: bool) -> Result<bool, String> {
 }
 
 fn mapped(image: &str) -> Result<Option<PathBuf>, String> {
-    let output = capture("rbd", &["device", "list", "--format", "json"])?;
-    mapped_device(image, &output)
+    mapped_device(image, &rbd_mappings()?, false)
 }
 
-fn mapped_device(image: &str, output: &str) -> Result<Option<PathBuf>, String> {
+fn rbd_mappings() -> Result<String, String> {
+    capture("rbd", &["device", "list", "--format", "json"])
+}
+
+fn mapped_device(image: &str, output: &str, head_only: bool) -> Result<Option<PathBuf>, String> {
     let rows: Vec<serde_json::Value> =
         serde_json::from_str(output).map_err(|error| error.to_string())?;
-    rows.iter()
-        .find(|row| row["pool"] == POOL && row["namespace"] == NAMESPACE && row["name"] == image)
+    let mut matches = rows.iter().filter(|row| {
+        row["pool"] == POOL
+            && row["namespace"] == NAMESPACE
+            && row["name"] == image
+            && (!head_only || row["snap"].is_null() || row["snap"] == "-")
+    });
+    let first = matches.next();
+    if head_only && matches.next().is_some() {
+        return Err(format!("multiple devices map the RBD image {image}"));
+    }
+    first
         .map(|row| {
             row["device"]
                 .as_str()
@@ -940,48 +952,124 @@ fn boot(
     Ok(json!({ "root": root }).to_string())
 }
 
+/// An external disk or jail preflight refused before this attempt acquired a jail.
+pub const EXTERNAL_LAUNCH_REFUSED: i32 = 3;
+
+#[derive(Debug)]
+pub enum ExternalLaunchError<E> {
+    Refused(E),
+    Failed(E),
+}
+
+impl<E> From<E> for ExternalLaunchError<E> {
+    fn from(error: E) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl<E> ExternalLaunchError<E> {
+    pub fn into_inner(self) -> E {
+        match self {
+            Self::Refused(error) | Self::Failed(error) => error,
+        }
+    }
+}
+
+fn existing_mapping(image: &str) -> Result<Option<PathBuf>, String> {
+    if rbd_image_exists(image, true)? {
+        return mapped_device(image, &rbd_mappings()?, true)?
+            .map(Some)
+            .ok_or_else(|| {
+                "workspace has an unmapped RBD disk; refusing an external-device operation".into()
+            });
+    }
+    Ok(None)
+}
+
+fn check_external_device(
+    ownership: &DiskOwnership,
+    id: &str,
+    device: &Path,
+    mapping: impl FnOnce(&str) -> Result<Option<PathBuf>, String>,
+    read_device: impl Fn(&Path) -> Result<u64, String>,
+) -> Result<u64, String> {
+    if matches!(ownership.owner()?, Some(DiskOwner::Rbd | DiskOwner::Helper)) {
+        return Err(
+            "workspace has an RBD disk owner; refusing an external-device operation".into(),
+        );
+    }
+    let mapped = mapping(&format!("ws-{id}"))?;
+    let rdev = read_device(device)?;
+    if let Some(mapped) = mapped
+        && read_device(&mapped)? != rdev
+    {
+        return Err(
+            "workspace has a different RBD disk; refusing an external-device operation".into(),
+        );
+    }
+    Ok(rdev)
+}
+
 fn launch_external(
     settings: &Settings,
     id: &str,
     device: &Path,
     net: &WorkspaceNetwork,
     install_images: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<String, String> {
-    let ownership = DiskOwnership::lock(settings, id)?;
-    local::refuse_existing(settings, id)?;
-    match ownership.owner()? {
-        Some(DiskOwner::Rbd | DiskOwner::Helper) => {
-            return Err(
-                "workspace has an RBD disk owner; refusing an external-device operation".into(),
-            );
-        }
-        None if rbd_image_exists(&format!("ws-{id}"), true)? => {
-            return Err("workspace has an RBD disk; refusing an external-device operation".into());
-        }
-        _ => {}
-    }
+) -> Result<String, ExternalLaunchError<String>> {
+    with_external_jail(
+        settings,
+        id,
+        device,
+        existing_mapping,
+        external_rdev,
+        |root, rdev| {
+            let name = name(id);
+            if let Err(cause) = install_images(root) {
+                return Err(unmade(&settings.jail(&name), cause));
+            }
+            let uid = workspace_uid(settings.uid_base, net.address);
+            if let Err(cause) = install_disk(root, rdev, uid, settings.gid)
+                .and_then(|()| launch(settings, root, id, net, uid))
+            {
+                let cgroups = Path::new(CGROUPS);
+                return Err(
+                    match end_locked(settings, cgroups, Path::new(NET_DEVICES), IP, MARK, &name) {
+                        Ok(()) => cause,
+                        Err(cleanup) => format!("{cause}; cleaning workspace jail: {cleanup}"),
+                    },
+                );
+            }
+            Ok(())
+        },
+    )
+}
+
+fn with_external_jail(
+    settings: &Settings,
+    id: &str,
+    device: &Path,
+    mapping: impl FnOnce(&str) -> Result<Option<PathBuf>, String>,
+    read_device: impl Fn(&Path) -> Result<u64, String>,
+    launch: impl FnOnce(&Path, u64) -> Result<(), String>,
+) -> Result<String, ExternalLaunchError<String>> {
     let name = name(id);
-    if fs::symlink_metadata(settings.jail(&name)).is_ok() {
-        return Err(format!("the jail {name} exists already"));
-    }
-    let rdev = external_rdev(device)?;
-    ownership.set(DiskOwner::Backend)?;
-    let (root, _lock) = new_jail(settings, MARK, &name)?;
-    if let Err(cause) = install_images(&root) {
-        return Err(unmade(&settings.jail(&name), cause));
-    }
-    let uid = workspace_uid(settings.uid_base, net.address);
-    if let Err(cause) = install_disk(&root, rdev, uid, settings.gid)
-        .and_then(|()| launch(settings, &root, id, net, uid))
-    {
-        let cgroups = Path::new(CGROUPS);
-        return Err(
-            match end_locked(settings, cgroups, Path::new(NET_DEVICES), IP, MARK, &name) {
-                Ok(()) => cause,
-                Err(cleanup) => format!("{cause}; cleaning workspace jail: {cleanup}"),
-            },
-        );
-    }
+    let (_ownership, root, _lock, rdev) = (|| {
+        let ownership = DiskOwnership::lock(settings, id)?;
+        local::refuse_existing(settings, id)?;
+        let rdev = check_external_device(&ownership, id, device, mapping, read_device)?;
+        match fs::symlink_metadata(settings.jail(&name)) {
+            Ok(_) => return Err(format!("the jail {name} exists already")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        // Clean must recognize a backend jail even if the helper exits during its creation.
+        ownership.set(DiskOwner::Backend)?;
+        let (root, lock) = new_jail(settings, MARK, &name)?;
+        Ok((ownership, root, lock, rdev))
+    })()
+    .map_err(ExternalLaunchError::Refused)?;
+    launch(&root, rdev).map_err(ExternalLaunchError::Failed)?;
     Ok(json!({ "root": root }).to_string())
 }
 
@@ -1047,9 +1135,12 @@ fn clean_jail(
     Ok(())
 }
 
-pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result<String, String> {
+pub fn execute(
+    settings: &Settings,
+    command: &WorkspaceCommand,
+) -> Result<String, ExternalLaunchError<String>> {
     let cgroups = Path::new(CGROUPS);
-    match command {
+    let answer: Result<_, String> = match command {
         WorkspaceCommand::Storage => Ok(json!(settings.workspace_storage).to_string()),
         WorkspaceCommand::Create(id, storage) => {
             let ownership = DiskOwnership::lock(settings, id)?;
@@ -1099,17 +1190,21 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             rootfs,
             device,
             network,
-        } => launch_external(settings, id, device, network, |root| {
-            install_cold_images(settings, root, kernel, rootfs)
-        }),
+        } => {
+            return launch_external(settings, id, device, network, |root| {
+                install_cold_images(settings, root, kernel, rootfs)
+            });
+        }
         WorkspaceCommand::Restore {
             id,
             key,
             device,
             network,
-        } => launch_external(settings, id, device, network, |root| {
-            snapshot::install(settings, key, root)
-        }),
+        } => {
+            return launch_external(settings, id, device, network, |root| {
+                snapshot::install(settings, key, root)
+            });
+        }
         WorkspaceCommand::SnapshotKey {
             kernel,
             rootfs,
@@ -1169,7 +1264,9 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
                 owner.is_none() && fs::symlink_metadata(settings.jail(&name(id))).is_ok();
             if legacy_jail {
                 if !processes(cgroups, &cgroup(cgroups, &name(id)))?.is_empty() {
-                    return Err(format!("workspace {id} is still running"));
+                    return Err(ExternalLaunchError::Failed(format!(
+                        "workspace {id} is still running"
+                    )));
                 }
                 // Older helpers created the jail before mapping and recorded no ownership.
                 ownership.set(DiskOwner::Helper)?;
@@ -1193,7 +1290,8 @@ pub(super) fn execute(settings: &Settings, command: &WorkspaceCommand) -> Result
             }
             Ok(String::new())
         }
-    }
+    };
+    answer.map_err(ExternalLaunchError::Failed)
 }
 
 #[cfg(test)]
@@ -1256,6 +1354,61 @@ mod tests {
             assert!(validate_block_device_path(Path::new(bad)).is_err(), "{bad}");
         }
         assert!(external_rdev(Path::new("/dev/null")).is_err());
+    }
+
+    #[test]
+    fn first_external_launch_claims_only_its_mapped_workspace_image() {
+        let dir = std::env::temp_dir().join(format!("ws-external-mapping-{}", std::process::id()));
+        let settings = Settings {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            jails: dir.join("jails"),
+            store: dir.join("store"),
+            images: dir.join("images"),
+            uid_base: 1000,
+            workspace_storage: Default::default(),
+            gid: 1000,
+        };
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        let mapping = |image: &str| {
+            assert_eq!(image, format!("ws-{id}"));
+            mapped_device(image, &json!([
+                {"pool":POOL, "namespace":NAMESPACE, "name":image, "snap":"older", "device":"/dev/rbd8"},
+                {"pool":POOL, "namespace":NAMESPACE, "name":image, "snap":"-", "device":"/dev/rbd7"}
+            ]).to_string(), true)
+        };
+        let run = |device: &str| {
+            with_external_jail(
+                &settings,
+                id,
+                Path::new(device),
+                mapping,
+                |path| Ok(if path == Path::new("/dev/rbd7") { 7 } else { 8 }),
+                |root, rdev| {
+                    assert!(root.is_dir());
+                    assert_eq!(rdev, 7);
+                    Ok(())
+                },
+            )
+        };
+        assert!(matches!(
+            run("/dev/rbd8"),
+            Err(ExternalLaunchError::Refused(_))
+        ));
+        assert!(
+            DiskOwnership::lock(&settings, id)
+                .unwrap()
+                .owner()
+                .unwrap()
+                .is_none()
+        );
+        assert!(!settings.jail(&name(id)).exists());
+        run("/dev/rbd7").unwrap();
+        assert!(matches!(
+            DiskOwnership::lock(&settings, id).unwrap().owner(),
+            Ok(Some(DiskOwner::Backend))
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1367,7 +1520,7 @@ mod tests {
         let listing =
             r#"[{"pool":"incus","namespace":"arca-workspaces","name":"ws-example","device":""}]"#;
         assert_eq!(
-            mapped_device("ws-example", listing),
+            mapped_device("ws-example", listing, false),
             Err("the RBD mapping for ws-example has no device".into())
         );
     }

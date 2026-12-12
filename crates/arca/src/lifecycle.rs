@@ -264,7 +264,15 @@ impl InstanceLifecycle {
         if node.incus.is_none() {
             // A surviving VM may have kept an nftables transaction from before a daemon crash.
             // Restore its host-facing ports from the signed record while boot and route edits are excluded.
-            workspace::sync_network(node, &record, None)?;
+            let result = workspace::sync_network(node, &record, None);
+            let id = record.entry_id();
+            let key = crate::kernel::PendingRoute::Workspace(id.clone());
+            let mut kernel = kernel.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(error) = result {
+                kernel.unresolved_routes.insert(key, vec![id]);
+                return Err(error);
+            }
+            kernel.unresolved_routes.remove(&key);
         }
         let ready = if pending.is_empty() {
             if workspace::running(node, &record)? {

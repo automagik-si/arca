@@ -52,13 +52,20 @@ pub(crate) enum BindingCommitFailure {
     Unconfirmed,
 }
 
+/// A route transaction or a workspace firewall awaiting confirmation after startup.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PendingRoute {
+    Host(String),
+    Workspace(String),
+}
+
 /// The kernel of one node: its desired-state store, its reconciler, the approval verifier for delete plans, and the inert
 /// action proposals an owner may approve with a passkey.
 pub struct Kernel {
     pub(crate) workloads: Option<Arc<crate::workloads::Workloads>>,
     http_routes: Option<crate::http_ingress::Routes>,
     /// Standalone route transactions whose signed state or workspace firewall was not confirmed.
-    pub(crate) unresolved_routes: std::collections::BTreeMap<String, Vec<String>>,
+    pub(crate) unresolved_routes: std::collections::BTreeMap<PendingRoute, Vec<String>>,
     state_dir: PathBuf,
     store: DesiredStore,
     applied_seq: AppliedSeq,
@@ -239,10 +246,23 @@ impl Kernel {
         store.save_applied(converged, retained_entries)?;
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
+        // Recovery runs off the listener thread. An identical add can arrive first.
+        let unresolved_routes = store
+            .current()
+            .into_iter()
+            .flat_map(|signed| crate::handlers::service_entries(&signed.document.entries))
+            .filter(|(_, cfg)| cfg.backend.is_some() && !cfg.workload_routes.is_empty())
+            .map(|(entry, _)| {
+                (
+                    PendingRoute::Workspace(entry.id.0.clone()),
+                    vec![entry.id.0],
+                )
+            })
+            .collect();
         Ok(Kernel {
             workloads: None,
             http_routes: None,
-            unresolved_routes: Default::default(),
+            unresolved_routes,
             state_dir: state_dir.to_path_buf(),
             store,
             applied_seq,

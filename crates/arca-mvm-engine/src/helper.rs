@@ -6,11 +6,21 @@ use std::process::{Output, Stdio};
 pub use arca_fc_helper::*;
 
 use crate::LaunchError;
+use workspace::{EXTERNAL_LAUNCH_REFUSED, ExternalLaunchError};
 
 /// Whoever runs the helper's commands: [`ExecHelper`] runs the binary; the tests give a fake one.
 pub trait Helper: Send + Sync + 'static {
     /// Runs one command and returns what it printed.
     fn run(&self, command: &Command) -> Result<String, LaunchError>;
+
+    /// A confirmed pre-launch refusal leaves the workspace ID untouched during rollback.
+    fn launch_external(
+        &self,
+        command: WorkspaceCommand,
+    ) -> Result<String, ExternalLaunchError<LaunchError>> {
+        self.run(&Command::Workspace(command))
+            .map_err(ExternalLaunchError::Failed)
+    }
 
     fn publish_workload(
         &self,
@@ -44,11 +54,17 @@ impl ExecHelper {
         Ok(Self { program })
     }
 
-    fn output(&self, args: &[String]) -> Result<Output, LaunchError> {
-        std::process::Command::new(&self.program[0])
+    fn command(&self, args: &[String]) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program[0]);
+        command
             .args(&self.program[1..])
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn output(&self, args: &[String]) -> Result<Output, LaunchError> {
+        self.command(args)
             .output()
             .map_err(|error| LaunchError(format!("the root helper {}: {error}", self.program[0])))
     }
@@ -59,6 +75,33 @@ impl Helper for ExecHelper {
         let args = command.args();
         let output = self.output(&args)?;
         answer(&args[0], &output)
+    }
+
+    fn launch_external(
+        &self,
+        command: WorkspaceCommand,
+    ) -> Result<String, ExternalLaunchError<LaunchError>> {
+        let args = Command::Workspace(command).args();
+        let child = self
+            .command(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                ExternalLaunchError::Refused(LaunchError(format!(
+                    "starting the root helper: {error}"
+                )))
+            })?;
+        let output = child.wait_with_output().map_err(|error| {
+            ExternalLaunchError::Failed(LaunchError(format!(
+                "waiting for the root helper: {error}"
+            )))
+        })?;
+        answer(&args[0], &output).map_err(|error| match output.status.code() {
+            // Exit 2 is the helper's parse/settings refusal, before command execution.
+            Some(EXTERNAL_LAUNCH_REFUSED | 2) => ExternalLaunchError::Refused(error),
+            _ => ExternalLaunchError::Failed(error),
+        })
     }
 
     fn publish_workload(

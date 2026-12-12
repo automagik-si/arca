@@ -10,6 +10,7 @@
 //! Configuring the tailnet listener takes a doctor token. `route_list` is a read.
 use super::*;
 use crate::desired_store::EntryChange;
+use crate::kernel::PendingRoute;
 use crate::route::{self, CloudflareIngress, EdgeRecord, Reach, Route, TailnetEdge};
 use crate::service::{ServiceConfig, ServiceGrant};
 use arca_incus::exec::{ExecCommand, ServiceFile};
@@ -222,7 +223,8 @@ impl ServiceHandler {
                 .unresolved_routes
                 .iter()
                 .filter(|(pending, ids)| {
-                    pending.as_str() == host || ids.iter().any(|id| affected.contains(id))
+                    matches!(pending, PendingRoute::Host(name) if name == host)
+                        || ids.iter().any(|id| affected.contains(id))
                 })
                 .map(|(host, ids)| (host.clone(), ids.clone()))
                 .collect::<Vec<_>>()
@@ -244,8 +246,13 @@ impl ServiceHandler {
             .collect::<Result<Vec<_>, _>>()?;
         {
             let mut kernel = lock(&self.kernel)?;
-            // Identical bytes do not prove the rollback rename was synced.
-            if kernel.desired_disk_differs() || kernel.restore_desired_disk().is_err() {
+            // Only a pending transaction can have an unconfirmed rollback rename.
+            let sync_rollback = pending
+                .iter()
+                .any(|(key, _)| matches!(key, PendingRoute::Host(_)));
+            if kernel.desired_disk_differs()
+                || (sync_rollback && kernel.restore_desired_disk().is_err())
+            {
                 return Err(standalone_unresolved());
             }
         }
@@ -288,8 +295,11 @@ impl ServiceHandler {
             .collect::<Vec<_>>();
         let record_ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
         let prior = {
-            let kernel = lock(&self.kernel)?;
+            let mut kernel = lock(&self.kernel)?;
             if kernel.desired_disk_differs() {
+                kernel
+                    .unresolved_routes
+                    .insert(PendingRoute::Host(host.into()), ids);
                 return Err(standalone_unresolved());
             }
             kernel.entries().to_vec()
@@ -363,7 +373,7 @@ impl ServiceHandler {
             }
             lock(&self.kernel)?
                 .unresolved_routes
-                .insert(host.into(), ids);
+                .insert(PendingRoute::Host(host.into()), ids);
             return Err(standalone_unresolved());
         }
         Ok(())

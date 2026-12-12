@@ -262,7 +262,7 @@ mod tests {
             },
         };
         assert_eq!(
-            execute(&settings, &boot).unwrap_err(),
+            execute(&settings, &boot).unwrap_err().into_inner(),
             "workspace disk must be 20 GiB"
         );
         fs::File::options()
@@ -281,6 +281,7 @@ mod tests {
                 &WorkspaceCommand::Remove(id.into(), WorkspaceStorage::Rbd)
             )
             .unwrap_err()
+            .into_inner()
             .contains("has a local disk")
         );
         assert_eq!(fs::metadata(&volume).unwrap().ino(), original.ino());

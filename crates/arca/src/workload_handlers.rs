@@ -2266,6 +2266,8 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+    use tokio::sync::oneshot;
+
     struct Scratch(PathBuf);
 
     impl Drop for Scratch {
@@ -2427,11 +2429,10 @@ mod tests {
         format!("ghcr.io/automagik-si/workit@{NEW_DIGEST}")
     }
 
+    type FetchGate = Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, oneshot::Receiver<()>)>>>;
+
     /// A node with one Firecracker app pool on the fake helper, images from a fixture, a passkey owner and the workit
     /// template installed.
-    type FetchGate =
-        Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
-
     struct UpdateRig {
         _scratch: Scratch,
         cfg: Arc<NodeConfig>,
@@ -2632,11 +2633,10 @@ mod tests {
                 );
                 Box::pin(async move {
                     pulled.lock().unwrap().push(reference.clone());
-                    // The node runs the fetch on its caller's thread, so waiting here holds that caller, nothing else.
                     let held = gate.lock().unwrap().take();
                     if let Some((reached, go)) = held {
                         reached.send(()).unwrap();
-                        let _ = go.recv();
+                        let _ = go.await;
                     }
                     if let Some(left) = calls.lock().unwrap().as_mut() {
                         if *left == 0 {
@@ -4649,7 +4649,7 @@ mod tests {
         // The update holds the app's claim while it fetches the new image, which then fails.
         rig.unreachable.lock().unwrap().insert(new_image());
         let (reached, on_reached) = std::sync::mpsc::channel();
-        let (go, on_go) = std::sync::mpsc::channel();
+        let (go, on_go) = oneshot::channel();
         *rig.fetch_gate.lock().unwrap() = Some((reached, on_go));
         let (started, updated) = tokio::task::block_in_place(|| {
             std::thread::scope(|scope| {
@@ -5877,6 +5877,70 @@ mod tests {
         assert_eq!(listed["routes"][0]["tenant"], TENANT_A);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn suppression_refuses_cold_ingress_while_restart_bounds_the_activation_wait() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rig = zero_rig(zero_policy(), false);
+        rig.create_tenant(TENANT_A).unwrap();
+        let mut args = app_args(TENANT_A, "web");
+        args.as_object_mut().unwrap().remove("start");
+        rig.result("service_create", args, &tenant_caller(TENANT_A));
+        set_app_secret(&rig, TENANT_A, "fixture-value");
+        rig.result(
+            "route_add",
+            json!({"tenant":TENANT_A,"hostname":"web.example.com","instance":"web","port":8080}),
+            &doctor(),
+        );
+        let id = service::entry_id(Some(TENANT_A), "web");
+        let routes = rig.kernel.lock().unwrap().http_routes();
+        let ingress =
+            crate::http_ingress::Ingress::bind((*rig.cfg).clone(), routes, Some(rig.node.clone()))
+                .unwrap();
+        let serving = tokio::spawn(async move { ingress.serve().await.unwrap() });
+        let (reached, fetching) = std::sync::mpsc::channel();
+        let (resume, paused) = oneshot::channel();
+        *rig.fetch_gate.lock().unwrap() = Some((reached, paused));
+        let mut client =
+            tokio::net::UnixStream::connect(rig.cfg.state_dir.join(crate::http_ingress::SOCKET))
+                .await
+                .unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: web.example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::task::block_in_place(|| fetching.recv_timeout(Duration::from_secs(3))).unwrap();
+        rig.node.suppress_routes(&id).unwrap();
+        let mut status = [0; 12];
+        tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 503");
+
+        let restart = rig.handler("instance_restart");
+        let restarting = tokio::task::spawn_blocking(move || {
+            restart.call(
+                json!({"tenant":TENANT_A,"service":"web"}),
+                &tenant_caller(TENANT_A),
+            )
+        });
+        let err = tokio::time::timeout(Duration::from_secs(17), restarting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err.refusal().unwrap().1.contains("stop deadline"),
+            "{err:?}"
+        );
+        assert!(rig.kernel.lock().unwrap().write_gate().try_lock().is_ok());
+        drop(resume);
+        rig.node.with_app_io_held(&id, || ()).await;
+        assert!(rig.helper.jails().is_empty());
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn standalone_tenant_ingress_wakes_idle_apps_and_denies_suppressed_or_stopped_apps() {
         use std::net::SocketAddr;
@@ -6826,11 +6890,62 @@ mod tests {
         assert_eq!(last_ports(), [4000]);
         assert_eq!(rig.kernel.lock().unwrap().applied_seq(), seq);
         let calls = rig.helper.commands().len();
-        assert_eq!(rig.result("route_add", add, &who), route);
+        assert_eq!(rig.result("route_add", add.clone(), &who), route);
         assert_eq!(rig.helper.commands().len(), calls);
+
+        let entry = service::entry_id(Some(TENANT_A), "workspace");
+        let mut changed = rig.record_of(&entry);
+        changed.workload_routes.clear();
+        crate::desired_store::AFTER_RENAME_FAULTS.set(1);
+        let mut kernel = rig.kernel.lock().unwrap();
+        assert!(put(&mut kernel, &changed, UPDATE_NOW).is_err());
+        assert!(kernel.desired_disk_differs());
+        drop(kernel);
+        for (verb, args) in [
+            ("route_remove", json!({"hostname":host,"tenant":TENANT_A})),
+            ("route_add", add.clone()),
+        ] {
+            let error = rig.call(verb, args, &who).unwrap_err();
+            assert!(error.refusal().unwrap().1.contains("unresolved"));
+        }
+        rig.kernel.lock().unwrap().restore_desired_disk().unwrap();
+        assert_eq!(rig.result("route_add", add.clone(), &who), route);
+
+        // Keep the running VM and its helper across a kernel reopen.
+        crate::workspace::sync_network(&rig.cfg, &changed, None).unwrap();
+        assert!(last_ports().is_empty());
+        let helper = rig.helper.clone();
+        helper.refuse_workspace_network(true);
+        let rig = rig.reopen_with(zero_config(zero_policy(), true, "apps"));
+        let lifecycle = crate::lifecycle::InstanceLifecycle::without_incus(&rig.cfg.state_dir)
+            .with_workspace(rig.cfg.clone(), rig.kernel.clone());
+        lifecycle.recover_workspaces();
+        assert!(
+            rig.call("route_add", add.clone(), &who)
+                .unwrap_err()
+                .refusal()
+                .unwrap()
+                .1
+                .contains("unresolved")
+        );
+        helper.refuse_workspace_network(false);
+        let calls = helper.commands().len();
+        assert_eq!(rig.result("route_add", add.clone(), &who), route);
+        assert!(helper.commands()[calls..].iter().any(|cmd| matches!(cmd,
+            Command::Workspace(WorkspaceCommand::Network(_, net)) if net.routed_tcp_ports == [4000])));
+        let calls = helper.commands().len();
+        assert_eq!(rig.result("route_add", add, &who), route);
+        assert_eq!(helper.commands().len(), calls);
+        assert_eq!(rig.kernel.lock().unwrap().applied_seq(), seq);
+        assert!(rig.kernel.lock().unwrap().unresolved_routes.is_empty());
+        helper.refuse_workspace_network(true);
+        lifecycle.recover_workspaces();
+        assert!(!rig.kernel.lock().unwrap().unresolved_routes.is_empty());
+        helper.refuse_workspace_network(false);
+        lifecycle.recover_workspaces();
+        assert!(rig.kernel.lock().unwrap().unresolved_routes.is_empty());
         rig.result("instance_stop", power, &tenant);
         crate::workspace::TEST_HELPER.set(None);
-        let rig = rig.reopen_with(zero_config(zero_policy(), true, "apps"));
         let routes = rig.kernel.lock().unwrap().http_routes();
         assert_eq!(routes.port_for_test(host), Some(4000));
         assert_eq!(

@@ -2118,7 +2118,8 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
     match command {
         Command::Store => serde_json::to_string(&HelperStore::configured(settings.store.clone()))
             .map_err(|error| error.to_string()),
-        Command::Workspace(command) => workspace::execute(settings, command),
+        Command::Workspace(command) => workspace::execute(settings, command)
+            .map_err(workspace::ExternalLaunchError::into_inner),
         Command::NetUp {
             pool,
             subnet,

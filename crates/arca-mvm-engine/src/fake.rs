@@ -56,6 +56,7 @@ struct World {
     workspace_starts: Vec<WorkspaceStart>,
     workspace_update_checks: Vec<String>,
     workspace_storage: WorkspaceStorage,
+    refuse_workspace_network: bool,
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
     gate: Option<(String, mpsc::Sender<Command>, mpsc::Receiver<()>)>,
@@ -202,6 +203,10 @@ impl FakeHelper {
 
     pub fn set_workspace_storage(&self, storage: WorkspaceStorage) {
         lock(&self.world).workspace_storage = storage;
+    }
+
+    pub fn refuse_workspace_network(&self, refuse: bool) {
+        lock(&self.world).refuse_workspace_network = refuse;
     }
 
     pub fn workspace_update_checks(&self) -> Vec<String> {
@@ -742,6 +747,9 @@ impl FakeHelper {
             }
             WorkspaceCommand::Inspect(_) => {
                 return Ok(json!({ "root": root, "running": running }).to_string());
+            }
+            WorkspaceCommand::Network(_, _) if lock(&self.world).refuse_workspace_network => {
+                return Err(LaunchError("the workspace firewall update failed".into()));
             }
             WorkspaceCommand::Network(_, _) => {}
             WorkspaceCommand::Wait(_) => {

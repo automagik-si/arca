@@ -45,15 +45,24 @@ fn main() {
         eprintln!("arca-fc-helper: refused: {why}");
         std::process::exit(2);
     }
-    match execute(&settings, &command) {
+    use arca_fc_helper::workspace::{self, EXTERNAL_LAUNCH_REFUSED, ExternalLaunchError};
+    let result = match &command {
+        Command::Workspace(cmd) => workspace::execute(&settings, cmd),
+        _ => execute(&settings, &command).map_err(ExternalLaunchError::Failed),
+    };
+    match result {
         Ok(answer) => {
             if !answer.is_empty() {
                 println!("{answer}");
             }
         }
         Err(why) => {
-            eprintln!("arca-fc-helper: {}: {why}", args[0]);
-            std::process::exit(1);
+            let code = match why {
+                ExternalLaunchError::Refused(_) => EXTERNAL_LAUNCH_REFUSED,
+                ExternalLaunchError::Failed(_) => 1,
+            };
+            eprintln!("arca-fc-helper: {}: {}", args[0], why.into_inner());
+            std::process::exit(code);
         }
     }
 }

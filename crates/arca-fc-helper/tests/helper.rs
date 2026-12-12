@@ -186,7 +186,11 @@ esac
         let output = run(args);
         assert_eq!(
             output.status.code(),
-            Some(1),
+            Some(if matches!(args[0], "boot-device" | "restore") {
+                arca_fc_helper::workspace::EXTERNAL_LAUNCH_REFUSED
+            } else {
+                1
+            }),
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
