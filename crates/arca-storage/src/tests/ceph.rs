@@ -321,6 +321,82 @@ fn upgrading_an_unmarked_mirror_requires_authorization_and_rolls_back_a_failed_s
 }
 
 #[test]
+fn lease_expiry_during_owner_stamp_demotes_the_promoted_image() {
+    struct ExpireOnStamp {
+        commands: Arc<FakeCommandRunner>,
+        clock: Arc<FakeClock>,
+    }
+    impl CommandRunner for ExpireOnStamp {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, StorageError> {
+            let output = self.commands.run(program, args)?;
+            if args.ends_with(OWNER) {
+                self.clock.set(NOW + TTL + 1);
+            }
+            Ok(output)
+        }
+    }
+
+    let id = volume("vm");
+    let mut info: serde_json::Value = serde_json::from_str(SECONDARY_INFO).unwrap();
+    info["features"] = serde_json::json!(["exclusive-lock"]);
+    let info = info.to_string();
+    let commands = FakeCommandRunner::new([
+        Invocation::ok("rbd", &scoped(INFO), &info),
+        Invocation::ok("rbd", &cluster(MAPPINGS), "[]"),
+        Invocation::ok("rbd", &scoped(METADATA), ""),
+        Invocation::ok("rbd", &scoped(INFO), &info),
+        Invocation::ok("rbd", &scoped(&["mirror", "image", "promote", "ws-vm"]), ""),
+        Invocation::ok("rbd", &scoped(OWNER), ""),
+        Invocation::ok("rbd", &scoped(&["mirror", "image", "demote", "ws-vm"]), ""),
+    ]);
+    let clock = Arc::new(FakeClock::new(NOW));
+    let backend = CephRbdBackend::new(
+        config(true),
+        authority(2, clock.clone(), Arc::new(MemoryEpochStore::default())),
+        Arc::new(ExpireOnStamp {
+            commands: commands.clone(),
+            clock,
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        backend.attach_primary(&id, &lease(&id, 1, 2, None)),
+        Err(StorageError::LeaseExpired)
+    ));
+    commands.assert_complete();
+}
+
+#[test]
+fn failed_map_or_invalid_device_after_promotion_unmaps_before_demotion() {
+    let id = volume("vm");
+    for map in [
+        Invocation::failed("rbd", &scoped(&["map", "ws-vm"])),
+        Invocation::ok("rbd", &scoped(&["map", "ws-vm"]), "invalid device"),
+    ] {
+        let runner = FakeCommandRunner::new([
+            Invocation::ok("rbd", &scoped(INFO), SECONDARY_INFO),
+            Invocation::ok("rbd", &cluster(MAPPINGS), "[]"),
+            Invocation::ok("rbd", &scoped(METADATA), STAMPED),
+            Invocation::ok("rbd", &scoped(INFO), SECONDARY_INFO),
+            Invocation::ok("rbd", &scoped(&["mirror", "image", "promote", "ws-vm"]), ""),
+            map,
+            Invocation::ok("rbd", &cluster(MAPPINGS), MAPPED),
+            Invocation::ok("rbd", &cluster(&["unmap", "/dev/rbd7"]), ""),
+            Invocation::ok("rbd", &cluster(MAPPINGS), "[]"),
+            Invocation::ok("rbd", &scoped(&["mirror", "image", "demote", "ws-vm"]), ""),
+        ]);
+        let error = backend(config(true), runner.clone())
+            .attach_primary(&id, &lease(&id, 1, 2, None))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StorageError::CommandFailed { .. } | StorageError::InvalidResponse(_)
+        ));
+        runner.assert_complete();
+    }
+}
+
+#[test]
 fn bootstrap_never_forces_and_bad_device_paths_consume_the_accepted_epoch() {
     let id = volume("vm");
     let lease = lease(&id, 1, 2, None);

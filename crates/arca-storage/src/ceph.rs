@@ -186,6 +186,21 @@ impl CephRbdBackend {
         Ok(path)
     }
 
+    fn unmap_image(&self, image: &str) -> Result<(), StorageError> {
+        if let Some(path) = self.mapped_device(image)? {
+            self.command(
+                "rbd",
+                &["unmap", path.to_str().expect("validated ASCII path")],
+            )?;
+            if self.mapped_device(image)?.is_some() {
+                return Err(StorageError::InvalidResponse(
+                    "RBD image is still mapped after unmap",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn mirror_status(&self, image: &str) -> Result<MirrorStatus, StorageError> {
         let status: MirrorStatus =
             self.rbd_json(&["mirror", "image", "status", image, "--format", "json"])?;
@@ -348,43 +363,38 @@ impl StorageBackend for CephRbdBackend {
             }
             self.rbd(&args)?;
         }
-        self.authority.check_time(lease)?;
-        if stamp {
-            if let Err(error) =
-                self.rbd(&["image-meta", "set", &image, "arca.owner", "arca-storage"])
-            {
-                return Err(if promote {
-                    with_rollback(
-                        error,
-                        self.rbd(&["mirror", "image", "demote", &image]).map(|_| ()),
-                    )
-                } else {
-                    error
-                });
-            }
+        let mut may_be_mapped = mapped.is_some();
+        let attach = (|| {
             self.authority.check_time(lease)?;
-        }
-        if let Some(path) = mapped {
-            return Ok(path);
-        }
-        let device = self.rbd(&["map", &image])?;
-        device_path(device.strip_suffix('\n').unwrap_or(&device))
+            if stamp {
+                self.rbd(&["image-meta", "set", &image, "arca.owner", "arca-storage"])?;
+                self.authority.check_time(lease)?;
+            }
+            if let Some(path) = mapped {
+                return Ok(path);
+            }
+            may_be_mapped = true;
+            let device = self.rbd(&["map", &image])?;
+            device_path(device.strip_suffix('\n').unwrap_or(&device))
+        })();
+        attach.map_err(|mut error| {
+            if promote {
+                if may_be_mapped {
+                    error = with_rollback(error, self.unmap_image(&image));
+                }
+                error = with_rollback(
+                    error,
+                    self.rbd(&["mirror", "image", "demote", &image]).map(drop),
+                );
+            }
+            error
+        })
     }
 
     fn demote_secondary(&self, id: &VolumeId) -> Result<(), StorageError> {
         let _guard = self.lock()?;
         let image = self.image(id);
-        if let Some(path) = self.mapped_device(&image)? {
-            self.command(
-                "rbd",
-                &["unmap", path.to_str().expect("validated ASCII path")],
-            )?;
-            if self.mapped_device(&image)?.is_some() {
-                return Err(StorageError::InvalidResponse(
-                    "RBD image is still mapped after unmap",
-                ));
-            }
-        }
+        self.unmap_image(&image)?;
         if self.config.mirror_interval.is_some() {
             self.rbd(&["mirror", "image", "demote", &image])?;
         }

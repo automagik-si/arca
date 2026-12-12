@@ -62,14 +62,22 @@ pub(crate) enum PendingRoute {
 #[derive(Clone, Default)]
 pub(crate) struct RouteRecovery {
     pub(crate) services: Vec<String>,
-    pub(crate) sync_rollback: bool,
+    pub(crate) rollback: Option<Vec<RouteBeforeChange>>,
+}
+
+/// Restore only this hostname on the same service, preserving later independent edits.
+#[derive(Clone)]
+pub(crate) struct RouteBeforeChange {
+    pub(crate) entry_id: String,
+    pub(crate) service_id: String,
+    pub(crate) route: Option<crate::route::WorkloadRoute>,
 }
 
 impl RouteRecovery {
     pub(crate) fn workspace(id: String) -> Self {
         Self {
             services: vec![id],
-            sync_rollback: false,
+            rollback: None,
         }
     }
 }

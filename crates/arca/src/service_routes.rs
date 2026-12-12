@@ -9,8 +9,7 @@
 //! Route writes take a doctor token or run from a proposal the owner approved (`action_propose`).
 //! Configuring the tailnet listener takes a doctor token. `route_list` is a read.
 use super::*;
-use crate::desired_store::EntryChange;
-use crate::kernel::{PendingRoute, RouteRecovery};
+use crate::kernel::{PendingRoute, RouteBeforeChange, RouteRecovery};
 use crate::route::{self, CloudflareIngress, EdgeRecord, Reach, Route, TailnetEdge};
 use crate::service::{ServiceConfig, ServiceGrant};
 use arca_incus::exec::{ExecCommand, ServiceFile};
@@ -66,7 +65,7 @@ impl ServiceHandler {
             (kernel.entries().to_vec(), kernel.workloads.clone())
         };
         let tenant = tenants::tenant_arg(&self.cfg, args, &entries)?;
-        let records = service_entries(&entries);
+        let mut records = service_entries(&entries);
         if listing {
             let mut routes = Vec::new();
             for (_, config) in &records {
@@ -107,6 +106,22 @@ impl ServiceHandler {
         let tenant = tenant
             .ok_or_else(|| CallError::Invalid("tenant is required for standalone routes".into()))?;
         let host = hostname_arg(args)?;
+        let target = |cfg: &ServiceConfig| {
+            cfg.tenant
+                .as_ref()
+                .is_some_and(|owner| owner.id == tenant.id)
+                && cfg.project == tenant.project
+                && args["instance"]
+                    .as_str()
+                    .is_some_and(|name| cfg.name == name || cfg.instance == name)
+                && crate::http_ingress::eligible(cfg)
+        };
+        let affected = records
+            .iter()
+            .filter(|(_, cfg)| cfg.workload_routes.contains_key(&host) || target(cfg))
+            .map(|(_, cfg)| cfg.entry_id())
+            .collect::<Vec<_>>();
+        self.recover_standalone_routes(&host, &affected, &mut records)?;
         let collision =
             || service_refused("the hostname is already owned by another tenant or a node route");
         if records.iter().any(|(_, cfg)| {
@@ -133,10 +148,6 @@ impl ServiceHandler {
             previous = Some(cfg);
         }
 
-        let mut affected = previous
-            .iter()
-            .map(|cfg| cfg.entry_id())
-            .collect::<Vec<_>>();
         let mut updates = Vec::new();
         let mut reply = if self.verb == "route_remove" {
             if let Some(before) = previous {
@@ -159,15 +170,7 @@ impl ServiceHandler {
                         .into(),
                 ));
             }
-            let instance = args["instance"].as_str().ok_or_else(internal)?;
-            let mut matching = records.iter().filter(|(_, cfg)| {
-                cfg.tenant
-                    .as_ref()
-                    .is_some_and(|owner| owner.id == tenant.id)
-                    && cfg.project == tenant.project
-                    && (cfg.name == instance || cfg.instance == instance)
-                    && crate::http_ingress::eligible(cfg)
-            });
+            let mut matching = records.iter().filter(|(_, cfg)| target(cfg));
             let (_, before) = matching.next().ok_or_else(|| {
                 service_not_found("no routable Firecracker instance in this tenant")
             })?;
@@ -177,7 +180,6 @@ impl ServiceHandler {
                 ));
             }
             before.ensure_not_removing().map_err(service_refused)?;
-            affected.push(before.entry_id());
             let port = args["port"]
                 .as_u64()
                 .and_then(|port| u16::try_from(port).ok())
@@ -203,7 +205,6 @@ impl ServiceHandler {
             }
             standalone_row(&host, before, port, workloads.as_deref())
         };
-        self.recover_standalone_routes(&host, &affected, &records)?;
         self.save_standalone_routes(&host, updates)?;
         reply["edge"] = json!({"name":"arca-link", "address":crate::http_ingress::ALPN});
         reply["applied"] = json!(true);
@@ -215,7 +216,7 @@ impl ServiceHandler {
         &self,
         host: &str,
         affected: &[String],
-        records: &[(Entry, ServiceConfig)],
+        records: &mut Vec<(Entry, ServiceConfig)>,
     ) -> Result<(), CallError> {
         let pending = {
             let kernel = lock(&self.kernel)?;
@@ -245,26 +246,26 @@ impl ServiceHandler {
         if pending.is_empty() {
             return Ok(());
         }
-        let workspaces = records
+        let affected_workspace = |cfg: &ServiceConfig| {
+            cfg.backend.is_some()
+                && pending
+                    .iter()
+                    .any(|(_, recovery)| recovery.services.contains(&cfg.entry_id()))
+        };
+        let _starts = records
             .iter()
-            .filter(|(_, cfg)| {
-                cfg.backend.is_some()
-                    && pending
-                        .iter()
-                        .any(|(_, recovery)| recovery.services.contains(&cfg.entry_id()))
-            })
-            .map(|(_, cfg)| cfg)
-            .collect::<Vec<_>>();
-        let _starts = workspaces
-            .iter()
-            .map(|cfg| crate::workspace::start_lock(&self.cfg, cfg))
+            .filter(|(_, cfg)| affected_workspace(cfg))
+            .map(|(_, cfg)| crate::workspace::start_lock(&self.cfg, cfg))
             .collect::<Result<Vec<_>, _>>()?;
         {
             let mut kernel = lock(&self.kernel)?;
-            // Only a pending transaction can have an unconfirmed rollback rename.
-            let sync_rollback = pending.iter().any(|(_, recovery)| recovery.sync_rollback);
             if kernel.desired_disk_differs()
-                || (sync_rollback && kernel.restore_desired_disk().is_err())
+                || pending.iter().any(|(key, recovery)| {
+                    if let (PendingRoute::Host(host), Some(prior)) = (key, &recovery.rollback) {
+                        return !self.restore_route(&mut kernel, host, prior, true);
+                    }
+                    false
+                })
             {
                 let mut ids = affected.to_vec();
                 ids.extend(
@@ -281,15 +282,14 @@ impl ServiceHandler {
                     .services = ids;
                 return Err(standalone_unresolved());
             }
-            if sync_rollback {
-                for (key, _) in &pending {
-                    if let Some(recovery) = kernel.unresolved_routes.get_mut(key) {
-                        recovery.sync_rollback = false;
-                    }
+            for (key, _) in &pending {
+                if let Some(recovery) = kernel.unresolved_routes.get_mut(key) {
+                    recovery.rollback = None;
                 }
             }
+            *records = service_entries(kernel.entries());
         }
-        for cfg in workspaces {
+        for (_, cfg) in records.iter().filter(|(_, cfg)| affected_workspace(cfg)) {
             crate::workspace::sync_network(&self.cfg, cfg, None)
                 .map_err(|_| standalone_unresolved())?;
         }
@@ -298,6 +298,47 @@ impl ServiceHandler {
             kernel.unresolved_routes.remove(&host);
         }
         Ok(())
+    }
+
+    fn restore_route(
+        &self,
+        kernel: &mut Kernel,
+        host: &str,
+        prior: &[RouteBeforeChange],
+        confirm_write: bool,
+    ) -> bool {
+        let mut changes = Vec::new();
+        for (entry, mut cfg) in service_entries(kernel.entries()) {
+            let Some(old) = prior.iter().find(|old| {
+                old.entry_id == entry.id.0 && old.service_id == kernel.service_id(&entry.id, &cfg)
+            }) else {
+                continue;
+            };
+            if cfg.workload_routes.get(host) == old.route.as_ref() {
+                continue;
+            }
+            if let Some(route) = &old.route {
+                cfg.workload_routes.insert(host.into(), route.clone());
+            } else {
+                cfg.workload_routes.remove(host);
+            }
+            let Ok(change) = service_wiring::change(&cfg) else {
+                return false;
+            };
+            changes.push(change);
+        }
+        if changes.is_empty() {
+            return (!confirm_write && !kernel.desired_disk_differs())
+                || kernel.restore_desired_disk().is_ok();
+        }
+        let ids = prior
+            .iter()
+            .map(|old| old.entry_id.as_str())
+            .collect::<Vec<_>>();
+        kernel
+            .propose(changes, (self.clock)())
+            .is_ok_and(|outcomes| !service_wiring::failed_for(&outcomes, &ids))
+            && !kernel.desired_disk_differs()
     }
 
     fn save_standalone_routes(
@@ -327,20 +368,19 @@ impl ServiceHandler {
             .map(|(_, cfg)| cfg.entry_id())
             .collect::<Vec<_>>();
         let record_ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
-        let prior = {
+        {
             let mut kernel = lock(&self.kernel)?;
             if kernel.desired_disk_differs() {
                 kernel.unresolved_routes.insert(
                     PendingRoute::Host(host.into()),
                     RouteRecovery {
                         services: ids,
-                        sync_rollback: false,
+                        rollback: None,
                     },
                 );
                 return Err(standalone_unresolved());
             }
-            kernel.entries().to_vec()
-        };
+        }
         let ports = |config: &ServiceConfig| {
             config
                 .workload_routes
@@ -380,21 +420,21 @@ impl ServiceHandler {
             Ok(())
         })();
         if let Err(error) = result {
-            let confirmed = {
+            let (prior, confirmed) = {
                 let mut kernel = lock(&self.kernel)?;
-                let restored = if kernel.entries() == prior {
-                    !kernel.desired_disk_differs() || kernel.restore_desired_disk().is_ok()
-                } else {
-                    let inverse = prior
-                        .into_iter()
-                        .filter(|entry| record_ids.contains(&entry.id.0.as_str()))
-                        .map(EntryChange::Put)
-                        .collect();
-                    kernel
-                        .propose(inverse, (self.clock)())
-                        .is_ok_and(|outcomes| !service_wiring::failed_for(&outcomes, &record_ids))
-                };
-                restored && !kernel.desired_disk_differs()
+                let prior: Vec<_> = updates
+                    .iter()
+                    .map(|(old, _)| {
+                        let entry = EntryId(old.entry_id());
+                        RouteBeforeChange {
+                            service_id: kernel.service_id(&entry, old),
+                            entry_id: entry.0,
+                            route: old.workload_routes.get(host).cloned(),
+                        }
+                    })
+                    .collect();
+                let confirmed = self.restore_route(&mut kernel, host, &prior, false);
+                (prior, confirmed)
             };
             let mut network_restored = true;
             for (old, _) in workspaces {
@@ -412,7 +452,7 @@ impl ServiceHandler {
                 PendingRoute::Host(host.into()),
                 RouteRecovery {
                     services: ids,
-                    sync_rollback: !confirmed,
+                    rollback: (!confirmed).then_some(prior),
                 },
             );
             return Err(standalone_unresolved());

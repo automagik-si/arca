@@ -52,6 +52,7 @@ struct World {
     fail_ends: u32,
     not_ready: u32,
     fail_app_starts: u32,
+    drain_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     app_starts: Vec<(String, AppStart)>,
     workspace_starts: Vec<WorkspaceStart>,
     workspace_update_checks: Vec<String>,
@@ -192,6 +193,14 @@ impl FakeHelper {
         lock(&self.world).fail_app_starts = count;
     }
 
+    /// Hold the next guest Drain reply until the sender is dropped.
+    pub fn pause_app_drain(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, draining) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        lock(&self.world).drain_gate = Some((reached, paused));
+        (draining, resume)
+    }
+
     /// Every app start a fake app guest took, by jail.
     pub fn app_starts(&self) -> Vec<(String, AppStart)> {
         lock(&self.world).app_starts.clone()
@@ -249,6 +258,7 @@ impl FakeHelper {
         world.fail_boots = 0;
         world.fail_ends = 0;
         world.gate = None;
+        world.drain_gate = None;
         world.panic_end = None;
     }
 
@@ -613,6 +623,11 @@ impl Guest for FakeAgent {
     }
 
     fn app_drain(&self) -> Result<(), String> {
+        let gate = lock(&self.world).drain_gate.take();
+        if let Some((reached, paused)) = gate {
+            let _ = reached.send(());
+            let _ = paused.recv();
+        }
         self.state().started = false;
         Ok(())
     }

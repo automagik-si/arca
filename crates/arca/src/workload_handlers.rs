@@ -1804,7 +1804,7 @@ impl ServiceHandler {
         // update wrote before changing anything keeps its routes off, whoever syncs, until the old record is confirmed
         // back. It is written again, so the rollback never relies on a marker a failed removal may have taken away.
         let remarked = node.suppress_routes(&id).err();
-        let stopped = node.stop_app(&id);
+        let stopped = node.stop_app_for_rollback(&id);
         journal.step(
             "stop",
             stopped.is_ok(),
@@ -4025,6 +4025,52 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_rollback_waits_for_the_timed_out_stop_and_restores_the_pinned_app() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let approved = rig
+            .approve(
+                &rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST}))
+                    .unwrap(),
+            )
+            .unwrap();
+        let executor = ActionExecutor::new(rig.handlers.iter().cloned());
+        let (reached, resume) = rig.helper.gate("end");
+        let update = tokio::task::spawn_blocking(move || {
+            executor.run_as(
+                &approved.action,
+                &approved.args,
+                &approved.grant,
+                APPROVED_CALLER,
+            )
+        });
+        tokio::task::block_in_place(|| reached.recv_timeout(Duration::from_secs(3))).unwrap();
+        tokio::time::timeout(Duration::from_secs(17), async {
+            while !steps(&rig.journal()).contains(&("stop".into(), false)) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // End is still held after the failed stop was journalled and rollback began.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(resume);
+        let answer = tokio::time::timeout(Duration::from_secs(3), update)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(answer, Err(CallError::Refused { ref code, .. }) if code == "rolled_back"),
+            "{answer:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert!(rig.pinned(&before));
+        assert!(!rig.marked(&before.entry_id()));
+        assert!(rig.node.router.unregister("workit.example.com"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pinned_rollback_whose_old_record_cannot_be_written_stops_the_old_version_again() {
         let rig = update_rig();
         let before = rig.add_app(true);
@@ -6160,6 +6206,7 @@ mod tests {
             assert!(head(&mut upload_upstream).await.starts_with(b"POST / "));
             assert_eq!(upload_upstream.read_u8().await.unwrap(), b'x');
 
+            let (draining, allow_drain) = rig.helper.pause_app_drain();
             let restart = rig.handler("instance_restart");
             let restart_args = target.clone();
             let started = tokio::time::Instant::now();
@@ -6173,6 +6220,8 @@ mod tests {
                 panic!("tenant restart was held by open ingress streams after the grace period");
             }
             assert_eq!(restarted.unwrap().unwrap().unwrap()["status"], "running");
+            draining.try_recv().expect("the guest received Drain before End");
+            drop(allow_drain);
             assert!(started.elapsed() >= Duration::from_secs(10));
             assert!(rig.kernel.lock().unwrap().write_gate().try_lock().is_ok());
             sse.read_to_end(&mut buffered).await.unwrap();
@@ -6968,10 +7017,7 @@ mod tests {
         crate::workspace::TEST_HELPER.set(None);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn standalone_workspace_route_rename_fault_restores_signed_record_and_firewall() {
-        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
-
+    fn running_route_workspace() -> (UpdateRig, Value, Caller) {
         let rig = zero_rig(zero_policy(), true);
         write_workspace_template(&rig);
         crate::workspace::TEST_HELPER.set(Some(rig.helper.clone()));
@@ -6989,6 +7035,70 @@ mod tests {
         );
         let power = json!({"tenant":TENANT_A,"service":"workspace"});
         rig.result("instance_start", power.clone(), &tenant);
+        (rig, power, tenant)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn route_recovery_retries_the_refused_adds_inverse_before_evaluating_remove() {
+        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
+        let (rig, power, tenant) = running_route_workspace();
+        let who = doctor();
+        let add = |host, port| json!({"hostname":host,"tenant":TENANT_A,"instance":"workspace","port":port});
+        rig.result("route_add", add("prior.example.com", 4000), &who);
+        let refused = "refused.example.com";
+        let temp = rig.cfg.state_dir.join("desired.json.tmp");
+        rig.helper.refuse_workspace_network(true);
+        let (reached, resume) = rig.helper.gate("workspace");
+        let error = std::thread::scope(|scope| {
+            let temp = &temp;
+            scope.spawn(move || {
+                // Inspect precedes the firewall grant, after the forward document was saved.
+                reached.recv_timeout(Duration::from_secs(3)).unwrap();
+                fs::create_dir(temp).unwrap();
+                drop(resume);
+            });
+            rig.call("route_add", add(refused, 4001), &who).unwrap_err()
+        });
+        assert!(error.refusal().unwrap().1.contains("unresolved"));
+        let id = service::entry_id(Some(TENANT_A), "workspace");
+        assert_eq!(rig.record_of(&id).workload_routes[refused].port, 4001);
+        assert!(!rig.kernel.lock().unwrap().desired_disk_differs());
+        fs::remove_dir(temp).unwrap();
+        rig.helper.refuse_workspace_network(false);
+        let calls = rig.helper.commands().len();
+        let removed = rig.result(
+            "route_remove",
+            json!({"tenant":TENANT_A,"hostname":refused}),
+            &who,
+        );
+        assert_eq!(removed["removed"], false);
+        let routes = rig.record_of(&id).workload_routes;
+        assert!(!routes.contains_key(refused));
+        assert_eq!(routes["prior.example.com"].port, 4000);
+        assert!(!rig.kernel.lock().unwrap().desired_disk_differs());
+        let ports: Vec<_> = rig
+            .helper
+            .commands()
+            .into_iter()
+            .skip(calls)
+            .filter_map(|command| match command {
+                Command::Workspace(WorkspaceCommand::Network(_, rules)) => {
+                    Some(rules.routed_tcp_ports)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ports, [vec![4000]]);
+        assert!(rig.kernel.lock().unwrap().unresolved_routes.is_empty());
+        rig.result("instance_stop", power, &tenant);
+        crate::workspace::TEST_HELPER.set(None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standalone_workspace_route_rename_fault_restores_signed_record_and_firewall() {
+        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
+
+        let (rig, power, tenant) = running_route_workspace();
 
         let who = doctor();
         let host = "workspace.example.com";

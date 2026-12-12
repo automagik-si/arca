@@ -216,7 +216,7 @@ pub(crate) struct Workloads {
 }
 
 enum StopState {
-    Running,
+    Running(tokio::sync::watch::Receiver<Result<(), String>>),
     Failed(String),
 }
 
@@ -870,7 +870,8 @@ impl Workloads {
         state.app = Some(slot);
         if let Err(refusal) = admitted() {
             state.retiring = true;
-            self.retire_app(&id, state).await?;
+            self.retire_app(&id, state, Instant::now() + CONTROL)
+                .await?;
             return Err(refusal);
         }
         self.observed_apps
@@ -892,7 +893,7 @@ impl Workloads {
             state.pinned = false;
         }
         state.retiring |= !route || failed;
-        self.retire_app(id, state).await
+        self.retire_app(id, state, Instant::now() + CONTROL).await
     }
 
     async fn release_ingress_app(&self, id: &str) -> Result<(), String> {
@@ -900,7 +901,7 @@ impl Workloads {
         let mut state = live.clone().lock_owned().await;
         state.leases = state.leases.saturating_sub(1);
         if state.retiring {
-            return self.retire_app(id, state).await;
+            return self.retire_app(id, state, Instant::now() + CONTROL).await;
         }
         if state.leases != 0 || state.pinned {
             return Ok(());
@@ -919,7 +920,7 @@ impl Workloads {
             if tokio::time::Instant::now() >= until {
                 state.ingress_idle_until = None;
                 if state.leases == 0 && !state.pinned {
-                    return self.retire_app(id, state).await;
+                    return self.retire_app(id, state, Instant::now() + CONTROL).await;
                 }
                 return Ok(());
             }
@@ -930,6 +931,7 @@ impl Workloads {
         &self,
         id: &str,
         mut state: tokio::sync::OwnedMutexGuard<Live>,
+        drain_until: Instant,
     ) -> Result<(), String> {
         if state.stopping || state.leases != 0 || (state.pinned && !state.retiring) {
             return Ok(());
@@ -945,7 +947,7 @@ impl Workloads {
         tokio::task::spawn_blocking(move || {
             if let Some(app) = state.app.as_ref() {
                 observed.lock().expect("observed app lock").remove(&id);
-                let _ = app.call(&Request::Drain {}, Instant::now() + CONTROL);
+                let _ = app.call(&Request::Drain {}, drain_until);
                 pool.release(app).map_err(|error| error.0)?;
                 state.app = None;
             }
@@ -989,7 +991,7 @@ impl Workloads {
 
     pub(crate) fn check_stop(&self, id: &str, can_retry: bool) -> Result<(), String> {
         match self.stops.lock().expect("app stops lock").get(id) {
-            Some(StopState::Running) => Err("the app is already stopping".into()),
+            Some(StopState::Running(_)) => Err("the app is already stopping".into()),
             Some(StopState::Failed(error)) if !can_retry => {
                 Err(format!("app teardown failed ({error}); retry the stop"))
             }
@@ -1001,18 +1003,39 @@ impl Workloads {
         self.handle.block_on(self.stop_app_after(id, CONTROL))
     }
 
+    /// The update still holds the service claim. Its rollback can join the stop it timed out on.
+    pub(crate) fn stop_app_for_rollback(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let pending = match self.stops.lock().expect("app stops lock").get(id) {
+            Some(StopState::Running(done)) => Some(done.clone()),
+            _ => None,
+        };
+        let Some(mut done) = pending else {
+            return self.stop_app(id);
+        };
+        self.handle.block_on(async {
+            tokio::time::timeout(CONTROL, done.changed())
+                .await
+                .map_err(|_| {
+                    "the app was still busy when its rollback stop deadline expired".to_string()
+                })?
+                .map_err(|_| "the app stop ended without a result".to_string())?;
+            done.borrow().clone()
+        })
+    }
+
     /// Stops the app's instance, then ends every run failed boots of it left orphaned: an app is stopped only once all
     /// are torn down.
     async fn stop_app_after(self: &Arc<Self>, id: &str, grace: Duration) -> Result<(), String> {
         let until = tokio::time::Instant::now() + grace;
         // Reserve the last third for cancelling streams, guest Drain and helper End.
         let force_at = until - grace / 3;
+        let (finished, done) = tokio::sync::watch::channel(Ok(()));
         {
             let mut stops = self.stops.lock().expect("app stops lock");
-            if matches!(stops.get(id), Some(StopState::Running)) {
+            if matches!(stops.get(id), Some(StopState::Running(_))) {
                 return Err("the app is already stopping".into());
             }
-            stops.insert(id.into(), StopState::Running);
+            stops.insert(id.into(), StopState::Running(done));
         }
         let live = self.live(id);
         let node = self.clone();
@@ -1033,7 +1056,9 @@ impl Workloads {
                 }
             }
             state.stopping = false;
-            let stopped = node.retire_app(&app_id, state).await;
+            // Split the forced teardown window between guest shutdown and helper End.
+            let drain_until = (until - grace / 6).into_std();
+            let stopped = node.retire_app(&app_id, state, drain_until).await;
             let orphans = node.end_orphans(&mut *live.lock().await).await;
             let result = stopped.and(orphans);
             let mut stops = node.stops.lock().expect("app stops lock");
@@ -1042,6 +1067,7 @@ impl Workloads {
             } else {
                 stops.remove(&app_id);
             }
+            let _ = finished.send(result.clone());
             result
         });
         if let Ok(result) = tokio::time::timeout_at(force_at, &mut stop).await {
