@@ -79,10 +79,11 @@ impl Workspace<'_> {
         if live.running {
             return Err(LaunchError("the workspace is already running".into()));
         }
-        self.command(WorkspaceCommand::Clean(self.id.into()))?;
+        self.command(WorkspaceCommand::Clean(self.id.into(), self.storage))?;
         let root = self
             .run(&WorkspaceCommand::Boot {
                 id: self.id.into(),
+                storage: self.storage,
                 kernel: self.kernel.into(),
                 rootfs: rootfs.into(),
                 network,

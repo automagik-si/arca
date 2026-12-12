@@ -80,6 +80,7 @@ pub fn link(args: &[String]) -> Result<Option<Value>, Failure> {
     }
     let mut link_config = config.link_config();
     if command == "serve" {
+        crate::http_ingress::register_forward(&config, &mut link_config);
         link_config
             .forward
             .entry("arca/mcp/1".to_string())

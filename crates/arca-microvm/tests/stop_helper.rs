@@ -58,6 +58,7 @@ fn stop_with_helper(wait_status: i32, wait_error: &str) -> (Result<StopOutcome, 
     let workspace = Workspace {
         helper: &helper,
         id: WORKSPACE_ID,
+        storage: Default::default(),
         kernel: "unused",
     };
     let result = workspace.stop().map_err(|error| error.0);

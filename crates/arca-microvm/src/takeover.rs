@@ -11,7 +11,7 @@ use arca_mvm_engine::LaunchError;
 use arca_mvm_engine::api;
 use arca_mvm_engine::helper::{
     Command, Helper, VSOCK_SOCKET, WorkspaceCommand, WorkspaceNetwork,
-    workspace::validate_block_device_path,
+    workspace::{ExternalLaunchError, validate_block_device_path},
 };
 use arca_storage::{NodeId, StorageBackend, StorageError, VolumeId};
 use arca_witness::SignedLease;
@@ -63,7 +63,7 @@ pub enum TakeoverError {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct TakeoverRollback {
     pub kill: Option<LaunchError>,
     pub clean: Option<LaunchError>,
@@ -83,7 +83,7 @@ impl TakeoverRollback {
         });
         Self {
             kill: kill.err(),
-            clean: command(WorkspaceCommand::Clean(id.into())).err(),
+            clean: command(WorkspaceCommand::Clean(id.into(), Default::default())).err(),
             demote: None,
         }
     }
@@ -229,6 +229,12 @@ pub fn execute_takeover_with(
     let storage_attach_ms = elapsed_ms(attach_started);
     let id = plan.workspace_id;
     let command = |command| helper.run(&Command::Workspace(command));
+    let mut jail_may_exist = false;
+    let launch_external = |cmd, jail: &mut bool| {
+        let result = helper.launch_external(cmd);
+        *jail = !matches!(result, Err(ExternalLaunchError::Refused(_)));
+        result.map_err(ExternalLaunchError::into_inner)
+    };
     let launch = (|| -> Result<_, TakeoverError> {
         validate_block_device_path(&device).map_err(LaunchError)?;
         let mut launch_agent = |root: PathBuf, vm_started| {
@@ -240,12 +246,15 @@ pub fn execute_takeover_with(
         let mut restore = |key| {
             let vm_started = Instant::now();
             let root = (|| {
-                let answer = command(WorkspaceCommand::Restore {
-                    id: id.clone(),
-                    key,
-                    device: device.clone(),
-                    network: plan.network.clone(),
-                })?;
+                let answer = launch_external(
+                    WorkspaceCommand::Restore {
+                        id: id.clone(),
+                        key,
+                        device: device.clone(),
+                        network: plan.network.clone(),
+                    },
+                    &mut jail_may_exist,
+                )?;
                 let root = helper_response::<Inspection>(&answer)?.root;
                 restore_from_snapshot_with(vm, &root, &id)?;
                 Ok::<_, LaunchError>(root)
@@ -272,6 +281,9 @@ pub fn execute_takeover_with(
                     }
                     Err(TakeoverAgentError::Unclassified(error)) => return Err(error.into()),
                     Err(TakeoverAgentError::BeforeMount(cause)) => {
+                        if !jail_may_exist {
+                            return Err(cause.into());
+                        }
                         let rollback = TakeoverRollback::stop_jail(&command, &id);
                         if rollback.jail_cleanup_failed() {
                             return Err(TakeoverError::RollbackFailed {
@@ -289,13 +301,16 @@ pub fn execute_takeover_with(
         };
         let vm_started = Instant::now();
         let cold_boot = (|| {
-            let answer = command(WorkspaceCommand::BootDevice {
-                id: id.clone(),
-                kernel: plan.kernel,
-                rootfs: plan.rootfs,
-                device: device.clone(),
-                network: plan.network,
-            })?;
+            let answer = launch_external(
+                WorkspaceCommand::BootDevice {
+                    id: id.clone(),
+                    kernel: plan.kernel,
+                    rootfs: plan.rootfs,
+                    device: device.clone(),
+                    network: plan.network,
+                },
+                &mut jail_may_exist,
+            )?;
             let root = helper_response::<Inspection>(&answer)?.root;
             crate::boot::boot_with(vm, &root, &id, &plan.identity)?;
             Ok::<_, LaunchError>(root)
@@ -321,7 +336,11 @@ pub fn execute_takeover_with(
         }),
         Err(error @ TakeoverError::RollbackFailed { .. }) => Err(error),
         Err(cause) => {
-            let mut rollback = TakeoverRollback::stop_jail(&command, &id);
+            let mut rollback = if jail_may_exist {
+                TakeoverRollback::stop_jail(&command, &id)
+            } else {
+                TakeoverRollback::default()
+            };
             if !rollback.jail_cleanup_failed() {
                 rollback.demote = storage.demote_secondary(&plan.volume_id).err();
             }
@@ -354,10 +373,10 @@ mod tests {
                         running.set(false);
                         Ok(String::new())
                     }
-                    WorkspaceCommand::Clean(id) if running.get() => {
+                    WorkspaceCommand::Clean(id, _) if running.get() => {
                         Err(LaunchError(format!("workspace {id} is still running")))
                     }
-                    WorkspaceCommand::Clean(_) => Ok(String::new()),
+                    WorkspaceCommand::Clean(..) => Ok(String::new()),
                     _ => panic!("unexpected helper command: {command:?}"),
                 }
             },
@@ -370,7 +389,7 @@ mod tests {
             [
                 WorkspaceCommand::Kill("test-id".into()),
                 WorkspaceCommand::Wait("test-id".into()),
-                WorkspaceCommand::Clean("test-id".into()),
+                WorkspaceCommand::Clean("test-id".into(), Default::default()),
             ]
         );
     }

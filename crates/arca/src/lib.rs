@@ -58,6 +58,7 @@ pub mod guest_secrets;
 pub mod handlers;
 pub(crate) use handlers::ingress;
 pub mod host_network;
+mod http_ingress;
 pub mod image_version;
 pub mod instance_move;
 pub mod kernel;

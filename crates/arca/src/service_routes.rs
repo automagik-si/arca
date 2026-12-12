@@ -9,6 +9,8 @@
 //! Route writes take a doctor token or run from a proposal the owner approved (`action_propose`).
 //! Configuring the tailnet listener takes a doctor token. `route_list` is a read.
 use super::*;
+use crate::desired_store::EntryChange;
+use crate::kernel::{PendingRoute, RouteBeforeChange, RouteRecovery};
 use crate::route::{self, CloudflareIngress, EdgeRecord, Reach, Route, TailnetEdge};
 use crate::service::{ServiceConfig, ServiceGrant};
 use arca_incus::exec::{ExecCommand, ServiceFile};
@@ -37,6 +39,515 @@ pub(super) fn allowed(verb: &str) -> &'static [&'static str] {
         ],
         _ => &[],
     }
+}
+
+impl ServiceHandler {
+    /// Standalone routes live on the stable service record. A tenant can move a hostname between
+    /// its services in one transaction, and removing a service removes its routes with it.
+    pub(super) fn standalone_routes(
+        &self,
+        args: &Value,
+        caller: &Caller,
+    ) -> Result<Value, CallError> {
+        if caller.limits.tenant.is_some() {
+            return Err(CallError::Forbidden {
+                verb: self.verb.into(),
+            });
+        }
+        super::workload_handlers::caller_allowed(self.verb, args, caller)?;
+        let listing = self.verb == "route_list";
+        let _write = if listing {
+            None
+        } else {
+            Some(self.writes.lock().map_err(|_| internal())?)
+        };
+        let (entries, workloads) = {
+            let kernel = lock(&self.kernel)?;
+            (kernel.entries().to_vec(), kernel.workloads.clone())
+        };
+        let tenant = tenants::tenant_arg(&self.cfg, args, &entries)?;
+        let mut records = service_entries(&entries);
+        if listing {
+            let mut routes = Vec::new();
+            for (_, config) in &records {
+                if let Some(owner) = &config.tenant {
+                    if !config.removing && tenant.as_ref().is_none_or(|scope| scope.id == owner.id)
+                    {
+                        routes.extend(config.workload_routes.iter().map(|(host, route)| {
+                            standalone_row(host, config, route.port, workloads.as_deref())
+                        }));
+                    }
+                } else if tenant.is_none() {
+                    routes.extend(
+                        config
+                            .edge
+                            .iter()
+                            .flat_map(|edge| &edge.routes)
+                            .map(Route::view),
+                    );
+                }
+            }
+            let mut edge = Value::Null;
+            if tenant.is_none()
+                && let Some(node) = &workloads
+            {
+                edge = super::workload_handlers::edge_row(node);
+                routes.extend(super::workload_handlers::workload_route_rows(
+                    node, &records,
+                ));
+            }
+            routes.sort_by(|a, b| a["hostname"].as_str().cmp(&b["hostname"].as_str()));
+            let link_routes = routes
+                .iter()
+                .filter(|row| row["tenant"].is_string())
+                .count();
+            return Ok(json!({"edge":edge, "routes":routes, "linkRoutes":link_routes}));
+        }
+
+        let tenant = tenant
+            .ok_or_else(|| CallError::Invalid("tenant is required for standalone routes".into()))?;
+        let host = hostname_arg(args)?;
+        let target = |cfg: &ServiceConfig| {
+            cfg.tenant
+                .as_ref()
+                .is_some_and(|owner| owner.id == tenant.id)
+                && cfg.project == tenant.project
+                && args["instance"]
+                    .as_str()
+                    .is_some_and(|name| cfg.name == name || cfg.instance == name)
+                && crate::http_ingress::eligible(cfg)
+        };
+        let affected = records
+            .iter()
+            .filter(|(_, cfg)| cfg.workload_routes.contains_key(&host) || target(cfg))
+            .map(|(_, cfg)| cfg.entry_id())
+            .collect::<Vec<_>>();
+        if recover_standalone_routes(
+            &self.cfg,
+            &self.kernel,
+            Some(&host),
+            &affected,
+            (self.clock)(),
+        )? {
+            records = service_entries(lock(&self.kernel)?.entries());
+        }
+        let collision =
+            || service_refused("the hostname is already owned by another tenant or a node route");
+        if records.iter().any(|(_, cfg)| {
+            cfg.edge
+                .as_ref()
+                .is_some_and(|edge| edge.find(&host).is_some())
+        }) {
+            return Err(collision());
+        }
+        let mut previous = None;
+        for (_, cfg) in records
+            .iter()
+            .filter(|(_, cfg)| cfg.workload_routes.contains_key(&host))
+        {
+            if cfg.project != tenant.project
+                || cfg
+                    .tenant
+                    .as_ref()
+                    .is_none_or(|owner| owner.id != tenant.id)
+                || previous.is_some()
+            {
+                return Err(collision());
+            }
+            previous = Some(cfg);
+        }
+
+        let mut updates = Vec::new();
+        let mut reply = if self.verb == "route_remove" {
+            if let Some(before) = previous {
+                let mut after = before.clone();
+                after.workload_routes.remove(&host);
+                updates.push((before, after));
+            }
+            json!({"hostname":host, "url":format!("http://{host}/"), "removed":previous.is_some()})
+        } else {
+            if args.get("reach").is_some_and(|reach| reach != "private")
+                || route::adopt_unmanaged_dns(args).map_err(CallError::Invalid)?
+            {
+                return Err(service_refused(
+                    "standalone routes require private reach without DNS adoption; use the arca/http/1 link",
+                ));
+            }
+            if args.get("project").is_some() || args.get("pathPrefix").is_some() {
+                return Err(CallError::Invalid(
+                    "standalone routes take tenant and instance, and serve the whole hostname"
+                        .into(),
+                ));
+            }
+            let mut matching = records.iter().filter(|(_, cfg)| target(cfg));
+            let (_, before) = matching.next().ok_or_else(|| {
+                service_not_found("no routable Firecracker instance in this tenant")
+            })?;
+            if matching.next().is_some() {
+                return Err(service_refused(
+                    "the service name is ambiguous in this tenant",
+                ));
+            }
+            before.ensure_not_removing().map_err(service_refused)?;
+            let port = args["port"]
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port != 0)
+                .ok_or_else(|| CallError::Invalid("invalid route port".into()))?;
+            if before.backend.is_none() {
+                super::workload_handlers::require_app_route_port(before, port)?;
+            }
+            if let Some(old) = previous.filter(|old| old.entry_id() != before.entry_id()) {
+                let mut after = old.clone();
+                after.workload_routes.remove(&host);
+                updates.push((old, after));
+            }
+            let route = crate::route::WorkloadRoute {
+                port,
+                path_prefix: "/".into(),
+                reach: Reach::Private,
+            };
+            if before.workload_routes.get(&host) != Some(&route) {
+                let mut after = before.clone();
+                after.workload_routes.insert(host.clone(), route);
+                updates.push((before, after));
+            }
+            standalone_row(&host, before, port, workloads.as_deref())
+        };
+        self.save_standalone_routes(&host, updates)?;
+        reply["edge"] = json!({"name":"arca-link", "address":crate::http_ingress::ALPN});
+        reply["applied"] = json!(true);
+        reply["reloaded"] = json!(true);
+        Ok(reply)
+    }
+
+    fn save_standalone_routes(
+        &self,
+        host: &str,
+        updates: Vec<(&ServiceConfig, ServiceConfig)>,
+    ) -> Result<(), CallError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let changes = updates
+            .iter()
+            .map(|(_, cfg)| service_wiring::change(cfg))
+            .collect::<Result<_, _>>()?;
+        // Serialize with boot and stop. Before publishing, keep only ports allowed by
+        // both versions. Open any new ports after confirming the signed document.
+        let workspaces = updates
+            .iter()
+            .filter(|(_, cfg)| cfg.backend.is_some())
+            .collect::<Vec<_>>();
+        let _starts = workspaces
+            .iter()
+            .map(|(cfg, _)| crate::workspace::start_lock(&self.cfg, cfg))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ids = updates
+            .iter()
+            .map(|(_, cfg)| cfg.entry_id())
+            .collect::<Vec<_>>();
+        let record_ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let key = PendingRoute::Host(host.into());
+        let prior = {
+            let mut kernel = lock(&self.kernel)?;
+            if kernel.desired_disk_differs() {
+                kernel.unresolved_routes.insert(
+                    PendingRoute::Host(host.into()),
+                    RouteRecovery {
+                        services: ids,
+                        rollback: None,
+                    },
+                );
+                return Err(standalone_unresolved());
+            }
+            let prior: Vec<_> = updates
+                .iter()
+                .map(|(old, _)| {
+                    let entry = EntryId(old.entry_id());
+                    RouteBeforeChange {
+                        service_id: kernel.service_id(&entry, old),
+                        entry_id: entry.0,
+                        route: old.workload_routes.get(host).cloned(),
+                    }
+                })
+                .collect();
+            kernel
+                .unresolved_routes
+                .insert(key.clone(), RouteRecovery::inverse(prior.clone()));
+            kernel
+                .persist_route_intents(&[])
+                .map_err(|_| standalone_unresolved())?;
+            prior
+        };
+        let ports = |config: &ServiceConfig| {
+            config
+                .workload_routes
+                .values()
+                .map(|route| route.port)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let result = (|| {
+            for (old, new) in &workspaces {
+                let new_ports = ports(new);
+                if !ports(old).is_subset(&new_ports) {
+                    let mut restricted = (*old).clone();
+                    restricted
+                        .workload_routes
+                        .retain(|_, route| new_ports.contains(&route.port));
+                    crate::workspace::sync_network(&self.cfg, &restricted, None)?;
+                }
+            }
+            {
+                let mut kernel = lock(&self.kernel)?;
+                let outcomes = kernel
+                    .propose(changes, (self.clock)())
+                    .map_err(|error| service_wiring::state_not_saved(self.verb, &error))?;
+                if kernel.desired_disk_differs()
+                    || service_wiring::failed_for(&outcomes, &record_ids)
+                {
+                    return Err(service_refused(
+                        "the standalone route record did not reconcile",
+                    ));
+                }
+            }
+            for (old, new) in &workspaces {
+                if !ports(new).is_subset(&ports(old)) {
+                    crate::workspace::sync_network(&self.cfg, new, None)?;
+                }
+            }
+            lock(&self.kernel)?
+                .settle_routes(std::slice::from_ref(&key))
+                .map_err(|_| standalone_unresolved())
+        })();
+        if let Err(error) = result {
+            let confirmed = restore_route(
+                &mut *lock(&self.kernel)?,
+                host,
+                &prior,
+                false,
+                (self.clock)(),
+            );
+            let mut network_restored = true;
+            for (old, _) in workspaces {
+                let mut restored = (*old).clone();
+                if !confirmed {
+                    restored.workload_routes.clear();
+                }
+                network_restored &=
+                    crate::workspace::sync_network(&self.cfg, &restored, None).is_ok();
+            }
+            if confirmed && network_restored {
+                lock(&self.kernel)?
+                    .settle_routes(&[key])
+                    .map_err(|_| standalone_unresolved())?;
+                return Err(error);
+            }
+            return Err(standalone_unresolved());
+        }
+        Ok(())
+    }
+}
+
+/// Called under the node write gate, before taking any individual workspace start lock.
+pub(crate) fn recover_standalone_routes(
+    node: &NodeConfig,
+    kernel_mutex: &Mutex<Kernel>,
+    host: Option<&str>,
+    affected: &[String],
+    now: u64,
+) -> Result<bool, CallError> {
+    let pending = {
+        let kernel = lock(kernel_mutex)?;
+        let mut services: std::collections::BTreeSet<_> = affected.iter().cloned().collect();
+        // Divergent moves can link earlier observations for different hostnames.
+        loop {
+            let pending = kernel
+                .unresolved_routes
+                .iter()
+                .filter(|(key, recovery)| {
+                    matches!(key, PendingRoute::Host(name) if Some(name.as_str()) == host)
+                        || recovery.services.iter().any(|id| services.contains(id))
+                })
+                .map(|(key, recovery)| (key.clone(), recovery.clone()))
+                .collect::<Vec<_>>();
+            let before = services.len();
+            services.extend(
+                pending
+                    .iter()
+                    .flat_map(|(_, recovery)| recovery.services.iter().cloned()),
+            );
+            if before == services.len() {
+                break pending;
+            }
+        }
+    };
+    if pending.is_empty()
+        || (host.is_none()
+            && !pending
+                .iter()
+                .any(|(_, recovery)| recovery.rollback.is_some()))
+    {
+        return Ok(false);
+    }
+    let affected_workspace = |cfg: &ServiceConfig| {
+        cfg.backend.is_some()
+            && pending
+                .iter()
+                .any(|(_, recovery)| recovery.services.contains(&cfg.entry_id()))
+    };
+    let mut records = service_entries(lock(kernel_mutex)?.entries());
+    let _starts = records
+        .iter()
+        .filter(|(_, cfg)| affected_workspace(cfg))
+        .map(|(_, cfg)| crate::workspace::start_lock(node, cfg))
+        .collect::<Result<Vec<_>, _>>()?;
+    {
+        let mut kernel = lock(kernel_mutex)?;
+        if !recover_route_inverses(&mut kernel, &pending, now) {
+            if let Some(host) = host {
+                let mut ids = affected.to_vec();
+                ids.extend(
+                    pending
+                        .iter()
+                        .flat_map(|(_, recovery)| recovery.services.iter().cloned()),
+                );
+                ids.sort_unstable();
+                ids.dedup();
+                kernel
+                    .unresolved_routes
+                    .entry(PendingRoute::Host(host.into()))
+                    .or_default()
+                    .services = ids;
+            }
+            return Err(standalone_unresolved());
+        }
+        records = service_entries(kernel.entries());
+    }
+    for (_, cfg) in records.iter().filter(|(_, cfg)| affected_workspace(cfg)) {
+        crate::workspace::sync_network(node, cfg, None).map_err(|_| standalone_unresolved())?;
+    }
+    let mut kernel = lock(kernel_mutex)?;
+    let keys = pending.into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+    kernel
+        .settle_routes(&keys)
+        .map_err(|_| standalone_unresolved())?;
+    Ok(true)
+}
+
+fn recover_route_inverses(
+    kernel: &mut Kernel,
+    pending: &[(PendingRoute, RouteRecovery)],
+    now: u64,
+) -> bool {
+    let mut inverses = pending.iter().filter_map(|(key, recovery)| match key {
+        PendingRoute::Host(host) => Some((host, recovery.rollback.as_deref()?)),
+        PendingRoute::Workspace(_) => None,
+    });
+    let mut adopted = None;
+    if kernel.desired_disk_differs() {
+        // Until an inverse accounts for the entire signed successor, leave the file intact.
+        for (host, prior) in inverses.clone() {
+            let Ok(changes) = route_inverse(kernel, host, prior) else {
+                return false;
+            };
+            if changes.is_empty() {
+                continue;
+            }
+            match kernel.adopt_renamed_inverse(changes, now) {
+                Ok(None) => continue,
+                Ok(Some(outcomes)) if route_restored(kernel, prior, &outcomes) => {
+                    adopted = Some(host);
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        if adopted.is_none() {
+            return false;
+        }
+    }
+    inverses
+        .all(|(host, prior)| Some(host) == adopted || restore_route(kernel, host, prior, true, now))
+}
+
+fn restore_route(
+    kernel: &mut Kernel,
+    host: &str,
+    prior: &[RouteBeforeChange],
+    confirm_write: bool,
+    now: u64,
+) -> bool {
+    let Ok(changes) = route_inverse(kernel, host, prior) else {
+        return false;
+    };
+    if changes.is_empty() {
+        return (!confirm_write && !kernel.desired_disk_differs())
+            || kernel.restore_desired_disk().is_ok();
+    }
+    kernel
+        .propose(changes, now)
+        .is_ok_and(|outcomes| route_restored(kernel, prior, &outcomes))
+}
+
+fn route_restored(kernel: &Kernel, prior: &[RouteBeforeChange], outcomes: &[Outcome]) -> bool {
+    let ids = prior
+        .iter()
+        .map(|old| old.entry_id.as_str())
+        .collect::<Vec<_>>();
+    !service_wiring::failed_for(outcomes, &ids) && !kernel.desired_disk_differs()
+}
+
+fn route_inverse(
+    kernel: &Kernel,
+    host: &str,
+    prior: &[RouteBeforeChange],
+) -> Result<Vec<EntryChange>, CallError> {
+    let mut changes = Vec::new();
+    for (entry, mut cfg) in service_entries(kernel.entries()) {
+        let Some(old) = prior.iter().find(|old| {
+            old.entry_id == entry.id.0 && old.service_id == kernel.service_id(&entry.id, &cfg)
+        }) else {
+            continue;
+        };
+        if cfg.workload_routes.get(host) == old.route.as_ref() {
+            continue;
+        }
+        if let Some(route) = &old.route {
+            cfg.workload_routes.insert(host.into(), route.clone());
+        } else {
+            cfg.workload_routes.remove(host);
+        }
+        changes.push(service_wiring::change(&cfg)?);
+    }
+    Ok(changes)
+}
+
+fn standalone_unresolved() -> CallError {
+    service_refused(
+        "the standalone route change is unresolved; inspect the desired state and workspace firewall before retrying",
+    )
+}
+
+fn standalone_row(
+    host: &str,
+    config: &ServiceConfig,
+    port: u16,
+    workloads: Option<&crate::workloads::Workloads>,
+) -> Value {
+    let address = if config.backend.is_some() {
+        config.ipv4.clone()
+    } else {
+        workloads
+            .and_then(|node| node.app_address(&config.entry_id()))
+            .map_or_else(String::new, |ip| ip.to_string())
+    };
+    json!({
+        "hostname":host, "url":format!("http://{host}/"), "instance":config.instance,
+        "project":config.project, "tenant":config.tenant.as_ref().map(|tenant| &tenant.id),
+        "service_id":config.id, "address":address, "port":port, "reach":"private",
+        "runtime":"firecracker",
+    })
 }
 
 fn hostname_arg(args: &Value) -> Result<String, CallError> {

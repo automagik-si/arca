@@ -19,12 +19,14 @@ use arca_router::{Activator, Operation, RouteEntry, Router, ServiceBackend};
 use axum::body::{Body, Bytes};
 use serde::Deserialize;
 use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::NodeConfig;
 use crate::kernel::Kernel;
 use crate::service::{self, Runtime, ServiceConfig};
 
 const CONTROL: Duration = Duration::from_secs(15);
+pub(crate) const APP_IDLE: Duration = Duration::from_secs(30);
 /// How long a request's wake of an idle app may take, image fetch and boot together, so a client never waits longer.
 pub(crate) const ACTIVATION: Duration = Duration::from_secs(60);
 /// How long an explicit app start has for boot and health checks after the image is ready.
@@ -197,6 +199,8 @@ pub(crate) struct Workloads {
     function: Option<Arc<Pool>>,
     state: PathBuf,
     live: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Live>>>>,
+    // Independent of the guest I/O mutex, which End may hold past the caller's deadline.
+    stops: Mutex<BTreeMap<String, StopState>>,
     // An entry represents a running app. Readers never take the guest I/O lock.
     observed_apps: Arc<Mutex<BTreeMap<String, std::net::Ipv4Addr>>>,
     registered: Mutex<BTreeSet<String>>,
@@ -205,9 +209,15 @@ pub(crate) struct Workloads {
     /// Each has a marker under `<state>/suppressed-routes`, written before the update changes anything, so a restart
     /// keeps the routes off too; it is cleared once a later write of the record is confirmed.
     suppressed: Mutex<BTreeSet<String>>,
+    ingress_streams: Mutex<BTreeMap<String, CancellationToken>>,
     listen: SocketAddr,
     pub(crate) router: Router,
     images: ImageSource,
+}
+
+enum StopState {
+    Running(tokio::sync::watch::Receiver<Result<(), String>>),
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -216,12 +226,34 @@ struct Live {
     leases: usize,
     pinned: bool,
     retiring: bool,
+    /// An explicit stop owns retirement. Lease releases only update the count.
+    stopping: bool,
+    ingress_idle_until: Option<tokio::time::Instant>,
     /// The runs of boots that failed and whose teardown failed too: no handle was kept, so [`Workloads::stop_app`] ends
     /// each before it says the app is stopped, and no boot of the app is admitted while one is left.
     orphans: Vec<OrphanToken>,
 }
 
 struct Activate(Weak<Workloads>);
+
+pub(crate) struct IngressAppLease {
+    node: Arc<Workloads>,
+    id: String,
+    pub(crate) address: std::net::Ipv4Addr,
+    pub(crate) cancel: CancellationToken,
+}
+
+impl Drop for IngressAppLease {
+    fn drop(&mut self) {
+        let node = self.node.clone();
+        let id = std::mem::take(&mut self.id);
+        self.node.handle.spawn(async move {
+            if let Err(error) = node.release_ingress_app(&id).await {
+                eprintln!("arca: could not release an HTTP ingress app: {error}");
+            }
+        });
+    }
+}
 
 /// The directory under the state directory that holds one marker per app whose routes are kept off.
 pub(crate) const SUPPRESSED_ROUTES_DIR: &str = "suppressed-routes";
@@ -316,9 +348,11 @@ impl Workloads {
             function,
             state: cfg.state_dir.clone(),
             live: Mutex::default(),
+            stops: Mutex::default(),
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
             listen: config.listen,
             router: Router::new(Arc::new(Activate(weak.clone())))
                 .with_edge_peers(config.edge_peers.clone()),
@@ -344,9 +378,11 @@ impl Workloads {
             function: None,
             state,
             live: Mutex::default(),
+            stops: Mutex::default(),
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
             listen,
             router,
             images: registry_images(),
@@ -368,9 +404,11 @@ impl Workloads {
             function: None,
             state,
             live: Mutex::default(),
+            stops: Mutex::default(),
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
             listen: "127.0.0.1:8088".parse().expect("test listen address"),
             router: Router::new(Arc::new(Activate(weak.clone()))),
             images,
@@ -423,6 +461,7 @@ impl Workloads {
         let mut current = BTreeSet::new();
         for (_, service) in crate::handlers::service_entries(kernel.entries()) {
             if service.runtime != Runtime::Firecracker
+                || service.tenant.is_some()
                 || service.removing
                 || (service.function.is_none() && !service.start)
                 || suppressed.contains(&service.entry_id())
@@ -568,10 +607,11 @@ impl Workloads {
             let _ = std::fs::remove_file(&temporary);
             return Err(failed(error));
         }
-        self.suppressed
-            .lock()
-            .expect("route suppression lock")
-            .insert(id.into());
+        {
+            let mut suppressed = self.suppressed.lock().expect("route suppression lock");
+            suppressed.insert(id.into());
+            self.cancel_ingress(id);
+        }
         #[cfg(test)]
         if fault == Some(SuppressFault::SyncAfterRename) {
             return Err(failed(std::io::Error::other("injected sync failure")));
@@ -701,6 +741,7 @@ impl Workloads {
             Budget::Shared(Instant::now() + ACTIVATION),
             false,
             None,
+            None,
         ))?;
         let live = self.live(&id);
         self.handle
@@ -714,19 +755,30 @@ impl Workloads {
         budget: Budget,
         pinned: bool,
         prepared: Option<Prepared>,
+        cancel: Option<&CancellationToken>,
     ) -> Result<IpAddr, String> {
         let id = config.entry_id();
+        self.check_stop(&id, false)?;
         let live = self.live(&id);
-        let mut state = live.lock().await;
+        let mut state = live.lock_owned().await;
         config.ensure_not_removing()?;
         let pool = self.app_pool_for(&config)?.clone();
-        if !pinned {
-            let current = self.record(&id)?;
-            current.ensure_not_removing()?;
-            if current.id != config.id || !current.start {
-                return Err("the Firecracker app is stopped or draining".into());
+        let stable_id = config.id.clone();
+        let admitted = || {
+            if !pinned {
+                let current = self.record(&id)?;
+                current.ensure_not_removing()?;
+                if current.id != stable_id
+                    || !current.start
+                    || self.is_suppressed(&id)
+                    || cancel.is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err("the Firecracker app is stopped or draining".to_string());
+                }
             }
-        }
+            Ok(())
+        };
+        admitted()?;
         if state.retiring {
             return Err("the Firecracker app is stopped or draining".into());
         }
@@ -748,6 +800,7 @@ impl Workloads {
             Some(prepared) => prepared,
             None => self.image(&spec.image, budget.image()).await?,
         };
+        admitted()?;
         // The boot's countdown starts once the image is ready.
         let deadline = budget.boot();
         #[cfg(test)]
@@ -815,6 +868,12 @@ impl Workloads {
         };
         let ip = slot.address();
         state.app = Some(slot);
+        if let Err(refusal) = admitted() {
+            state.retiring = true;
+            self.retire_app(&id, state, Instant::now() + CONTROL)
+                .await?;
+            return Err(refusal);
+        }
         self.observed_apps
             .lock()
             .expect("observed app lock")
@@ -834,7 +893,47 @@ impl Workloads {
             state.pinned = false;
         }
         state.retiring |= !route || failed;
-        if state.leases != 0 || (state.pinned && !state.retiring) {
+        self.retire_app(id, state, Instant::now() + CONTROL).await
+    }
+
+    async fn release_ingress_app(&self, id: &str) -> Result<(), String> {
+        let live = self.live(id);
+        let mut state = live.clone().lock_owned().await;
+        state.leases = state.leases.saturating_sub(1);
+        if state.retiring {
+            return self.retire_app(id, state, Instant::now() + CONTROL).await;
+        }
+        if state.leases != 0 || state.pinned {
+            return Ok(());
+        }
+        let mut until = tokio::time::Instant::now() + APP_IDLE;
+        if state.ingress_idle_until.replace(until).is_some() {
+            return Ok(());
+        }
+        loop {
+            drop(state);
+            tokio::time::sleep_until(until).await;
+            state = live.clone().lock_owned().await;
+            until = state
+                .ingress_idle_until
+                .expect("this task owns the idle timer");
+            if tokio::time::Instant::now() >= until {
+                state.ingress_idle_until = None;
+                if state.leases == 0 && !state.pinned {
+                    return self.retire_app(id, state, Instant::now() + CONTROL).await;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    async fn retire_app(
+        &self,
+        id: &str,
+        mut state: tokio::sync::OwnedMutexGuard<Live>,
+        drain_until: Instant,
+    ) -> Result<(), String> {
+        if state.stopping || state.leases != 0 || (state.pinned && !state.retiring) {
             return Ok(());
         }
         if state.app.is_none() {
@@ -847,10 +946,10 @@ impl Workloads {
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             if let Some(app) = state.app.as_ref() {
-                let _ = app.call(&Request::Drain {}, Instant::now() + CONTROL);
+                observed.lock().expect("observed app lock").remove(&id);
+                let _ = app.call(&Request::Drain {}, drain_until);
                 pool.release(app).map_err(|error| error.0)?;
                 state.app = None;
-                observed.lock().expect("observed app lock").remove(&id);
             }
             state.retiring = false;
             Ok(())
@@ -870,7 +969,7 @@ impl Workloads {
         boot: Duration,
     ) -> Result<IpAddr, String> {
         self.handle
-            .block_on(self.wake_app(config, Budget::explicit(boot), true, None))
+            .block_on(self.wake_app(config, Budget::explicit(boot), true, None, None))
     }
 
     /// Starts and pins the app from `prepared`, its image as [`Workloads::prepare_app_image`] built it: the registry is not
@@ -881,21 +980,105 @@ impl Workloads {
         prepared: Prepared,
         boot: Duration,
     ) -> Result<IpAddr, String> {
-        self.handle
-            .block_on(self.wake_app(config, Budget::explicit(boot), true, Some(prepared)))
+        self.handle.block_on(self.wake_app(
+            config,
+            Budget::explicit(boot),
+            true,
+            Some(prepared),
+            None,
+        ))
     }
 
-    pub(crate) fn stop_app(&self, id: &str) -> Result<(), String> {
+    pub(crate) fn check_stop(&self, id: &str, can_retry: bool) -> Result<(), String> {
+        match self.stops.lock().expect("app stops lock").get(id) {
+            Some(StopState::Running(_)) => Err("the app is already stopping".into()),
+            Some(StopState::Failed(error)) if !can_retry => {
+                Err(format!("app teardown failed ({error}); retry the stop"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn stop_app(self: &Arc<Self>, id: &str) -> Result<(), String> {
         self.handle.block_on(self.stop_app_after(id, CONTROL))
+    }
+
+    /// The update still holds the service claim. Its rollback can join the stop it timed out on.
+    pub(crate) fn stop_app_for_rollback(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let pending = match self.stops.lock().expect("app stops lock").get(id) {
+            Some(StopState::Running(done)) => Some(done.clone()),
+            _ => None,
+        };
+        let Some(mut done) = pending else {
+            return self.stop_app(id);
+        };
+        self.handle.block_on(async {
+            tokio::time::timeout(CONTROL, done.changed())
+                .await
+                .map_err(|_| {
+                    "the app was still busy when its rollback stop deadline expired".to_string()
+                })?
+                .map_err(|_| "the app stop ended without a result".to_string())?;
+            done.borrow().clone()
+        })
     }
 
     /// Stops the app's instance, then ends every run failed boots of it left orphaned: an app is stopped only once all
     /// are torn down.
-    async fn stop_app_after(&self, id: &str, grace: Duration) -> Result<(), String> {
-        let stopped = self.stop_instance_after(id, grace).await;
+    async fn stop_app_after(self: &Arc<Self>, id: &str, grace: Duration) -> Result<(), String> {
+        let until = tokio::time::Instant::now() + grace;
+        // Reserve the last third for cancelling streams, guest Drain and helper End.
+        let force_at = until - grace / 3;
+        let (finished, done) = tokio::sync::watch::channel(Ok(()));
+        {
+            let mut stops = self.stops.lock().expect("app stops lock");
+            if matches!(stops.get(id), Some(StopState::Running(_))) {
+                return Err("the app is already stopping".into());
+            }
+            stops.insert(id.into(), StopState::Running(done));
+        }
         let live = self.live(id);
-        let orphans = self.end_orphans(&mut *live.lock().await).await;
-        stopped.and(orphans)
+        let node = self.clone();
+        let app_id = id.to_owned();
+        let mut stop = self.handle.spawn(async move {
+            let mut state = live.clone().lock_owned().await;
+            state.pinned = false;
+            state.retiring = true;
+            state.stopping = true;
+            while state.leases != 0 {
+                drop(state);
+                node.router.reap_app(&app_id).await;
+                state = live.clone().lock_owned().await;
+                if state.leases != 0 {
+                    drop(state);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    state = live.clone().lock_owned().await;
+                }
+            }
+            state.stopping = false;
+            // Split the forced teardown window between guest shutdown and helper End.
+            let drain_until = (until - grace / 6).into_std();
+            let stopped = node.retire_app(&app_id, state, drain_until).await;
+            let orphans = node.end_orphans(&mut *live.lock().await).await;
+            let result = stopped.and(orphans);
+            let mut stops = node.stops.lock().expect("app stops lock");
+            if let Err(error) = &result {
+                stops.insert(app_id, StopState::Failed(error.clone()));
+            } else {
+                stops.remove(&app_id);
+            }
+            let _ = finished.send(result.clone());
+            result
+        });
+        if let Ok(result) = tokio::time::timeout_at(force_at, &mut stop).await {
+            return result.map_err(|error| error.to_string())?;
+        }
+        self.cancel_ingress(id);
+        self.router.force_drain_app(id);
+        tokio::time::timeout_at(until, stop)
+            .await
+            .map_err(|_| "the app was still busy when its stop deadline expired".to_string())?
+            .map_err(|error| error.to_string())?
     }
 
     /// Ends each run in `state.orphans`. A run ended is dropped from it, and so is one already ended by a later
@@ -927,34 +1110,80 @@ impl Workloads {
         }
     }
 
-    async fn stop_instance_after(&self, id: &str, grace: Duration) -> Result<(), String> {
-        self.release_app(id, false, false).await?;
-        let until = tokio::time::Instant::now() + grace;
-        let live = self.live(id);
-        loop {
-            self.router.reap_app(id).await;
-            if live.lock().await.app.is_none() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= until {
-                self.router.force_drain_app(id);
-                self.router.reap_app(id).await;
-                // Retry teardown if a route release was waiting on the guest or helper.
-                self.release_app(id, false, false).await?;
-                if live.lock().await.app.is_none() {
-                    return Ok(());
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
     pub(crate) fn app_address(&self, id: &str) -> Option<std::net::Ipv4Addr> {
         self.observed_apps
             .lock()
             .expect("observed app lock")
             .get(id)
             .copied()
+    }
+
+    pub(crate) fn ingress_app_address(&self, id: &str) -> Option<std::net::Ipv4Addr> {
+        self.app_address(id).filter(|_| !self.is_suppressed(id))
+    }
+
+    fn cancel_ingress(&self, id: &str) {
+        if let Some(token) = self
+            .ingress_streams
+            .lock()
+            .expect("ingress stream lock")
+            .remove(id)
+        {
+            token.cancel();
+        }
+    }
+
+    pub(crate) async fn lease_ingress_app(
+        self: &Arc<Self>,
+        expected: &ServiceConfig,
+    ) -> Option<IngressAppLease> {
+        let node = self.clone();
+        let id = expected.entry_id();
+        let current = node.record(&id).ok()?;
+        if current.id != expected.id || !current.start {
+            return None;
+        }
+        let cancel = {
+            let suppressed = node.suppressed.lock().expect("route suppression lock");
+            if suppressed.contains(&id) {
+                return None;
+            }
+            node.ingress_streams
+                .lock()
+                .expect("ingress stream lock")
+                .entry(id.clone())
+                .or_default()
+                .clone()
+        };
+        let caller_cancel = cancel.clone();
+        // The activation owns any completed boot and lease even after its caller leaves.
+        let activation = tokio::spawn(async move {
+            let IpAddr::V4(address) = node
+                .wake_app(
+                    current,
+                    Budget::Shared(Instant::now() + ACTIVATION),
+                    false,
+                    None,
+                    Some(&cancel),
+                )
+                .await
+                .ok()?
+            else {
+                unreachable!("Firecracker apps have IPv4 addresses");
+            };
+            let lease = IngressAppLease {
+                node,
+                id,
+                address,
+                cancel,
+            };
+            Some(lease)
+        });
+        tokio::select! {
+            biased;
+            () = caller_cancel.cancelled() => None,
+            result = activation => result.ok().flatten(),
+        }
     }
 
     #[cfg(test)]
@@ -1147,7 +1376,7 @@ impl Activator for Activate {
             match &route.backend {
                 ServiceBackend::App(id) => {
                     let app = node.record(id)?;
-                    node.wake_app(app, Budget::Shared(deadline.into_std()), false, None)
+                    node.wake_app(app, Budget::Shared(deadline.into_std()), false, None, None)
                         .await
                         .map(arca_router::Instance::App)
                 }
@@ -1674,9 +1903,11 @@ mod tests {
             function: None,
             state: state.clone(),
             live: Mutex::default(),
+            stops: Mutex::default(),
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
             listen: address,
             router: Router::new(Arc::new(StreamingApp {
                 node: node.clone(),
@@ -1688,8 +1919,7 @@ mod tests {
             app: Some(instance),
             leases: 1,
             pinned: true,
-            retiring: false,
-            orphans: Vec::new(),
+            ..Live::default()
         };
         let route = RouteEntry {
             id: "workit.example.com".into(),
@@ -1722,15 +1952,25 @@ mod tests {
         assert_eq!(frame.into_data().unwrap(), "hello");
         assert!(node.router.unregister(&route.id));
         let grace = Duration::from_millis(30);
+        let (_reached, resume) = helper.gate("end");
         let started = Instant::now();
-        tokio::time::timeout(
-            Duration::from_secs(2),
+        let error = tokio::time::timeout(
+            Duration::from_millis(500),
             node.stop_app_after("service-workit", grace),
         )
         .await
         .unwrap()
-        .unwrap();
+        .unwrap_err();
+        assert!(error.contains("stop deadline"));
         assert!(started.elapsed() >= grace);
+        drop(resume);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while node.live("service-workit").lock().await.app.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(node.app_address("service-workit").is_none());
         assert!(helper.jails().is_empty());
         assert!(matches!(
@@ -1800,9 +2040,11 @@ mod tests {
             function: None,
             state: state.clone(),
             live: Mutex::default(),
+            stops: Mutex::default(),
             observed_apps: Arc::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
             listen: "127.0.0.1:8088".parse().unwrap(),
             router: Router::new(Arc::new(Activate(weak.clone()))),
             images: registry_images(),
@@ -1851,7 +2093,7 @@ mod tests {
         let deadline = Budget::Shared(Instant::now() + Duration::from_secs(5));
         // An ordinary route lease leaves the pinned app running after release.
         assert_eq!(
-            node.wake_app(config.clone(), deadline, false, None)
+            node.wake_app(config.clone(), deadline, false, None, None)
                 .await
                 .unwrap(),
             IpAddr::V4(address)
@@ -1859,7 +2101,7 @@ mod tests {
         node.release_app(&id, true, false).await.unwrap();
         assert_eq!(node.app_address(&id), Some(address));
 
-        node.wake_app(config.clone(), deadline, false, None)
+        node.wake_app(config.clone(), deadline, false, None, None)
             .await
             .unwrap();
         node.release_app(&id, true, true).await.unwrap();
@@ -1873,7 +2115,7 @@ mod tests {
         // A subsequent activation must start from the image settings instead of returning the stale IP.
         config.workload_app = None;
         assert_eq!(
-            node.wake_app(config, deadline, false, None)
+            node.wake_app(config, deadline, false, None, None)
                 .await
                 .unwrap_err(),
             "the app has no approved workload settings"

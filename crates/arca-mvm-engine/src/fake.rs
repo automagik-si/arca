@@ -26,7 +26,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::helper::{
     API_SOCKET, Command, FIRECRACKER_LOG, Helper, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE,
-    VSOCK_SOCKET, WorkspaceCommand, class_snapshot_present,
+    VSOCK_SOCKET, WorkspaceCommand, WorkspaceStorage, class_snapshot_present,
 };
 use crate::LaunchError;
 
@@ -52,9 +52,12 @@ struct World {
     fail_ends: u32,
     not_ready: u32,
     fail_app_starts: u32,
+    drain_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     app_starts: Vec<(String, AppStart)>,
     workspace_starts: Vec<WorkspaceStart>,
     workspace_update_checks: Vec<String>,
+    workspace_storage: WorkspaceStorage,
+    refuse_workspace_network: bool,
     exit_code: i64,
     jails: BTreeMap<String, Arc<FakeVm>>,
     gate: Option<(String, mpsc::Sender<Command>, mpsc::Receiver<()>)>,
@@ -190,6 +193,14 @@ impl FakeHelper {
         lock(&self.world).fail_app_starts = count;
     }
 
+    /// Hold the next guest Drain reply until the sender is dropped.
+    pub fn pause_app_drain(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, draining) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        lock(&self.world).drain_gate = Some((reached, paused));
+        (draining, resume)
+    }
+
     /// Every app start a fake app guest took, by jail.
     pub fn app_starts(&self) -> Vec<(String, AppStart)> {
         lock(&self.world).app_starts.clone()
@@ -197,6 +208,14 @@ impl FakeHelper {
 
     pub fn workspace_starts(&self) -> Vec<WorkspaceStart> {
         lock(&self.world).workspace_starts.clone()
+    }
+
+    pub fn set_workspace_storage(&self, storage: WorkspaceStorage) {
+        lock(&self.world).workspace_storage = storage;
+    }
+
+    pub fn refuse_workspace_network(&self, refuse: bool) {
+        lock(&self.world).refuse_workspace_network = refuse;
     }
 
     pub fn workspace_update_checks(&self) -> Vec<String> {
@@ -239,6 +258,7 @@ impl FakeHelper {
         world.fail_boots = 0;
         world.fail_ends = 0;
         world.gate = None;
+        world.drain_gate = None;
         world.panic_end = None;
     }
 
@@ -603,6 +623,11 @@ impl Guest for FakeAgent {
     }
 
     fn app_drain(&self) -> Result<(), String> {
+        let gate = lock(&self.world).drain_gate.take();
+        if let Some((reached, paused)) = gate {
+            let _ = reached.send(());
+            let _ = paused.recv();
+        }
         self.state().started = false;
         Ok(())
     }
@@ -698,26 +723,39 @@ impl Helper for FakeHelper {
 impl FakeHelper {
     fn workspace(&self, command: &WorkspaceCommand) -> Result<String, LaunchError> {
         let id = match command {
-            WorkspaceCommand::Create(id)
+            WorkspaceCommand::Storage => {
+                return Ok(json!(lock(&self.world).workspace_storage).to_string());
+            }
+            WorkspaceCommand::Create(id, _)
             | WorkspaceCommand::Inspect(id)
+            | WorkspaceCommand::Network(id, _)
             | WorkspaceCommand::Boot { id, .. }
-            | WorkspaceCommand::Clean(id)
+            | WorkspaceCommand::Clean(id, _)
             | WorkspaceCommand::Wait(id)
             | WorkspaceCommand::Kill(id)
-            | WorkspaceCommand::Remove(id) => id,
+            | WorkspaceCommand::Remove(id, _) => id,
             _ => return Err(LaunchError("unsupported fake workspace command".into())),
         };
         let name = format!("ws-{id}");
         let root = self.jail_root(&name);
         let jail = root.parent().expect("a jail root has a parent");
-        let disk = self.dir.join("workspace-disks").join(&name);
+        let disks = match command {
+            WorkspaceCommand::Create(_, WorkspaceStorage::Local)
+            | WorkspaceCommand::Boot {
+                storage: WorkspaceStorage::Local,
+                ..
+            }
+            | WorkspaceCommand::Remove(_, WorkspaceStorage::Local) => "local-workspace-disks",
+            _ => "workspace-disks",
+        };
+        let disk = self.dir.join(disks).join(&name);
         let running = lock(&self.world)
             .jails
             .get(&name)
             .is_some_and(|vm| !vm.stopped.load(Ordering::SeqCst));
         let io = |error: std::io::Error| LaunchError(error.to_string());
         match command {
-            WorkspaceCommand::Create(_) => {
+            WorkspaceCommand::Create(..) => {
                 fs::create_dir_all(disk.parent().expect("a workspace disk has a parent"))
                     .map_err(io)?;
                 fs::File::create_new(disk).map_err(io)?;
@@ -725,6 +763,10 @@ impl FakeHelper {
             WorkspaceCommand::Inspect(_) => {
                 return Ok(json!({ "root": root, "running": running }).to_string());
             }
+            WorkspaceCommand::Network(_, _) if lock(&self.world).refuse_workspace_network => {
+                return Err(LaunchError("the workspace firewall update failed".into()));
+            }
+            WorkspaceCommand::Network(_, _) => {}
             WorkspaceCommand::Wait(_) => {
                 return if running {
                     Err(LaunchError("the fake workspace is still running".into()))
@@ -749,7 +791,7 @@ impl FakeHelper {
                 self.spawn(&name, &root, 0, true).map_err(LaunchError)?;
                 return Ok(json!({ "root": root }).to_string());
             }
-            WorkspaceCommand::Clean(_) | WorkspaceCommand::Remove(_) => {
+            WorkspaceCommand::Clean(..) | WorkspaceCommand::Remove(..) => {
                 if running {
                     return Err(LaunchError(format!("the jail {name} is still running")));
                 }
@@ -759,7 +801,7 @@ impl FakeHelper {
                     Err(error) => return Err(io(error)),
                 }
                 lock(&self.world).jails.remove(&name);
-                if matches!(command, WorkspaceCommand::Remove(_)) {
+                if matches!(command, WorkspaceCommand::Remove(..)) {
                     match fs::remove_file(disk) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

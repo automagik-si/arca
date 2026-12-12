@@ -594,7 +594,11 @@ pub struct WorkloadApp {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ServiceBackend {
-    Firecracker { rootfs: String },
+    Firecracker {
+        rootfs: String,
+        #[serde(default)]
+        storage: arca_runners::firecracker::helper::WorkspaceStorage,
+    },
 }
 
 pub(crate) fn fresh_id() -> Result<String, getrandom::Error> {
@@ -1508,7 +1512,13 @@ impl Plugin for Service {
                 && cfg.project_ok()
                 && cfg.instance == cfg.instance_name()
                 && (cfg.tenant.is_none()
-                    || (cfg.workload_app.is_some() && cfg.workload_routes.is_empty()))
+                    || (cfg.workload_app.is_some()
+                        && cfg.workload_routes.iter().all(|(hostname, route)| {
+                            crate::route::hostname_ok(hostname)
+                                && route.port != 0
+                                && route.reach == crate::route::Reach::Private
+                                && route.path_prefix == "/"
+                        })))
                 && !cfg.adopted
                 && cfg.vm.is_none()
                 && cfg.entry_id() == ctx.entry().0

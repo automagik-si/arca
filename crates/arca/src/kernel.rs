@@ -1,7 +1,7 @@
 //! The kernel: the desired-state store, the reconciler that acts on it, and the owner approvals that release a delete plan. Every
 //! method takes `&mut self`, so the verbs reach the kernel through one lock, and no two calls run at once.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -52,10 +52,52 @@ pub(crate) enum BindingCommitFailure {
     Unconfirmed,
 }
 
+/// A route transaction or a workspace firewall awaiting confirmation after startup.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PendingRoute {
+    Host(String),
+    Workspace(String),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RouteRecovery {
+    pub(crate) services: Vec<String>,
+    pub(crate) rollback: Option<Vec<RouteBeforeChange>>,
+}
+
+/// Restore only this hostname on the same service, preserving later independent edits.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub(crate) struct RouteBeforeChange {
+    pub(crate) entry_id: String,
+    pub(crate) service_id: String,
+    pub(crate) route: Option<crate::route::WorkloadRoute>,
+}
+
+const ROUTE_INTENTS: &str = "route-intents.json";
+
+impl RouteRecovery {
+    pub(crate) fn inverse(prior: Vec<RouteBeforeChange>) -> Self {
+        Self {
+            services: prior.iter().map(|old| old.entry_id.clone()).collect(),
+            rollback: Some(prior),
+        }
+    }
+
+    pub(crate) fn workspace(id: String) -> Self {
+        Self {
+            services: vec![id],
+            rollback: None,
+        }
+    }
+}
+
 /// The kernel of one node: its desired-state store, its reconciler, the approval verifier for delete plans, and the inert
 /// action proposals an owner may approve with a passkey.
 pub struct Kernel {
     pub(crate) workloads: Option<Arc<crate::workloads::Workloads>>,
+    http_routes: Option<crate::http_ingress::Routes>,
+    /// Standalone route transactions whose signed state or workspace firewall was not confirmed.
+    pub(crate) unresolved_routes: std::collections::BTreeMap<PendingRoute, RouteRecovery>,
     state_dir: PathBuf,
     store: DesiredStore,
     applied_seq: AppliedSeq,
@@ -236,8 +278,42 @@ impl Kernel {
         store.save_applied(converged, retained_entries)?;
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
+        // Recovery runs off the listener thread. An identical add can arrive first.
+        let mut unresolved_routes: BTreeMap<_, _> = store
+            .current()
+            .into_iter()
+            .flat_map(|signed| crate::handlers::service_entries(&signed.document.entries))
+            .filter(|(_, cfg)| cfg.backend.is_some() && !cfg.workload_routes.is_empty())
+            .map(|(entry, _)| {
+                (
+                    PendingRoute::Workspace(entry.id.0.clone()),
+                    RouteRecovery::workspace(entry.id.0),
+                )
+            })
+            .collect();
+        let intent_path = state_dir.join(ROUTE_INTENTS);
+        let intents: BTreeMap<String, Vec<RouteBeforeChange>> = match std::fs::read(&intent_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| KernelError::Io {
+                path: ROUTE_INTENTS.into(),
+                why: error.to_string(),
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => {
+                return Err(KernelError::Io {
+                    path: ROUTE_INTENTS.into(),
+                    why: error.to_string(),
+                });
+            }
+        };
+        unresolved_routes.extend(
+            intents
+                .into_iter()
+                .map(|(host, prior)| (PendingRoute::Host(host), RouteRecovery::inverse(prior))),
+        );
         Ok(Kernel {
             workloads: None,
+            http_routes: None,
+            unresolved_routes,
             state_dir: state_dir.to_path_buf(),
             store,
             applied_seq,
@@ -251,6 +327,42 @@ impl Kernel {
             action_grants: Vec::new(),
             owner_session: Arc::default(),
         })
+    }
+
+    /// Only inverse entries are durable. Workspace replay markers are rebuilt from desired state.
+    pub(crate) fn persist_route_intents(&self, settled: &[PendingRoute]) -> std::io::Result<()> {
+        let intents: BTreeMap<_, _> = self
+            .unresolved_routes
+            .iter()
+            .filter_map(|(key, recovery)| {
+                if let PendingRoute::Host(host) = key
+                    && !settled.contains(key)
+                {
+                    Some((host, recovery.rollback.as_ref()?))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        crate::local_onboard::atomic_private(
+            &self.state_dir,
+            ROUTE_INTENTS,
+            &serde_json::to_vec(&intents)?,
+        )
+    }
+
+    pub(crate) fn settle_routes(&mut self, keys: &[PendingRoute]) -> std::io::Result<()> {
+        if keys.iter().any(|key| {
+            self.unresolved_routes
+                .get(key)
+                .is_some_and(|r| r.rollback.is_some())
+        }) {
+            self.persist_route_intents(keys)?;
+        }
+        for key in keys {
+            self.unresolved_routes.remove(key);
+        }
+        Ok(())
     }
 
     /// The sequence of the desired-state document the gate last applied, if any.
@@ -269,11 +381,22 @@ impl Kernel {
         self.store.disk_differs()
     }
 
+    pub(crate) fn restore_desired_disk(&mut self) -> Result<(), KernelError> {
+        self.store.restore_current()
+    }
+
     /// The entries in the current desired-state document, in application order.
     pub fn entries(&self) -> &[arca_kernel::desired::Entry] {
         self.store
             .current()
             .map_or(&[], |s| s.document.entries.as_slice())
+    }
+
+    pub(crate) fn http_routes(&mut self) -> crate::http_ingress::Routes {
+        let routes = crate::http_ingress::Routes::default();
+        routes.publish(self.entries());
+        self.http_routes = Some(routes.clone());
+        routes
     }
 
     /// Identity from the newest live class-B instance effect, never from the desired record or a fresh Incus listing.
@@ -1115,8 +1238,26 @@ impl Kernel {
         mut changes: Vec<EntryChange>,
         now_ms: u64,
     ) -> Result<Vec<Outcome>, KernelError> {
+        self.prepare_changes(&mut changes)?;
+        let signed = self.store.propose(changes, now_ms)?;
+        self.reconcile_proposal(&signed, now_ms)
+    }
+
+    pub(crate) fn adopt_renamed_inverse(
+        &mut self,
+        mut changes: Vec<EntryChange>,
+        now_ms: u64,
+    ) -> Result<Option<Vec<Outcome>>, KernelError> {
+        self.prepare_changes(&mut changes)?;
+        self.store
+            .adopt_renamed_inverse(changes, now_ms)?
+            .map(|signed| self.reconcile_proposal(&signed, now_ms))
+            .transpose()
+    }
+
+    fn prepare_changes(&self, changes: &mut [EntryChange]) -> Result<(), KernelError> {
         // Migrate only the service record this normal write already changes. Reads and unrelated writes do nothing.
-        for change in &mut changes {
+        for change in changes {
             if let EntryChange::Put(entry) = change
                 && entry.plugin.0 == "arca.service"
                 && let Ok(config) =
@@ -1138,12 +1279,22 @@ impl Kernel {
                     Digest::of(arca_kernel::canon::canonical_json(&entry.config)?.as_bytes());
             }
         }
-        let signed = self.store.propose(changes, now_ms)?;
+        Ok(())
+    }
+
+    fn reconcile_proposal(
+        &mut self,
+        signed: &arca_kernel::desired::SignedDocument,
+        now_ms: u64,
+    ) -> Result<Vec<Outcome>, KernelError> {
+        if let Some(routes) = &self.http_routes {
+            routes.publish(&signed.document.entries);
+        }
         self.applied_seq.publish(Some(signed.document.seq));
         // A tenant the document adds is in the family before its entry applies; one it removes stays until its removal
         // has left nothing in the journal.
         self.refresh_tenants();
-        let outcomes = self.reconciler.reconcile(&signed, now_ms);
+        let outcomes = self.reconciler.reconcile(signed, now_ms);
         self.refresh_tenants();
         self.save()?;
         Ok(outcomes)

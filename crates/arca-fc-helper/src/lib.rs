@@ -165,6 +165,15 @@ fn folder(path: &Path, mode: u32) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Backing storage for workspace data disks managed by the helper.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceStorage {
+    #[default]
+    Rbd,
+    Local,
+}
+
 /// The helper's settings, from its root-owned file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -180,6 +189,8 @@ pub struct Settings {
     pub store: PathBuf,
     /// The kernels and root files a pool names.
     pub images: PathBuf,
+    #[serde(default)]
+    pub workspace_storage: WorkspaceStorage,
     /// The first jail user. Reserve `uidBase` through `uidBase + JAIL_USERS + WORKSPACE_USERS`
     /// for the helper, including the original workspace UID at `uidBase + JAIL_USERS`.
     pub uid_base: u32,
@@ -1532,6 +1543,7 @@ pub fn new_jail_then(
     between: impl FnOnce(),
 ) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
     make_jail(settings, pool, name, || Ok(()), between)
+        .map_err(workspace::ExternalLaunchError::into_inner)
 }
 
 fn make_jail(
@@ -1540,87 +1552,97 @@ fn make_jail(
     name: &str,
     check: impl FnOnce() -> Result<(), String>,
     between: impl FnOnce(),
-) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+) -> Result<(PathBuf, rustix::fd::OwnedFd), workspace::ExternalLaunchError<String>> {
     use std::os::unix::fs::DirBuilderExt as _;
     let jail = settings.jail(name);
     let root = jail.join("root");
-    let parent = jail.parent().ok_or("a jail has a parent folder")?;
-    // The jailer's folder for every jail: nobody else may write it (`Settings::check` refuses it otherwise), and the
-    // launcher passes through it to the jail's sockets. Its mode is set each time, so one a caller's umask closed is
-    // opened again.
-    // Making the jail's folder and taking its lock are one step: every start holds the lock of [`START_LOCK`], one file
-    // in the jails' folder, 0600 and so the helper's (root's) alone, made when missing and never removed, from before it
-    // checks the pool's reservation until it marks the jail under its own lock, so retirement always sees a jail
-    // whose start has used the reservation.
-    let making = start_lock(settings)?;
     let pool_jail = pool != workspace::MARK;
-    if pool_jail {
-        recover_interrupted_jail(settings)?;
-    }
-    check()?;
-    folder(parent, FOLDER_MODE)?;
-    match fs::symlink_metadata(&jail) {
-        Ok(_) => return Err(format!("the jail {name} exists already")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("{}: {error}", jail.display())),
-    }
-    if pool_jail {
-        let starting = settings.jails.join(STARTING_JAIL);
-        write_durable_mark(&starting, name)
-            .map_err(|error| format!("{}: {error}", starting.display()))?;
-    }
-    let root_user = rustix::process::geteuid().is_root();
-    let new_folder = |folder: &Path| {
+    let create_folder = |folder: &Path| {
         fs::DirBuilder::new()
             .mode(JAIL_MODE)
             .create(folder)
-            .map_err(|error| format!("{}: {error}", folder.display()))?;
+            .map_err(|error| format!("{}: {error}", folder.display()))
+    };
+    let (parent, making) = (|| {
+        let parent = jail.parent().ok_or("a jail has a parent folder")?;
+        // The jailer's folder for every jail: nobody else may write it (`Settings::check` refuses it otherwise), and the
+        // launcher passes through it to the jail's sockets. Its mode is set each time, so one a caller's umask closed is
+        // opened again.
+        // Making the jail's folder and taking its lock are one step: every start holds the lock of [`START_LOCK`], one file
+        // in the jails' folder, 0600 and so the helper's (root's) alone, made when missing and never removed, from before it
+        // checks the pool's reservation until it marks the jail under its own lock, so retirement always sees a jail
+        // whose start has used the reservation.
+        let making = start_lock(settings)?;
+        if pool_jail {
+            recover_interrupted_jail(settings)?;
+        }
+        check()?;
+        folder(parent, FOLDER_MODE)?;
+        match fs::symlink_metadata(&jail) {
+            Ok(_) => return Err(format!("the jail {name} exists already")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", jail.display())),
+        }
+        if pool_jail {
+            let starting = settings.jails.join(STARTING_JAIL);
+            write_durable_mark(&starting, name)
+                .map_err(|error| format!("{}: {error}", starting.display()))?;
+        }
+        create_folder(&jail)?;
+        Ok((parent, making))
+    })()
+    .map_err(workspace::ExternalLaunchError::Refused)?;
+    // Every failure from here belongs to this attempt, including a failed removal.
+    let set_access = |folder: &Path| {
         fs::set_permissions(folder, fs::Permissions::from_mode(JAIL_MODE))
             .map_err(|error| format!("{}: {error}", folder.display()))
             .and_then(|()| {
-                if root_user {
+                if rustix::process::geteuid().is_root() {
                     chown(folder, 0, settings.gid)
                 } else {
                     Ok(())
                 }
             })
-            .map_err(|why| unmade(folder, why))
     };
-    new_folder(&jail)?;
+    set_access(&jail).map_err(|why| unmade(&jail, why))?;
     between();
     // From here on a failure removes the folder this start made, under the lock it holds then: [`START_LOCK`]'s,
     // then the jail's own. No Firecracker, cgroup or tap of it is there yet.
     let lock = match lock_jail(&jail) {
         Ok(Some(lock)) => lock,
-        Ok(None) => return Err(format!("the jail {name} was ended while it started")),
-        Err(why) => return Err(unmade(&jail, why)),
+        Ok(None) => return Err(format!("the jail {name} was ended while it started").into()),
+        Err(why) => return Err(unmade(&jail, why).into()),
     };
     let log = root.join(FIRECRACKER_LOG);
     let mark = jail.join("arca-pool");
-    let made = new_folder(&root).and_then(|()| {
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &log,
-            rustix::fs::Mode::from_raw_mode(0o640),
-        )
-        .map_err(|error| format!("{}: {error}", log.display()))?;
-        fs::set_permissions(&log, fs::Permissions::from_mode(0o640))
+    let made = create_folder(&root)
+        .and_then(|()| set_access(&root))
+        .and_then(|()| {
+            rustix::fs::mkfifoat(
+                rustix::fs::CWD,
+                &log,
+                rustix::fs::Mode::from_raw_mode(0o640),
+            )
             .map_err(|error| format!("{}: {error}", log.display()))?;
-        if !pool_jail {
-            return fs::write(&mark, pool).map_err(|error| format!("{}: {error}", mark.display()));
-        }
-        write_durable_mark(&mark, pool).map_err(|error| format!("{}: {error}", mark.display()))?;
-        fs::File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|error| format!("{}: {error}", parent.display()))?;
-        clear_starting_jail(settings)
-    });
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o640))
+                .map_err(|error| format!("{}: {error}", log.display()))?;
+            if !pool_jail {
+                return fs::write(&mark, pool)
+                    .map_err(|error| format!("{}: {error}", mark.display()));
+            }
+            write_durable_mark(&mark, pool)
+                .map_err(|error| format!("{}: {error}", mark.display()))?;
+            fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|error| format!("{}: {error}", parent.display()))?;
+            clear_starting_jail(settings)
+        });
     match made {
         Ok(()) => {
             drop(making);
             Ok((root, lock))
         }
-        Err(why) => Err(unmade(&jail, why)),
+        Err(why) => Err(unmade(&jail, why).into()),
     }
 }
 
@@ -2075,6 +2097,7 @@ fn new_runner_jail(
         },
         || (),
     )
+    .map_err(workspace::ExternalLaunchError::into_inner)
 }
 
 fn net_up(
@@ -2107,7 +2130,8 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
     match command {
         Command::Store => serde_json::to_string(&HelperStore::configured(settings.store.clone()))
             .map_err(|error| error.to_string()),
-        Command::Workspace(command) => workspace::execute(settings, command),
+        Command::Workspace(command) => workspace::execute(settings, command)
+            .map_err(workspace::ExternalLaunchError::into_inner),
         Command::NetUp {
             pool,
             subnet,
@@ -2568,6 +2592,7 @@ table inet arca_fc_f01f564 {
             store: dir.clone(),
             images: dir.clone(),
             uid_base: 200_000,
+            workspace_storage: Default::default(),
             gid: rustix::process::getegid().as_raw(),
         };
         let jail = settings.jail("legacy-job");
@@ -2605,6 +2630,7 @@ table inet arca_fc_f01f564 {
             store: dir.clone(),
             images: dir.clone(),
             uid_base: 200_000,
+            workspace_storage: Default::default(),
             gid: rustix::process::getegid().as_raw(),
         };
         reserve_pool(&settings, "original", 0).expect("original reservation");

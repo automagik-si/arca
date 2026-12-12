@@ -1124,6 +1124,16 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     // While the owner's signed-in session is connected, the waiting proposals are moved forward every minute, so none
     // lapses while it can be asked; with none connected, nothing moves.
     let hold_kernel = oauth.as_ref().map(|_| Arc::clone(&kernel));
+    let ingress = if cfg.incus.is_none() {
+        let routes = kernel.lock().expect("kernel open").http_routes();
+        let _runtime = runtime.enter();
+        Some(
+            crate::http_ingress::Ingress::bind(cfg.clone(), routes, workloads.clone())
+                .map_err(|error| Failure::Runtime(format!("HTTP ingress: {error}")))?,
+        )
+    } else {
+        None
+    };
     let outcome: io::Result<()> = runtime.block_on(async {
         if let Some(cx) = &cx {
             cx.maintain();
@@ -1238,6 +1248,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 None => std::future::pending().await,
             }
         };
+        let http_listener = async {
+            match &ingress {
+                Some(ingress) => ingress.serve().await,
+                None => std::future::pending().await,
+            }
+        };
         let resume = Arc::clone(&local);
         let resume_link = tokio::spawn(async move { resume.resume_link().await });
         let result = tokio::select! {
@@ -1267,6 +1283,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             result = proxy => result,
             result = services => result,
             result = workload_listener => result,
+            result = http_listener => result,
             () = stop => Ok(()),
         };
         resume_link.abort();

@@ -1,0 +1,380 @@
+use super::*;
+use crate::workload::{lock_volume, open_volume_dir, remove_volume};
+use rustix::fs::{AtFlags, Gid, Mode, OFlags, Uid, fchmod, fchown, linkat, openat, unlinkat};
+use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
+
+const SIZE: u64 = 20 * 1024 * 1024 * 1024;
+
+fn directory(settings: &Settings) -> PathBuf {
+    settings.store.join(".workspace-data")
+}
+
+fn private_dir(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.mode() & 0o7777 == 0o700 => {
+            crate::workload::protected(path)?;
+            Ok(true)
+        }
+        Ok(_) => Err("workspace data directory must have mode 0700".into()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(super) fn refuse_existing(settings: &Settings, id: &str) -> Result<(), String> {
+    match fs::symlink_metadata(directory(settings).join(format!("ws-{id}.img"))) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+        Ok(_) => Err("workspace has a local disk; refusing an RBD operation".into()),
+    }
+}
+
+// All disk operations for an ID hold the helper's workspace ownership lock.
+fn clear_staging(dir: &fs::File, id: &str) -> std::io::Result<()> {
+    match unlinkat(dir, format!(".ws-{id}.staging"), AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn create(settings: &Settings, id: &str) -> Result<(), String> {
+    create_with_sync(settings, id, fs::File::sync_all)
+}
+
+fn create_with_sync(
+    settings: &Settings,
+    id: &str,
+    sync_publish: impl FnOnce(&fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let path = directory(settings);
+    match fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                .and_then(|()| fs::File::open(&settings.store)?.sync_all())
+                .map_err(|error| error.to_string())?;
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    private_dir(&path)?;
+    let dir = open_volume_dir(&path)?;
+    let name = format!("ws-{id}.img");
+    let staging = format!(".ws-{id}.staging");
+    clear_staging(&dir, id).map_err(|error| error.to_string())?;
+    let file = fs::File::from(
+        openat(
+            &dir,
+            staging.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|error| error.to_string())?,
+    );
+    let publish = (|| {
+        fchmod(&file, Mode::RUSR | Mode::WUSR)?;
+        file.set_len(SIZE)?;
+        file.sync_all()?;
+        linkat(
+            &dir,
+            staging.as_str(),
+            &dir,
+            name.as_str(),
+            AtFlags::empty(),
+        )?;
+        Ok::<_, std::io::Error>(())
+    })();
+    let unstaged = clear_staging(&dir, id);
+    publish.map_err(|error| error.to_string())?;
+    if let Err(error) = unstaged.and_then(|()| sync_publish(&dir)) {
+        // An exclusive link succeeded, so this is our disk to undo.
+        let cleanup = unlinkat(&dir, name.as_str(), AtFlags::empty())
+            .map_err(std::io::Error::from)
+            .and_then(|()| clear_staging(&dir, id))
+            .and_then(|()| dir.sync_all());
+        return Err(match cleanup {
+            Ok(()) => error.to_string(),
+            Err(cleanup) => format!("{error}; undoing workspace disk publication: {cleanup}"),
+        });
+    }
+    Ok(())
+}
+
+pub(super) struct Disk {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl Disk {
+    pub(super) fn open(
+        settings: &Settings,
+        id: &str,
+        required_mode: Option<u32>,
+    ) -> Result<Option<Self>, String> {
+        let path = directory(settings);
+        if !private_dir(&path)? {
+            return Ok(None);
+        }
+        let name = format!("ws-{id}.img");
+        let dir = open_volume_dir(&path)?;
+        clear_staging(&dir, id).map_err(|error| error.to_string())?;
+        let Some((file, meta)) = lock_volume(&dir, &name, required_mode)? else {
+            return Ok(None);
+        };
+        if required_mode.is_some() && meta.len() != SIZE {
+            return Err("workspace disk must be 20 GiB".into());
+        }
+        Ok(Some(Self {
+            file,
+            path: path.join(name),
+        }))
+    }
+
+    pub(super) fn attach(&self, root: &Path, uid: u32, gid: u32) -> Result<(), String> {
+        fchown(
+            &self.file,
+            Some(Uid::from_raw(uid)),
+            Some(Gid::from_raw(gid)),
+        )
+        .map_err(|error| error.to_string())?;
+        fs::hard_link(&self.path, root.join(DATA_DISK)).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn restore(&self) -> Result<(), String> {
+        fchown(
+            &self.file,
+            Some(rustix::process::geteuid()),
+            Some(rustix::process::getegid()),
+        )
+        .and_then(|()| fchmod(&self.file, Mode::RUSR | Mode::WUSR))
+        .map_err(|error| error.to_string())
+    }
+}
+
+pub(super) fn remove(settings: &Settings, id: &str) -> Result<(), String> {
+    let dir = directory(settings);
+    if private_dir(&dir)? {
+        clear_staging(&open_volume_dir(&dir)?, id).map_err(|error| error.to_string())?;
+        remove_volume(
+            &dir,
+            &format!("ws-{id}.img"),
+            Path::new("/sys/block"),
+            crate::loop_status::backing_identity,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::{FlockOperation, flock};
+
+    #[test]
+    fn local_workspace_disk_lifecycle_and_loop_guards() {
+        let dir = std::env::temp_dir().join(format!("arca-ws-disk-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let settings: Settings = serde_json::from_value(json!({
+            "store": dir, "images": dir, "jails":dir, "firecracker":"firecracker",
+            "jailer":"jailer", "uidBase":200000, "gid":200000
+        }))
+        .unwrap();
+        assert_eq!(settings.workspace_storage, WorkspaceStorage::Rbd);
+        assert_eq!(json!(WorkspaceStorage::Rbd), "rbd");
+        assert_eq!(json!(WorkspaceStorage::Local), "local");
+        let settings = Settings {
+            workspace_storage: WorkspaceStorage::Local,
+            ..settings
+        };
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        let volume_dir = directory(&settings);
+        let filename = format!("ws-{id}.img");
+        let volume = volume_dir.join(&filename);
+        let staged = volume_dir.join(format!(".ws-{id}.staging"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&volume_dir)
+            .unwrap();
+        // A killed creator can leave a private partial file. Nothing can boot it.
+        fs::File::create(&staged).unwrap();
+        assert!(!volume.exists());
+        let failure = create_with_sync(&settings, id, |_| {
+            assert_eq!(fs::metadata(&volume).unwrap().len(), SIZE);
+            assert!(!staged.exists());
+            Err(rustix::io::Errno::IO.into())
+        });
+        assert_eq!(
+            failure.unwrap_err(),
+            std::io::Error::from(rustix::io::Errno::IO).to_string()
+        );
+        assert!(!volume.exists());
+        execute(
+            &settings,
+            &WorkspaceCommand::Create(id.into(), WorkspaceStorage::Local),
+        )
+        .unwrap();
+        let original = fs::metadata(&volume).unwrap();
+        assert!(!staged.exists());
+        assert!(
+            execute(
+                &settings,
+                &WorkspaceCommand::Create(id.into(), WorkspaceStorage::Local)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::metadata(&volume).unwrap().ino(), original.ino());
+        assert!(!staged.exists());
+        assert_eq!(original.len(), SIZE);
+        assert_eq!(original.blocks(), 0);
+        assert_eq!(original.mode() & 0o7777, 0o600);
+        assert_eq!(fs::metadata(&volume_dir).unwrap().mode() & 0o7777, 0o700);
+
+        // A helper exit after publication may leave both names. Boot cleans up the
+        // staging name and can open the completed final disk.
+        fs::hard_link(&volume, &staged).unwrap();
+        drop(Disk::open(&settings, id, Some(0o600)).unwrap().unwrap());
+        assert!(!staged.exists());
+        fs::File::options()
+            .write(true)
+            .open(&volume)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let boot = WorkspaceCommand::Boot {
+            id: id.into(),
+            storage: WorkspaceStorage::Local,
+            kernel: "vmlinux".into(),
+            rootfs: "workspace.ext4".into(),
+            network: WorkspaceNetwork {
+                address: "192.0.2.10".parse().unwrap(),
+                dns: "192.0.2.53".parse().unwrap(),
+                standalone: true,
+                routed_tcp_ports: vec![],
+                ingress: vec![],
+                egress: vec![],
+            },
+        };
+        assert_eq!(
+            execute(&settings, &boot).unwrap_err().into_inner(),
+            "workspace disk must be 20 GiB"
+        );
+        fs::File::options()
+            .write(true)
+            .open(&volume)
+            .unwrap()
+            .set_len(SIZE)
+            .unwrap();
+        let settings = Settings {
+            workspace_storage: WorkspaceStorage::Rbd,
+            ..settings
+        };
+        assert!(
+            execute(
+                &settings,
+                &WorkspaceCommand::Remove(id.into(), WorkspaceStorage::Rbd)
+            )
+            .unwrap_err()
+            .into_inner()
+            .contains("has a local disk")
+        );
+        assert_eq!(fs::metadata(&volume).unwrap().ino(), original.ino());
+
+        let held = fs::File::open(&volume).unwrap();
+        flock(&held, FlockOperation::LockShared).unwrap();
+        assert!(
+            Disk::open(&settings, id, Some(0o600))
+                .err()
+                .unwrap()
+                .contains("exclusively")
+        );
+        let sys_block = dir.join("sys/block");
+        fs::create_dir_all(sys_block.join("loop0")).unwrap();
+        let remove = |status: std::io::Result<_>| {
+            remove_volume(&volume_dir, &filename, &sys_block, |name| {
+                assert_eq!(name, "loop0");
+                status
+                    .as_ref()
+                    .copied()
+                    .map_err(|error| error.kind().into())
+            })
+        };
+        assert!(remove(Ok(None)).unwrap_err().contains("exclusively"));
+        drop(held);
+
+        let root = dir.join("root");
+        fs::create_dir(&root).unwrap();
+        let disk = Disk::open(&settings, id, Some(0o600)).unwrap().unwrap();
+        let (uid, gid) = if rustix::process::geteuid().is_root() {
+            (settings.uid_base, settings.gid)
+        } else {
+            (original.uid(), original.gid())
+        };
+        disk.attach(&root, uid, gid).unwrap();
+        assert_eq!(
+            fs::metadata(root.join(DATA_DISK)).unwrap().ino(),
+            original.ino()
+        );
+        assert_eq!(
+            (
+                fs::metadata(&volume).unwrap().uid(),
+                fs::metadata(&volume).unwrap().gid()
+            ),
+            (uid, gid)
+        );
+        drop(disk);
+        assert!(Disk::open(&settings, id, Some(0o600)).is_err());
+        assert!(remove(Ok(None)).is_err());
+        fs::remove_file(root.join(DATA_DISK)).unwrap();
+        fs::set_permissions(&volume, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(Disk::open(&settings, id, Some(0o600)).is_err());
+        Disk::open(&settings, id, None)
+            .unwrap()
+            .unwrap()
+            .restore()
+            .unwrap();
+        let restored = fs::metadata(&volume).unwrap();
+        assert_eq!(
+            (restored.uid(), restored.gid()),
+            (original.uid(), original.gid())
+        );
+        assert_eq!(restored.mode() & 0o7777, 0o600);
+        assert!(
+            remove(Ok(Some((restored.dev(), restored.ino()))))
+                .unwrap_err()
+                .contains("backs a loop device")
+        );
+        assert!(remove(Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        let other = dir.join("unrelated");
+        let backing = fs::File::create(&other).unwrap();
+        fs::remove_file(other).unwrap();
+        let other = backing.metadata().unwrap();
+        remove(Ok(Some((other.dev(), other.ino())))).unwrap();
+        assert!(!volume.exists());
+        remove(Ok(None)).unwrap();
+        for _ in 0..2 {
+            execute(
+                &settings,
+                &WorkspaceCommand::Remove(id.into(), WorkspaceStorage::Local),
+            )
+            .unwrap();
+        }
+
+        fs::remove_dir(volume_dir).unwrap();
+        std::os::unix::fs::symlink(&root, directory(&settings)).unwrap();
+        assert!(
+            execute(
+                &settings,
+                &WorkspaceCommand::Create(id.into(), WorkspaceStorage::Local)
+            )
+            .is_err()
+        );
+        assert!(Disk::open(&settings, id, Some(0o600)).is_err());
+    }
+}

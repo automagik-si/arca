@@ -191,6 +191,7 @@ impl ServiceHandler {
             let id = service::entry_id(Some(&scope.id), &config.name);
             let deploy = tenants::open_deploy(&self.cfg, Some(&scope), args, caller, &id, now)?;
             self.place_in_tenant(&mut config, Some(&scope), &entries, deploy);
+            workspace::bind_storage(&self.cfg, &mut config)?;
             let entry = service_entry(
                 &id,
                 "arca.service",

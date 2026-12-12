@@ -6933,6 +6933,7 @@ mod service_omni;
 mod service_reach;
 #[path = "service_routes.rs"]
 mod service_routes;
+pub(crate) use service_routes::recover_standalone_routes;
 #[path = "workload_handlers.rs"]
 pub(crate) mod workload_handlers;
 #[path = "workspace_services.rs"]
@@ -9059,6 +9060,23 @@ impl ToolHandler for ServiceHandler {
                 if up { "up" } else { "down" },
             )));
         }
+        if matches!(self.verb, "route_add" | "route_remove" | "route_list") {
+            let scoped = args.get("tenant").is_some();
+            let listing = self.verb == "route_list";
+            if !listing && node_only_looks(&self.cfg) {
+                return Err(only_looks());
+            }
+            if (self.cfg.incus.is_none() && (scoped || listing))
+                || (node_only_looks(&self.cfg) && scoped)
+            {
+                return self.standalone_routes(&args, caller);
+            }
+            if scoped {
+                return Err(service_refused(
+                    "tenant routes require a standalone Firecracker node",
+                ));
+            }
+        }
         if let Some(answer) = self.workspace_call(&args, caller)? {
             return Ok(answer);
         }
@@ -10514,6 +10532,7 @@ impl ServiceHandler {
                         vm_service_config(&name, &content, args.get("settings"), place, pool, now)?;
                     config.destinations = destinations.clone();
                     config.backend = crate::workspace::select(&self.cfg, tenant_id, &config);
+                    crate::workspace::bind_storage(&self.cfg, &mut config)?;
                     let deploy =
                         tenants::open_deploy(&self.cfg, tenant.as_ref(), &args, caller, &id, now)?;
                     self.place_in_tenant(&mut config, tenant.as_ref(), &all_entries, deploy);
