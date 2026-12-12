@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -814,7 +814,21 @@ fn incus_free_node_serves_status_and_canvas() {
     let canvas: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(canvas["node"]["status"], "Available");
     assert_eq!(canvas["services"], json!([]));
+    let (status, text) = post(
+        &socket,
+        &[bearer(viewer)],
+        &call(2, "route_list", json!({})),
+    );
+    assert_eq!(status, 200);
+    let routes = tool_result(&text);
+    conforming("route_list", &routes);
+    assert_eq!(routes, json!({"edge":null,"routes":[]}));
+    let ingress = scratch.at("state/.http-ingress.sock");
+    let meta = fs::symlink_metadata(&ingress).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     assert_eq!(serve.terminate().code(), Some(0));
+    assert!(!ingress.exists());
 }
 
 #[test]
@@ -872,7 +886,6 @@ fn incus_free_node_refuses_incus_verbs_and_proposals() {
         "service_list",
         "storage_list",
         "tenant_list",
-        "route_list",
         "watch_report",
     ] {
         check(name, json!({}), name);
