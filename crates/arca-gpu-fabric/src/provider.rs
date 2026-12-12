@@ -194,11 +194,13 @@ impl VastRecord {
             return Some(base);
         }
         let total = self.dph_total.filter(|r| r.is_finite() && *r >= 0.0)?;
-        match self.storage_total_cost {
-            Some(disk) if disk.is_finite() && disk >= 0.0 => Some((total - disk).max(0.0)),
-            None if self.dph_base.is_none() => Some(total),
-            _ => None,
+        if let Some(disk) = self
+            .storage_total_cost
+            .filter(|r| r.is_finite() && *r >= 0.0)
+        {
+            return Some((total - disk).max(0.0));
         }
+        Some(total)
     }
 
     fn status(&self) -> ProviderStatus {

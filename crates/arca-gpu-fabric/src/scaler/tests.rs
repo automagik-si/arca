@@ -1037,8 +1037,9 @@ async fn vast_compute_estimate_and_stop_receipt_use_hourly_disk_cost() {
             0.75,
         ),
         (json!({"storage_cost":disk_rate}), total),
+        (json!({"dph_base":0.0,"storage_cost":disk_rate}), total),
         (json!({"dph_base":0.0,"storage_total_cost":2.0}), 0.0),
-        (json!({"storage_total_cost":-1.0}), 0.5),
+        (json!({"storage_total_cost":-1.0}), total),
     ] {
         let dir = Scratch::new();
         let stopped = Arc::new(AtomicBool::new(false));
