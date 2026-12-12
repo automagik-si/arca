@@ -1,7 +1,7 @@
 //! The kernel: the desired-state store, the reconciler that acts on it, and the owner approvals that release a delete plan. Every
 //! method takes `&mut self`, so the verbs reach the kernel through one lock, and no two calls run at once.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -66,14 +66,23 @@ pub(crate) struct RouteRecovery {
 }
 
 /// Restore only this hostname on the same service, preserving later independent edits.
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(crate) struct RouteBeforeChange {
     pub(crate) entry_id: String,
     pub(crate) service_id: String,
     pub(crate) route: Option<crate::route::WorkloadRoute>,
 }
 
+const ROUTE_INTENTS: &str = "route-intents.json";
+
 impl RouteRecovery {
+    pub(crate) fn inverse(prior: Vec<RouteBeforeChange>) -> Self {
+        Self {
+            services: prior.iter().map(|old| old.entry_id.clone()).collect(),
+            rollback: Some(prior),
+        }
+    }
+
     pub(crate) fn workspace(id: String) -> Self {
         Self {
             services: vec![id],
@@ -270,7 +279,7 @@ impl Kernel {
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
         // Recovery runs off the listener thread. An identical add can arrive first.
-        let unresolved_routes = store
+        let mut unresolved_routes: BTreeMap<_, _> = store
             .current()
             .into_iter()
             .flat_map(|signed| crate::handlers::service_entries(&signed.document.entries))
@@ -282,6 +291,25 @@ impl Kernel {
                 )
             })
             .collect();
+        let intent_path = state_dir.join(ROUTE_INTENTS);
+        let intents: BTreeMap<String, Vec<RouteBeforeChange>> = match std::fs::read(&intent_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| KernelError::Io {
+                path: ROUTE_INTENTS.into(),
+                why: error.to_string(),
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => {
+                return Err(KernelError::Io {
+                    path: ROUTE_INTENTS.into(),
+                    why: error.to_string(),
+                });
+            }
+        };
+        unresolved_routes.extend(
+            intents
+                .into_iter()
+                .map(|(host, prior)| (PendingRoute::Host(host), RouteRecovery::inverse(prior))),
+        );
         Ok(Kernel {
             workloads: None,
             http_routes: None,
@@ -299,6 +327,42 @@ impl Kernel {
             action_grants: Vec::new(),
             owner_session: Arc::default(),
         })
+    }
+
+    /// Only inverse entries are durable. Workspace replay markers are rebuilt from desired state.
+    pub(crate) fn persist_route_intents(&self, settled: &[PendingRoute]) -> std::io::Result<()> {
+        let intents: BTreeMap<_, _> = self
+            .unresolved_routes
+            .iter()
+            .filter_map(|(key, recovery)| {
+                if let PendingRoute::Host(host) = key
+                    && !settled.contains(key)
+                {
+                    Some((host, recovery.rollback.as_ref()?))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        crate::local_onboard::atomic_private(
+            &self.state_dir,
+            ROUTE_INTENTS,
+            &serde_json::to_vec(&intents)?,
+        )
+    }
+
+    pub(crate) fn settle_routes(&mut self, keys: &[PendingRoute]) -> std::io::Result<()> {
+        if keys.iter().any(|key| {
+            self.unresolved_routes
+                .get(key)
+                .is_some_and(|r| r.rollback.is_some())
+        }) {
+            self.persist_route_intents(keys)?;
+        }
+        for key in keys {
+            self.unresolved_routes.remove(key);
+        }
+        Ok(())
     }
 
     /// The sequence of the desired-state document the gate last applied, if any.

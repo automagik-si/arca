@@ -6933,6 +6933,7 @@ mod service_omni;
 mod service_reach;
 #[path = "service_routes.rs"]
 mod service_routes;
+pub(crate) use service_routes::recover_standalone_routes;
 #[path = "workload_handlers.rs"]
 pub(crate) mod workload_handlers;
 #[path = "workspace_services.rs"]

@@ -225,6 +225,14 @@ impl InstanceLifecycle {
                 })
         };
         let write = take_write();
+        let routes_recovered = node.incus.is_none()
+            && crate::handlers::recover_standalone_routes(
+                node,
+                kernel,
+                None,
+                &[original.entry_id()],
+                crate::handlers::now_ms(),
+            )?;
         let Some(record) = current_record()? else {
             return Ok(());
         };
@@ -261,7 +269,7 @@ impl InstanceLifecycle {
         drop(lifecycle);
         drop(write);
 
-        if node.incus.is_none() {
+        if node.incus.is_none() && !routes_recovered {
             // A surviving VM may have kept an nftables transaction from before a daemon crash.
             // Restore its host-facing ports from the signed record while boot and route edits are excluded.
             let result = workspace::sync_network(node, &record, None);
@@ -736,8 +744,17 @@ impl InstanceLifecycle {
                     .ensure_not_removing()
                     .map_err(crate::workspace::refused)?;
             }
-            let (node, _) = self.workspace.as_ref().expect("workspace record");
+            let (node, kernel) = self.workspace.as_ref().expect("workspace record");
             crate::workspace::import::check_lifecycle(node, &record)?;
+            if node.incus.is_none() && action != StateAction::Stop {
+                crate::handlers::recover_standalone_routes(
+                    node,
+                    kernel,
+                    None,
+                    &[record.entry_id()],
+                    now_ms,
+                )?;
+            }
             record.backend.is_some().then_some(record)
         } else {
             None

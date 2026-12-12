@@ -2266,7 +2266,7 @@ mod tests {
     use arca_kernel::identity::NodeKey;
     use arca_reconcile::PluginSet;
     use std::fs;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     use tokio::sync::oneshot;
 
@@ -7038,14 +7038,13 @@ mod tests {
         (rig, power, tenant)
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn route_recovery_retries_the_refused_adds_inverse_before_evaluating_remove() {
-        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
-        let (rig, power, tenant) = running_route_workspace();
+    const REFUSED_HOST: &str = "refused.example.com";
+
+    /// Leave the refused add on disk and keep the pre-rename rollback fault armed.
+    fn refuse_workspace_route(rig: &UpdateRig) {
         let who = doctor();
         let add = |host, port| json!({"hostname":host,"tenant":TENANT_A,"instance":"workspace","port":port});
         rig.result("route_add", add("prior.example.com", 4000), &who);
-        let refused = "refused.example.com";
         let temp = rig.cfg.state_dir.join("desired.json.tmp");
         rig.helper.refuse_workspace_network(true);
         let (reached, resume) = rig.helper.gate("workspace");
@@ -7057,14 +7056,25 @@ mod tests {
                 fs::create_dir(temp).unwrap();
                 drop(resume);
             });
-            rig.call("route_add", add(refused, 4001), &who).unwrap_err()
+            rig.call("route_add", add(REFUSED_HOST, 4001), &who)
+                .unwrap_err()
         });
         assert!(error.refusal().unwrap().1.contains("unresolved"));
         let id = service::entry_id(Some(TENANT_A), "workspace");
-        assert_eq!(rig.record_of(&id).workload_routes[refused].port, 4001);
+        assert_eq!(rig.record_of(&id).workload_routes[REFUSED_HOST].port, 4001);
         assert!(!rig.kernel.lock().unwrap().desired_disk_differs());
-        fs::remove_dir(temp).unwrap();
         rig.helper.refuse_workspace_network(false);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn route_recovery_retries_the_refused_adds_inverse_before_evaluating_remove() {
+        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
+        let (rig, power, tenant) = running_route_workspace();
+        refuse_workspace_route(&rig);
+        fs::remove_dir(rig.cfg.state_dir.join("desired.json.tmp")).unwrap();
+        let who = doctor();
+        let refused = REFUSED_HOST;
+        let id = service::entry_id(Some(TENANT_A), "workspace");
         let calls = rig.helper.commands().len();
         let removed = rig.result(
             "route_remove",
@@ -7095,6 +7105,89 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_restart_recovers_refused_route_before_boot() {
+        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
+        let (rig, power, tenant) = running_route_workspace();
+        refuse_workspace_route(&rig);
+        let calls = rig.helper.commands().len();
+        let error = rig
+            .call("instance_restart", power.clone(), &tenant)
+            .unwrap_err();
+        assert!(error.refusal().unwrap().1.contains("unresolved"));
+        assert!(!rig.helper.commands()[calls..].iter().any(|cmd| matches!(
+            cmd,
+            Command::Workspace(WorkspaceCommand::Network(_, _) | WorkspaceCommand::Boot { .. })
+        )));
+
+        fs::remove_dir(rig.cfg.state_dir.join("desired.json.tmp")).unwrap();
+        assert_eq!(
+            rig.result("instance_restart", power.clone(), &tenant)["status"],
+            "Running"
+        );
+        let mut booted = false;
+        for command in &rig.helper.commands()[calls..] {
+            match command {
+                Command::Workspace(WorkspaceCommand::Boot { network, .. }) => {
+                    assert_eq!(network.routed_tcp_ports, [4000]);
+                    booted = true;
+                }
+                Command::Workspace(WorkspaceCommand::Network(_, network)) => {
+                    assert_eq!(network.routed_tcp_ports, [4000]);
+                }
+                _ => {}
+            }
+        }
+        assert!(booted);
+        assert!(rig.kernel.lock().unwrap().unresolved_routes.is_empty());
+        rig.result("instance_stop", power, &tenant);
+        crate::workspace::TEST_HELPER.set(None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kernel_reopen_recovers_refused_route_before_firewall_replay() {
+        use arca_mvm_engine::helper::{Command, WorkspaceCommand};
+        let (rig, power, tenant) = running_route_workspace();
+        refuse_workspace_route(&rig);
+        let temp = rig.cfg.state_dir.join("desired.json.tmp");
+        fs::remove_dir(&temp).unwrap();
+        let helper = rig.helper.clone();
+        let calls = helper.commands().len();
+        let rig = rig.reopen_with(zero_config(zero_policy(), true, "apps"));
+        let lifecycle = crate::lifecycle::InstanceLifecycle::without_incus(&rig.cfg.state_dir)
+            .with_workspace(rig.cfg.clone(), rig.kernel.clone());
+        fs::create_dir(&temp).unwrap();
+        lifecycle.recover_workspaces();
+        assert_eq!(helper.commands().len(), calls);
+
+        fs::remove_dir(temp).unwrap();
+        lifecycle.recover_workspaces();
+        let id = service::entry_id(Some(TENANT_A), "workspace");
+        let routes = rig.record_of(&id).workload_routes;
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes["prior.example.com"].port, 4000);
+        assert!(!rig.kernel.lock().unwrap().desired_disk_differs());
+        assert!(rig.kernel.lock().unwrap().unresolved_routes.is_empty());
+        let intents: Value = serde_json::from_slice(
+            &fs::read(rig.cfg.state_dir.join("route-intents.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(intents, json!({}));
+        let grants = helper.commands()[calls..]
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::Workspace(WorkspaceCommand::Network(_, network)) => {
+                    Some(network.routed_tcp_ports.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!grants.is_empty());
+        assert!(grants.iter().all(|ports| ports == &[4000]));
+        rig.result("instance_stop", power, &tenant);
+        crate::workspace::TEST_HELPER.set(None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn standalone_workspace_route_rename_fault_restores_signed_record_and_firewall() {
         use arca_mvm_engine::helper::{Command, WorkspaceCommand};
 
@@ -7105,10 +7198,18 @@ mod tests {
         let add = json!({"hostname":host,"tenant":TENANT_A,"instance":"workspace","port":4000});
         let route = rig.result("route_add", add.clone(), &who);
         let seq = rig.kernel.lock().unwrap().applied_seq();
+        let intents = rig.cfg.state_dir.join("route-intents.json");
+        let settled = fs::File::open(&intents).unwrap();
+        assert_eq!(settled.metadata().unwrap().mode() & 0o777, 0o600);
         let calls = rig.helper.commands().len();
         assert_eq!(rig.result("route_add", add.clone(), &who), route);
         assert_eq!(rig.kernel.lock().unwrap().applied_seq(), seq);
         assert_eq!(rig.helper.commands().len(), calls);
+
+        assert_eq!(
+            fs::metadata(&intents).unwrap().ino(),
+            settled.metadata().unwrap().ino()
+        );
 
         crate::desired_store::AFTER_RENAME_FAULTS.set(1);
         let error = rig

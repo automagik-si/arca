@@ -121,7 +121,15 @@ impl ServiceHandler {
             .filter(|(_, cfg)| cfg.workload_routes.contains_key(&host) || target(cfg))
             .map(|(_, cfg)| cfg.entry_id())
             .collect::<Vec<_>>();
-        self.recover_standalone_routes(&host, &affected, &mut records)?;
+        if recover_standalone_routes(
+            &self.cfg,
+            &self.kernel,
+            Some(&host),
+            &affected,
+            (self.clock)(),
+        )? {
+            records = service_entries(lock(&self.kernel)?.entries());
+        }
         let collision =
             || service_refused("the hostname is already owned by another tenant or a node route");
         if records.iter().any(|(_, cfg)| {
@@ -212,135 +220,6 @@ impl ServiceHandler {
         Ok(reply)
     }
 
-    fn recover_standalone_routes(
-        &self,
-        host: &str,
-        affected: &[String],
-        records: &mut Vec<(Entry, ServiceConfig)>,
-    ) -> Result<(), CallError> {
-        let pending = {
-            let kernel = lock(&self.kernel)?;
-            let mut services: std::collections::BTreeSet<_> = affected.iter().cloned().collect();
-            // Divergent moves can link earlier observations for different hostnames.
-            loop {
-                let pending = kernel
-                    .unresolved_routes
-                    .iter()
-                    .filter(|(key, recovery)| {
-                        matches!(key, PendingRoute::Host(name) if name == host)
-                            || recovery.services.iter().any(|id| services.contains(id))
-                    })
-                    .map(|(key, recovery)| (key.clone(), recovery.clone()))
-                    .collect::<Vec<_>>();
-                let before = services.len();
-                services.extend(
-                    pending
-                        .iter()
-                        .flat_map(|(_, recovery)| recovery.services.iter().cloned()),
-                );
-                if before == services.len() {
-                    break pending;
-                }
-            }
-        };
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let affected_workspace = |cfg: &ServiceConfig| {
-            cfg.backend.is_some()
-                && pending
-                    .iter()
-                    .any(|(_, recovery)| recovery.services.contains(&cfg.entry_id()))
-        };
-        let _starts = records
-            .iter()
-            .filter(|(_, cfg)| affected_workspace(cfg))
-            .map(|(_, cfg)| crate::workspace::start_lock(&self.cfg, cfg))
-            .collect::<Result<Vec<_>, _>>()?;
-        {
-            let mut kernel = lock(&self.kernel)?;
-            if kernel.desired_disk_differs()
-                || pending.iter().any(|(key, recovery)| {
-                    if let (PendingRoute::Host(host), Some(prior)) = (key, &recovery.rollback) {
-                        return !self.restore_route(&mut kernel, host, prior, true);
-                    }
-                    false
-                })
-            {
-                let mut ids = affected.to_vec();
-                ids.extend(
-                    pending
-                        .iter()
-                        .flat_map(|(_, recovery)| recovery.services.iter().cloned()),
-                );
-                ids.sort_unstable();
-                ids.dedup();
-                kernel
-                    .unresolved_routes
-                    .entry(PendingRoute::Host(host.into()))
-                    .or_default()
-                    .services = ids;
-                return Err(standalone_unresolved());
-            }
-            for (key, _) in &pending {
-                if let Some(recovery) = kernel.unresolved_routes.get_mut(key) {
-                    recovery.rollback = None;
-                }
-            }
-            *records = service_entries(kernel.entries());
-        }
-        for (_, cfg) in records.iter().filter(|(_, cfg)| affected_workspace(cfg)) {
-            crate::workspace::sync_network(&self.cfg, cfg, None)
-                .map_err(|_| standalone_unresolved())?;
-        }
-        let mut kernel = lock(&self.kernel)?;
-        for (host, _) in pending {
-            kernel.unresolved_routes.remove(&host);
-        }
-        Ok(())
-    }
-
-    fn restore_route(
-        &self,
-        kernel: &mut Kernel,
-        host: &str,
-        prior: &[RouteBeforeChange],
-        confirm_write: bool,
-    ) -> bool {
-        let mut changes = Vec::new();
-        for (entry, mut cfg) in service_entries(kernel.entries()) {
-            let Some(old) = prior.iter().find(|old| {
-                old.entry_id == entry.id.0 && old.service_id == kernel.service_id(&entry.id, &cfg)
-            }) else {
-                continue;
-            };
-            if cfg.workload_routes.get(host) == old.route.as_ref() {
-                continue;
-            }
-            if let Some(route) = &old.route {
-                cfg.workload_routes.insert(host.into(), route.clone());
-            } else {
-                cfg.workload_routes.remove(host);
-            }
-            let Ok(change) = service_wiring::change(&cfg) else {
-                return false;
-            };
-            changes.push(change);
-        }
-        if changes.is_empty() {
-            return (!confirm_write && !kernel.desired_disk_differs())
-                || kernel.restore_desired_disk().is_ok();
-        }
-        let ids = prior
-            .iter()
-            .map(|old| old.entry_id.as_str())
-            .collect::<Vec<_>>();
-        kernel
-            .propose(changes, (self.clock)())
-            .is_ok_and(|outcomes| !service_wiring::failed_for(&outcomes, &ids))
-            && !kernel.desired_disk_differs()
-    }
-
     fn save_standalone_routes(
         &self,
         host: &str,
@@ -368,7 +247,8 @@ impl ServiceHandler {
             .map(|(_, cfg)| cfg.entry_id())
             .collect::<Vec<_>>();
         let record_ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
-        {
+        let key = PendingRoute::Host(host.into());
+        let prior = {
             let mut kernel = lock(&self.kernel)?;
             if kernel.desired_disk_differs() {
                 kernel.unresolved_routes.insert(
@@ -380,7 +260,25 @@ impl ServiceHandler {
                 );
                 return Err(standalone_unresolved());
             }
-        }
+            let prior: Vec<_> = updates
+                .iter()
+                .map(|(old, _)| {
+                    let entry = EntryId(old.entry_id());
+                    RouteBeforeChange {
+                        service_id: kernel.service_id(&entry, old),
+                        entry_id: entry.0,
+                        route: old.workload_routes.get(host).cloned(),
+                    }
+                })
+                .collect();
+            kernel
+                .unresolved_routes
+                .insert(key.clone(), RouteRecovery::inverse(prior.clone()));
+            kernel
+                .persist_route_intents(&[])
+                .map_err(|_| standalone_unresolved())?;
+            prior
+        };
         let ports = |config: &ServiceConfig| {
             config
                 .workload_routes
@@ -417,25 +315,18 @@ impl ServiceHandler {
                     crate::workspace::sync_network(&self.cfg, new, None)?;
                 }
             }
-            Ok(())
+            lock(&self.kernel)?
+                .settle_routes(std::slice::from_ref(&key))
+                .map_err(|_| standalone_unresolved())
         })();
         if let Err(error) = result {
-            let (prior, confirmed) = {
-                let mut kernel = lock(&self.kernel)?;
-                let prior: Vec<_> = updates
-                    .iter()
-                    .map(|(old, _)| {
-                        let entry = EntryId(old.entry_id());
-                        RouteBeforeChange {
-                            service_id: kernel.service_id(&entry, old),
-                            entry_id: entry.0,
-                            route: old.workload_routes.get(host).cloned(),
-                        }
-                    })
-                    .collect();
-                let confirmed = self.restore_route(&mut kernel, host, &prior, false);
-                (prior, confirmed)
-            };
+            let confirmed = restore_route(
+                &mut *lock(&self.kernel)?,
+                host,
+                &prior,
+                false,
+                (self.clock)(),
+            );
             let mut network_restored = true;
             for (old, _) in workspaces {
                 let mut restored = (*old).clone();
@@ -446,19 +337,149 @@ impl ServiceHandler {
                     crate::workspace::sync_network(&self.cfg, &restored, None).is_ok();
             }
             if confirmed && network_restored {
+                lock(&self.kernel)?
+                    .settle_routes(&[key])
+                    .map_err(|_| standalone_unresolved())?;
                 return Err(error);
             }
-            lock(&self.kernel)?.unresolved_routes.insert(
-                PendingRoute::Host(host.into()),
-                RouteRecovery {
-                    services: ids,
-                    rollback: (!confirmed).then_some(prior),
-                },
-            );
             return Err(standalone_unresolved());
         }
         Ok(())
     }
+}
+
+/// Called under the node write gate, before taking any individual workspace start lock.
+pub(crate) fn recover_standalone_routes(
+    node: &NodeConfig,
+    kernel_mutex: &Mutex<Kernel>,
+    host: Option<&str>,
+    affected: &[String],
+    now: u64,
+) -> Result<bool, CallError> {
+    let pending = {
+        let kernel = lock(kernel_mutex)?;
+        let mut services: std::collections::BTreeSet<_> = affected.iter().cloned().collect();
+        // Divergent moves can link earlier observations for different hostnames.
+        loop {
+            let pending = kernel
+                .unresolved_routes
+                .iter()
+                .filter(|(key, recovery)| {
+                    matches!(key, PendingRoute::Host(name) if Some(name.as_str()) == host)
+                        || recovery.services.iter().any(|id| services.contains(id))
+                })
+                .map(|(key, recovery)| (key.clone(), recovery.clone()))
+                .collect::<Vec<_>>();
+            let before = services.len();
+            services.extend(
+                pending
+                    .iter()
+                    .flat_map(|(_, recovery)| recovery.services.iter().cloned()),
+            );
+            if before == services.len() {
+                break pending;
+            }
+        }
+    };
+    if pending.is_empty()
+        || (host.is_none()
+            && !pending
+                .iter()
+                .any(|(_, recovery)| recovery.rollback.is_some()))
+    {
+        return Ok(false);
+    }
+    let affected_workspace = |cfg: &ServiceConfig| {
+        cfg.backend.is_some()
+            && pending
+                .iter()
+                .any(|(_, recovery)| recovery.services.contains(&cfg.entry_id()))
+    };
+    let mut records = service_entries(lock(kernel_mutex)?.entries());
+    let _starts = records
+        .iter()
+        .filter(|(_, cfg)| affected_workspace(cfg))
+        .map(|(_, cfg)| crate::workspace::start_lock(node, cfg))
+        .collect::<Result<Vec<_>, _>>()?;
+    {
+        let mut kernel = lock(kernel_mutex)?;
+        if kernel.desired_disk_differs()
+            || pending.iter().any(|(key, recovery)| {
+                if let (PendingRoute::Host(host), Some(prior)) = (key, &recovery.rollback) {
+                    return !restore_route(&mut kernel, host, prior, true, now);
+                }
+                false
+            })
+        {
+            if let Some(host) = host {
+                let mut ids = affected.to_vec();
+                ids.extend(
+                    pending
+                        .iter()
+                        .flat_map(|(_, recovery)| recovery.services.iter().cloned()),
+                );
+                ids.sort_unstable();
+                ids.dedup();
+                kernel
+                    .unresolved_routes
+                    .entry(PendingRoute::Host(host.into()))
+                    .or_default()
+                    .services = ids;
+            }
+            return Err(standalone_unresolved());
+        }
+        records = service_entries(kernel.entries());
+    }
+    for (_, cfg) in records.iter().filter(|(_, cfg)| affected_workspace(cfg)) {
+        crate::workspace::sync_network(node, cfg, None).map_err(|_| standalone_unresolved())?;
+    }
+    let mut kernel = lock(kernel_mutex)?;
+    let keys = pending.into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+    kernel
+        .settle_routes(&keys)
+        .map_err(|_| standalone_unresolved())?;
+    Ok(true)
+}
+
+fn restore_route(
+    kernel: &mut Kernel,
+    host: &str,
+    prior: &[RouteBeforeChange],
+    confirm_write: bool,
+    now: u64,
+) -> bool {
+    let mut changes = Vec::new();
+    for (entry, mut cfg) in service_entries(kernel.entries()) {
+        let Some(old) = prior.iter().find(|old| {
+            old.entry_id == entry.id.0 && old.service_id == kernel.service_id(&entry.id, &cfg)
+        }) else {
+            continue;
+        };
+        if cfg.workload_routes.get(host) == old.route.as_ref() {
+            continue;
+        }
+        if let Some(route) = &old.route {
+            cfg.workload_routes.insert(host.into(), route.clone());
+        } else {
+            cfg.workload_routes.remove(host);
+        }
+        let Ok(change) = service_wiring::change(&cfg) else {
+            return false;
+        };
+        changes.push(change);
+    }
+    if changes.is_empty() {
+        return (!confirm_write && !kernel.desired_disk_differs())
+            || kernel.restore_desired_disk().is_ok();
+    }
+    let ids = prior
+        .iter()
+        .map(|old| old.entry_id.as_str())
+        .collect::<Vec<_>>();
+    kernel
+        .propose(changes, now)
+        .is_ok_and(|outcomes| !service_wiring::failed_for(&outcomes, &ids))
+        && !kernel.desired_disk_differs()
 }
 
 fn standalone_unresolved() -> CallError {
