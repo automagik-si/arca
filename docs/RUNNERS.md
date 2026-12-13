@@ -490,6 +490,8 @@ for older RBD disks that predate the ownership markers. Each new
 workspace records its selected backend and continues to use it for boot and removal
 after the setting changes. Older workspace records default to RBD.
 
+For the external source plugin protocol, offline guest normalization and import rehearsal, see [Import a Linux VM](IMPORT-PLUGINS.md).
+
 A standalone node with `kernel.workspaceMicrovm` can also run an imported Linux
 root filesystem. Push a raw unpartitioned ext4 image from a paired node with
 `arca vm-import push <peer> <local-path> --name linux.ext4 --resume`. Repeating

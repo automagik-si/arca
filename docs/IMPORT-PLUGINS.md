@@ -1,0 +1,105 @@
+# Import a Linux VM
+
+An operator installs a Linux executable and its digest-pinned manifest in
+`$XDG_CONFIG_HOME/arca/import/plugins` (default `~/.config/arca/import/plugins`),
+or selects a directory with `--plugin-dir`. The directory, executable and
+manifest must belong to the current user or root, with group and other write
+bits cleared. A plugin runs with the operator's filesystem and network access.
+Install executables from a trusted publisher and check their provenance before
+pinning a digest.
+
+Build the reference adapters with `cargo build --release -p arca-import-plugins`.
+Each executable prints its own JSON manifest. For example, from a release build:
+
+```sh
+plugins="${XDG_CONFIG_HOME:-$HOME/.config}/arca/import/plugins"
+install -d -m 700 "$plugins"
+for name in arca-import-kvm-block arca-import-ssh-linux; do
+    install -m 755 "target/release/$name" "$plugins/$name"
+    (umask 077; "$plugins/$name" --manifest > "$plugins/$name.json")
+done
+arca import plugins
+```
+
+The KVM adapter reads an operator-supplied JSON descriptor. Name the guest,
+compute resources, and an immutable local disk or RBD snapshot.
+
+```json
+{"name":"linux","vcpu":2,"mem_mib":2048,"source":{"kind":"raw","path":"/images/linux.raw"}}
+```
+
+For qcow2, set `kind` to `qcow2` and supply `backing` as an ordered list
+of absolute filenames, immediate parent first. Arca gives qemu-img an explicit
+local graph. For Ceph use `{"kind":"rbd","snapshot":"pool/image@snapshot"}`
+as the source and configure read access for the local RBD client.
+
+The SSH adapter takes a remote destination, explicit identity and known-hosts
+file references, and a disk capacity in bytes (a multiple of 4096). Give the
+remote account read access to the files and attributes to migrate. The local
+rsync receiver needs permissions to preserve their owners, ACLs and xattrs.
+
+```json
+{"name":"linux","host":"guest.example.org","identity_file":"/keys/import","known_hosts":"/keys/hosts","expected_bytes":8589934592}
+```
+
+SSH takes two rsync passes over the root filesystem with numeric owners,
+hardlinks, ACLs, xattrs and sparse files preserved. It omits pseudo-filesystems
+and builds ext4 offline. Quiesce applications for a consistent final copy.
+The image tools are e2fsprogs and sfdisk, plus qemu-img for qcow2. No pass
+mounts a guest disk on the host.
+
+```sh
+arca import inspect --plugin arca-import-kvm-block --source source.json
+arca import plan --plugin arca-import-kvm-block --source source.json --rehearsal --out rehearsal.json
+arca import apply --plan rehearsal.json --dry-run
+arca import apply --plan rehearsal.json --resume --peer destination --tenant abcdefgh --token-file peer.token
+```
+
+Dry-run extracts and verifies the source, normalizes a disposable copy, and
+prints its path, SHA-256, byte count and native actions. A rehearsal masks
+Tailscale and first-boot identity units on the copy. For a production cutover,
+create a fresh plan without `--rehearsal`, fence the production source, then
+pass `--source-fenced` to apply. The operator attests that the source will
+stay fenced while the imported identity can be active.
+
+Apply re-inspects with the pinned executable and compares the canonical plan.
+Use `--resume` after an interruption or a dry-run. The private staging area is
+under `$XDG_STATE_HOME/arca/import` (default `~/.local/state/arca/import`).
+The returned path identifies the normalized image. Preserve its enclosing
+import directory for retries. Once finished, the operator can remove that
+directory. Activation uses the peer's token and the native tenant rules. The
+upload receipt must match the final disk name, length, and digest before Arca
+can call `service_create` with the built-in `cloud-imported-vm` template.
+
+## Protocol for a new source
+
+Name the manifest `<name>.json` or `<name>.toml`. Its fields are `name`,
+`protocol` (`arca.import/v1`), `executable` (a sibling basename), `sha256`
+and `capabilities` (all five method names below). Arca opens both files without
+following symlinks. It checks ownership, modes and the digest, and executes a
+sealed snapshot of the verified bytes. Its environment contains a fixed system
+PATH and the C locale. Send one UTF-8 JSON-RPC 2.0 message per line. Echo the
+integer request ID. Frames including the newline are limited to 2 MiB. Send
+protocol data on stdout. Diagnostics and raw error payloads are discarded.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| inspect | `sourceRef`, a descriptor path or opaque source identifier | Inventory with a lower-case SHA-256 source fingerprint, OS, arch, vCPU, MiB of RAM, disks, mounts, units, services, capabilities, dependencies and warnings |
+| plan | `inventory`, `options: {rehearsal}` | A typed ImportPlan. Its SHA-256 covers compact UTF-8 JSON with sorted object keys and array order preserved |
+| extract | `planDigest`, `artifactId`, `cursor` (byte offset, initially 0) | `cursor`, `next_cursor`, standard base64 `data` (at most 1 MiB decoded), chunk `sha256`, and `final_sha256` (null until EOF) |
+| verify | `receipt: {plan_digest, artifact_id, bytes, sha256}` | `{"ok":true}` when the extracted source matches |
+| rollback | `receipt` | `{"ok":true}` after cleaning plugin-owned temporary resources |
+
+The host can start a new session, repeat inspect and plan, and request any
+previously checkpointed byte offset, including EOF. Return an empty final
+chunk at EOF with its empty-chunk digest and the full artifact digest.
+Scan source descriptors for changes at inspection time. Keep credentials in
+operator-controlled files. Use opaque references in wire data. Use stable
+warning codes. The host retains typed plan and receipt data.
+
+The v1 native backend activates one VM with one ext4 artifact. An ext4
+artifact may arrive as a partitioned source disk. The normalizer selects its
+ext4 root and verifies its architecture offline. Other resource and artifact
+kinds have wire representations for declarative planning. The backend refuses
+unsupported actions before extraction. The independent plugin in the CLI
+acceptance test implements the protocol in Python without linking Arca.

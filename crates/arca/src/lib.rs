@@ -57,6 +57,7 @@ mod group;
 pub mod guest_secrets;
 pub mod handlers;
 pub(crate) use handlers::ingress;
+mod cmd_import;
 pub mod host_network;
 mod http_ingress;
 pub mod image_version;
@@ -113,6 +114,10 @@ const USAGE: &str = "usage: arca <command>
   status [--json | --security] [--config <file>] [--token-file <file>]
   watch --once --json [--config <file>]
   metrics --json [--sample-for <seconds, 0 to 60>] [--config <file>]
+  import plugins [--plugin-dir <dir>]
+  import inspect --plugin <name> --source <ref> [--plugin-dir <dir>]
+  import plan --plugin <name> --source <ref> [--rehearsal] [--out <file>] [--plugin-dir <dir>]
+  import apply --plan <file> [--plugin-dir <dir>] [--rehearsal | --source-fenced] [--dry-run] [--resume] [--peer <name> --token-file <file>] [--tenant <id>] [--config <file>]
   vm-import push <peer> <local-path> --name <name> [--resume] [--config <file>]
   vm-import list [--config <file>]
   vm-import remove <name> [--config <file>]
@@ -616,6 +621,7 @@ const COMMANDS: &[&str] = &[
     "watch",
     "metrics",
     "link",
+    "import",
     "vm-import",
     "gpu-fabric",
     "fabric",
@@ -673,6 +679,7 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
         )?),
         "call" => cmd_call::call(rest),
         "host-network" => cmd_host_network::host_network(rest),
+        "import" => cmd_import::command(rest),
         "vm-import" => raw_import::command(rest),
         "link" => cmd_link::link(rest),
         "gpu-fabric" => cmd_gpu_fabric::command(rest),

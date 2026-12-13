@@ -20,6 +20,8 @@ arca-approval.workspace = true
 arca-cx.workspace = true
 arca-gpu-fabric.workspace = true
 arca-hostnet.workspace = true
+arca-import.workspace = true
+arca-import-normalize.workspace = true
 arca-incus.workspace = true
 arca-kernel.workspace = true
 arca-link = { workspace = true, features = ["transport"] }

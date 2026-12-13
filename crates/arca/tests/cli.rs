@@ -3682,3 +3682,19 @@ fn gpu_fabric_check_requires_private_admin_and_strict_config() {
     assert_eq!(failure.status.code(), Some(2));
     assert!(!String::from_utf8_lossy(&failure.stderr).contains("private-fixture"));
 }
+
+#[test]
+fn external_import_plugin_can_normalize_and_compile_without_provider_registration() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/import");
+    let result = std::process::Command::new("python3")
+        .arg(fixtures.join("acceptance.py"))
+        .arg(env!("CARGO_BIN_EXE_arca"))
+        .arg(fixtures.join("synthetic.py"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
