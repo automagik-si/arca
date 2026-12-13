@@ -171,7 +171,7 @@ pub fn remove(store: &Path, name: &str) -> io::Result<()> {
     dir.sync_all()
 }
 
-fn lock_name(dir: &File, name: &str) -> io::Result<File> {
+fn lock_name(dir: &File, name: &str) -> io::Result<crate::FileLock> {
     if !name_ok(name) {
         return Err(invalid("invalid ext4 basename"));
     }
@@ -183,7 +183,7 @@ fn lock_name(dir: &File, name: &str) -> io::Result<File> {
         PRIVATE,
     )?);
     file.try_lock().map_err(|_| invalid("image import busy"))?;
-    Ok(file)
+    Ok(crate::FileLock(file))
 }
 
 pub fn receive(
@@ -386,7 +386,7 @@ mod tests {
         request(&dir, &h, &bytes[..at]);
         h.sha256 = "0".repeat(64);
         let bad = request(&dir, &h, &bytes);
-        assert_eq!(bad[0]["offset"], 0);
+        assert_eq!(bad[0]["offset"], 0, "bad={bad:?}");
         assert_eq!(bad[1]["ok"], false);
         assert!(part().is_none());
         h.resume = false;

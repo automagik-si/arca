@@ -12,8 +12,8 @@ use std::path::Path;
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, flock, open, openat, statat, unlinkat};
 
 use crate::{
-    JAIL_USERS, Settings, WORKSPACE_USERS, chown, clone_file, file_ok, jail_uid, lock_jail,
-    start_lock,
+    FileLock, JAIL_USERS, Settings, WORKSPACE_USERS, chown, clone_file, file_ok, jail_uid,
+    lock_jail, start_lock,
 };
 
 pub const WORKLOAD_DATA_DISK: &str = "workload-data.ext4";
@@ -257,7 +257,7 @@ pub(super) fn lock_volume(
     dir: &File,
     name: &str,
     required_mode: Option<u32>,
-) -> Result<Option<(File, Metadata)>, String> {
+) -> Result<Option<(FileLock, Metadata)>, String> {
     let volume = match openat(
         dir,
         name,
@@ -270,7 +270,8 @@ pub(super) fn lock_volume(
     };
     flock(&volume, FlockOperation::NonBlockingLockExclusive)
         .map_err(|err| format!("could not lock the workload volume exclusively: {err}"))?;
-    let meta = volume.metadata().map_err(|err| err.to_string())?;
+    let volume = FileLock(volume);
+    let meta = volume.file().metadata().map_err(|err| err.to_string())?;
     if !meta.is_file()
         || meta.nlink() != 1
         || required_mode.is_some_and(|mode| meta.mode() & 0o7777 != mode)
@@ -372,13 +373,15 @@ fn data_disk(
             let volumes = settings.store.join(".workload-data");
             protected(&volumes)?;
             let pool = volumes.join(pool);
-            protected(&pool)?;
+            let dir = open_volume_dir(&pool)?;
             let source = pool.join(name);
-            let meta = regular(&source)?;
-            if meta.nlink() != 1 || meta.mode() & 0o777 != 0o600 {
-                return Err(
-                    "the workload volume must be private and have no existing attachment".into(),
-                );
+            let (_lock, meta) = lock_volume(&dir, name, Some(0o600))?
+                .ok_or_else(|| format!("{} is missing", source.display()))?;
+            if meta.len() == 0 {
+                return Err(format!(
+                    "{} must be a nonempty regular file",
+                    source.display()
+                ));
             }
             // start_lock serializes this check and link. The jail's link
             // remains until the helper reaps the stopped jail.
@@ -534,7 +537,7 @@ mod tests {
         data_disk(&settings, "test", &data, &disk).unwrap();
         assert!(data_disk(&settings, "test", &data, &second).is_err());
         assert!(remove(&settings, "test", "data.ext4").is_err());
-        fs::remove_file(disk).unwrap();
+        fs::remove_file(&disk).unwrap();
         data_disk(&settings, "test", &data, &second).unwrap();
         assert_eq!(fs::read(&second).unwrap(), b"persistent data");
         let other = volumes.join("other.ext4");
@@ -561,7 +564,8 @@ mod tests {
         );
         assert_eq!(fs::read(&volume).unwrap(), b"persistent data");
         let target = identity(&held);
-        drop(held);
+        assert!(data_disk(&settings, "test", &data, &disk).is_err());
+        held.unlock().unwrap();
         assert!(
             remove(&sys_block, Ok(Some(target)))
                 .unwrap_err()

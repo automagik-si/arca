@@ -125,7 +125,7 @@ pub(super) fn adopt(settings: &Settings, id: &str, image: &str, bytes: u64) -> s
 }
 
 pub(super) struct Disk {
-    file: fs::File,
+    lock: FileLock,
     path: PathBuf,
 }
 
@@ -142,12 +142,12 @@ impl Disk {
         let name = format!("ws-{id}.img");
         let dir = open_volume_dir(&path)?;
         clear_staging(&dir, id).map_err(|error| error.to_string())?;
-        let Some((file, _meta)) = lock_volume(&dir, &name, required_mode)? else {
+        let Some((lock, _meta)) = lock_volume(&dir, &name, required_mode)? else {
             return Ok(None);
         };
 
         Ok(Some(Self {
-            file,
+            lock,
             path: path.join(name),
         }))
     }
@@ -159,9 +159,10 @@ impl Disk {
     ) -> Result<Option<Self>, String> {
         let disk = Self::open(settings, id, Some(0o600))?;
         if let Some(disk) = &disk {
+            let file = disk.lock.file();
             if imported {
-                raw_image::validate(&disk.file).map_err(|e| e.to_string())?;
-            } else if disk.file.metadata().map_err(|e| e.to_string())?.len() != SIZE {
+                raw_image::validate(file).map_err(|e| e.to_string())?;
+            } else if file.metadata().map_err(|e| e.to_string())?.len() != SIZE {
                 return Err("workspace disk must be 20 GiB".into());
             }
         }
@@ -170,7 +171,7 @@ impl Disk {
 
     pub(super) fn attach(&self, root: &Path, uid: u32, gid: u32) -> Result<(), String> {
         fchown(
-            &self.file,
+            self.lock.file(),
             Some(Uid::from_raw(uid)),
             Some(Gid::from_raw(gid)),
         )
@@ -180,11 +181,11 @@ impl Disk {
 
     pub(super) fn restore(&self) -> Result<(), String> {
         fchown(
-            &self.file,
+            self.lock.file(),
             Some(rustix::process::geteuid()),
             Some(rustix::process::getegid()),
         )
-        .and_then(|()| fchmod(&self.file, Mode::RUSR | Mode::WUSR))
+        .and_then(|()| fchmod(self.lock.file(), Mode::RUSR | Mode::WUSR))
         .map_err(|error| error.to_string())
     }
 }
@@ -344,7 +345,7 @@ mod tests {
             })
         };
         assert!(remove(Ok(None)).unwrap_err().contains("exclusively"));
-        drop(held);
+        held.unlock().unwrap();
 
         let root = dir.join("root");
         fs::create_dir(&root).unwrap();
@@ -366,6 +367,8 @@ mod tests {
             ),
             (uid, gid)
         );
+        // Keep the open file description alive as a forked child would.
+        let _inherited = disk.lock.file().try_clone().unwrap();
         drop(disk);
         assert!(Disk::open(&settings, id, Some(0o600)).is_err());
         assert!(remove(Ok(None)).is_err());
@@ -383,11 +386,8 @@ mod tests {
             (original.uid(), original.gid())
         );
         assert_eq!(restored.mode() & 0o7777, 0o600);
-        assert!(
-            remove(Ok(Some((restored.dev(), restored.ino()))))
-                .unwrap_err()
-                .contains("backs a loop device")
-        );
+        let err = remove(Ok(Some((restored.dev(), restored.ino())))).unwrap_err();
+        assert!(err.contains("backs a loop device"), "got: {err}");
         assert!(remove(Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
         let other = dir.join("unrelated");
         let backing = fs::File::create(&other).unwrap();

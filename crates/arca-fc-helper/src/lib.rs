@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -1497,17 +1498,40 @@ fn kill(jailer: &mut std::process::Child) -> String {
     }
 }
 
+/// A parent-owned flock. A concurrently forked child can keep the open file
+/// description alive until exec, so release the lock before closing our descriptor.
+#[derive(Debug)]
+pub struct FileLock<F: AsFd = fs::File>(F);
+
+impl FileLock {
+    fn file(&self) -> &fs::File {
+        &self.0
+    }
+}
+
+impl<F: AsFd> AsFd for FileLock<F> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl<F: AsFd> Drop for FileLock<F> {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 /// A new jail folder of the pool, with its mark, and its lock ([`lock_jail`]), which the start holds until its jail is
 /// placed; its `root` folder is the chroot.
 pub fn new_jail(
     settings: &Settings,
     pool: &str,
     name: &str,
-) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+) -> Result<(PathBuf, FileLock), String> {
     new_jail_then(settings, pool, name, || ())
 }
 
-fn start_lock(settings: &Settings) -> Result<rustix::fd::OwnedFd, String> {
+fn start_lock(settings: &Settings) -> Result<FileLock, String> {
     use rustix::fs::{FlockOperation, Mode, OFlags};
     let path = settings.jails.join(START_LOCK);
     rustix::fs::open(
@@ -1516,7 +1540,9 @@ fn start_lock(settings: &Settings) -> Result<rustix::fd::OwnedFd, String> {
         Mode::from_raw_mode(0o600),
     )
     .and_then(|lock| rustix::fs::fchmod(&lock, Mode::from_raw_mode(0o600)).map(|()| lock))
-    .and_then(|lock| rustix::fs::flock(&lock, FlockOperation::LockExclusive).map(|()| lock))
+    .and_then(|lock| {
+        rustix::fs::flock(&lock, FlockOperation::LockExclusive).map(|()| FileLock(lock.into()))
+    })
     .map_err(|error| format!("{}: {error}", path.display()))
 }
 
@@ -1588,7 +1614,7 @@ pub fn new_jail_then(
     pool: &str,
     name: &str,
     between: impl FnOnce(),
-) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+) -> Result<(PathBuf, FileLock), String> {
     make_jail(settings, pool, name, || Ok(()), between)
         .map_err(workspace::ExternalLaunchError::into_inner)
 }
@@ -1599,7 +1625,7 @@ fn make_jail(
     name: &str,
     check: impl FnOnce() -> Result<(), String>,
     between: impl FnOnce(),
-) -> Result<(PathBuf, rustix::fd::OwnedFd), workspace::ExternalLaunchError<String>> {
+) -> Result<(PathBuf, FileLock), workspace::ExternalLaunchError<String>> {
     use std::os::unix::fs::DirBuilderExt as _;
     let jail = settings.jail(name);
     let root = jail.join("root");
@@ -1769,14 +1795,14 @@ fn procs(group: &Path) -> Result<Vec<u32>, String> {
 /// Takes the jail folder `jail`'s lock, an exclusive `flock` held while the answer is open: a start holds it from
 /// making the folder ([`new_jail`]) until its jail's placement is verified, an end throughout, so the two never
 /// interleave. `None` when the folder is not there (any more): an end that had the lock first removed it.
-pub fn lock_jail(jail: &Path) -> Result<Option<rustix::fd::OwnedFd>, String> {
+pub fn lock_jail(jail: &Path) -> Result<Option<FileLock>, String> {
     lock_jail_with(jail, rustix::fs::FlockOperation::LockExclusive)
 }
 
 fn lock_jail_with(
     jail: &Path,
     operation: rustix::fs::FlockOperation,
-) -> Result<Option<rustix::fd::OwnedFd>, String> {
+) -> Result<Option<FileLock>, String> {
     use rustix::fs::{FlockOperation, Mode, OFlags};
     use rustix::io::Errno;
     let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", jail.display());
@@ -1790,15 +1816,15 @@ fn lock_jail_with(
             Err(Errno::NOENT) => return Ok(None),
             Err(error) => return Err(failed(&error)),
         };
-        match rustix::fs::flock(&folder, operation) {
-            Ok(()) => {}
+        let folder = match rustix::fs::flock(&folder, operation) {
+            Ok(()) => FileLock(fs::File::from(folder)),
             Err(Errno::WOULDBLOCK)
                 if matches!(operation, FlockOperation::NonBlockingLockExclusive) =>
             {
                 return Ok(None);
             }
             Err(error) => return Err(failed(&error)),
-        }
+        };
         // The folder locked is the one at the path still: an end may have removed it, and a start made another,
         // while this waited.
         let held = rustix::fs::fstat(&folder).map_err(|error| failed(&error))?;
@@ -2128,7 +2154,7 @@ fn new_runner_jail(
     name: &str,
     users: u32,
     slot: u32,
-) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+) -> Result<(PathBuf, FileLock), String> {
     if users >= POOLS || slot >= POOL_USERS {
         return Err("the jail UID is outside the runner ranges".to_string());
     }
