@@ -158,7 +158,7 @@ fn push(state: &Path, peer: &str, path: &str, name: &str, resume: bool) -> io::R
     raw_image::write_frame(&mut socket, &header)?;
     let offset = response(&mut read)?["offset"]
         .as_u64()
-        .filter(|o| *o < header.bytes && (resume || *o == 0))
+        .filter(|o| *o <= header.bytes && (resume || *o == 0))
         .ok_or_else(|| io::Error::other("invalid resume offset"))?;
     file.seek(SeekFrom::Start(offset))?;
     let mut buffer = vec![0; 128 << 10];

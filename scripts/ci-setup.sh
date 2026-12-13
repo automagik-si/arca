@@ -207,6 +207,8 @@ case $mode in
       need kill procps
       need tar tar
       need mkfifo coreutils
+      need debugfs e2fsprogs
+      need sfdisk fdisk
       need python3 python3
       need busybox busybox-static
     fi

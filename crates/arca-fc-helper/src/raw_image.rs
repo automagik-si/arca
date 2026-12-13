@@ -36,15 +36,38 @@ fn hash_prefix(reader: &mut impl Read, hash: &mut Sha256) -> io::Result<u64> {
     }
 }
 
+/// Content references occupy a namespace longer than any legacy operator-chosen stem.
+fn named_digest(name: &str) -> Option<&str> {
+    name.strip_prefix("sha256-")?
+        .strip_suffix(".ext4")
+        .filter(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+pub(crate) fn verify_content(file: &mut File, name: &str) -> io::Result<()> {
+    if let Some(expected) = named_digest(name) {
+        let checked = header(file, name.to_owned(), true)?;
+        if checked.sha256 != expected {
+            return Err(invalid("published image content has changed"));
+        }
+        file.rewind()?;
+    }
+    Ok(())
+}
+
 pub fn name_ok(name: &str) -> bool {
-    name.strip_suffix(".ext4").is_some_and(|stem| {
-        (1..=64).contains(&stem.len())
-            && !name.contains("..")
-            && stem.as_bytes()[0].is_ascii_alphanumeric()
-            && stem
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-    })
+    named_digest(name).is_some()
+        || name.strip_suffix(".ext4").is_some_and(|stem| {
+            (1..=64).contains(&stem.len())
+                && !name.contains("..")
+                && stem.as_bytes()[0].is_ascii_alphanumeric()
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        })
 }
 
 pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> {
@@ -213,6 +236,9 @@ fn ingest(
         return Err(invalid("invalid image header"));
     }
     let digest = h.sha256.to_ascii_lowercase();
+    if named_digest(&h.name).is_some_and(|expected| expected != digest) {
+        return Err(invalid("image content reference does not match header"));
+    }
     let dir = directory(store, ".vm-imports")?;
     let _lock = lock_name(&dir, &h.name)?;
     // Hash the name so one basename can never be a staging prefix for another.
@@ -229,6 +255,15 @@ fn ingest(
         }
     }
     if exists {
+        if h.resume && named_digest(&h.name).is_some() {
+            let mut current = source(&dir, &h.name)?;
+            if current.metadata()?.len() != h.bytes {
+                return Err(invalid("published image size changed"));
+            }
+            verify_content(&mut current, &h.name)?;
+            write_frame(writer, &json!({"ok":true,"offset":h.bytes}))?;
+            return Ok(json!({"ok":true,"name":h.name,"bytes":h.bytes,"sha256":digest}));
+        }
         return Err(invalid("image already exists"));
     }
     let mut file = File::from(fs::openat(
@@ -333,6 +368,34 @@ mod tests {
             frames.push(read_frame(&mut reader).unwrap());
         }
         frames
+    }
+
+    #[test]
+    fn content_references_survive_lost_receipts_and_refuse_replacement() {
+        let dir = std::env::temp_dir().join(format!("arca-bound-image-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut bytes = vec![0; 4096];
+        bytes[1080..1082].copy_from_slice(&[0x53, 0xef]);
+        let digest = hex(&Sha256::digest(&bytes));
+        let h = Header {
+            name: format!("sha256-{digest}.ext4"),
+            bytes: 4096,
+            sha256: digest,
+            resume: true,
+        };
+        let first = request(&dir, &h, &bytes);
+        assert_eq!(first[1]["sha256"], h.sha256);
+        let replay = request(&dir, &h, &[]);
+        assert_eq!(replay[0]["offset"], 4096);
+        assert_eq!(replay[1], first[1]);
+        remove(&dir, &h.name).unwrap();
+        assert_eq!(request(&dir, &h, &bytes)[1], first[1]);
+        bytes[4095] = 1;
+        let path = dir.join(".vm-imports").join(&h.name);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(request(&dir, &h, &[])[0]["ok"], false);
+        assert!(verify_content(&mut File::open(path).unwrap(), &h.name).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
