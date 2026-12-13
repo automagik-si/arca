@@ -4,6 +4,12 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.132.0 (2026-12-13)
+
+- feat(provider): add read-only inventory and signed placement policy (#564)
+- Extract the verified stdio plugin host and freeze import v1 compatibility (#563)
+- fix(arca-dsh): check the tool definition selected by DSH 0.3 (#561)
+
 ## 0.131.0 (2026-12-13)
 
 - feat: import Linux VMs through digest-pinned source plugins (#558)
