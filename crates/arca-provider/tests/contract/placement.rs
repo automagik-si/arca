@@ -1,12 +1,12 @@
 use super::*;
 
-fn endpoint(p: &mut HostPolicy) -> &mut EndpointSpec {
+pub(super) fn endpoint(p: &mut HostPolicy) -> &mut EndpointSpec {
     let Spec::Endpoint(e) = &mut p.spec else {
         panic!()
     };
     e
 }
-fn host(p: &mut HostPolicy, persistent_state: bool) {
+pub(super) fn host(p: &mut HostPolicy, persistent_state: bool) {
     let mut placement = p.spec.placement().clone();
     placement.scale.min = 1;
     placement.scale.max = 1;

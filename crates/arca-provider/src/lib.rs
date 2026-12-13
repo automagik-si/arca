@@ -2,7 +2,9 @@
 
 pub mod client;
 pub mod mock;
+pub mod planner;
 pub mod policy;
+pub mod proof;
 pub mod registry;
 pub mod traits;
 pub mod wire;

@@ -182,6 +182,10 @@ pub struct Decision {
 }
 
 impl VerifiedPolicy {
+    pub(crate) fn sources(&self) -> &[Source] {
+        &self.policy.sources
+    }
+
     pub fn revision(&self) -> &Digest {
         &self.revision
     }
