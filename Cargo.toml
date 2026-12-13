@@ -33,6 +33,7 @@ arca-metrics = { path = "crates/arca-metrics" }
 arca-microvm = { path = "crates/arca-microvm" }
 arca-mvm-engine = { path = "crates/arca-mvm-engine" }
 arca-netproject = { path = "crates/arca-netproject" }
+arca-plugin-host = { path = "crates/arca-plugin-host" }
 arca-postgres = { path = "crates/arca-postgres" }
 arca-providers = { path = "crates/arca-providers" }
 arca-router = { path = "crates/arca-router" }
