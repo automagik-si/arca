@@ -50,6 +50,12 @@ impl Image for Guest {
         self.files.insert(p.into(), b.into());
         Ok(())
     }
+    fn network_enabled(&self) -> io::Result<bool> {
+        Ok(true)
+    }
+    fn enable_network(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn units(&self) -> io::Result<BTreeSet<String>> {
         Ok(self.units.clone())
     }
@@ -115,4 +121,24 @@ fn required_missing_secondary_disk_refuses_activation() {
         .unwrap()
         .extend_from_slice(b"UUID=missing /srv ext4 defaults 0 2\n");
     assert!(normalize(&mut guest, Identity::Rehearsal).is_err());
+}
+
+#[test]
+fn file_level_root_conversion_preserves_portable_options_and_required_data_mounts() {
+    let mut guest = Guest::fixture("Debian 13");
+    guest.files.insert(
+        "/etc/fstab".into(),
+        b"UUID=source / xfs defaults,noatime 0 0\n".to_vec(),
+    );
+    normalize(&mut guest, Identity::FencedCutover).unwrap();
+    assert_eq!(
+        guest.files["/etc/fstab"],
+        b"/dev/vda / ext4 defaults,noatime 0 1\n"
+    );
+    guest
+        .files
+        .get_mut("/etc/fstab")
+        .unwrap()
+        .extend_from_slice(b"LABEL=BOOT /srv ext4 defaults 0 2\n");
+    assert!(normalize(&mut guest, Identity::FencedCutover).is_err());
 }

@@ -61,6 +61,8 @@ pub trait Image {
     fn check_ext4(&self) -> io::Result<()>;
     fn read(&self, path: &str) -> io::Result<Option<Vec<u8>>>;
     fn write(&mut self, path: &str, content: &[u8]) -> io::Result<()>;
+    fn network_enabled(&self) -> io::Result<bool>;
+    fn enable_network(&mut self) -> io::Result<()>;
     fn units(&self) -> io::Result<BTreeSet<String>>;
     fn masked(&self, unit: &str) -> io::Result<bool>;
     fn mask(&mut self, unit: &str) -> io::Result<()>;
@@ -83,15 +85,36 @@ fn fstab(bytes: &[u8]) -> io::Result<Vec<u8>> {
                 return Err(bad("invalid fstab entry"));
             }
             if fields[1] == "/" {
-                if root || fields[2] != "ext4" {
-                    return Err(bad("expected one ext4 root mount"));
+                if root {
+                    return Err(bad("duplicate root mount"));
                 }
                 root = true;
-                kept = line.replacen(fields[0], "/dev/vda", 1);
-            } else if matches!(fields[0], "LABEL=BOOT" | "LABEL=UEFI")
-                || fields[1] == "/boot/efi"
-                || fields[2] == "swap"
-            {
+                kept = if fields[2] == "ext4" {
+                    line.replacen(fields[0], "/dev/vda", 1)
+                } else {
+                    // File-level sources can originate on a different filesystem.
+                    if !fields[3].split(',').all(|o| {
+                        matches!(
+                            o,
+                            "defaults"
+                                | "ro"
+                                | "rw"
+                                | "relatime"
+                                | "noatime"
+                                | "strictatime"
+                                | "nodiratime"
+                                | "nodev"
+                                | "nosuid"
+                                | "noexec"
+                                | "sync"
+                                | "async"
+                        )
+                    }) {
+                        return Err(bad("source root uses filesystem-specific mount options"));
+                    }
+                    format!("/dev/vda / ext4 {} 0 1", fields[3])
+                };
+            } else if matches!(fields[1], "/boot" | "/boot/efi") || fields[2] == "swap" {
                 continue;
             } else if !fields[3]
                 .split(',')
@@ -112,6 +135,7 @@ fn fstab(bytes: &[u8]) -> io::Result<Vec<u8>> {
 pub enum Change {
     Resolve,
     Repair,
+    EnableNetwork,
     Write(&'static str, Vec<u8>),
     Mask(String),
 }
@@ -132,6 +156,7 @@ pub trait Pass {
             match change {
                 Change::Resolve => image.resolve()?,
                 Change::Repair => image.repair()?,
+                Change::EnableNetwork => image.enable_network()?,
                 Change::Write(path, data) => image.write(path, &data)?,
                 Change::Mask(unit) => image.mask(&unit)?,
             }
@@ -206,12 +231,14 @@ pub fn normalize(i: &mut dyn Image, mode: Identity) -> io::Result<Vec<ResultRow>
                 .collect())
         }),
         LinuxPass("network.arca", &["filesystem.ext4"], |i, _| {
-            Ok(
-                (i.read(NETWORK_PATH)?.as_deref() != Some(NETWORK.as_bytes()))
-                    .then(|| Change::Write(NETWORK_PATH, NETWORK.as_bytes().to_vec()))
-                    .into_iter()
-                    .collect(),
-            )
+            let mut changes = Vec::new();
+            if !i.network_enabled()? {
+                changes.push(Change::EnableNetwork);
+            }
+            if i.read(NETWORK_PATH)?.as_deref() != Some(NETWORK.as_bytes()) {
+                changes.push(Change::Write(NETWORK_PATH, NETWORK.as_bytes().to_vec()));
+            }
+            Ok(changes)
         }),
         LinuxPass("agents.detach", &["filesystem.ext4"], |i, _| {
             masks(i, i.units()?.into_iter().filter(|s| agent(s)))

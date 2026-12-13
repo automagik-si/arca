@@ -106,6 +106,8 @@ fn publish_disk(
 pub(super) fn adopt(settings: &Settings, id: &str, image: &str, bytes: u64) -> std::io::Result<()> {
     let imports = raw_image::directory(&settings.store, ".vm-imports")?;
     let mut source = raw_image::source(&imports, image)?;
+    // Hold the verified descriptor through clone/copy even if the basename is unlinked.
+    raw_image::verify_content(&mut source, image)?;
     if source.metadata()?.len() != bytes {
         return Err(std::io::Error::other("image size changed before adoption"));
     }

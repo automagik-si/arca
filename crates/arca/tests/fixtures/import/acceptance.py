@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert artifact["sha256"] != artifact["source_sha256"]
     assert len(artifact["passes"]) == 7 and all(row["validated"] for row in artifact["passes"])
     assert any(row["pass"]=="filesystem.ext4" and row["changed"] for row in artifact["passes"])
-    assert result["actions"][1]["arguments"]["settings"]["diskImage"] == artifact["sha256"]+".ext4"
+    assert result["actions"][1]["arguments"]["settings"]["diskImage"] == "sha256-"+artifact["sha256"]+".ext4"
     assert result["actions"][1]["arguments"]["template"] == "cloud-imported-vm"
     assert Path(result["path"]).stat().st_mode & 0o777 == 0o600
     def debug(image,command):

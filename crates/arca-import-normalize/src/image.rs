@@ -67,6 +67,95 @@ impl OfflineImage {
         Ok(format!("/etc/systemd/system/{name}"))
     }
 }
+const NETWORKD: &str = "systemd-networkd.service";
+const WANTS: &str = "/etc/systemd/system/multi-user.target.wants";
+const RULE: &str = "05-arca-fc.network";
+
+/// A literal Name or MACAddress match can prove an earlier network file is
+/// unrelated. Defer unsupported expressions and continuations to the operator.
+fn excludes_guest(text: &str) -> bool {
+    if text.lines().any(|l| l.trim_end().ends_with('\\')) {
+        return false;
+    }
+    let mut section = "";
+    let mut names = Vec::new();
+    let mut macs = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+            continue;
+        }
+        if section != "[Match]" {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let entries = match key.trim() {
+                "Name" => &mut names,
+                "MACAddress" => &mut macs,
+                _ => continue,
+            };
+            if value.trim().is_empty() {
+                entries.clear();
+            } else {
+                entries.extend(value.split_whitespace());
+            }
+        }
+    }
+    let excludes = |values: &[&str], guest: &str| {
+        !values.is_empty()
+            && values.iter().all(|v| {
+                !v.eq_ignore_ascii_case(guest)
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b":._-".contains(&b))
+            })
+    };
+    excludes(&names, "eth0") || excludes(&macs, "06:00:0a:d9:00:02")
+}
+impl OfflineImage {
+    fn network_rules(&self) -> io::Result<()> {
+        let mut seen = BTreeSet::new();
+        for dir in [
+            "/etc/systemd/network",
+            "/run/systemd/network",
+            "/usr/local/lib/systemd/network",
+            "/usr/lib/systemd/network",
+            "/lib/systemd/network",
+        ] {
+            let ls = self.debug(&format!("ls -p {dir}"), false, 1 << 20)?;
+            for name in String::from_utf8_lossy(&ls)
+                .lines()
+                .filter_map(|l| l.split('/').nth(5))
+            {
+                if !name.ends_with(".network") || name >= RULE || !seen.insert(name.to_owned()) {
+                    continue;
+                }
+                if !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                {
+                    return Err(bad("unsupported network rule name"));
+                }
+                let path = format!("{dir}/{name}");
+                let stat = self.stat(&path)?;
+                if stat
+                    .lines()
+                    .any(|l| l.trim() == "Fast link dest: \"/dev/null\"")
+                {
+                    continue;
+                }
+                let text = self
+                    .read(&path)?
+                    .ok_or_else(|| bad("missing guest network rule"))?;
+                if !excludes_guest(&String::from_utf8_lossy(&text)) {
+                    return Err(bad(
+                        "earlier network rule may match the Firecracker interface",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 impl Image for OfflineImage {
     fn resolved(&self) -> io::Result<bool> {
         Ok(self.resolved && self.artifact().is_file())
@@ -85,13 +174,20 @@ impl Image for OfflineImage {
         for (start, size) in ranges {
             let candidate = self.work.join("candidate.ext4");
             disk::sparse_copy(&input, &candidate, start, size)?;
-            let stat = bounded(
+            let table = bounded(
                 Command::new("debugfs")
-                    .args(["-R", "stat /etc/fstab"])
+                    .args(["-R", "cat /etc/fstab"])
                     .arg(&candidate),
-                64 << 10,
+                128 << 10,
             )?;
-            if stat.starts_with(b"Inode:") {
+            if String::from_utf8_lossy(&table).lines().any(|line| {
+                line.split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    == Some("/")
+            }) {
                 if self.resolved {
                     return Err(bad("ambiguous Linux root partitions"));
                 }
@@ -181,6 +277,35 @@ impl Image for OfflineImage {
             self.debug(&format!("sif {path} {field} 0"), true, 4096)?;
         }
         fs::remove_file(local)
+    }
+    fn network_enabled(&self) -> io::Result<bool> {
+        if self.masked(NETWORKD)? {
+            return Err(bad("systemd-networkd is masked"));
+        }
+        self.network_rules()?;
+        let stat = self.stat(&format!("{WANTS}/{NETWORKD}"))?;
+        if stat.is_empty() {
+            return Ok(false);
+        }
+        if stat.contains("Type: symlink")
+            && stat
+                .lines()
+                .any(|l| l.contains("/systemd/system/systemd-networkd.service\""))
+        {
+            return Ok(true);
+        }
+        Err(bad("unsupported systemd-networkd activation link"))
+    }
+    fn enable_network(&mut self) -> io::Result<()> {
+        self.directories(WANTS)?;
+        for dir in ["/usr/lib/systemd/system", "/lib/systemd/system"] {
+            let vendor = format!("{dir}/{NETWORKD}");
+            if self.stat(&vendor)?.contains("Type: regular") {
+                self.debug(&format!("symlink {WANTS}/{NETWORKD} {vendor}"), true, 4096)?;
+                return Ok(());
+            }
+        }
+        Err(bad("missing systemd-networkd unit"))
     }
     fn units(&self) -> io::Result<BTreeSet<String>> {
         let mut units = BTreeSet::new();

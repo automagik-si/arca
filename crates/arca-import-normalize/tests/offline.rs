@@ -115,6 +115,28 @@ fn both_ext4_fixtures_preserve_the_source_and_second_run_is_byte_identical() {
                     .all(|r| r.validated && !r.changed)
             );
             assert_eq!(normalized, hash(&image.artifact()));
+            image
+                .write(
+                    "/etc/systemd/network/01-other.network",
+                    b"[Match]\nName=lo\n",
+                )
+                .unwrap();
+            assert!(image.network_enabled().unwrap());
+            image
+                .write(
+                    "/etc/systemd/network/01-other.network",
+                    b"[Match]\nName=eth*\n",
+                )
+                .unwrap();
+            assert!(image.network_enabled().is_err());
+            image
+                .write(
+                    "/etc/systemd/network/01-other.network",
+                    b"[Match]\nName=lo\n",
+                )
+                .unwrap();
+            image.mask("systemd-networkd.service").unwrap();
+            assert!(image.network_enabled().is_err());
         }
         assert_eq!(original, hash(&disk));
     }

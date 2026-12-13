@@ -56,7 +56,7 @@ def exercise_peer(root, cli, saved, artifact):
                     if index == 2:
                         assert body["params"]["name"] == "service_create"
                         args = body["params"]["arguments"]
-                        assert args["settings"]["diskImage"] == artifact["sha256"] + ".ext4"
+                        assert args["settings"]["diskImage"] == "sha256-" + artifact["sha256"] + ".ext4"
                         assert args["tenant"] == "abcdefgh" and args["start"]
                     reply = json.dumps({"result": {"structuredContent": {"state": "running"}}}).encode()
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " +

@@ -42,7 +42,8 @@ rsync receiver needs permissions to preserve their owners, ACLs and xattrs.
 {"name":"linux","host":"guest.example.org","identity_file":"/keys/import","known_hosts":"/keys/hosts","expected_bytes":8589934592}
 ```
 
-SSH takes two rsync passes over the root filesystem with numeric owners,
+SSH checks that the mounted data fits the single-root import before copying.
+It takes two rsync passes over the root filesystem with numeric owners,
 hardlinks, ACLs, xattrs and sparse files preserved. It omits pseudo-filesystems
 and builds ext4 offline. Quiesce applications for a consistent final copy.
 The image tools are e2fsprogs and sfdisk, plus qemu-img for qcow2. No pass
@@ -70,6 +71,10 @@ import directory for retries. Once finished, the operator can remove that
 directory. Activation uses the peer's token and the native tenant rules. The
 upload receipt must match the final disk name, length, and digest before Arca
 can call `service_create` with the built-in `cloud-imported-vm` template.
+Use a receiver with content-addressed image support. A reserved
+`sha256-<digest>.ext4` reference binds the upload and the opened source disk
+at adoption. A resume asks the receiver to revalidate a complete image or
+continue the upload from the bytes it holds.
 
 ## Protocol for a new source
 

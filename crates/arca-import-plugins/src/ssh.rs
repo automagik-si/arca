@@ -48,6 +48,24 @@ impl Ssh {
         ])
     }
 }
+/// rsync -x copies one device. Only deliberately excluded or obsolete mounts
+/// may sit outside it, including descendants such as /sys/fs/cgroup.
+fn validate_mounts(mounts: &[String]) -> io::Result<()> {
+    if !mounts.iter().any(|p| p == "/")
+        || mounts.iter().any(|p| {
+            let p = Path::new(p);
+            p != Path::new("/")
+                && !["/proc", "/sys", "/dev", "/run", "/tmp", "/boot"]
+                    .iter()
+                    .any(|root| p.starts_with(root))
+        })
+    {
+        return Err(invalid(
+            "SSH source has an additional filesystem outside the root copy",
+        ));
+    }
+    Ok(())
+}
 impl Adapter for Ssh {
     fn name(&self) -> &str {
         &self.name
@@ -84,6 +102,7 @@ impl Adapter for Ssh {
         i.arch = arch.into();
         i.os = os.trim_matches('"').into();
         i.mounts = mounts.lines().map(str::to_owned).collect();
+        validate_mounts(&i.mounts)?;
         for line in units.lines() {
             let mut fields = line.split_whitespace();
             if let Some(unit) = fields.next() {
@@ -163,5 +182,17 @@ impl Adapter for Ssh {
         )?;
         fs::rename(temp, &image)?;
         Ok(image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refuses_separate_data_filesystems_before_copying() {
+        assert!(validate_mounts(&["/".into(), "/dev/shm".into(), "/boot/efi".into()]).is_ok());
+        for path in ["/home", "/var", "/run-data"] {
+            assert!(validate_mounts(&["/".into(), path.into()]).is_err());
+        }
     }
 }

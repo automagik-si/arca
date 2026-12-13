@@ -286,7 +286,7 @@ fn apply(
     if !dry {
         f.required("peer")?;
         f.required("token-file")?;
-        crate::node_config_path(f)?;
+        crate::load_node_config_to(f, crate::Does::Acts)?;
     }
     if let Some(id) = f.value("tenant")
         && !arca_api::limits::tenant_id_ok(id)
@@ -314,7 +314,7 @@ fn apply(
         .as_str()
         .filter(|h| wire::digest_ok(h))
         .ok_or_else(|| failed(invalid("invalid prepared digest")))?;
-    let disk_name = format!("{hash}.ext4");
+    let disk_name = format!("sha256-{hash}.ext4");
     let mut create = json!({"name":name,"template":crate::workspace::IMPORTED,"settings":{"vcpu":vcpu,"memMib":mem_mib,"diskImage":disk_name},"start":true});
     if let Some(tenant) = f.value("tenant") {
         create["tenant"] = tenant.into();
@@ -325,51 +325,30 @@ fn apply(
         return Ok(result);
     }
     let peer = f.required("peer")?;
-    let config_path = crate::node_config_path(f)?.path;
-    let config = vec![
-        "--config".to_string(),
-        config_path
-            .to_str()
-            .ok_or_else(|| failed(invalid("invalid config path")))?
-            .to_owned(),
+    let mut config = vec![];
+    if let Some(path) = f.value("config") {
+        config = vec!["--config".into(), path.to_owned()];
+    }
+    // Ask the receiver on every apply. Its content-addressed resume either proves
+    // the complete image, continues a partial upload, or republishes a removed image.
+    let mut push = vec![
+        "push".into(),
+        peer.into(),
+        path.to_str()
+            .ok_or_else(|| failed(invalid("invalid staging path")))?
+            .into(),
+        "--name".into(),
+        disk_name.clone(),
+        "--resume".into(),
     ];
-    let destination = wire::sha(
-        &serde_json::to_vec(&json!([
-            peer,
-            config_path.canonicalize().map_err(failed)?,
-            hash
-        ]))
-        .expect("JSON fields"),
-    );
-    let published = work.join(format!("uploaded-{destination}.json"));
-    let upload = if f.switch("resume") && published.is_file() {
-        read(&published).map_err(failed)?
-    } else {
-        let mut push = vec![
-            "push".into(),
-            peer.into(),
-            path.to_str()
-                .ok_or_else(|| failed(invalid("invalid staging path")))?
-                .into(),
-            "--name".into(),
-            disk_name.clone(),
-            "--resume".into(),
-        ];
-        push.extend(config.clone());
-        let receipt = crate::raw_import::command(&push)?
-            .ok_or_else(|| failed(invalid("missing upload receipt")))?;
-        if receipt["sha256"] != hash
-            || receipt["name"] != disk_name
-            || receipt["bytes"] != record["bytes"]
-        {
-            return Err(failed(invalid("receiver digest mismatch")));
-        }
-        save(&published, &receipt).map_err(failed)?;
-        receipt
-    };
-    if upload["sha256"] != hash || upload["name"] != disk_name || upload["bytes"] != record["bytes"]
+    push.extend(config.clone());
+    let receipt = crate::raw_import::command(&push)?
+        .ok_or_else(|| failed(invalid("missing upload receipt")))?;
+    if receipt["sha256"] != hash
+        || receipt["name"] != disk_name
+        || receipt["bytes"] != record["bytes"]
     {
-        return Err(failed(invalid("invalid published receipt")));
+        return Err(failed(invalid("receiver digest mismatch")));
     }
     let mut call = vec![
         "--peer".into(),

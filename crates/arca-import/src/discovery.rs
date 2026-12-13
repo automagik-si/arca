@@ -99,10 +99,13 @@ impl Verified {
         }
         // Execute an immutable snapshot of precisely the bytes we hashed. Leave this sealed
         // descriptor open through exec so shebang interpreters can also open /proc/self/fd/N.
-        let mut image = File::from(fd::memfd_create(
-            "arca-import",
-            fd::MemfdFlags::ALLOW_SEALING | fd::MemfdFlags::CLOEXEC,
-        )?);
+        let flags = fd::MemfdFlags::ALLOW_SEALING | fd::MemfdFlags::CLOEXEC;
+        let image_fd = match fd::memfd_create("arca-import", flags | fd::MemfdFlags::EXEC) {
+            // Kernels before MFD_EXEC created executable memfds by default.
+            Err(rustix::io::Errno::INVAL) => fd::memfd_create("arca-import", flags)?,
+            other => other?,
+        };
+        let mut image = File::from(image_fd);
         let max = 256 << 20;
         if io::copy(&mut file.take(max + 1), &mut image)? > max {
             return Err(invalid("plugin too large"));

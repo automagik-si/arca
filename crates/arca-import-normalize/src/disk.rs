@@ -118,7 +118,19 @@ pub fn ranges(path: &Path) -> io::Result<Vec<(u64, u64)>> {
     {
         return Ok(vec![(0, size)]);
     }
-    let out = super::bounded(Command::new("sfdisk").arg("--json").arg(path), 1 << 20)?;
+    let mut table = Command::new("sfdisk");
+    // A regular file has no block-device ioctl from which to learn its sector size.
+    let mut signature = [0; 8];
+    disk.seek(SeekFrom::Start(512))?;
+    disk.read_exact(&mut signature)?;
+    if &signature != b"EFI PART" && len >= 4104 {
+        disk.seek(SeekFrom::Start(4096))?;
+        disk.read_exact(&mut signature)?;
+        if &signature == b"EFI PART" {
+            table.args(["--sector-size", "4096"]);
+        }
+    }
+    let out = super::bounded(table.arg("--json").arg(path), 1 << 20)?;
     let table: Value = serde_json::from_slice(&out)?;
     let t = &table["partitiontable"];
     let sector = t["sectorsize"]
