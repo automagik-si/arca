@@ -358,7 +358,7 @@ mod tests {
             );
         }
         let mut unknown = input;
-        unknown["resources"][0]["command"] = "unsupported";
+        unknown["resources"][0]["command"] = json!("unsupported");
         assert!(serde_json::from_value::<ImportPlan>(unknown).is_err());
     }
 }
