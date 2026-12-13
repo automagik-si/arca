@@ -1,7 +1,9 @@
 # Arca Doctor for DSH
 
-`arca-dsh` is an Apache-2.0 plugin for DeepSeek Harness (DSH). It supports Node
-24.9 or later and DSH `>=0.2.2-rc.1 <0.3.0-0`.
+`arca-dsh` is an Apache-2.0 plugin for DeepSeek Harness (DSH)
+`>=0.3.0-rc.1 <0.4.0-0`. The package requires Node 24.9 or later. When running
+DSH, use a Node version supported by its CLI (`^24.22.3 || >=26.13.1` for DSH
+`0.3.0-rc.1`).
 
 Install into a dedicated DSH profile using a full commit SHA or a packed npm artifact.
 
@@ -31,7 +33,8 @@ Use a local Arca bearer scoped to the read verbs and `action_propose`, stored in
 regular file with mode `0400`. The plugin rereads it on every MCP request. The
 local Doctor restricts the profile’s agents to Arca reads and `arca_propose`.
 `arca_propose` records a pending change for the owner to approve through Arca’s
-normal approval flow. The local profile needs DSH’s `agents` and `tools` services.
+normal approval flow. The local profile needs DSH’s `agents` and `tools` services
+and the native tool registry enabled by `@deepseek-ai/dsh-base`.
 
 Trusted applications can also import `arca-dsh/arca-client` and
 `arca-dsh/arca-tools` to compose their own integration.

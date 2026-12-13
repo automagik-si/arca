@@ -173,7 +173,6 @@ test('the Doctor scope denies direct writes, reserved transport, and shadowed re
     tools: {
       register: tool => registry.set(tool.name, tool),
       guard: handler => handlers.set('guard', handler),
-      get: (name, agent, toolSet) => (toolSet ?? registry).get(name),
     },
   };
   registerArcaTools(ctx, { call: () => assert.fail('unexpected RPC') });
@@ -185,15 +184,20 @@ test('the Doctor scope denies direct writes, reserved transport, and shadowed re
   assert.deepEqual(restrictions, [{ allow: names }, { allow: names }]);
   const guard = handlers.get('guard');
   const preExecute = handlers.get('tools/pre-execute');
-  for (const name of ['service_remove', 'action_propose', 'plan_apply', 'run_code']) {
-    assert.equal(registry.has(name), false);
-    assert.match(guard({ name }), /can only read/);
-    assert.equal((await preExecute({ name }, () => assert.fail('dispatched a write'))).kind, 'deny');
+  for (const name of names) {
+    const exec = { name, definition: registry.get(name) };
+    assert.equal(guard(exec), undefined);
+    assert.deepEqual(await preExecute(exec, () => ({ kind: 'allow' })), { kind: 'allow' });
   }
-  assert.equal(guard({ name: 'arca_status' }), undefined);
-  assert.deepEqual(await preExecute({ name: PROPOSE_TOOL }, () => ({ kind: 'allow' })), { kind: 'allow' });
-  const shadow = new Map([['arca_status', {}]]);
-  assert.match(guard({ name: 'arca_status', toolSet: shadow }), /can only read/);
+  for (const exec of [
+    ...['service_remove', 'action_propose', 'plan_apply', 'run_code'].map(name => ({ name })),
+    { name: 'arca_status' },
+    { name: 'arca_status', definition: { ...registry.get('arca_status') } },
+    { name: 'arca_status', definition: registry.get(PROPOSE_TOOL) },
+  ]) {
+    assert.match(guard(exec), /can only read/);
+    assert.equal((await preExecute(exec, () => assert.fail('dispatched a denied call'))).kind, 'deny');
+  }
   handlers.get('agent/disposed')({ agent: created });
   assert.equal(released.length, 1);
   handlers.get('unload')();
