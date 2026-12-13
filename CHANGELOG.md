@@ -4,6 +4,12 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.131.0 (2026-12-13)
+
+- feat: import Linux VMs through digest-pinned source plugins (#558)
+- fix(fc-helper): release file locks explicitly before closing descriptors (#560)
+- Run imported ext4 images as standalone Firecracker VMs (#556)
+
 ## 0.130.0 (2026-12-12)
 
 - feat: zero-Incus HTTP ingress over arca-link, tenant routes, and local workspace storage (#552)
