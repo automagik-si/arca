@@ -135,7 +135,11 @@ pub fn call(args: &[String]) -> Result<Option<Value>, Failure> {
         }
         _ => (None, args),
     };
-    let names = || verbs().iter().map(|verb| verb.name);
+    let names = || {
+        verbs().iter().map(|verb| verb.name).filter(|name| {
+            cfg!(feature = "provider-reads") || !arca_api::verbs::PROVIDER_READS.contains(name)
+        })
+    };
     let Some((name, rest)) = args.split_first() else {
         return Err(Failure::Usage(format!(
             "call needs a verb: arca call VERB, with one of these in place of VERB: {}",

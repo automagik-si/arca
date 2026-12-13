@@ -85,21 +85,24 @@ pub(super) struct Fixture {
     pub revision: Digest,
 }
 
-fn id(value: &str) -> Id {
-    value.to_owned().try_into().expect("static mock identifier")
+fn id(value: &str) -> Result<Id, Failure> {
+    value.to_owned().try_into().map_err(|_| Failure::Incomplete)
 }
 
-fn policy(key: &ResourceKey, evidence: &Digest) -> HostPolicy {
-    let country: Country = "BR".to_owned().try_into().expect("country");
+fn policy(key: &ResourceKey, evidence: &Digest) -> Result<HostPolicy, Failure> {
+    let country: Country = "BR"
+        .to_owned()
+        .try_into()
+        .map_err(|_| Failure::Incomplete)?;
     let placement = PlacementPolicy {
         latency_class: LatencyClass::InteractiveText,
         residency_policy: ResidencyPolicy::StrictCountry(country.clone()),
         elasticity: ElasticityTier::E2,
         required_tier: DataTier::SyntheticOnly,
         evidence: evidence.clone(),
-        quality: id("standard"),
+        quality: id("standard")?,
         reliability_bp: 9990,
-        currency: id("USD"),
+        currency: id("USD")?,
         deadline_ms: 900,
         scale: ScaleEnvelope {
             min: 0,
@@ -108,15 +111,15 @@ fn policy(key: &ResourceKey, evidence: &Digest) -> HostPolicy {
         },
         ceiling_micros: 500,
     };
-    HostPolicy {
+    Ok(HostPolicy {
         tenant: key.scope.tenant.clone(),
-        purpose: id("compare"),
+        purpose: id("compare")?,
         spec: Spec::Endpoint(EndpointSpec {
             extension: MicroVMExtension::Http,
             revision: evidence.clone(),
-            trigger: id("request"),
+            trigger: id("request")?,
             timeout_ms: 900,
-            architecture: id("arm64"),
+            architecture: id("arm64")?,
             private_ingress: true,
             private_egress: true,
             identity: evidence.clone(),
@@ -125,7 +128,7 @@ fn policy(key: &ResourceKey, evidence: &Digest) -> HostPolicy {
         }),
         sources: vec![Source {
             scope: key.scope.clone(),
-            plugin: id("mock"),
+            plugin: id("mock")?,
             image: Digest::of(b"mock-v1"),
             connector: Connector::Unreviewed,
             ceiling: DataTier::SyntheticOnly,
@@ -154,28 +157,28 @@ fn policy(key: &ResourceKey, evidence: &Digest) -> HostPolicy {
             valid_until_ms: UNTIL,
         }],
         expires_ms: UNTIL,
-    }
+    })
 }
 
 impl Fixture {
     pub fn new(tenant: &str, source: &str) -> Result<Self, Failure> {
         let scope = Scope {
-            tenant: id(tenant),
-            connection: id(source),
-            provider_account: id("sample"),
+            tenant: id(tenant)?,
+            connection: id(source)?,
+            provider_account: id("sample")?,
         };
         let key = ResourceKey {
             scope: scope.clone(),
-            region: id("south"),
-            kind: id("service"),
-            external_id: id("unit"),
+            region: id("south")?,
+            kind: id("service")?,
+            external_id: id("unit")?,
         };
         let revision = Digest::of(format!("inventory/{tenant}/{source}").as_bytes());
         let signer = FixtureSigner::new(scope.tenant.clone())?;
-        let host = policy(&key, &revision);
+        let host = policy(&key, &revision)?;
         let placement = host.spec.placement();
         let quote = Quote {
-            id: id("local"),
+            id: id("local")?,
             key: key.clone(),
             inventory_rev: revision.clone(),
             spec: host.spec.digest()?,
@@ -202,7 +205,7 @@ impl Fixture {
         let context = Context {
             scope: scope.clone(),
             purpose: host.purpose.clone(),
-            grant_ref: id("fixture-only"),
+            grant_ref: id("fixture-only")?,
             policy_rev: host.digest()?,
             deadline_ms: UNTIL,
         };
@@ -216,7 +219,7 @@ impl Fixture {
             dependencies: vec![],
         };
         let page = Page {
-            snapshot: id("sample"),
+            snapshot: id("sample")?,
             next: None,
             partial: false,
             resources: vec![observation.clone()],
@@ -242,7 +245,7 @@ impl Fixture {
         })
     }
 
-    pub fn inputs(&self, inventory: Snapshot, quotes: Vec<Quote>) -> Inputs {
+    pub fn inputs(&self, inventory: Snapshot, quotes: Vec<Quote>) -> Result<Inputs, Failure> {
         let service = Service {
             policy: self.policy.clone(),
             quotes,
@@ -258,16 +261,16 @@ impl Fixture {
                 wait_ms: 500,
             },
         };
-        Inputs {
+        Ok(Inputs {
             inventory,
-            plugins: [(id("mock"), Digest::of(b"mock-v1"))].into(),
+            plugins: [(id("mock")?, Digest::of(b"mock-v1"))].into(),
             services: [(self.key.clone(), service)].into(),
             measurements: Measurements {
                 period: Window {
                     start_ms: 0,
                     end_ms: NOW,
                 },
-                currency: id("USD"),
+                currency: id("USD")?,
                 one_time: Known(103),
                 overlap: Known(12),
                 useful_units: 200,
@@ -276,10 +279,10 @@ impl Fixture {
                 before_wh: Unknown(Reason::Unmeasured),
                 after_wh: Unknown(Reason::Unmeasured),
                 carbon_g: Unknown(Reason::Unmeasured),
-                assumptions: [id("equal-load")].into(),
+                assumptions: [id("equal-load")?].into(),
                 provenance: vec![self.revision.clone()],
             },
             valid_until_ms: UNTIL,
-        }
+        })
     }
 }

@@ -2214,7 +2214,11 @@ fn mock_params() -> Value {
 
 fn source_params() -> Value {
     let mut fields = mock_fields();
-    fields.push(("source", false, one_of(&["east", "west"])));
+    fields.push((
+        "source",
+        false,
+        json!({"type":"string","pattern":"^[a-z0-9-]+$"}),
+    ));
     params(fields)
 }
 

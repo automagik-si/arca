@@ -115,18 +115,31 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::config::{ConfigError, NodeConfig};
 
-const USAGE: &str = "usage: arca <command>
-  version (or --version, -V)
-  status [--json | --security] [--config <file>] [--token-file <file>]
-  watch --once --json [--config <file>]
-  metrics --json [--sample-for <seconds, 0 to 60>] [--config <file>]
-  provider list --mock [--tenant <id>]
+#[cfg(feature = "provider-reads")]
+macro_rules! provider_usage {
+    () => {
+        "  provider list --mock [--tenant <id>]
   provider quote --mock [--tenant <id>] [--source <name>]
   provider observe --mock [--tenant <id>] [--source <name>]
   absorb discover --mock [--tenant <id>] [--source <name>]
   absorb plan --mock [--tenant <id>] [--source <name>]
   absorb status --mock [--tenant <id>]
-  import plugins [--plugin-dir <dir>]
+"
+    };
+}
+#[cfg(not(feature = "provider-reads"))]
+macro_rules! provider_usage {
+    () => {
+        ""
+    };
+}
+
+const USAGE: &str = concat!("usage: arca <command>
+  version (or --version, -V)
+  status [--json | --security] [--config <file>] [--token-file <file>]
+  watch --once --json [--config <file>]
+  metrics --json [--sample-for <seconds, 0 to 60>] [--config <file>]
+", provider_usage!(), "  import plugins [--plugin-dir <dir>]
   import inspect --plugin <name> --source <ref> [--plugin-dir <dir>]
   import plan --plugin <name> --source <ref> [--rehearsal] [--out <file>] [--plugin-dir <dir>]
   import apply --plan <file> [--plugin-dir <dir>] [--rehearsal | --source-fenced] [--dry-run] [--resume] [--peer <name> --token-file <file>] [--tenant <id>] [--config <file>]
@@ -187,7 +200,7 @@ defaults, the files the installer writes:
   A call with --peer sends its token to another node, so its --token-file is always named: it has no default.
   token mint, token revoke, token reload, call --peer, link pair, link join, link remove, witness pair,
   probe consumer remove, adopt apply, adopt release and init change one node, so the variable alone never
-  picks it: when ARCA_CONFIG names another file than the default, they refuse and say the --config to run them with.";
+  picks it: when ARCA_CONFIG names another file than the default, they refuse and say the --config to run them with.");
 
 /// The variable that names the config when `--config` is not given.
 pub const CONFIG_VARIABLE: &str = "ARCA_CONFIG";
@@ -633,7 +646,9 @@ const COMMANDS: &[&str] = &[
     "watch",
     "metrics",
     "link",
+    #[cfg(feature = "provider-reads")]
     "provider",
+    #[cfg(feature = "provider-reads")]
     "absorb",
     "import",
     "vm-import",

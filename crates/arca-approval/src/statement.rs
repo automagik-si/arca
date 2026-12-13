@@ -11,17 +11,29 @@ use crate::ApprovalRefusal;
 use crate::passkey::parse_proof;
 
 /// Action words that always require a passkey for the specific change.
-pub const DESTRUCTIVE_ACTIONS: &[&str] = &["erase", "delete", "destroy", "wipe", "purge", "remove"];
+pub const DESTRUCTIVE_ACTIONS: &[&str] = &[
+    "erase",
+    "delete",
+    "destroy",
+    "wipe",
+    "purge",
+    "remove",
+    "provider_release",
+    "absorb_retire",
+];
 
 /// Classifies a verb such as `service_remove` by its words, independent of the display summary.
 pub fn destructive_action(action: &str) -> bool {
-    action
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| {
-            DESTRUCTIVE_ACTIONS
-                .iter()
-                .any(|verb| verb.eq_ignore_ascii_case(word))
-        })
+    DESTRUCTIVE_ACTIONS
+        .iter()
+        .any(|verb| verb.eq_ignore_ascii_case(action))
+        || action
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                DESTRUCTIVE_ACTIONS
+                    .iter()
+                    .any(|verb| verb.eq_ignore_ascii_case(word))
+            })
 }
 
 /// The source of an approval card. Every source uses the same card fields and step-up policy.
@@ -128,6 +140,11 @@ pub enum ArcaAction {
     Delete,
     Publish,
     Spend,
+    ProviderProvision,
+    ProviderScale,
+    ProviderRelease,
+    AbsorbSwitch,
+    AbsorbRetire,
     PasskeyAdd,
     PasskeyRemove,
     /// A change to the passkeys another machine's page host keeps in sync here (`peer_keys_sync`).
@@ -187,7 +204,17 @@ pub enum ArcaAction {
 impl ArcaAction {
     /// Whether the owner must tap a passkey on the action's approval card.
     pub fn passkey_only(self) -> bool {
-        matches!(self, Self::GroupCreate | Self::GroupRemove | Self::PoolSet)
+        matches!(
+            self,
+            Self::GroupCreate
+                | Self::GroupRemove
+                | Self::PoolSet
+                | Self::ProviderProvision
+                | Self::ProviderScale
+                | Self::ProviderRelease
+                | Self::AbsorbSwitch
+                | Self::AbsorbRetire
+        )
     }
 
     /// The action's name as a statement writes it. For an action proposal it is the gated verb's own name.
@@ -195,6 +222,11 @@ impl ArcaAction {
         match self {
             Self::Delete => "delete",
             Self::Publish => "publish",
+            Self::ProviderProvision => "provider_provision",
+            Self::ProviderScale => "provider_scale",
+            Self::ProviderRelease => "provider_release",
+            Self::AbsorbSwitch => "absorb_switch",
+            Self::AbsorbRetire => "absorb_retire",
             Self::Spend => "spend",
             Self::PasskeyAdd => "passkey_add",
             Self::PasskeyRemove => "passkey_remove",
@@ -252,6 +284,11 @@ impl ArcaAction {
         match text {
             "delete" => Some(Self::Delete),
             "publish" => Some(Self::Publish),
+            "provider_provision" => Some(Self::ProviderProvision),
+            "provider_scale" => Some(Self::ProviderScale),
+            "provider_release" => Some(Self::ProviderRelease),
+            "absorb_switch" => Some(Self::AbsorbSwitch),
+            "absorb_retire" => Some(Self::AbsorbRetire),
             "spend" => Some(Self::Spend),
             "passkey_add" => Some(Self::PasskeyAdd),
             "passkey_remove" => Some(Self::PasskeyRemove),

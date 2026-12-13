@@ -456,3 +456,6 @@ fn exact_monthly_cash_flow_energy_ranges_and_checked_overflow() {
     i.inventory.resources[0].observation.cost_micros = Known(u64::MAX);
     assert_eq!(plan(&i, &Fake), Err(Failure::Incomplete));
 }
+
+#[path = "execution.rs"]
+mod execution;
