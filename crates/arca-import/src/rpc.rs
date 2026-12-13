@@ -74,9 +74,7 @@ impl Session {
             )
             .map_err(|_| invalid("invalid plugin result"))
         };
-        // The first extract can materialize a large snapshot. Other calls only inspect metadata or return chunks.
-        let timeout = if method == "extract" { 3600 } else { 60 };
-        tokio::time::timeout(Duration::from_secs(timeout), exchange)
+        tokio::time::timeout(deadline(method), exchange)
             .await
             .map_err(|_| invalid("plugin timed out"))?
     }
@@ -91,4 +89,17 @@ impl Drop for Session {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
     }
+}
+
+// The first extract can materialize a large snapshot. Keep the allowance for every extract call.
+fn deadline(method: &str) -> Duration {
+    Duration::from_secs(if method == "extract" { 3600 } else { 60 })
+}
+
+#[test]
+fn v1_deadlines() {
+    for method in ["inspect", "plan", "verify", "rollback"] {
+        assert_eq!(deadline(method), Duration::from_secs(60));
+    }
+    assert_eq!(deadline("extract"), Duration::from_secs(3600));
 }
