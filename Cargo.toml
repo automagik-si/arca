@@ -35,6 +35,7 @@ arca-mvm-engine = { path = "crates/arca-mvm-engine" }
 arca-netproject = { path = "crates/arca-netproject" }
 arca-plugin-host = { path = "crates/arca-plugin-host" }
 arca-postgres = { path = "crates/arca-postgres" }
+arca-provider = { path = "crates/arca-provider" }
 arca-providers = { path = "crates/arca-providers" }
 arca-router = { path = "crates/arca-router" }
 arca-reconcile = { path = "crates/arca-reconcile" }
