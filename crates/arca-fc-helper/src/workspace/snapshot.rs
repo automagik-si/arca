@@ -277,7 +277,7 @@ fn new_build_jail(
     settings: &Settings,
     cgroups: &Path,
     name: &str,
-) -> Result<(PathBuf, rustix::fd::OwnedFd), String> {
+) -> Result<(PathBuf, FileLock), String> {
     let jail = settings.jail(name);
     if let Some(_lock) = lock_jail(&jail)? {
         marked(&jail)?;

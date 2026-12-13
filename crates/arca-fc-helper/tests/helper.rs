@@ -1464,7 +1464,7 @@ fn end_waits_for_the_jails_lock_that_its_start_holds() {
         jail.join("root/rootfs.ext4").is_file(),
         "and touches nothing meanwhile"
     );
-    drop(held);
+    rustix::fs::flock(&held, FlockOperation::Unlock).expect("unlocked");
     ender
         .join()
         .expect("end")
@@ -2187,7 +2187,7 @@ fn a_start_locks_a_file_only_its_owner_opens_never_the_jailers_open_folder() {
         std::thread::yield_now();
     }
     let waited = waited_for(&exec);
-    drop(held);
+    rustix::fs::flock(&held, FlockOperation::Unlock).expect("unlocked");
     start.join().expect("the start").expect("started");
     assert!(!waited, "the start did not wait for the jailer's folder");
     let lock = lab.dir.join("jails").join(START_LOCK);

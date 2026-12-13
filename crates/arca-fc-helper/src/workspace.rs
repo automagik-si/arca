@@ -882,7 +882,7 @@ enum DiskOwner {
 // device remains distinguishable from an RBD mapping created by Boot.
 struct DiskOwnership {
     marker: PathBuf,
-    _lock: fs::File,
+    _lock: FileLock,
 }
 
 impl DiskOwnership {
@@ -899,7 +899,7 @@ impl DiskOwnership {
         lock.lock().map_err(|error| error.to_string())?;
         Ok(Self {
             marker: dir.join(id),
-            _lock: lock,
+            _lock: FileLock(lock),
         })
     }
 

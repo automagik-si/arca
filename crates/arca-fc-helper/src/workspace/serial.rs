@@ -74,19 +74,22 @@ fn drain(mut input: impl Read, log: &File, cursor: &File) -> io::Result<()> {
             return Ok(());
         }
         log.lock()?;
-        let first = n.min(CAP - pos);
-        log.write_all_at(&buf[..first], pos as u64)?;
-        if first < n {
-            log.write_all_at(&buf[first..n], 0)?;
-        }
-        pos = (pos + n) % CAP;
-        cursor.write_all_at(&(pos as u64).to_le_bytes(), 0)?;
-        log.unlock()?;
+        let written = (|| {
+            let first = n.min(CAP - pos);
+            log.write_all_at(&buf[..first], pos as u64)?;
+            if first < n {
+                log.write_all_at(&buf[first..n], 0)?;
+            }
+            pos = (pos + n) % CAP;
+            cursor.write_all_at(&(pos as u64).to_le_bytes(), 0)
+        })();
+        written.and(log.unlock())?;
     }
 }
 
 fn tail(log: &File, cursor: &File) -> io::Result<String> {
     log.lock_shared()?;
+    let _lock = FileLock(log);
     let len = log.metadata()?.len().min(CAP as u64) as usize;
     let mut data = vec![0; len];
     log.read_exact_at(&mut data, 0)?;
