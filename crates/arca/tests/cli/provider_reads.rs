@@ -221,3 +221,17 @@ fn served_reads_are_scoped_and_start_no_provider() {
     }
     no_plugin();
 }
+
+#[test]
+fn help_lists_only_enabled_reads() {
+    let enabled = cfg!(feature = "provider-reads");
+    let help = arca().arg("--help").output().unwrap();
+    let call = arca().arg("call").output().unwrap();
+    for name in arca_api::verbs::PROVIDER_READS {
+        assert_eq!(
+            stdout_text(&help).contains(&name.replace('_', " ")),
+            enabled
+        );
+        assert_eq!(stderr_text(&call).contains(name), enabled);
+    }
+}

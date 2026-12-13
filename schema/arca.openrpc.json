@@ -23349,10 +23349,7 @@
           "name": "source",
           "required": false,
           "schema": {
-            "enum": [
-              "east",
-              "west"
-            ],
+            "pattern": "^[a-z0-9-]+$",
             "type": "string"
           }
         },
@@ -23433,10 +23430,7 @@
           "name": "source",
           "required": false,
           "schema": {
-            "enum": [
-              "east",
-              "west"
-            ],
+            "pattern": "^[a-z0-9-]+$",
             "type": "string"
           }
         },
@@ -23511,10 +23505,7 @@
           "name": "source",
           "required": false,
           "schema": {
-            "enum": [
-              "east",
-              "west"
-            ],
+            "pattern": "^[a-z0-9-]+$",
             "type": "string"
           }
         },
@@ -23637,10 +23628,7 @@
           "name": "source",
           "required": false,
           "schema": {
-            "enum": [
-              "east",
-              "west"
-            ],
+            "pattern": "^[a-z0-9-]+$",
             "type": "string"
           }
         },

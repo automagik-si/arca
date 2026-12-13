@@ -106,7 +106,7 @@ async fn read(name: &str, f: Fixture) -> Result<Value, Failure> {
                 );
             }
             let quotes = client.quote(c, f.policy.spec()).await?;
-            let inputs = f.inputs(inventory, quotes);
+            let inputs = f.inputs(inventory, quotes)?;
             let plan = planner::plan(&inputs, &MockClock)?;
             let envelope = plan.sign(&f.signer)?;
             planner::verify_plan(&plan, &envelope, &inputs, &f.signer, &MockClock)?;

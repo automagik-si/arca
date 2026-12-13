@@ -997,3 +997,51 @@ fn the_passkeys_injection_is_honoured_for_a_scratch_kernel_in_a_debug_build() {
     let trust = passkeys_trust(true, &projects(), Some(file.clone())).expect("honoured");
     assert_eq!(trust, (file, scratch_trust(&dir)));
 }
+
+#[test]
+fn provider_cards_bind_one_passkey_spend_to_one_action_and_target() {
+    use ArcaAction::*;
+    for (action, destructive) in [
+        (ProviderProvision, false),
+        (ProviderScale, false),
+        (ProviderRelease, true),
+        (AbsorbSwitch, false),
+        (AbsorbRetire, true),
+    ] {
+        let name = action.as_str();
+        assert_eq!(ArcaAction::from_name(name), Some(action));
+        assert!(action.passkey_only());
+        assert_eq!(arca_approval::destructive_action(name), destructive);
+        let malformed = statement_with(json!({"action":name, "target":"invalid/value"}));
+        let error = arca_approval::parse_statement(malformed.as_bytes()).unwrap_err();
+        assert!(matches!(error, Malformed(_)));
+        assert!(!error.to_string().contains("invalid/value"));
+
+        let key = SoftPasskey::from_seed(1);
+        let (_scratch, mut v) = verifier_of(name, &key);
+        let signed = genuine(&key, &statement_with(json!({"action":name})));
+        for (verb, resource, now, refusal) in [
+            (Spend, target(), NOW, ApprovalRefusal::WrongAction),
+            (
+                action,
+                "different".into(),
+                NOW,
+                ApprovalRefusal::WrongTarget,
+            ),
+            (action, target(), NOW + 600_000, ApprovalRefusal::Expired),
+        ] {
+            assert_eq!(
+                v.check(verb, &resource, &args(), &signed, now),
+                Err(refusal)
+            );
+            assert!(!v.nonce_spent(NONCE));
+        }
+        let spent = v.check(action, &target(), &args(), &signed, NOW).unwrap();
+        assert!(v.nonce_spent(&spent.nonce));
+        assert_eq!(
+            v.check(action, &target(), &args(), &signed, NOW),
+            Err(Replayed)
+        );
+    }
+    assert!(!arca_approval::destructive_action("service_release"));
+}
