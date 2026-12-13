@@ -117,8 +117,8 @@ export function registerArcaTools(ctx, client) {
   const tools = new Map(definitions.map(tool => [tool.name, tool]));
   const guard = exec => {
     const tool = tools.get(exec?.name);
-    // Check the admitted definition, including calls from a cached model step.
-    if (!tool || ctx.tools.get(exec.name, exec.agent, exec.toolSet) !== tool) return DENIAL;
+    // DSH captures the definition admitted for this call before running policy.
+    if (!tool || exec.definition !== tool) return DENIAL;
     return undefined;
   };
   ctx.tools.guard(guard);
