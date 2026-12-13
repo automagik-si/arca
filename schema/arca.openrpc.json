@@ -23282,6 +23282,652 @@
       "x-arca-read-only-hint": false,
       "x-arca-scope": "viewer",
       "x-arca-writes": false
+    },
+    {
+      "name": "provider_list",
+      "params": [
+        {
+          "name": "mock",
+          "required": true,
+          "schema": {
+            "const": true,
+            "description": "Explicitly select offline fixtures.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Fixture tenant abcdefgh or ijklmnop. Defaults to the bound tenant or abcdefgh.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "mock": {
+              "type": "boolean"
+            },
+            "sources": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "mock",
+            "sources"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "List the source connections delegated to one synthetic tenant in offline mock mode.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "operator",
+      "x-arca-writes": false
+    },
+    {
+      "name": "provider_quote",
+      "params": [
+        {
+          "name": "mock",
+          "required": true,
+          "schema": {
+            "const": true,
+            "description": "Explicitly select offline fixtures.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "source",
+          "required": false,
+          "schema": {
+            "enum": [
+              "east",
+              "west"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Fixture tenant abcdefgh or ijklmnop. Defaults to the bound tenant or abcdefgh.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "decision": {
+              "properties": {
+                "ranked": {
+                  "items": {
+                    "properties": {},
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "rejected": {
+                  "items": {
+                    "items": {},
+                    "type": "array"
+                  },
+                  "type": "array"
+                },
+                "revision": {
+                  "maxLength": 64,
+                  "minLength": 64,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "revision",
+                "ranked",
+                "rejected"
+              ],
+              "type": "object"
+            },
+            "mock": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "mock",
+            "decision"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Rank offline mock offers for the tenant's source against its verified placement policy.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "operator",
+      "x-arca-writes": false
+    },
+    {
+      "name": "provider_observe",
+      "params": [
+        {
+          "name": "mock",
+          "required": true,
+          "schema": {
+            "const": true,
+            "description": "Explicitly select offline fixtures.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "source",
+          "required": false,
+          "schema": {
+            "enum": [
+              "east",
+              "west"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Fixture tenant abcdefgh or ijklmnop. Defaults to the bound tenant or abcdefgh.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "mock": {
+              "type": "boolean"
+            },
+            "observation": {
+              "properties": {
+                "key": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "observed_ms": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "revision": {
+                  "maxLength": 64,
+                  "minLength": 64,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "revision",
+                "key",
+                "observed_ms"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "mock",
+            "observation"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Read the current synthetic service observation for one delegated mock source.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "operator",
+      "x-arca-writes": false
+    },
+    {
+      "name": "absorb_discover",
+      "params": [
+        {
+          "name": "mock",
+          "required": true,
+          "schema": {
+            "const": true,
+            "description": "Explicitly select offline fixtures.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "source",
+          "required": false,
+          "schema": {
+            "enum": [
+              "east",
+              "west"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Fixture tenant abcdefgh or ijklmnop. Defaults to the bound tenant or abcdefgh.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "inventory": {
+              "properties": {
+                "resources": {
+                  "items": {
+                    "properties": {},
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "revision": {
+                  "maxLength": 64,
+                  "minLength": 64,
+                  "type": "string"
+                },
+                "scope": {
+                  "properties": {
+                    "connection": {
+                      "type": "string"
+                    },
+                    "provider_account": {
+                      "type": "string"
+                    },
+                    "tenant": {
+                      "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                      "pattern": "^[a-z2-7]{8}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "tenant",
+                    "connection",
+                    "provider_account"
+                  ],
+                  "type": "object"
+                },
+                "status": {
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "scope",
+                "revision",
+                "status",
+                "resources"
+              ],
+              "type": "object"
+            },
+            "mock": {
+              "type": "boolean"
+            },
+            "progress": {
+              "properties": {
+                "complete": {
+                  "type": "boolean"
+                },
+                "event": {
+                  "enum": [
+                    "inventory_complete",
+                    "inventory_partial"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "event",
+                "complete"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "mock",
+            "inventory",
+            "progress"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Discover a scoped offline inventory snapshot from the tenant's mock source.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "operator",
+      "x-arca-writes": false
+    },
+    {
+      "name": "absorb_plan",
+      "params": [
+        {
+          "name": "mock",
+          "required": true,
+          "schema": {
+            "const": true,
+            "description": "Explicitly select offline fixtures.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "source",
+          "required": false,
+          "schema": {
+            "enum": [
+              "east",
+              "west"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Fixture tenant abcdefgh or ijklmnop. Defaults to the bound tenant or abcdefgh.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "envelope": {
+              "properties": {
+                "algorithm": {
+                  "enum": [
+                    "Ed25519"
+                  ],
+                  "type": "string"
+                },
+                "key_id": {
+                  "maxLength": 64,
+                  "minLength": 64,
+                  "type": "string"
+                },
+                "plan_digest": {
+                  "maxLength": 64,
+                  "minLength": 64,
+                  "type": "string"
+                },
+                "signature": {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "key_id",
+                "algorithm",
+                "plan_digest",
+                "signature"
+              ],
+              "type": "object"
+            },
+            "mock": {
+              "type": "boolean"
+            },
+            "plan": {
+              "properties": {
+                "as_of_ms": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "inventory": {
+                  "properties": {
+                    "resources": {
+                      "items": {
+                        "properties": {},
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "revision": {
+                      "maxLength": 64,
+                      "minLength": 64,
+                      "type": "string"
+                    },
+                    "scope": {
+                      "properties": {
+                        "connection": {
+                          "type": "string"
+                        },
+                        "provider_account": {
+                          "type": "string"
+                        },
+                        "tenant": {
+                          "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                          "pattern": "^[a-z2-7]{8}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "tenant",
+                        "connection",
+                        "provider_account"
+                      ],
+                      "type": "object"
+                    },
+                    "status": {
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "scope",
+                    "revision",
+                    "status",
+                    "resources"
+                  ],
+                  "type": "object"
+                },
+                "mapping": {
+                  "items": {
+                    "properties": {},
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "proof": {
+                  "properties": {
+                    "after": {
+                      "properties": {},
+                      "type": "object"
+                    },
+                    "before": {
+                      "properties": {},
+                      "type": "object"
+                    },
+                    "currency": {
+                      "type": "string"
+                    },
+                    "period": {
+                      "properties": {
+                        "end_ms": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "start_ms": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "start_ms",
+                        "end_ms"
+                      ],
+                      "type": "object"
+                    },
+                    "useful_units": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "period",
+                    "currency",
+                    "before",
+                    "after",
+                    "useful_units"
+                  ],
+                  "type": "object"
+                },
+                "schema": {
+                  "type": "integer"
+                },
+                "steps": {
+                  "items": {
+                    "properties": {},
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "valid_until_ms": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "schema",
+                "inventory",
+                "proof",
+                "mapping",
+                "steps",
+                "as_of_ms",
+                "valid_until_ms"
+              ],
+              "type": "object"
+            },
+            "progress": {
+              "properties": {
+                "complete": {
+                  "type": "boolean"
+                },
+                "event": {
+                  "enum": [
+                    "inventory_complete",
+                    "inventory_partial"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "event",
+                "complete"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "mock",
+            "plan",
+            "envelope",
+            "progress"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Compute a signed offline mock proposal with an efficiency proof. Its fixture signature grants no authority.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "operator",
+      "x-arca-writes": false
+    },
+    {
+      "name": "absorb_status",
+      "params": [
+        {
+          "name": "mock",
+          "required": true,
+          "schema": {
+            "const": true,
+            "description": "Explicitly select offline fixtures.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "tenant",
+          "required": false,
+          "schema": {
+            "description": "Fixture tenant abcdefgh or ijklmnop. Defaults to the bound tenant or abcdefgh.",
+            "pattern": "^[a-z2-7]{8}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "mock": {
+              "type": "boolean"
+            },
+            "progress": {
+              "properties": {
+                "complete": {
+                  "type": "boolean"
+                },
+                "event": {
+                  "enum": [
+                    "inventory_complete",
+                    "inventory_partial"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "event",
+                "complete"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "mock",
+            "progress"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Read redacted progress for the tenant's offline mock inventory without resource or account details.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": true,
+      "x-arca-scope": "viewer",
+      "x-arca-writes": false
     }
   ],
   "openrpc": "1.3.2",

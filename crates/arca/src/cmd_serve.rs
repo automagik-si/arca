@@ -476,6 +476,10 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 reports: Arc::clone(&support),
             }),
         );
+    #[cfg(feature = "provider-reads")]
+    for name in arca_api::verbs::PROVIDER_READS {
+        server = server.handle(name, Arc::new(crate::provider_reads::Read(name)));
+    }
     for (verb, handler) in crate::support_reports::handlers(&support) {
         server = server.handle(verb, handler);
     }
@@ -1672,11 +1676,15 @@ pub fn accepts_relayed_approvals(cfg: &NodeConfig) -> bool {
 /// The verbs this kernel serves: the whole table, less `action_approve` when it accepts no relayed approval and less
 /// `peer_keys_sync` when it keeps no peer passkeys. A smaller table is built once at start and lives as long as the process.
 fn served_verbs(relayed: bool, peer_keys: bool) -> &'static [arca_api::Verb] {
-    if relayed && peer_keys {
+    if relayed && peer_keys && cfg!(feature = "provider-reads") {
         return verbs();
     }
     let table: Vec<arca_api::Verb> = verbs()
         .iter()
+        .filter(|verb| {
+            cfg!(feature = "provider-reads")
+                || !arca_api::verbs::PROVIDER_READS.contains(&verb.name)
+        })
         .filter(|verb| relayed || verb.name != "action_approve")
         .filter(|verb| peer_keys || verb.name != "peer_keys_sync")
         .copied()

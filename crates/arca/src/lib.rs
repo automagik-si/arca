@@ -17,6 +17,8 @@ pub mod app_formula;
 pub mod approval_requests;
 pub mod cgroup_tree;
 pub mod cloudflare_api;
+#[cfg(feature = "provider-reads")]
+mod cmd_absorb;
 pub mod cmd_adopt;
 pub mod cmd_call;
 mod cmd_fabric;
@@ -26,6 +28,8 @@ pub mod cmd_init;
 pub mod cmd_link;
 pub mod cmd_oauth;
 pub mod cmd_probe;
+#[cfg(feature = "provider-reads")]
+mod cmd_provider;
 pub mod cmd_serve;
 pub mod cmd_setup_code;
 pub mod cmd_status;
@@ -75,6 +79,8 @@ pub mod page_gate;
 mod passkey_change;
 pub mod peer_sync;
 pub mod postgres_ha;
+#[cfg(feature = "provider-reads")]
+mod provider_reads;
 mod raw_import;
 pub(crate) mod reach;
 pub mod registry;
@@ -114,6 +120,12 @@ const USAGE: &str = "usage: arca <command>
   status [--json | --security] [--config <file>] [--token-file <file>]
   watch --once --json [--config <file>]
   metrics --json [--sample-for <seconds, 0 to 60>] [--config <file>]
+  provider list --mock [--tenant <id>]
+  provider quote --mock [--tenant <id>] [--source <name>]
+  provider observe --mock [--tenant <id>] [--source <name>]
+  absorb discover --mock [--tenant <id>] [--source <name>]
+  absorb plan --mock [--tenant <id>] [--source <name>]
+  absorb status --mock [--tenant <id>]
   import plugins [--plugin-dir <dir>]
   import inspect --plugin <name> --source <ref> [--plugin-dir <dir>]
   import plan --plugin <name> --source <ref> [--rehearsal] [--out <file>] [--plugin-dir <dir>]
@@ -621,6 +633,8 @@ const COMMANDS: &[&str] = &[
     "watch",
     "metrics",
     "link",
+    "provider",
+    "absorb",
     "import",
     "vm-import",
     "gpu-fabric",
@@ -679,6 +693,14 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
         )?),
         "call" => cmd_call::call(rest),
         "host-network" => cmd_host_network::host_network(rest),
+        #[cfg(feature = "provider-reads")]
+        "provider" => cmd_provider::command(rest),
+        #[cfg(feature = "provider-reads")]
+        "absorb" => cmd_absorb::command(rest),
+        #[cfg(not(feature = "provider-reads"))]
+        "provider" | "absorb" => Err(Failure::Refused(
+            "offline provider reads are disabled in this build".into(),
+        )),
         "import" => cmd_import::command(rest),
         "vm-import" => raw_import::command(rest),
         "link" => cmd_link::link(rest),

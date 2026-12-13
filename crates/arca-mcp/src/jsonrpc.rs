@@ -319,7 +319,13 @@ async fn call_tool(
         }
     }
     if let Err(why) = conforms(&(verb.params)(), &arguments) {
-        return Ok(Some(result_reply(id, invalid_arguments(&why))));
+        // A field name can itself carry data. Keep provider refusals payload-free.
+        let reason = if arca_api::verbs::PROVIDER_READS.contains(&name) {
+            "invalid offline provider arguments"
+        } else {
+            &why
+        };
+        return Ok(Some(result_reply(id, invalid_arguments(reason))));
     }
     // A token limited to named services is held to them here, before anything runs: on what the call touches, and on what
     // a proposal would do once the owner approved it. Its limit is this node's, so it is never relayed to a linked one.

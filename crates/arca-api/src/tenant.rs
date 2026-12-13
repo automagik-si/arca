@@ -34,7 +34,8 @@ const TENANT_VERBS: [&str; 21] = [
 
 /// Whether this verb is offered to a tenant-bound token, before scope, tools and services further narrow it.
 pub fn offered(verb: &Verb) -> bool {
-    TENANT_VERBS.contains(&verb.name)
+    crate::verbs::PROVIDER_READS.contains(&verb.name)
+        || TENANT_VERBS.contains(&verb.name)
         || matches!(
             verb.name,
             "arca_status"
@@ -150,7 +151,7 @@ mod tests {
         }
         assert_eq!(
             verbs().iter().filter(|v| offered(v)).count(),
-            TENANT_VERBS.len() + 8
+            TENANT_VERBS.len() + crate::verbs::PROVIDER_READS.len() + 8
         );
     }
 

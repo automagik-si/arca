@@ -114,6 +114,7 @@ dependencies = [
  "arca-mvm-engine",
  "arca-netproject",
  "arca-postgres",
+ "arca-provider",
  "arca-providers",
  "arca-reconcile",
  "arca-router",
