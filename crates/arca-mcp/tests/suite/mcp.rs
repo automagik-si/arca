@@ -482,7 +482,8 @@ fn a_viewer_tools_list_omits_token_list_and_every_write_verb() {
             "route_list",
             "ingress_status",
             "support_report",
-            "support_report_status"
+            "support_report_status",
+            "absorb_status"
         ]
     );
 }

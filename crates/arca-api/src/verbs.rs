@@ -177,7 +177,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 126] = [
+static VERBS: [Verb; 132] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -2073,7 +2073,216 @@ static VERBS: [Verb; 126] = [
         result: support_report_ack_result,
         target: Target::Node,
     },
+    provider_read(
+        "provider_list",
+        "List the source connections delegated to one synthetic tenant in offline mock mode.",
+        Scope::Operator,
+        mock_params,
+        || {
+            result(vec![
+                ("mock", true, boolean()),
+                ("sources", true, array(string())),
+            ])
+        },
+    ),
+    provider_read(
+        "provider_quote",
+        "Rank offline mock offers for the tenant's source against its verified placement policy.",
+        Scope::Operator,
+        source_params,
+        || {
+            result(vec![
+                ("mock", true, boolean()),
+                (
+                    "decision",
+                    true,
+                    result(vec![
+                        ("revision", true, hex64()),
+                        ("ranked", true, array(result(vec![]))),
+                        ("rejected", true, array(array(json!({})))),
+                    ]),
+                ),
+            ])
+        },
+    ),
+    provider_read(
+        "provider_observe",
+        "Read the current synthetic service observation for one delegated mock source.",
+        Scope::Operator,
+        source_params,
+        || {
+            result(vec![
+                ("mock", true, boolean()),
+                (
+                    "observation",
+                    true,
+                    result(vec![
+                        ("revision", true, hex64()),
+                        ("key", true, result(vec![])),
+                        ("observed_ms", true, at_least(0)),
+                    ]),
+                ),
+            ])
+        },
+    ),
+    provider_read(
+        "absorb_discover",
+        "Discover a scoped offline inventory snapshot from the tenant's mock source.",
+        Scope::Operator,
+        source_params,
+        || {
+            result(vec![
+                ("mock", true, boolean()),
+                ("inventory", true, inventory_schema()),
+                ("progress", true, progress_schema()),
+            ])
+        },
+    ),
+    provider_read(
+        "absorb_plan",
+        "Compute a signed offline mock proposal with an efficiency proof. Its fixture signature grants no authority.",
+        Scope::Operator,
+        source_params,
+        absorb_plan_result,
+    ),
+    provider_read(
+        "absorb_status",
+        "Read redacted progress for the tenant's offline mock inventory without resource or account details.",
+        Scope::Viewer,
+        mock_params,
+        || {
+            result(vec![
+                ("mock", true, boolean()),
+                ("progress", true, progress_schema()),
+            ])
+        },
+    ),
 ];
+
+/// Local mock reads. Keep service-limited tokens and linked nodes outside this boundary.
+pub const PROVIDER_READS: [&str; 6] = [
+    "provider_list",
+    "provider_quote",
+    "provider_observe",
+    "absorb_discover",
+    "absorb_plan",
+    "absorb_status",
+];
+
+const fn provider_read(
+    name: &'static str,
+    summary: &'static str,
+    min_scope: Scope,
+    params: fn() -> Value,
+    result: fn() -> Value,
+) -> Verb {
+    Verb {
+        name,
+        summary,
+        min_scope,
+        params,
+        result,
+        class: VerbClass::L,
+        writes: false,
+        destructive: false,
+        untrusted: false,
+        output_key: None,
+        summary_text: |_| "Offline mock read completed.".into(),
+        cut: no_cut,
+        target: Target::Node,
+    }
+}
+
+fn mock_fields() -> Vec<Field> {
+    vec![
+        (
+            "mock",
+            true,
+            json!({"type":"boolean","const":true,"description":"Explicitly select offline fixtures."}),
+        ),
+        (
+            "tenant",
+            false,
+            json!({"type":"string","pattern":"^[a-z2-7]{8}$","description":"Fixture tenant abcdefgh or ijklmnop. Defaults to the bound tenant or abcdefgh."}),
+        ),
+    ]
+}
+
+fn mock_params() -> Value {
+    params(mock_fields())
+}
+
+fn source_params() -> Value {
+    let mut fields = mock_fields();
+    fields.push(("source", false, one_of(&["east", "west"])));
+    params(fields)
+}
+
+fn inventory_schema() -> Value {
+    result(vec![
+        (
+            "scope",
+            true,
+            result(vec![
+                ("tenant", true, tenant_id_schema()),
+                ("connection", true, string()),
+                ("provider_account", true, string()),
+            ]),
+        ),
+        ("revision", true, hex64()),
+        ("status", true, one_of(&["complete", "partial"])),
+        ("resources", true, array(result(vec![]))),
+    ])
+}
+
+fn progress_schema() -> Value {
+    result(vec![
+        (
+            "event",
+            true,
+            one_of(&["inventory_complete", "inventory_partial"]),
+        ),
+        ("complete", true, boolean()),
+    ])
+}
+
+fn absorb_plan_result() -> Value {
+    let proof = result(vec![
+        (
+            "period",
+            true,
+            result(vec![
+                ("start_ms", true, at_least(0)),
+                ("end_ms", true, at_least(0)),
+            ]),
+        ),
+        ("currency", true, string()),
+        ("before", true, result(vec![])),
+        ("after", true, result(vec![])),
+        ("useful_units", true, at_least(0)),
+    ]);
+    let plan = result(vec![
+        ("schema", true, int()),
+        ("inventory", true, inventory_schema()),
+        ("proof", true, proof),
+        ("mapping", true, array(result(vec![]))),
+        ("steps", true, array(result(vec![]))),
+        ("as_of_ms", true, at_least(0)),
+        ("valid_until_ms", true, at_least(0)),
+    ]);
+    let envelope = result(vec![
+        ("key_id", true, hex64()),
+        ("algorithm", true, one_of(&["Ed25519"])),
+        ("plan_digest", true, hex64()),
+        ("signature", true, array(bounded_int(0, 255))),
+    ]);
+    result(vec![
+        ("mock", true, boolean()),
+        ("plan", true, plan),
+        ("envelope", true, envelope),
+        ("progress", true, progress_schema()),
+    ])
+}
 
 /// The longest title `support_report` takes, in characters.
 pub const SUPPORT_TITLE_MAX: i64 = 200;

@@ -3698,3 +3698,6 @@ fn external_import_plugin_can_normalize_and_compile_without_provider_registratio
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[path = "cli/provider_reads.rs"]
+mod provider_reads;

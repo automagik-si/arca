@@ -365,6 +365,12 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "support_report_status",
             "support_reports",
             "support_report_ack",
+            "provider_list",
+            "provider_quote",
+            "provider_observe",
+            "absorb_discover",
+            "absorb_plan",
+            "absorb_status",
         ]
     );
     assert_eq!(API_VERSION, "0.1.0");
@@ -650,6 +656,30 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
             false,
             false,
         ),
+        ("provider_list", VerbClass::L, Scope::Operator, false, false),
+        (
+            "provider_quote",
+            VerbClass::L,
+            Scope::Operator,
+            false,
+            false,
+        ),
+        (
+            "provider_observe",
+            VerbClass::L,
+            Scope::Operator,
+            false,
+            false,
+        ),
+        (
+            "absorb_discover",
+            VerbClass::L,
+            Scope::Operator,
+            false,
+            false,
+        ),
+        ("absorb_plan", VerbClass::L, Scope::Operator, false, false),
+        ("absorb_status", VerbClass::L, Scope::Viewer, false, false),
     ];
     for (name, class, scope, writes, destructive) in rows {
         let v = verb(name).expect("the verb is in the table");
@@ -2615,7 +2645,7 @@ fn a_field_the_kernel_fills_in_is_taken_at_the_door_with_any_value() {
 
 /// `node` names a linked node: every read the door serves takes it, and `action_propose`, always optional. The only reads
 /// without it are the `owner_approval_*` ones, whose rows are the calling token's own, and the `support_*` ones, whose
-/// reports are filed, read and picked up on the node they are filed with; no write verb takes it.
+/// reports stay on the receiving node, and the offline mock reads. No write verb takes it.
 #[test]
 fn node_is_an_optional_argument_of_every_read_and_of_action_propose_only() {
     use arca_api::verbs::NODE;
@@ -2636,7 +2666,8 @@ fn node_is_an_optional_argument_of_every_read_and_of_action_propose_only() {
             assert!(
                 v.writes
                     || v.name.starts_with("owner_approval_")
-                    || v.name.starts_with("support_report"),
+                    || v.name.starts_with("support_report")
+                    || arca_api::verbs::PROVIDER_READS.contains(&v.name),
                 "the read {} takes no node",
                 v.name
             );
@@ -3055,4 +3086,27 @@ fn ingress_setup_and_its_proposal_take_only_non_secret_settings() {
         false,
     );
     check(json!({"secrets":{}}), false);
+}
+
+#[test]
+fn offline_reads_cannot_relay_propose_or_reach_beyond_a_service_limit() {
+    use arca_api::limits::{ServiceLimit, check};
+    let limit = ServiceLimit::parse("web").unwrap();
+    let proposal = (verb("action_propose").unwrap().params)();
+    for name in arca_api::verbs::PROVIDER_READS {
+        let read = verb(name).unwrap();
+        let args = json!({"mock": true});
+        assert!(read.read_only_hint() && !read.takes_node());
+        assert!(arca_api::tenant::offered(read));
+        assert!(conforms(&(read.params)(), &args).is_ok());
+        assert!(check(read, &limit, &args).is_err());
+        assert!(conforms(&proposal, &json!({"action":name, "args":args})).is_err());
+        for invalid in [
+            json!({"mock":true,"node":"other"}),
+            json!({"mock":true,"action":"ensure"}),
+            json!({"mock":false}),
+        ] {
+            assert!(conforms(&(read.params)(), &invalid).is_err());
+        }
+    }
 }

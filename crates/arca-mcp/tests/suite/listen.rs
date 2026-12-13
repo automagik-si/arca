@@ -347,7 +347,8 @@ fn a_viewer_on_the_loopback_listener_lists_only_its_tools() {
             "route_list",
             "ingress_status",
             "support_report",
-            "support_report_status"
+            "support_report_status",
+            "absorb_status"
         ]
     );
 }

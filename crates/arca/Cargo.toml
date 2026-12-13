@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "arca"
 path = "src/main.rs"
 
+[features]
+default = ["provider-reads"]
+provider-reads = ["dep:arca-provider"]
+
 [dependencies]
 arca-alerts.workspace = true
 arca-api.workspace = true
@@ -33,6 +37,7 @@ arca-microvm.workspace = true
 arca-mvm-engine.workspace = true
 arca-netproject.workspace = true
 arca-postgres.workspace = true
+arca-provider = { workspace = true, optional = true }
 arca-providers.workspace = true
 arca-reconcile.workspace = true
 arca-router.workspace = true
