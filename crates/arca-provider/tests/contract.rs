@@ -8,6 +8,8 @@ use arca_provider::{
     wire::*,
 };
 
+#[path = "contract/absorb.rs"]
+mod absorb;
 #[path = "contract/placement.rs"]
 mod placement;
 #[path = "contract/reads.rs"]

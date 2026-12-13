@@ -37,3 +37,26 @@ location, identity, physical host and latency evidence. The first ranked entry w
 An empty ranking holds placement. Prices cover one common workload horizon. Overhead
 includes all costs outside compute and transfer. Unknown credits, costs or quota
 exclude the offer. Comparing a quote never adopts a resource or spends money.
+
+## Offline absorption plans
+
+`planner::plan` takes one scoped snapshot, a verified policy and offers for each
+resource, pinned plugin images, measurements and a clock. Supply one common
+monthly pricing window and currency. Mark shared assets explicitly. For disk
+VMs, pass the original import digest in `Role::DiskVm`. The importer retains
+the inner document. A recovery digest must describe a successful test of the
+classified tier for that workload.
+
+Inspect the graph holds and each decision before using the proposed sequence.
+A cycle or missing dependency blocks scheduling. Partial discovery suppresses
+retirement and savings. Keeping a resource also keeps its dependencies.
+A warm floor requires an offer priced for that floor. The proof includes
+retained costs in both recurring totals and reports overlap separately.
+Payback is an exact ratio of one-time cost to positive monthly savings.
+
+`AbsorbPlan::sign` signs the SHA-256 digest of `arca.absorb/v1`, a zero byte
+and canonical JSON. Decode directly into the typed plan and detached envelope
+so duplicate fields fail. `verify_plan` needs independent current inputs and a
+tenant-scoped verifier. It replays the proposal at issuance and checks selected
+offers against the current clock. A valid signature can cover a held proposal.
+No step authorizes execution.
