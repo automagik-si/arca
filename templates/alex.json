@@ -1,0 +1,34 @@
+{
+  "name": "alex",
+  "description": "Alex daemon and web interface on Firecracker. Arca generates the daemon token at creation. The API key is optional. The repository and runtime state persist on /alex.",
+  "kind": "oci",
+  "runtime": "firecracker",
+  "firecracker": { "role": "app", "uid": 1000, "gid": 1000 },
+  "image": "ghcr.io/automagik-si/alex",
+  "digest": "sha256:19a3b26e020c8e6edd91fe6ee16d0ad1879ad8c77bcda224e0ed5bdf85677ef5",
+  "entrypoint": [
+    "/usr/local/bin/alex-serve",
+    "daemon",
+    "--listen", "0.0.0.0:7700",
+    "--allow-non-loopback",
+    "--alex-dir", "/alex",
+    "--web-dir", "/usr/local/share/alex/web",
+    "--cwd", "/alex/repo",
+    "--runtime-dir", "/alex/runtime/daemon",
+    "--data-dir", "/alex/runtime/daemon",
+    "--evolution-dir", "/alex/runtime/daemon/evolution",
+    "--token-file", "/run/arca-secrets/alex_daemon_token",
+    "--no-lifeline"
+  ],
+  "env": {
+    "ALEX_DIR": "/alex",
+    "ALEX_WEB_DIR": "/usr/local/share/alex/web",
+    "ALEX_LLM_BASE_URL": "https://llm.automagik.si/v1"
+  },
+  "secrets": ["alex_daemon_token", "alex_api_key"],
+  "optionalSecrets": ["alex_api_key"],
+  "generate": { "alex_daemon_token": "" },
+  "ports": [7700],
+  "health": { "port": 7700, "httpPath": "/_alex/healthz" },
+  "data": { "path": "/alex", "uid": 1000, "gid": 1000, "size": "20GiB" }
+}

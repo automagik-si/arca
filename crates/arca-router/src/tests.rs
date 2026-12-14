@@ -284,6 +284,57 @@ async fn proxy_filters_hop_headers_and_streams_in_both_directions() {
 }
 
 #[tokio::test]
+async fn websocket_upgrade_keeps_the_app_lease_until_drain() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+
+    async fn headers(stream: &mut BufReader<TcpStream>) -> String {
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(stream.read_line(&mut head).await.unwrap(), 0);
+        }
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("\r\nconnection: upgrade\r\n"));
+        assert!(head.contains("\r\nupgrade: websocket\r\n"));
+        assert!(!head.contains("x-hop"));
+        head
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let local = (std::net::Ipv4Addr::LOCALHOST, 0);
+        let backend = TcpListener::bind(local).await.unwrap();
+        let (router, mut route, fake) = setup_for(backend.local_addr().unwrap());
+        route.max_concurrent = 1;
+        router.register(route).unwrap();
+        fake.unblock.notify_one();
+        let listener = TcpListener::bind(local).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = router.clone();
+        let serving = tokio::spawn(async move { server.serve(listener).await });
+        let mut client = BufReader::new(TcpStream::connect(address).await.unwrap());
+        client.write_all(b"GET /ws HTTP/1.1\r\nHost: example.test\r\nConnection: X-Hop, Upgrade\r\nX-Hop: strip\r\nUpgrade: WebSocket\r\n\r\n").await.unwrap();
+        let mut app = BufReader::new(backend.accept().await.unwrap().0);
+        assert!(headers(&mut app).await.starts_with("get /ws http/1.1"));
+        app.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade, X-Hop\r\nUpgrade: websocket\r\nX-Hop: strip\r\n\r\n").await.unwrap();
+        assert!(headers(&mut client).await.starts_with("http/1.1 101"));
+        client.write_all(b"ping").await.unwrap();
+        let mut bytes = [0; 4];
+        app.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ping");
+        app.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"pong");
+        retry(send(router.clone(), "/", Body::empty()).await);
+        router.force_drain_app("work");
+        assert_eq!(client.read(&mut bytes).await.unwrap(), 0);
+        assert_eq!(app.read(&mut bytes).await.unwrap(), 0);
+        serving.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_path_prefix_matches_whole_segments() {
     let (router, mut entry, fake) = setup().await;
     entry.path_prefix = "/api".into();

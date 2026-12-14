@@ -12,10 +12,9 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use arca_kernel::desired::Entry;
+use arca_router::{sanitize_hop_headers, websocket_upgrade};
 use axum::body::{Body, Bytes, HttpBody};
-use axum::http::{
-    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version, header,
-};
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode, Version, header};
 use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -273,49 +272,6 @@ fn hostname(headers: &HeaderMap) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
-fn connection_fields(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
-    headers
-        .get_all(header::CONNECTION)
-        .into_iter()
-        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
-        .map(<[u8]>::trim_ascii)
-}
-
-fn websocket(headers: &HeaderMap) -> bool {
-    let mut protocols = headers.get_all(header::UPGRADE).iter();
-    protocols
-        .next()
-        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
-        && protocols.next().is_none()
-        && connection_fields(headers).any(|name| name.eq_ignore_ascii_case(b"upgrade"))
-}
-
-fn sanitize(headers: &mut HeaderMap, upgrade: bool) {
-    let nominated = connection_fields(headers)
-        .filter_map(|name| HeaderName::from_bytes(name).ok())
-        .collect::<Vec<_>>();
-    for name in nominated {
-        headers.remove(name);
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
-    if upgrade {
-        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-    }
-}
-
 fn response(status: StatusCode) -> Response<Body> {
     Response::builder()
         .status(status)
@@ -341,7 +297,7 @@ impl HttpBody for ProxyBody {
         if let Poll::Ready(Some(Ok(frame))) = &mut frame
             && let Some(trailers) = frame.trailers_mut()
         {
-            sanitize(trailers, false);
+            sanitize_hop_headers(trailers, false);
         }
         if matches!(frame, Poll::Ready(None)) || self.body.is_end_stream() {
             self.uploaded.take();
@@ -441,10 +397,10 @@ impl Proxy {
         if !still_routable() {
             return response(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let upgrade = websocket(request.headers());
+        let upgrade = websocket_upgrade(request.headers());
         let on_client = upgrade.then(|| hyper::upgrade::on(&mut request));
         let original_host = request.headers()[header::HOST].clone();
-        sanitize(request.headers_mut(), upgrade);
+        sanitize_hop_headers(request.headers_mut(), upgrade);
         request.headers_mut().insert(header::HOST, original_host);
         *request.version_mut() = Version::HTTP_11;
         *request.uri_mut() = request
@@ -519,7 +475,7 @@ impl Proxy {
         };
         let switched = answer.status() == StatusCode::SWITCHING_PROTOCOLS;
         if switched {
-            let Some(client) = on_client.filter(|_| websocket(answer.headers())) else {
+            let Some(client) = on_client.filter(|_| websocket_upgrade(answer.headers())) else {
                 return response(StatusCode::BAD_GATEWAY);
             };
             let upstream = hyper::upgrade::on(&mut answer);
@@ -541,7 +497,7 @@ impl Proxy {
                 }
             });
         }
-        sanitize(answer.headers_mut(), switched);
+        sanitize_hop_headers(answer.headers_mut(), switched);
         answer.map(|body| {
             Body::new(ProxyBody {
                 body,

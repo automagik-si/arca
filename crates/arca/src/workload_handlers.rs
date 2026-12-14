@@ -2984,6 +2984,93 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alex_template_generates_its_token_and_keeps_state_on_upgrade_and_rollback() {
+        use arca_mvm_engine::helper::{Command, WorkloadData};
+
+        let rig = update_rig();
+        crate::cmd_templates::install_into(&rig.cfg.state_dir.join("templates"), false).unwrap();
+        rig.execute("service_create", json!({"name":"alex","template":"alex"}))
+            .unwrap();
+        let host = "alex.example.com";
+        rig.result(
+            "route_add",
+            json!({"hostname":host,"instance":"alex","port":7700}),
+            &doctor(),
+        );
+        let before = rig.record("alex");
+        assert_eq!(before.ports, [7700]);
+        assert_eq!(before.workload_routes[host].port, 7700);
+        assert_eq!(crate::workloads::volume(&before).unwrap(), Some(20 << 30));
+        let secrets = rig.cfg.state_dir.join("secrets");
+        let secret = |key| service::secret_file(&secrets, &before.entry_id(), key).unwrap();
+        let token = fs::read_to_string(secret("alex_daemon_token")).unwrap();
+        assert_eq!(token.len(), 32);
+        assert!(!secret("alex_api_key").exists());
+        rig.start(&before);
+
+        // The fake helper backs the app's data disk with a file. Leave a marker on that disk.
+        let disk = format!("{}.ext4", before.id.as_ref().unwrap());
+        let volume = rig.helper.store().join(".workload-data/apps").join(&disk);
+        assert!(volume.is_file());
+        fs::write(&volume, b"repository").unwrap();
+        let original = &before.workload_app.as_ref().unwrap().image;
+        let (image, digest) = original.split_once('@').unwrap();
+        for target in [NEW_DIGEST, digest] {
+            let answer = rig
+                .approved_update(&json!({"name":"alex","digest":target}))
+                .unwrap();
+            assert_eq!(answer["restarted"], true);
+            let after = rig.record("alex");
+            let mut expected = before.clone();
+            expected.workload_app.as_mut().unwrap().image = format!("{image}@{target}");
+            expected.source = after.source.clone();
+            assert_eq!(json!(after), json!(expected));
+            assert_eq!(fs::read(&volume).unwrap(), b"repository");
+            assert!(fs::read_to_string(secret("alex_daemon_token")).unwrap() == token);
+            assert!(rig.node.has_live_routes(&after));
+        }
+        // A failed upgrade also restores the original image and reattaches the same disk.
+        rig.helper.fail_app_starts(1);
+        let error = rig
+            .approved_update(&json!({"name":"alex","digest":NEW_DIGEST}))
+            .unwrap_err();
+        assert!(matches!(error, CallError::Refused { code, .. } if code == "rolled_back"));
+        assert_eq!(json!(rig.record("alex")), json!(before));
+        assert!(rig.node.has_live_routes(&before));
+        assert_eq!(fs::read(&volume).unwrap(), b"repository");
+        let attachments = rig
+            .helper
+            .commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::JailImage {
+                    data: WorkloadData::Persistent(name),
+                    ..
+                } => Some(name),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(attachments, vec![disk; 5]);
+        let starts = rig.helper.app_starts();
+        assert_eq!(starts.len(), 4);
+        for (_, start) in starts {
+            assert_eq!(start.entrypoint, "/usr/local/bin/alex-serve");
+            assert!(
+                start
+                    .args
+                    .windows(2)
+                    .any(|pair| pair == ["--token-file", "/run/arca-secrets/alex_daemon_token"])
+            );
+            assert_eq!(start.secrets.len(), 1);
+            assert!(start.secrets["alex_daemon_token"] == token);
+            assert_eq!((start.uid, start.gid), (1000, 1000));
+            assert_eq!(start.data_mount, "/alex");
+            assert_eq!(start.health_port, 7700);
+            assert_eq!(start.health_path, "/_alex/healthz");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_running_app_moves_to_the_new_digest_and_keeps_its_volume_secrets_and_routes() {
         let rig = update_rig();
         let before = rig.add_app(true);

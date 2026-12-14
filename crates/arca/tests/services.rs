@@ -2904,6 +2904,27 @@ fn refuses_to_read_or_remove_an_unmarked_instance_before_sending_a_log_or_delete
 }
 
 #[test]
+fn the_shipped_alex_template_installs_as_a_pinned_firecracker_app() {
+    let rig = Rig::new();
+    let dir = rig.dir.join("templates");
+    arca::cmd_templates::install_into(&dir, false).expect("install");
+    let content = service::load_template_content(&dir, "alex").expect("installed Alex template");
+    let template = &content.template;
+    assert_eq!(template.runtime, service::Runtime::Firecracker);
+    let app = content.workload_app(template).unwrap();
+    assert_eq!(
+        app.image,
+        "ghcr.io/automagik-si/alex@sha256:19a3b26e020c8e6edd91fe6ee16d0ad1879ad8c77bcda224e0ed5bdf85677ef5"
+    );
+    assert_eq!(app.secrets, ["alex_daemon_token", "alex_api_key"]);
+    assert_eq!(app.optional_secrets, ["alex_api_key"]);
+    assert_eq!(json!(template.generate), json!({"alex_daemon_token": ""}));
+    assert_eq!(app.env["ALEX_DIR"], "/alex");
+    assert_eq!(app.env["ALEX_WEB_DIR"], "/usr/local/share/alex/web");
+    assert_eq!(app.env["ALEX_LLM_BASE_URL"], "https://llm.automagik.si/v1");
+}
+
+#[test]
 fn the_shipped_templates_and_nothing_else_load_and_are_pinned() {
     use std::path::Path;
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
@@ -2917,6 +2938,7 @@ fn the_shipped_templates_and_nothing_else_load_and_are_pinned() {
     assert_eq!(
         names,
         vec![
+            "alex",
             "arca-edge",
             "automagik",
             "automagik-server",
@@ -4917,6 +4939,7 @@ fn every_shipped_entrypoint_reaches_init_as_its_own_words_on_either_liblxc() {
     assert_eq!(
         checked,
         [
+            "alex",
             "arca-edge",
             "automagik-server",
             "cloudflare-tunnel",
@@ -5482,7 +5505,7 @@ fn templates_install_puts_every_shipped_template_and_its_script_in_place_in_one_
         service::entrypoint(&loaded, &dir).expect("its entrypoint script is installed with it");
         service::first_boot(&loaded, &dir).expect("its first-boot script is installed with it");
     }
-    assert_eq!(templates, 20);
+    assert_eq!(templates, 21);
     assert!(installed.contains(&"gitlab.sh"));
     assert!(installed.contains(&"postgres-autopg.sh"));
     // One script serves nats and nats-primary; the replica has its own.
