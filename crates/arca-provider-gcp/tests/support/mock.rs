@@ -141,12 +141,39 @@ async fn handle(
             }
             "truncated" => return Json(json!({"items":{},"truncated":true})).into_response(),
             "missing" => return Json(json!({})).into_response(),
+            "missing-scope" => return Json(json!({"items":{"zone":{}}})).into_response(),
             "oversize" => return " ".repeat((2 << 20) + 1).into_response(),
             "repeat" => {
                 return Json(json!({"items":{},"nextPageToken":"second+page"})).into_response();
             }
             _ => {}
         }
+    }
+    let override_page = match (state.fault, facet) {
+        ("empty" | "empty-sql", "services") => json!({}),
+        ("empty", "firewalls") => json!({"kind":"compute#firewallList"}),
+        ("empty-sql", "firewalls") => {
+            json!({"kind":"compute#firewallList","id":"list","selfLink":"firewalls"})
+        }
+        ("empty", "b") => json!({"kind":"storage#buckets"}),
+        ("empty", "instances") if path.starts_with("/sql/") => json!({"kind":"sql#instancesList"}),
+        ("empty-sql", "instances") if path.starts_with("/sql/") => json!({}),
+        ("empty-children", "databases") => json!({"kind":"sql#databasesList"}),
+        ("empty-children", "users") => json!({"kind":"sql#usersList"}),
+        ("empty-children", "services") if path.contains("test-a") => json!({}),
+        ("null", "services") => json!({"services":null}),
+        ("non-array", "b") => json!({"kind":"storage#buckets","items":{}}),
+        ("unexpected", "services") => json!({"unknown":[]}),
+        ("run-warning", "services") => json!({"warning":{"code":"NO_RESULTS_ON_PAGE"}}),
+        ("wrong-kind", "b") => json!({"kind":"sql#instancesList"}),
+        ("extra", "firewalls") => json!({"kind":"compute#firewallList","unknown":true}),
+        ("continued", "b") if !next => {
+            json!({"kind":"storage#buckets","nextPageToken":"second+page"})
+        }
+        _ => Value::Null,
+    };
+    if !override_page.is_null() {
+        return Json(override_page).into_response();
     }
     if state.fault == "large" && facet == "b" && next {
         let buckets: Vec<_> = (0..128)
@@ -196,7 +223,7 @@ async fn handle(
         _ => return denied(),
     };
     let mut page = if path.contains("aggregated") {
-        json!({"items":{zone:{facet:[row]}}})
+        json!({"items":{zone:{facet:[row]},"unused":{"warning":{"code":"NO_RESULTS_ON_PAGE"}}}})
     } else if matches!(facet, "services" | "locations") {
         json!({facet:[row]})
     } else {

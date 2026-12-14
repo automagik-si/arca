@@ -129,7 +129,11 @@ impl Rate {
                 let burst = scale.min == 0 && e.extension != MicroVMExtension::Machine;
                 let (kind, machine) = match (self.product, &e.accelerator) {
                     (RunCpu, None) if burst => ("run-cpu", Machine::Container),
-                    (RunGpu, Some(gpu)) if burst && private && gpu.as_str() == "nvidia-l4" => {
+                    (RunGpu, Some(gpu))
+                        if burst
+                            && private
+                            && matches!(gpu.as_str(), "nvidia-l4" | "nvidia-rtx-pro-6000") =>
+                    {
                         ("run-gpu", Machine::NativeGpu)
                     }
                     (RegionalGpu, Some(gpu))
@@ -137,7 +141,10 @@ impl Rate {
                             && e.extension == MicroVMExtension::Machine
                             && matches!(
                                 gpu.as_str(),
-                                "nvidia-l4" | "nvidia-tesla-a100" | "nvidia-h100-80gb"
+                                "nvidia-l4"
+                                    | "nvidia-tesla-a100"
+                                    | "nvidia-h100-80gb"
+                                    | "nvidia-rtx-pro-6000"
                             ) =>
                     {
                         ("regional-gpu", Machine::NativeGpu)

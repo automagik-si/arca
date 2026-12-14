@@ -3,7 +3,7 @@
 //! are opaque, stable, location-qualified identifiers.
 use crate::{
     Result,
-    gcp::{Export, Http},
+    gcp::{Collection::*, Export, Http},
     id, now_ms,
 };
 use arca_provider::wire::*;
@@ -192,10 +192,18 @@ impl Graph<'_> {
         let name = label(text(row, "name")?)?;
         let region = label(text(row, "region")?)?;
         let dbs = api
-            .list("sqladmin", &format!("{base}/{name}/databases"), "items")
+            .list(
+                "sqladmin",
+                &format!("{base}/{name}/databases"),
+                Sql("sql#databasesList"),
+            )
             .await?;
         let users = api
-            .list("sqladmin", &format!("{base}/{name}/users"), "items")
+            .list(
+                "sqladmin",
+                &format!("{base}/{name}/users"),
+                Sql("sql#usersList"),
+            )
             .await?;
         let shared = dbs.len() > 1 || users.len() > 1;
         let key = self.key(
@@ -301,19 +309,19 @@ pub async fn scan(
         if !needs(kinds) {
             continue;
         }
-        let (level, field) = if facet == "firewalls" {
-            ("global", "items")
+        let (level, collection) = if facet == "firewalls" {
+            ("global", Firewalls)
         } else {
-            ("aggregated", facet)
+            ("aggregated", Required(facet))
         };
         let path = format!("{compute}/{level}/{facet}");
-        for row in api.list("compute", &path, field).await? {
+        for row in api.list("compute", &path, collection).await? {
             graph.compute(facet, row)?;
         }
     }
     if needs(&["bucket"]) {
         let path = format!("storage/v1/b?project={project}");
-        for bucket in api.list("storage", &path, "items").await? {
+        for bucket in api.list("storage", &path, Buckets).await? {
             let key = graph.key("bucket", text(&bucket, "location")?, text(&bucket, "name")?)?;
             let facts = json!({
                 "class":text(&bucket,"storageClass")?,
@@ -331,13 +339,13 @@ pub async fn scan(
         "cloud-run",
     ]) {
         let sql = format!("sql/v1beta4/projects/{project}/instances");
-        for row in api.list("sqladmin", &sql, "items").await? {
+        for row in api.list("sqladmin", &sql, Sql("sql#instancesList")).await? {
             graph.sql(&mut api, &sql, &row).await?;
         }
     }
     if needs(&["quota"]) {
         for row in api
-            .list("compute", &format!("{compute}/regions"), "items")
+            .list("compute", &format!("{compute}/regions"), Required("items"))
             .await?
         {
             let region = label(text(&row, "name")?)?;
@@ -356,13 +364,13 @@ pub async fn scan(
     }
     if needs(&["cloud-run"]) {
         let locations = format!("v2/projects/{project}/locations");
-        for row in api.list("run", &locations, "locations").await? {
+        for row in api.list("run", &locations, Required("locations")).await? {
             let region = label(text(&row, "locationId")?)?;
             if target.is_some_and(|k| k.region.as_str() != region) {
                 continue;
             }
             let path = format!("{locations}/{region}/services");
-            for service in api.list("run", &path, "services").await? {
+            for service in api.list("run", &path, Services).await? {
                 graph.run(region, &service)?;
             }
         }

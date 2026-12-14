@@ -86,6 +86,40 @@ async fn sealed_provider_discovers_observes_and_quotes() {
 }
 
 #[tokio::test]
+async fn empty_collections_preserve_the_rest_of_discovery() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    for fault in ["empty", "empty-sql", "empty-children"] {
+        f.server.lock().unwrap().fault = fault;
+        let page = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+        assert!(!page.partial && page.next.is_none());
+        let count = |kind: &str| {
+            page.resources
+                .iter()
+                .filter(|o| o.key.kind.as_str() == kind)
+                .count()
+        };
+        assert_eq!(count("disk"), 2);
+        assert_eq!(
+            count("cloud-sql-shared") + count("sql-user") + count("sql-database"),
+            0
+        );
+        if fault == "empty-children" {
+            assert_eq!(count("cloud-sql"), 2);
+            assert_eq!(count("cloud-run"), 2);
+        } else {
+            assert_eq!(
+                count("cloud-sql") + count("cloud-run") + count("firewall"),
+                0
+            );
+        }
+        if fault == "empty" {
+            assert_eq!(count("bucket"), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn loss_of_a_page_invalidates_previous_completeness() {
     let f = Fixture::new().await;
     let p = f.start().await.unwrap();
@@ -101,6 +135,14 @@ async fn loss_of_a_page_invalidates_previous_completeness() {
         "unreachable",
         "broken",
         "missing",
+        "missing-scope",
+        "null",
+        "non-array",
+        "unexpected",
+        "run-warning",
+        "wrong-kind",
+        "extra",
+        "continued",
         "truncated",
         "repeat",
         "oversize",
@@ -108,6 +150,11 @@ async fn loss_of_a_page_invalidates_previous_completeness() {
         "iam",
     ] {
         f.server.lock().unwrap().fault = fault;
+        assert_eq!(
+            p.discover(&f.ctx, PageQuery::default()).await,
+            Err(Failure::Incomplete),
+            "{fault}"
+        );
         assert_eq!(
             registry.refresh(&p, &f.ctx).await,
             Ok(Event::InventoryPartial),
@@ -381,20 +428,31 @@ async fn only_native_elastic_shapes_and_private_accelerators_are_quoted() {
         assert_eq!(offer.shape.execution, Execution::OciAnchor);
         assert!(!offer.shape.kvm && !offer.shape.nested);
     }
-    e.accelerator = Some(id("nvidia-l4"));
     for (extension, product) in [
         (MicroVMExtension::Inference, "run_gpu"),
         (MicroVMExtension::Machine, "regional_gpu"),
     ] {
         e.extension = extension;
-        for private in [true, false] {
-            e.private_ingress = private;
+        for (gpu, ingress, egress, allowed) in [
+            ("nvidia-l4", true, true, true),
+            ("nvidia-rtx-pro-6000", true, true, true),
+            ("nvidia-rtx-pro-6000", false, true, false),
+            ("nvidia-rtx-pro-6000", true, false, false),
+            ("unknown", true, true, false),
+        ] {
+            e.accelerator = Some(id(gpu));
+            e.private_ingress = ingress;
+            e.private_egress = egress;
             let spec = Spec::Endpoint(e.clone());
             f.bind(&spec);
             f.config["rates"] = json!([rate(&spec, product)]);
             let result = f.start().await.unwrap().quote(&f.ctx, &spec).await;
-            if private {
-                assert_eq!(result.unwrap()[0].shape.machine, Machine::NativeGpu);
+            if allowed {
+                let offer = &result.unwrap()[0];
+                assert_eq!(offer.shape.machine, Machine::NativeGpu);
+                assert_eq!(offer.shape.accelerator, e.accelerator);
+                assert!(!offer.shape.nested && !offer.shape.kvm);
+                assert_eq!(offer.scale.min, 0);
             } else {
                 assert_eq!(result, Err(Failure::PolicyDenied));
             }

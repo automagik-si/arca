@@ -98,6 +98,37 @@ struct ListPage {
     fields: serde_json::Map<String, Value>,
 }
 
+pub enum Collection<'a> {
+    Required(&'a str),
+    Services,
+    Buckets,
+    Firewalls,
+    Sql(&'static str),
+}
+
+impl Collection<'_> {
+    // Protobuf may omit empty repeated fields. Only accept the metadata
+    // expected for this particular list after pagination has ended.
+    fn allows_empty(&self, page: &Value) -> bool {
+        let Some(fields) = page.as_object() else {
+            return false;
+        };
+        let only_kind = |kind: &str| fields.len() == 1 && page["kind"] == kind;
+        match self {
+            Self::Required(_) => false,
+            Self::Services => fields.is_empty(),
+            Self::Buckets => only_kind("storage#buckets"),
+            Self::Sql(kind) => fields.is_empty() || only_kind(kind),
+            Self::Firewalls => {
+                page["kind"] == "compute#firewallList"
+                    && fields.iter().all(|(key, value)| {
+                        matches!(key.as_str(), "kind" | "id" | "selfLink") && value.is_string()
+                    })
+            }
+        }
+    }
+}
+
 pub struct Export<'a> {
     http: &'a Http,
     token: &'a str,
@@ -115,7 +146,17 @@ impl<'a> Export<'a> {
         }
     }
 
-    pub async fn list(&mut self, service: &str, path: &str, field: &str) -> Result<Vec<Value>> {
+    pub async fn list(
+        &mut self,
+        service: &str,
+        path: &str,
+        collection: Collection<'_>,
+    ) -> Result<Vec<Value>> {
+        let field = match collection {
+            Collection::Required(name) => name,
+            Collection::Services => "services",
+            _ => "items",
+        };
         let base = self.http.api(service, path)?;
         let mut url = base.clone();
         let mut seen = BTreeSet::new();
@@ -141,10 +182,17 @@ impl<'a> Export<'a> {
                     .values_mut()
                 {
                     check_page(group)?;
-                    append(group, field, &mut rows)?;
+                    if group.get(field).is_none()
+                        && group["warning"]["code"] == "NO_RESULTS_ON_PAGE"
+                    {
+                        continue;
+                    }
+                    rows.append(group[field].as_array_mut().ok_or(Failure::Incomplete)?);
                 }
-            } else {
-                append(&mut page, field, &mut rows)?;
+            } else if let Some(value) = page.get_mut(field) {
+                rows.append(value.as_array_mut().ok_or(Failure::Incomplete)?);
+            } else if !list.next.is_empty() || !collection.allows_empty(&page) {
+                return Err(Failure::Incomplete);
             }
             if list.next.is_empty() {
                 return Ok(rows);
@@ -183,13 +231,5 @@ fn check_page(page: &Value) -> Result<()> {
     {
         return Err(Failure::Incomplete);
     }
-    Ok(())
-}
-
-fn append(page: &mut Value, field: &str, rows: &mut Vec<Value>) -> Result<()> {
-    if page.get(field).is_none() && page["warning"]["code"] == "NO_RESULTS_ON_PAGE" {
-        return Ok(());
-    }
-    rows.append(page[field].as_array_mut().ok_or(Failure::Incomplete)?);
     Ok(())
 }
