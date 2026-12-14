@@ -4,6 +4,15 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.133.0 (2026-12-14)
+
+- feat(provider-aws): add federated read-only inventory and native quotes (#571)
+- feat(provider-gcp): gate native compute lifecycle on journal approvals (#570)
+- feat(provider-gcp): add federated read-only inventory and native placement quotes (#569)
+- feat(provider): journal budget reservations and fence offline execution (#568)
+- feat(provider): expose offline inventory and signed absorption plans through CLI and MCP (#566)
+- feat(provider): plan service absorption and sign efficiency proofs (#565)
+
 ## 0.132.0 (2026-12-13)
 
 - feat(provider): add read-only inventory and signed placement policy (#564)
