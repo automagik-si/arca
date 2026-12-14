@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>Recursos · Arca</title>
+  <link rel="icon" href="/shared/arca-ark/favicon.svg">
+  <link rel="apple-touch-icon" href="/shared/arca-ark/apple-touch-icon-180.png">
+  <link rel="stylesheet" href="/shared/tokens.css">
+  <link rel="stylesheet" href="/shared/arca-ds.css">
+  <link rel="stylesheet" href="/resources/app.css">
+  <script type="module" src="/resources/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="shell row">
+      <span class="ark-logo" role="img" aria-label="Arca"></span>
+      <h1>Recursos</h1>
+      <span class="arca-pill" id="scope" hidden></span>
+      <button class="arca-button arca-button-small" id="theme" aria-label="Tema escuro" aria-pressed="false"></button>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="row navigation">
+      <div role="tablist" aria-label="Recursos"></div>
+      <button class="arca-button arca-button-small arca-button-quiet" id="refresh" aria-label="Atualizar dados" title="Atualizar dados"></button>
+    </div>
+    <p role="status" id="status">Carregando recursos…</p>
+    <noscript>Ative o JavaScript para consultar os recursos.</noscript>
+    <div id="views"></div>
+  </main>
+  <footer>
+    <div class="shell row">
+      <span class="ark-logo" role="img" aria-label="Arca"></span>
+      <span>Valores em dólar americano (USD)</span>
+    </div>
+  </footer>
+  <dialog id="connect" aria-labelledby="connect-title"></dialog>
+  <dialog id="proposal" aria-labelledby="proposal-title">
+    <div class="stack" aria-live="polite" id="diff"></div>
+    <button id="close" class="arca-button arca-button-small">Fechar</button>
+  </dialog>
+</body>
+</html>

@@ -46,6 +46,7 @@ for (const [bundle, entry, dependencies = ['theme.js', 'json-render.js']] of [
   ['invitee'],
   ['ap', 'mountApproval(document, { installTheme });', ['theme.js', 'trusted-url.js']],
   ['open', 'mountOpen(document, { installTheme });', ['theme.js', 'open/metrics.js']],
+  ['resources', 'mountResources();', ['theme.js', 'trusted-url.js', 'resources/model.js']],
 ]) {
   for (const name of ['index.html', 'app.css']) {
     const path = bundle + '/' + name;
