@@ -21,6 +21,7 @@ pub struct Mock {
     pub fault: &'static str,
     pub exchanges: usize,
     pub reads: usize,
+    pub sql_reads: usize,
     pub run_paths: Vec<String>,
     pub cached: usize,
     pub requests: usize,
@@ -90,6 +91,9 @@ fn route(server: &Server, method: Method, uri: Uri, headers: HeaderMap, body: By
     });
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     let path = uri.path();
+    if path.starts_with("/sql/") {
+        state.sql_reads += 1;
+    }
     let denied = || (StatusCode::FORBIDDEN, CANARY).into_response();
     if path == "/oidc" {
         return state.jwt.clone().into_response();
@@ -167,11 +171,10 @@ fn route(server: &Server, method: Method, uri: Uri, headers: HeaderMap, body: By
         ("run-disabled" | "both-disabled" | "wrong-status", "services")
         | ("disabled-child", "users")
         | ("disabled-required", "firewalls") => Some("SERVICE_DISABLED"),
-        ("sql-disabled" | "both-disabled" | "disabled-with-dependency", "instances")
-            if path.starts_with("/sql/") =>
-        {
-            Some("SERVICE_DISABLED")
-        }
+        (
+            "sql-disabled" | "both-disabled" | "disabled-with-dependency" | "mixed-disabled",
+            "instances",
+        ) if path.starts_with("/sql/") => Some("SERVICE_DISABLED"),
         ("disabled-later", "services") if next => Some("SERVICE_DISABLED"),
         ("run-iam", "services") => Some("IAM_PERMISSION_DENIED"),
         ("sql-iam", "instances") if path.starts_with("/sql/") => Some("IAM_PERMISSION_DENIED"),
@@ -324,6 +327,11 @@ fn route(server: &Server, method: Method, uri: Uri, headers: HeaderMap, body: By
 }
 
 fn run_service(fault: &str, region: &str, name: &str) -> Value {
+    let region = if fault == "wrong-region" && name == "b" {
+        "a"
+    } else {
+        region
+    };
     let name = match fault {
         "empty-name" => "",
         "child-name" => "a/b",
@@ -343,9 +351,14 @@ fn run_service(fault: &str, region: &str, name: &str) -> Value {
     let mut row = json!({"name":format!("projects/{project}/locations/test-{region}/services/{name}"),
         "ingress":"internal","template":{"scaling":{"minInstanceCount":0,"maxInstanceCount":2},
         "containers":[{"resources":{"limits":{"cpu":"1","memory":"2Gi","nvidia.com/gpu":"1"}}}]}});
-    if fault != "sql-disabled" {
+    if fault == "mixed-disabled" && name == "b" {
+        row["template"]["volumes"] = json!([{"emptyDir":{}}]);
+    } else if fault != "sql-disabled" {
         row["template"]["volumes"] = json!([{"cloudSqlInstance":{
             "instances":[format!("{sql}:test-{region}:{region}")]}}]);
+    }
+    if fault == "malformed-sibling" && name == "b" {
+        row["template"]["containers"] = json!([]);
     }
     row
 }
