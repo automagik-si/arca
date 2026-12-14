@@ -1666,6 +1666,13 @@ async fn independent_control_scopes_and_target_failures_allow_fallback_inspectio
         .unwrap();
         worker.abort();
         let _ = worker.await;
+        // The abort can interrupt an inspection before it records any pacing.
+        // Finish one here, so that the next tick must be deferred.
+        elapsed(2).await;
+        assert!(matches!(
+            f.providers[1].inspect(f.slot(1), None, None).await,
+            Ok(InspectOutcome::Observed(_))
+        ));
         f.lock().rentals[1].failures = 7;
         f.tick(1, true).await.unwrap();
         let s = f.lock();
