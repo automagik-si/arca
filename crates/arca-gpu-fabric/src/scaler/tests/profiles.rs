@@ -302,6 +302,11 @@ async fn sovereign_listener_never_spills_across_custody() {
     assert!(service.await.unwrap_err().is_cancelled());
 }
 
+async fn dev_listener(f: &Arc<Fabric>) -> String {
+    let profile = ComputeProfile::builtin(ComputeProfileId::DevEvalCheap);
+    server(inference_router(f.clone(), false).layer(Extension(Arc::new(profile)))).await
+}
+
 async fn dev_gateway(cfg: Value) -> (Arc<Fabric>, String) {
     let cfg: Config = serde_json::from_value(cfg).unwrap();
     cfg.validate().unwrap();
@@ -311,8 +316,7 @@ async fn dev_gateway(cfg: Value) -> (Arc<Fabric>, String) {
         f.tick(idx, true).await.unwrap();
         assert!(f.lock().burst_available(idx));
     }
-    let profile = ComputeProfile::builtin(ComputeProfileId::DevEvalCheap);
-    let url = server(inference_router(f.clone(), false).layer(Extension(Arc::new(profile)))).await;
+    let url = dev_listener(&f).await;
     (f, url)
 }
 
@@ -347,6 +351,283 @@ async fn finish_idle_stop(f: &Fabric, idx: usize) {
     f.tick(idx, false).await.unwrap();
     f.tick(idx, false).await.unwrap();
     assert!(f.lock().rentals[idx].phase == Phase::Stopped);
+}
+
+#[derive(Default)]
+struct FallbackApi {
+    running: AtomicBool,
+    pause_inspection: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl FallbackApi {
+    async fn serve(self: &Arc<Self>) -> String {
+        let read = self.clone();
+        let write = self.clone();
+        server(
+            Router::new().route(
+                "/instances/42/",
+                get(move || {
+                    let api = read.clone();
+                    async move {
+                        if api.pause_inspection.swap(false, SeqCst) {
+                            api.entered.notify_one();
+                            api.release.notified().await;
+                        }
+                        let state = if api.running.load(SeqCst) {
+                            "running"
+                        } else {
+                            "stopped"
+                        };
+                        Json(json!({"actual_status":state,"cur_state":state}))
+                    }
+                })
+                .put(move |Json(body): Json<Value>| {
+                    write.running.store(body["state"] == "running", SeqCst);
+                    async { StatusCode::OK }
+                }),
+            ),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn primary_traffic_after_cooldown_does_not_keep_fallback_billing() {
+    let dir = Scratch::new();
+    let hits = Hits::default();
+    let floor = backend("floor", 200, &hits).await;
+    let primary = backend("primary", 503, &hits).await;
+    let spare = backend("spare", 200, &hits).await;
+    let api = Arc::new(FallbackApi::default());
+    let mut cfg = config(&dir, &floor.url, &primary.url);
+    cfg["tier1"]["dphUsd"] = json!(1);
+    cfg["fallback"] = json!({"provider":"vast","instanceId":"42","endpoint":spare.url,
+        "model":"shared","apiBase":api.serve().await,"tokenFile":dir.credential(),"dphUsd":2});
+    cfg["policy"] = json!({"dailyBudgetUsd":10,"idleStopS":8,"drainGraceS":2,
+        "circuitBreakerBaseS":3,"circuitBreakerMaxS":3});
+    let cfg: Config = serde_json::from_value(cfg).unwrap();
+    cfg.validate().unwrap();
+    let f = Fabric::new(cfg).unwrap();
+    f.initialize().await;
+    f.tick(0, true).await.unwrap();
+    assert!(f.lock().burst_available(0));
+    assert!(f.lock().rentals[1].phase == Phase::Stopped);
+    let url = dev_listener(&f).await;
+    let send = || async {
+        let response = f
+            .upstream
+            .post(format!("{url}{CHAT}"))
+            .json(&json!({"model":"shared","max_tokens":f.cfg.policy.tier0_max_context + 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        response.text().await.unwrap()
+    };
+    assert_eq!(send().await, "floor");
+    assert_eq!(*hits.lock().unwrap(), ["primary", "floor"]);
+    let id = BackendId::Static(BackendTier::Tier1);
+    assert!(f.lock().tripped_until(&id).is_some());
+    assert!(f.lock().rentals[1].phase == Phase::Waking);
+    primary.status.store(200, SeqCst);
+    for _ in 0..2 {
+        elapsed(1).await;
+        f.tick(1, false).await.unwrap();
+    }
+    assert!(f.lock().burst_available(1));
+    assert_eq!(f.status()["estimated_dph_usd"], 3.0);
+    elapsed(1).await;
+    assert!(f.lock().tripped_until(&id).is_none());
+    for _ in 0..5 {
+        assert_eq!(send().await, "primary");
+        f.tick(0, false).await.unwrap();
+        f.tick(1, false).await.unwrap();
+        elapsed(2).await;
+    }
+    assert!(matches!(f.lock().rentals[1].phase, Phase::Draining(_)));
+
+    // Keep the idle-stop inspection in flight across another primary request.
+    api.pause_inspection.store(true, SeqCst);
+    let traffic = async {
+        tokio::time::timeout(Duration::from_secs(2), api.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(send().await, "primary");
+        api.release.notify_one();
+    };
+    let (tick, ()) = tokio::join!(f.tick(1, false), traffic);
+    tick.unwrap();
+    assert!(f.lock().rentals[1].phase == Phase::Stopping(Stop::Idle));
+    elapsed(1).await;
+    assert_eq!(send().await, "primary");
+    f.tick(1, false).await.unwrap();
+    assert!(f.lock().rentals[1].phase == Phase::Stopped);
+    assert!(!f.lock().rentals[1].billable);
+    assert!(f.lock().burst_available(0));
+    assert_eq!(f.status()["estimated_dph_usd"], 1.0);
+    assert!(!hits.lock().unwrap().contains(&"spare"));
+}
+
+#[tokio::test]
+async fn legacy_floor_pins_only_selected_and_mixed_leases_balance() {
+    let dir = Scratch::new();
+    let f = stopped_rentals(&dir, true).await;
+    let legacy = f.admit(false);
+    assert!(legacy.floor());
+    for idx in 0..2 {
+        f.lock().demand(idx, false);
+        finish_wake(&f, idx).await;
+    }
+    let br = ComputeProfile::builtin(ComputeProfileId::BrSovereignProd);
+    let dev = ComputeProfile::builtin(ComputeProfileId::DevEvalCheap);
+    let profile = f
+        .route_for_profile(Some(&br), Some("shared"), false, &HashSet::new())
+        .unwrap();
+    assert!(profile.floor());
+    let burst = f.admit(true);
+    assert_eq!(burst.burst, Some(0));
+    let excluded = HashSet::from([BackendId::Static(BackendTier::Tier1)]);
+    let spare = f
+        .route_for_profile(Some(&dev), Some("shared"), true, &excluded)
+        .unwrap();
+    assert_eq!(spare.burst, Some(1));
+    {
+        let s = f.lock();
+        assert_eq!(
+            (s.floor_streams, s.legacy_floor_streams, s.burst_streams),
+            (2, 1, 2)
+        );
+        assert!(s.rentals.iter().all(|r| r.active_streams == 1));
+    }
+    drop(burst);
+    drop(profile);
+    drop(spare);
+    elapsed(6).await;
+    f.tick(0, false).await.unwrap();
+    assert!(f.lock().burst_available(0));
+    assert_eq!(f.status()["idle_seconds"], 0.0);
+    finish_idle_stop(&f, 1).await;
+    drop(legacy);
+    let s = f.lock();
+    assert_eq!(
+        (s.floor_streams, s.legacy_floor_streams, s.burst_streams),
+        (0, 0, 0)
+    );
+    assert!(s.rentals.iter().all(|r| r.active_streams == 0));
+    assert!(s.rental_idle(0) < Duration::from_secs(5));
+    assert!(s.rental_idle(1) >= Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn demand_during_idle_stop_survives_a_slow_cold_boot() {
+    let dir = Scratch::new();
+    let f = stopped_rentals(&dir, false).await;
+    f.lock().demand(0, false);
+    finish_wake(&f, 0).await;
+    elapsed(6).await;
+    f.tick(0, false).await.unwrap();
+    f.tick(0, false).await.unwrap();
+    assert!(f.lock().rentals[0].phase == Phase::Stopping(Stop::Idle));
+    let dev = ComputeProfile::builtin(ComputeProfileId::DevEvalCheap);
+    f.press_for_profile(Some(&dev), Some("shared"), true, &HashSet::new());
+    assert!(f.lock().rentals[0].wake_pending);
+    assert!(f.lock().rental_idle(0) < Duration::from_secs(5));
+    f.tick(0, false).await.unwrap();
+    assert!(!f.lock().rentals[0].wake_pending);
+    assert!(f.lock().rentals[0].phase == Phase::Waking);
+    f.tick(0, false).await.unwrap();
+    elapsed(6).await;
+    assert!(f.lock().rental_idle(0) >= Duration::from_secs(5));
+    f.tick(0, false).await.unwrap();
+    assert!(f.lock().burst_available(0));
+    f.tick(0, false).await.unwrap();
+    assert!(f.lock().burst_available(0));
+    elapsed(6).await;
+    finish_idle_stop(&f, 0).await;
+}
+
+#[tokio::test]
+async fn sleep_timeout_recovery_without_demand_preserves_idle_deadline() {
+    let dir = Scratch::new();
+    let endpoint = ok_server().await;
+    let sleeping = Arc::new(AtomicBool::new(false));
+    let (sleep, wake) = (sleeping.clone(), sleeping.clone());
+    let applied = Arc::new(Notify::new());
+    let signal = applied.clone();
+    let control = server(
+        Router::new()
+            .route(
+                "/sleep",
+                post(move || {
+                    sleep.store(true, SeqCst);
+                    signal.notify_one();
+                    std::future::pending::<StatusCode>()
+                }),
+            )
+            .route(
+                "/is_sleeping",
+                get(move || {
+                    let asleep = sleeping.load(SeqCst);
+                    async move { Json(asleep) }
+                }),
+            )
+            .route(
+                "/wake_up",
+                post(move || {
+                    wake.store(false, SeqCst);
+                    async { StatusCode::OK }
+                }),
+            ),
+    )
+    .await;
+    let mut slot = mock(&endpoint);
+    slot["mockRunning"] = json!(true);
+    slot["sleepModeEnabled"] = json!(true);
+    slot["devSleepUrl"] = json!(control);
+    let policy = json!({"dailyBudgetUsd":10,"softSleepIdleS":2,"idleStopS":12,"drainGraceS":0});
+    let f = fabric(&dir, &endpoint, slot, policy, None).await;
+    f.tick(0, true).await.unwrap();
+    assert!(f.lock().burst_available(0));
+    let activity = f.lock().rentals[0].activity;
+    elapsed(3).await;
+    let timeout = async {
+        tokio::time::timeout(Duration::from_secs(2), applied.notified())
+            .await
+            .unwrap();
+        elapsed(6).await;
+    };
+    let (tick, ()) = tokio::join!(f.tick(0, false), timeout);
+    tick.unwrap();
+    assert!(matches!(
+        f.lock().rentals[0].phase,
+        Phase::RecoveringSleep { .. }
+    ));
+    f.tick(0, false).await.unwrap();
+    f.tick(0, false).await.unwrap();
+    assert!(f.lock().burst_available(0));
+    assert_eq!(f.lock().rentals[0].activity, activity);
+    elapsed(5).await;
+    finish_idle_stop(&f, 0).await;
+}
+
+#[tokio::test]
+async fn ready_fallback_precedes_waking_a_stopped_primary() {
+    let dir = Scratch::new();
+    let f = stopped_rentals(&dir, true).await;
+    let dev = ComputeProfile::builtin(ComputeProfileId::DevEvalCheap);
+    let excluded = HashSet::from([BackendId::Static(BackendTier::Tier1)]);
+    elapsed(6).await;
+    f.press_for_profile(Some(&dev), Some("shared"), true, &excluded);
+    assert!(f.lock().rental_idle(1) < Duration::from_secs(5));
+    assert!(f.lock().rental_idle(0) >= Duration::from_secs(5));
+    finish_wake(&f, 1).await;
+    let lease = f
+        .route_for_profile(Some(&dev), Some("shared"), true, &HashSet::new())
+        .unwrap();
+    assert_eq!(lease.burst, Some(1));
+    assert!(f.lock().rentals[0].phase == Phase::Stopped);
 }
 
 #[tokio::test]

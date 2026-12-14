@@ -127,6 +127,7 @@ struct Rental {
     stop_sent: Option<Instant>,
     stop_target: Option<String>,
     active_streams: usize,
+    activity: Instant,
     before_drain: Phase,
     wake_retry: Option<Instant>,
     wake_failures: u32,
@@ -166,6 +167,7 @@ impl Rental {
             stop_sent: None,
             stop_target: None,
             active_streams: 0,
+            activity: Instant::now(),
             before_drain: Phase::Unready,
             wake_retry: None,
             wake_failures: 0,
@@ -262,9 +264,8 @@ struct State {
     rentals: Vec<Rental>,
     selected: usize,
     generation: u64,
-    activity: Instant,
     floor_streams: usize,
-    // Only the legacy listener keeps rentals warm while serving the floor.
+    // Only the legacy listener keeps the selected rental warm while serving the floor.
     legacy_floor_streams: usize,
     burst_streams: usize,
     floor_healthy: bool,
@@ -294,12 +295,26 @@ impl State {
         let r = &self.rentals[idx];
         r.phase == Phase::Ready && !r.canary.evicted() && !self.blocked(idx)
     }
-    fn idle(&self) -> Duration {
-        if self.legacy_floor_streams + self.burst_streams == 0 {
-            self.activity.elapsed()
-        } else {
+    fn rental_idle(&self, idx: usize) -> Duration {
+        let r = &self.rentals[idx];
+        let legacy_pinned = idx == self.selected && self.legacy_floor_streams > 0;
+        if r.active_streams > 0 || legacy_pinned {
             Duration::ZERO
+        } else {
+            r.activity.elapsed()
         }
+    }
+    fn idle(&self) -> Duration {
+        if self.legacy_floor_streams + self.burst_streams > 0 {
+            return Duration::ZERO;
+        }
+        self.rentals
+            .iter()
+            .enumerate()
+            .filter(|(idx, r)| *idx == self.selected || r.phase != Phase::Stopped)
+            .map(|(idx, _)| self.rental_idle(idx))
+            .min()
+            .expect("selected rental")
     }
     // Wake one rental for demand that it can serve. `spills` marks demand that the
     // fallback could serve too.
@@ -332,8 +347,10 @@ impl State {
                 r.wake();
             }
             Phase::Draining(_) => r.phase = r.before_drain,
-            _ => {}
+            Phase::Waking | Phase::CreatePending { .. } | Phase::RecoveringSleep { .. } => {}
+            _ => return,
         }
+        r.activity = Instant::now();
     }
 }
 
@@ -379,17 +396,19 @@ impl Drop for Lease {
             return;
         }
         let mut s = self.fabric.lock();
-        if let Some(idx) = self.burst {
+        let idx = if let Some(idx) = self.burst {
             s.rentals[idx].active_streams -= 1;
             s.burst_streams -= 1;
+            idx
         } else {
             s.floor_streams -= 1;
             if self.profile_listener {
                 return;
             }
             s.legacy_floor_streams -= 1;
-        }
-        s.activity = Instant::now();
+            s.selected
+        };
+        s.rentals[idx].activity = Instant::now();
     }
 }
 
@@ -477,7 +496,6 @@ impl Fabric {
                 rentals,
                 selected: 0,
                 generation: 0,
-                activity: Instant::now(),
                 floor_streams: 0,
                 legacy_floor_streams: 0,
                 burst_streams: 0,
@@ -618,7 +636,7 @@ impl Fabric {
         let idx = burst?;
         s.rentals[idx].active_streams += 1;
         s.burst_streams += 1;
-        s.activity = Instant::now();
+        s.rentals[idx].activity = Instant::now();
         Some(lease(Some(idx), None))
     }
 
@@ -648,9 +666,6 @@ impl Fabric {
         let idx = candidates.next()?;
         if demand {
             s.demand(idx, idx == 0 && allowed[1]);
-            if s.rentals[idx].phase == Phase::Waking {
-                s.activity = Instant::now();
-            }
             self.notify.notify_one();
         }
         Some(idx)
@@ -722,7 +737,6 @@ impl Fabric {
         {
             self.wake(s, idx, model);
         }
-        s.activity = Instant::now();
         // Requests for models without any known owner may use a ready rental, but
         // never wake one.
         let target = eligible.or((!floor_owns && !burst_owns).then_some(s.selected));
@@ -731,6 +745,7 @@ impl Fabric {
         {
             s.rentals[idx].active_streams += 1;
             s.burst_streams += 1;
+            s.rentals[idx].activity = Instant::now();
             return Some(lease(Some(idx), None, true));
         }
         if registered.is_some() && (burst_owns || !s.floor_available()) {
@@ -741,6 +756,7 @@ impl Fabric {
         }
         s.floor_streams += 1;
         s.legacy_floor_streams += 1;
+        s.rentals[s.selected].activity = Instant::now();
         Some(lease(None, None, burst_eligible))
     }
     #[cfg(test)]
@@ -972,7 +988,8 @@ impl Fabric {
                 s.flush(now);
             }
             s.enforce(idx, slot, p);
-            let idle = s.idle();
+            let idle = s.rental_idle(idx);
+            let generation = s.generation;
             let r = &mut s.rentals[idx];
             let was_draining = matches!(r.phase, Phase::Draining(_));
             match r.phase {
@@ -1000,7 +1017,7 @@ impl Fabric {
             r.watchdog_due |= watchdog;
             let target = r.stop_target.clone();
             let due_watchdog = r.watchdog_due;
-            (r.phase, s.generation, s.activity, due, target, due_watchdog)
+            (r.phase, generation, r.activity, due, target, due_watchdog)
         };
         if matches!(phase, Phase::Terminating(..)) {
             return Ok(false);
@@ -1013,6 +1030,7 @@ impl Fabric {
             if r.phase != phase {
                 return Ok(true);
             }
+            let pending = std::mem::take(&mut r.wake_pending);
             match slept {
                 Some(true) => r.phase = Phase::SoftSleeping,
                 Some(false) => r.phase = Phase::Ready,
@@ -1025,7 +1043,7 @@ impl Fabric {
                 }
             }
             r.wake_from_sleep = slept != Some(false);
-            if r.wake_pending {
+            if pending && r.phase == Phase::SoftSleeping {
                 let spills = r.spills;
                 s.demand(idx, spills);
             }
@@ -1311,6 +1329,9 @@ impl Fabric {
                 r.started = false;
             }
             Readiness::Ready => {
+                if phase == Phase::Waking {
+                    r.activity = Instant::now();
+                }
                 r.phase = Phase::Ready;
                 r.wake_from_sleep = false;
             }
@@ -1341,7 +1362,7 @@ impl Fabric {
             return Ok(());
         }
         let pinned = s.rentals[idx].active_streams > 0;
-        let idle = s.idle();
+        let idle = s.rental_idle(idx);
         let r = &mut s.rentals[idx];
         if healthy {
             r.reset_failures();
@@ -1449,8 +1470,8 @@ impl Fabric {
                 return Ok(());
             }
             if matches!(observed, Phase::Draining(_))
-                && (s.activity != activity
-                    || s.idle() < Duration::from_secs(self.cfg.policy.idle_stop_s))
+                && (s.rentals[idx].activity != activity
+                    || s.rental_idle(idx) < Duration::from_secs(self.cfg.policy.idle_stop_s))
             {
                 return Ok(());
             }
@@ -1484,7 +1505,7 @@ impl Fabric {
         r.record_identity(info);
         r.phase = Phase::Stopped;
         r.stop_sent = None;
-        let (pending, spills) = (r.wake_pending, r.spills);
+        let (pending, spills) = (std::mem::take(&mut r.wake_pending), r.spills);
         let event = match reason {
             Stop::BudgetExhausted => "budget_exhausted_destroyed",
             Stop::LeaseExpired => "lease_expired_destroyed",
