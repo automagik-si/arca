@@ -12,10 +12,15 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
+#[path = "native.rs"]
+mod native;
+
 pub const CANARY: &str = "redaction-probe";
 
 #[derive(Default)]
 pub struct Mock {
+    pub native: native::Cloud,
+    pub requests: usize,
     pub jwk: Value,
     pub jwt: String,
     pub fault: &'static str,
@@ -113,7 +118,13 @@ pub fn issue_rsa(server: &Server, claims: Value) -> String {
 }
 
 // Reconstruct the canonical request from what actually arrived on the wire.
-fn verified(headers: &HeaderMap, body: &[u8], service: &str) -> Option<()> {
+fn verified(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+    service: &str,
+) -> Option<()> {
     use ring::hmac::{self, HMAC_SHA256, Key};
     use sha2::{Digest, Sha256};
     let get = |name: &str| headers.get(name)?.to_str().ok();
@@ -150,7 +161,8 @@ fn verified(headers: &HeaderMap, body: &[u8], service: &str) -> Option<()> {
     if get("x-amz-content-sha256")? != payload {
         return None;
     }
-    let canonical = format!("POST\n/\n\n{fields}\n{signed}\n{payload}");
+    let path = uri.path().replace(':', "%3A");
+    let canonical = format!("{method}\n{path}\n\n{fields}\n{signed}\n{payload}");
     let scope = format!("{}/us-east-1/{service}/aws4_request", &time[..8]);
     let input = format!(
         "AWS4-HMAC-SHA256\n{time}\n{scope}\n{}",
@@ -179,7 +191,16 @@ async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let response = reply(server, method, uri, headers, body);
+    if response.status() == StatusCode::IM_A_TEAPOT {
+        return std::future::pending().await;
+    }
+    response
+}
+
+fn reply(server: Server, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let mut s = server.lock().unwrap();
+    s.requests += 1;
     let denied = || (StatusCode::FORBIDDEN, CANARY).into_response();
     let fault = s.fault;
     if method == Method::GET && !headers.contains_key("authorization") {
@@ -204,7 +225,7 @@ async fn handle(
         };
         return ([("etag", tag)], Json(json!({"keys":keys}))).into_response();
     }
-    if method != Method::POST || uri != "/" {
+    if !s.native.enabled && (method != Method::POST || uri != "/") {
         return denied();
     }
     let Ok(raw) = std::str::from_utf8(&body) else {
@@ -215,11 +236,16 @@ async fn handle(
     let action = params.get("Action").copied().unwrap_or_default();
     if action == "AssumeRoleWithWebIdentity" {
         s.exchanges += 1;
+        let session = if s.native.enabled {
+            "arca-lifecycle"
+        } else {
+            "arca-inventory"
+        };
         if headers.contains_key("authorization")
             || fault == "sts"
             || params.get("Version") != Some(&"2011-06-15")
             || params.get("RoleArn") != Some(&"arn%3Aaws%3Aiam%3A%3A111122223333%3Arole%2Freader")
-            || params.get("RoleSessionName") != Some(&"arca-inventory")
+            || params.get("RoleSessionName") != Some(&session)
             || params.get("WebIdentityToken") != Some(&s.jwt.as_str())
         {
             return denied();
@@ -243,15 +269,28 @@ async fn handle(
     let service = match action {
         "DescribeDBInstances" => "rds",
         "DescribeLoadBalancers" => "elasticloadbalancing",
+        "" if uri.path() != "/" => "lambda",
         "" => "ecs",
         _ => "ec2",
     };
-    if verified(&headers, &body, service).is_none() {
+    if verified(&method, &uri, &headers, &body, service).is_none() {
         return denied();
     }
     s.signed += 1;
     if fault == "deny" {
         return denied();
+    }
+    if s.native.enabled {
+        if raw.contains(CANARY)
+            || raw.contains(&s.jwt)
+            || headers.iter().any(|(name, value)| {
+                let text = value.to_str().unwrap();
+                text.contains(&s.jwt) || (name != "x-amz-security-token" && text.contains(CANARY))
+            })
+        {
+            s.native.leaked = true;
+        }
+        return s.native.respond(&method, &uri, &headers, raw, fault);
     }
     if service == "ecs" {
         let Some(op) = headers

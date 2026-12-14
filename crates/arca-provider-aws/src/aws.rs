@@ -77,10 +77,14 @@ impl Http {
     }
 }
 
-pub async fn body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+pub async fn body(response: Response, limit: usize) -> Result<Vec<u8>> {
     if response.status() != 200 {
         return Err(BAD);
     }
+    bounded(response, limit).await
+}
+
+pub async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     if response.content_length().is_some_and(|n| n > limit as u64) {
         return Err(Failure::Incomplete);
     }
@@ -215,8 +219,23 @@ impl<'a> Export<'a> {
         }
     }
 
-    // Only the fixed Query actions and ECS targets below reach the signer.
     async fn post(&mut self, service: &str, target: Option<&str>, data: String) -> Result<Vec<u8>> {
+        let response = self
+            .signed(service, reqwest::Method::POST, "/", target, data)
+            .await?;
+        let page = body(response, self.bytes.min(2 << 20)).await?;
+        self.bytes = self.bytes.checked_sub(page.len()).ok_or(BAD)?;
+        Ok(page)
+    }
+
+    pub async fn signed(
+        &mut self,
+        service: &str,
+        method: reqwest::Method,
+        path: &str,
+        target: Option<&str>,
+        data: String,
+    ) -> Result<Response> {
         self.pages = self.pages.checked_sub(1).ok_or(BAD)?;
         let now = now_ms()?;
         if now >= self.creds.expires_ms {
@@ -225,7 +244,8 @@ impl<'a> Export<'a> {
         let time = timestamp(now / 1000)?;
         let date = time.get(..8).ok_or(BAD)?;
         let region = self.region.as_str();
-        let url = self.http.api(service, self.region)?;
+        let mut url = self.http.api(service, self.region)?;
+        url.set_path(path);
         let payload = sha256(&data);
         let mut headers = BTreeMap::from([
             ("content-type", "application/x-www-form-urlencoded"),
@@ -238,9 +258,14 @@ impl<'a> Export<'a> {
             headers.insert("content-type", "application/x-amz-json-1.1");
             headers.insert("x-amz-target", target);
         }
+        if service == "lambda" {
+            headers.insert("content-type", "application/json");
+        }
         let signed = headers.keys().copied().collect::<Vec<_>>().join(";");
-        let mut canonical = String::from("POST\n/\n\n");
-        let mut request = self.http.client.post(url.clone());
+        // Lambda tag paths include an ARN. Escape its separators for SigV4.
+        let canonical_path = url.path().replace(':', "%3A");
+        let mut canonical = format!("{method}\n{canonical_path}\n\n");
+        let mut request = self.http.client.request(method, url.clone());
         for (name, value) in headers {
             canonical.push_str(&format!("{name}:{value}\n"));
             request = request.header(name, value);
@@ -257,15 +282,12 @@ impl<'a> Export<'a> {
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}",
             self.creds.access
         );
-        let response = request
+        request
             .header("authorization", auth)
             .body(data)
             .send()
             .await
-            .map_err(|_| BAD)?;
-        let page = body(response, self.bytes.min(2 << 20)).await?;
-        self.bytes = self.bytes.checked_sub(page.len()).ok_or(BAD)?;
-        Ok(page)
+            .map_err(|_| BAD)
     }
 
     pub async fn list(&mut self, query: Query) -> Result<Vec<Element>> {

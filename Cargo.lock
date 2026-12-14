@@ -470,6 +470,7 @@ dependencies = [
 name = "arca-provider-aws"
 version = "0.134.0"
 dependencies = [
+ "arca-approval",
  "arca-kernel",
  "arca-plugin-host",
  "arca-provider",

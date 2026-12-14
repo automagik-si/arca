@@ -14,6 +14,11 @@ use serde::{Deserialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
 
 const DENIED: Failure = Failure::PolicyDenied;
+pub enum AccessMode {
+    ReadOnly,
+    Lifecycle,
+}
+
 #[derive(Deserialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentityRole {
@@ -152,6 +157,14 @@ fn valid_region(region: &Id) -> bool {
 }
 
 impl Federation {
+    pub fn runtime_role(&self, scope: &Id, region: &Id) -> Result<&str> {
+        self.identity(scope, region)?;
+        if !self.runtime.allowed_regions.contains(region) {
+            return Err(DENIED);
+        }
+        Ok(&self.runtime.role_arn)
+    }
+
     fn identity(&self, scope: &Id, region: &Id) -> Result<&Identity> {
         let (l, r) = (&self.lifecycle, &self.runtime);
         let prefix = format!("arn:aws:iam::{}:role/", scope.as_str());
@@ -222,7 +235,12 @@ impl Federation {
         scope: &Id,
         region: &Id,
         work: &std::path::Path,
+        mode: AccessMode,
     ) -> Result<Credentials> {
+        let session = match mode {
+            AccessMode::ReadOnly => "arca-inventory",
+            AccessMode::Lifecycle => "arca-lifecycle",
+        };
         let role = IdentityRole::Lifecycle;
         let identity = self.identity(scope, region)?;
         http.oidc(&self.issuer)?;
@@ -259,7 +277,7 @@ impl Federation {
             ("Action", "AssumeRoleWithWebIdentity"),
             ("Version", "2011-06-15"),
             ("RoleArn", &self.lifecycle.role_arn),
-            ("RoleSessionName", "arca-inventory"),
+            ("RoleSessionName", session),
             ("WebIdentityToken", assertion),
         ]);
         let response = http
@@ -280,7 +298,7 @@ impl Federation {
             let name = self.lifecycle.role_arn.rsplit_once('/').ok_or(DENIED)?.1;
             if user.text("Arn")?
                 != format!(
-                    "arn:aws:sts::{}:assumed-role/{name}/arca-inventory",
+                    "arn:aws:sts::{}:assumed-role/{name}/{session}",
                     scope.as_str()
                 )
             {

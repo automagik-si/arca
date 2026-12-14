@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod aws;
 mod inventory;
+pub mod lifecycle;
 mod opaque;
 mod quote;
 mod sts;
@@ -134,15 +135,7 @@ impl Config {
 
 impl Plugin {
     pub fn load() -> Result<Self> {
-        for (name, value) in std::env::vars_os() {
-            let value = value.to_string_lossy();
-            if forbidden(&name.to_string_lossy())
-                || forbidden(&value)
-                || serde_json::from_str::<Value>(&value).is_ok_and(|v| forbidden(&v.to_string()))
-            {
-                return Err(Failure::PolicyDenied);
-            }
-        }
+        check_environment()?;
         let config = Config::load(Path::new("."))?;
         let http = Http::new(config.test_loopback)?;
         Ok(Self {
@@ -191,6 +184,7 @@ impl Plugin {
                 &scope.provider_account,
                 &cfg.region,
                 Path::new("."),
+                sts::AccessMode::ReadOnly,
             )
             .await?;
         match read {
@@ -227,4 +221,17 @@ impl Plugin {
             }
         }
     }
+}
+
+fn check_environment() -> Result<()> {
+    for (name, value) in std::env::vars_os() {
+        let value = value.to_string_lossy();
+        if forbidden(&name.to_string_lossy())
+            || forbidden(&value)
+            || serde_json::from_str::<Value>(&value).is_ok_and(|v| forbidden(&v.to_string()))
+        {
+            return Err(Failure::PolicyDenied);
+        }
+    }
+    Ok(())
 }
