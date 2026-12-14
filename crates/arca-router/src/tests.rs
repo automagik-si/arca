@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::body::HttpBody as _;
+use axum::http::Version;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -281,6 +282,141 @@ async fn proxy_filters_hop_headers_and_streams_in_both_directions() {
             .await
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn invalid_upgrade_requests_are_forwarded_as_plain_http() {
+    for (method, version, protocols) in [
+        (Method::GET, Version::HTTP_11, &["h2c"][..]),
+        (Method::GET, Version::HTTP_11, &["websocket", "websocket"]),
+        (Method::GET, Version::HTTP_11, &[]),
+        (Method::POST, Version::HTTP_11, &["websocket"]),
+        (Method::GET, Version::HTTP_10, &["websocket"]),
+    ] {
+        let mut request = upgrade_request(method.clone()).version(version);
+        for protocol in protocols {
+            request = request.header(header::UPGRADE, *protocol);
+        }
+        let (head, answer, route) = upgrade_exchange(
+            request,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain",
+        )
+        .await;
+        assert!(head.starts_with(&format!("{method} /ws HTTP/1.1\r\n")));
+        let head = head.to_ascii_lowercase();
+        assert!(
+            !head.contains("upgrade") && !head.contains("x-hop"),
+            "{method} {version:?} {protocols:?}: {head}"
+        );
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(lock(&route.state).active, 1);
+        assert_eq!(
+            axum::body::to_bytes(answer.into_body(), 5).await.unwrap(),
+            "plain"
+        );
+        assert_eq!(lock(&route.state).active, 0);
+    }
+}
+
+fn upgrade_request(method: Method) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri("/ws")
+        .header(header::HOST, "example.test")
+        .header(header::CONNECTION, "Upgrade, X-Hop")
+        .header("x-hop", "strip")
+}
+
+async fn upgrade_exchange(
+    request: axum::http::request::Builder,
+    reply: &[u8],
+) -> (String, Response<Body>, Arc<Route>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let backend = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let (router, entry, fake) = setup_for(backend.local_addr().unwrap());
+    router.register(entry).unwrap();
+    fake.unblock.notify_one();
+    let route = router.lookup("example.test", "/ws").unwrap();
+    let upstream = async {
+        let mut app = BufReader::new(backend.accept().await.unwrap().0);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(app.read_line(&mut head).await.unwrap(), 0);
+        }
+        app.write_all(reply).await.unwrap();
+        head
+    };
+    let request = request.body(Body::empty()).unwrap();
+    let (head, answer) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(upstream, router.handle(request, fake.address))
+    })
+    .await
+    .unwrap();
+    (head, answer, route)
+}
+
+#[tokio::test]
+async fn unsolicited_or_mismatched_switch_releases_the_lease() {
+    let switched =
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let websocket = || upgrade_request(Method::GET).header(header::UPGRADE, "websocket");
+    for (request, reply) in [
+        (
+            Request::builder()
+                .uri("/ws")
+                .header(header::HOST, "example.test"),
+            &switched[..],
+        ),
+        (
+            upgrade_request(Method::POST).header(header::UPGRADE, "websocket"),
+            switched,
+        ),
+        (
+            websocket(),
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+        ),
+        (
+            websocket(),
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n",
+        ),
+        (
+            websocket(),
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+        ),
+    ] {
+        let (_, answer, route) = upgrade_exchange(request, reply).await;
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(lock(&route.state).active, 0);
+    }
+}
+
+#[tokio::test]
+async fn declined_upgrade_holds_the_lease_until_body_consumption_or_drop() {
+    for consume in [true, false] {
+        let request = upgrade_request(Method::GET).header(header::UPGRADE, "websocket");
+        let (head, answer, route) = upgrade_exchange(
+            request,
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\ndenied",
+        )
+        .await;
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("\r\nconnection: upgrade\r\n"));
+        assert!(head.contains("\r\nupgrade: websocket\r\n"));
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        assert_eq!(lock(&route.state).active, 1);
+        if consume {
+            assert_eq!(
+                axum::body::to_bytes(answer.into_body(), 6).await.unwrap(),
+                "denied"
+            );
+        } else {
+            drop(answer);
+        }
+        assert_eq!(lock(&route.state).active, 0);
+    }
 }
 
 #[tokio::test]

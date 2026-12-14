@@ -397,7 +397,9 @@ impl Proxy {
         if !still_routable() {
             return response(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let upgrade = websocket_upgrade(request.headers());
+        let upgrade = request.method() == Method::GET
+            && request.version() == Version::HTTP_11
+            && websocket_upgrade(request.headers());
         let on_client = upgrade.then(|| hyper::upgrade::on(&mut request));
         let original_host = request.headers()[header::HOST].clone();
         sanitize_hop_headers(request.headers_mut(), upgrade);
@@ -646,6 +648,33 @@ mod tests {
             fs::write(&path, b"keep").unwrap();
             assert!(Ingress::bind(config(&dir), Routes::default(), None).is_err());
             assert_eq!(fs::read(&path).unwrap(), b"keep");
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn standalone_only_upgrades_http_11_get_requests() {
+        timeout(Duration::from_secs(10), async {
+            let dir = Scratch::new();
+            fs::write(dir.0.join("running"), []).unwrap();
+            let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let routes = routes(backend.local_addr().unwrap().port());
+            let ingress = Ingress::bind(config(&dir), routes, None).unwrap();
+            let serving = tokio::spawn(async move { ingress.serve().await.unwrap() });
+
+            for line in ["POST /ws HTTP/1.1", "GET /ws HTTP/1.0"] {
+                let mut client = UnixStream::connect(dir.0.join(SOCKET)).await.unwrap();
+                let request = format!(
+                    "{line}\r\nHost: demo.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                );
+                client.write_all(request.as_bytes()).await.unwrap();
+                let (mut app, _) = backend.accept().await.unwrap();
+                let head = read_until(&mut app, b"\r\n\r\n").await.to_ascii_lowercase();
+                assert!(!head.contains("upgrade"), "{line}: {head}");
+                app.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+                let status = read_until(&mut client, b"\r\n").await;
+                assert!(status.contains(" 502 "), "{line}: {status}");
+            }
+            serving.abort();
         }).await.unwrap();
     }
 
