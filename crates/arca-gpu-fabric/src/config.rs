@@ -1,4 +1,11 @@
 use crate::Result;
+use arca_provider::{
+    compute_profile::{
+        BackendPosture, BackendTier, ComputeProfileId, PlacementError, effective_custody,
+    },
+    policy::Connector,
+    wire::{Country, DataTier},
+};
 use reqwest::Url;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use serde::Deserialize;
@@ -47,6 +54,11 @@ pub(crate) struct Deployment {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Slot {
     pub provider: Kind,
+    pub connector: Option<Connector>,
+    pub custody: Option<DataTier>,
+    pub country: Option<Country>,
+    #[serde(default)]
+    pub dpa_verified: bool,
     pub endpoint: String,
     #[serde(default)]
     pub instance_id: String,
@@ -91,6 +103,9 @@ pub(crate) struct Policy {
     pub wake_queue_ms: u64,
     pub tier0_max_context: usize,
     pub response_header_timeout_s: u32,
+    pub circuit_breaker_base_s: u64,
+    pub circuit_breaker_max_s: u64,
+    pub max_pre_first_byte_attempts: usize,
     pub stream_inactivity_s: u32,
     pub dry_run: bool,
     pub stopped_disk_ttl_s: u64,
@@ -117,6 +132,9 @@ impl Default for Policy {
             wake_queue_ms: 100,
             tier0_max_context: 8192,
             response_header_timeout_s: 30,
+            circuit_breaker_base_s: 30,
+            circuit_breaker_max_s: 90,
+            max_pre_first_byte_attempts: 3,
             stream_inactivity_s: 60,
             dry_run: false,
             stopped_disk_ttl_s: 7200,
@@ -131,7 +149,16 @@ impl Default for Policy {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProfileListener {
+    pub listen: SocketAddr,
+    pub profile: ComputeProfileId,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub(crate) profile_listeners: Vec<ProfileListener>,
     pub(crate) listen: SocketAddr,
     pub(crate) admin_listen: Option<SocketAddr>,
     pub(crate) receipts_path: PathBuf,
@@ -339,6 +366,28 @@ impl Policy {
 }
 
 impl Slot {
+    fn default_connector(&self) -> Connector {
+        match self.provider {
+            Kind::Owned | Kind::Mock => Connector::Owner,
+            Kind::CloudRun => Connector::EnterpriseCloud,
+            Kind::Vast | Kind::Verda => Connector::RentalGpu,
+        }
+    }
+
+    pub fn posture(&self, tier: BackendTier) -> BackendPosture {
+        BackendPosture {
+            connector: self.connector.unwrap_or_else(|| self.default_connector()),
+            claimed_custody: self.custody.unwrap_or(match self.provider {
+                Kind::Owned => DataTier::LocalPrivate,
+                Kind::CloudRun if self.dpa_verified => DataTier::EnterpriseDPA,
+                _ => DataTier::SyntheticOnly,
+            }),
+            country: self.country.clone(),
+            tier,
+            dpa_verified: self.dpa_verified,
+        }
+    }
+
     pub fn paid(&self) -> bool {
         self.provider != Kind::Owned && (self.dph_usd > 0.0 || self.storage_dph_usd > 0.0)
     }
@@ -368,7 +417,14 @@ impl Slot {
             .to_owned())
     }
 
-    fn validate(&self, floor: bool) -> Result<()> {
+    fn validate(&self, tier: BackendTier) -> Result<()> {
+        let floor = tier == BackendTier::Tier0;
+        let posture = self.posture(tier);
+        // An override may narrow the provider's custody ceiling.
+        for connector in [self.default_connector(), posture.connector] {
+            effective_custody(connector, posture.claimed_custody, self.dpa_verified)
+                .map_err(PlacementError::message)?;
+        }
         endpoint(&self.endpoint, false, false)?;
         if let Some(raw) = &self.dev_sleep_url {
             endpoint(raw, true, false)?;
@@ -484,10 +540,24 @@ impl Config {
         if !self.admin_listen.unwrap_or(self.listen).ip().is_loopback() {
             return Err("admin listener must use loopback");
         }
-        self.tier0.validate(true)?;
-        self.tier1.validate(false)?;
+        let mut bound = vec![self.listen];
+        bound.extend(self.admin_listen);
+        for listener in &self.profile_listeners {
+            let addr = listener.listen;
+            if bound.iter().any(|other| {
+                other.port() == addr.port()
+                    && (other.ip().to_canonical() == addr.ip().to_canonical()
+                        || other.ip().is_unspecified()
+                        || addr.ip().is_unspecified())
+            }) {
+                return Err("profile listeners require distinct addresses");
+            }
+            bound.push(addr);
+        }
+        self.tier0.validate(BackendTier::Tier0)?;
+        self.tier1.validate(BackendTier::Tier1)?;
         if let Some(f) = &self.fallback {
-            f.validate(false)?;
+            f.validate(BackendTier::Fallback)?;
         }
         let slots = std::iter::once(&self.tier1).chain(self.fallback.iter());
         for path in slots.clone().filter_map(|s| s.token_file.as_ref()) {
@@ -518,6 +588,9 @@ impl Config {
         p.per_run_budget_micros()?;
         if p.stopped_disk_ttl_s == 0
             || !(1..=21600).contains(&p.lease_ttl_s)
+            || p.circuit_breaker_base_s == 0
+            || p.circuit_breaker_max_s < p.circuit_breaker_base_s
+            || p.max_pre_first_byte_attempts == 0
             || p.response_header_timeout_s == 0
             || p.stream_inactivity_s == 0
             || p.reconcile_interval_s == 0

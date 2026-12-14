@@ -254,6 +254,7 @@ dependencies = [
 name = "arca-gpu-fabric"
 version = "0.137.0"
 dependencies = [
+ "arca-provider",
  "axum",
  "chrono",
  "futures-util",

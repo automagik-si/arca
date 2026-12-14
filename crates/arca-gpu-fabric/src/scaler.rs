@@ -1,4 +1,5 @@
 mod accounting;
+mod breaker;
 mod canary;
 mod registry;
 
@@ -9,10 +10,11 @@ use crate::{
     journal::{Journal, Recent},
     provider::{InspectOutcome, Inspection, Provider, ProviderStatus, StartOutcome},
 };
+use arca_provider::compute_profile::{BackendTier, ComputeProfile, evaluate_placement};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -21,6 +23,8 @@ use tokio::{
     time::Instant,
 };
 
+pub(crate) use breaker::BackendId;
+use breaker::Breaker;
 use canary::Canary;
 pub(crate) use registry::{Registration, RegistryError};
 use registry::{Registry, Route};
@@ -85,6 +89,14 @@ impl Phase {
     }
 }
 
+fn burst_tier(idx: usize) -> BackendTier {
+    if idx == 0 {
+        BackendTier::Tier1
+    } else {
+        BackendTier::Fallback
+    }
+}
+
 struct Rental {
     kind: Kind,
     slot_id: String,
@@ -115,6 +127,7 @@ struct Rental {
     stop_sent: Option<Instant>,
     stop_target: Option<String>,
     active_streams: usize,
+    activity: Instant,
     before_drain: Phase,
     wake_retry: Option<Instant>,
     wake_failures: u32,
@@ -154,6 +167,7 @@ impl Rental {
             stop_sent: None,
             stop_target: None,
             active_streams: 0,
+            activity: Instant::now(),
             before_drain: Phase::Unready,
             wake_retry: None,
             wake_failures: 0,
@@ -250,17 +264,30 @@ struct State {
     rentals: Vec<Rental>,
     selected: usize,
     generation: u64,
-    activity: Instant,
     floor_streams: usize,
+    // Only the legacy listener keeps the selected rental warm while serving the floor.
+    legacy_floor_streams: usize,
     burst_streams: usize,
     floor_healthy: bool,
     floor_canary: Canary,
     registry: Registry,
+    breakers: HashMap<BackendId, Breaker>,
     recent: Recent,
     journal: Journal,
 }
 
 impl State {
+    fn allows_static(
+        &self,
+        profile: Option<&ComputeProfile>,
+        slot: &Slot,
+        tier: BackendTier,
+    ) -> bool {
+        profile.is_none_or(|p| {
+            evaluate_placement(p, &slot.posture(tier)).is_ok()
+                && self.tripped_until(&BackendId::Static(tier)).is_none()
+        })
+    }
     fn floor_available(&self) -> bool {
         self.floor_healthy && !self.floor_canary.evicted()
     }
@@ -268,12 +295,26 @@ impl State {
         let r = &self.rentals[idx];
         r.phase == Phase::Ready && !r.canary.evicted() && !self.blocked(idx)
     }
-    fn idle(&self) -> Duration {
-        if self.floor_streams + self.burst_streams == 0 {
-            self.activity.elapsed()
-        } else {
+    fn rental_idle(&self, idx: usize) -> Duration {
+        let r = &self.rentals[idx];
+        let legacy_pinned = idx == self.selected && self.legacy_floor_streams > 0;
+        if r.active_streams > 0 || legacy_pinned {
             Duration::ZERO
+        } else {
+            r.activity.elapsed()
         }
+    }
+    fn idle(&self) -> Duration {
+        if self.legacy_floor_streams + self.burst_streams > 0 {
+            return Duration::ZERO;
+        }
+        self.rentals
+            .iter()
+            .enumerate()
+            .filter(|(idx, r)| *idx == self.selected || r.phase != Phase::Stopped)
+            .map(|(idx, _)| self.rental_idle(idx))
+            .min()
+            .expect("selected rental")
     }
     // Wake one rental for demand that it can serve. `spills` marks demand that the
     // fallback could serve too.
@@ -306,8 +347,10 @@ impl State {
                 r.wake();
             }
             Phase::Draining(_) => r.phase = r.before_drain,
-            _ => {}
+            Phase::Waking | Phase::CreatePending { .. } | Phase::RecoveringSleep { .. } => {}
+            _ => return,
         }
+        r.activity = Instant::now();
     }
 }
 
@@ -330,6 +373,7 @@ pub(crate) struct Lease {
     pub dynamic: Option<Route>,
     // Whether the rental could serve this request, so queueing may wake it.
     pub burst_eligible: bool,
+    profile_listener: bool,
     pub permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -352,13 +396,19 @@ impl Drop for Lease {
             return;
         }
         let mut s = self.fabric.lock();
-        if let Some(idx) = self.burst {
+        let idx = if let Some(idx) = self.burst {
             s.rentals[idx].active_streams -= 1;
             s.burst_streams -= 1;
+            idx
         } else {
             s.floor_streams -= 1;
-        }
-        s.activity = Instant::now();
+            if self.profile_listener {
+                return;
+            }
+            s.legacy_floor_streams -= 1;
+            s.selected
+        };
+        s.rentals[idx].activity = Instant::now();
     }
 }
 
@@ -446,12 +496,13 @@ impl Fabric {
                 rentals,
                 selected: 0,
                 generation: 0,
-                activity: Instant::now(),
                 floor_streams: 0,
+                legacy_floor_streams: 0,
                 burst_streams: 0,
                 floor_healthy: false,
                 floor_canary: Canary::default(),
                 registry: Registry::default(),
+                breakers: HashMap::new(),
                 recent: hydrated.recent,
                 started: Instant::now(),
                 started_utc: hydrated.now,
@@ -535,6 +586,115 @@ impl Fabric {
         self.lock().floor_available()
     }
 
+    /// Profile listeners require a declared match for a named model. The legacy
+    /// listener retains its permissive floor and selected-rental behavior.
+    pub fn route_for_profile(
+        self: &Arc<Self>,
+        profile: Option<&ComputeProfile>,
+        model: Option<&str>,
+        heavy: bool,
+        excluded: &HashSet<BackendId>,
+    ) -> Option<Lease> {
+        let Some(profile) = profile else {
+            return self.route(model, heavy);
+        };
+        let mut s = self.lock();
+        let floor = s.floor_available()
+            && !excluded.contains(&BackendId::Static(BackendTier::Tier0))
+            && s.allows_static(Some(profile), &self.cfg.tier0, BackendTier::Tier0)
+            && (model.is_none() || model == self.cfg.tier0.model.as_deref());
+        let registered = model.and_then(|m| s.pick_registered(m, Some(profile), excluded));
+        let prefer_burst = heavy || self.floor_busy(&s);
+        let eligible = self.profile_rental(
+            &mut s,
+            profile,
+            model,
+            excluded,
+            prefer_burst || (!floor && registered.is_none()),
+        );
+        let burst = eligible.filter(|&idx| s.burst_available(idx));
+        let lease = |burst, dynamic| Lease {
+            fabric: self.clone(),
+            profile_listener: true,
+            burst,
+            dynamic,
+            burst_eligible: eligible.is_some(),
+            permit: None,
+        };
+        if !prefer_burst || burst.is_none() {
+            if floor {
+                s.floor_streams += 1;
+                return Some(lease(None, None));
+            }
+            if registered
+                .as_ref()
+                .is_some_and(|r| burst.is_none_or(|idx| r.tier < burst_tier(idx)))
+            {
+                return Some(lease(None, registered));
+            }
+        }
+        let idx = burst?;
+        s.rentals[idx].active_streams += 1;
+        s.burst_streams += 1;
+        s.rentals[idx].activity = Instant::now();
+        Some(lease(Some(idx), None))
+    }
+
+    fn profile_rental(
+        &self,
+        s: &mut State,
+        profile: &ComputeProfile,
+        model: Option<&str>,
+        excluded: &HashSet<BackendId>,
+        demand: bool,
+    ) -> Option<usize> {
+        let allowed = [0, 1].map(|idx| {
+            let tier = burst_tier(idx);
+            idx < s.rentals.len()
+                && !s.rentals[idx].retired
+                && !excluded.contains(&BackendId::Static(tier))
+                && s.allows_static(Some(profile), self.slot(idx), tier)
+                && (model.is_none() || self.slot(idx).model.as_deref() == model)
+        });
+        // Use an existing ready rental before starting another one.
+        let mut candidates = std::iter::once(s.selected)
+            .chain(0..s.rentals.len())
+            .filter(|&idx| allowed[idx]);
+        if let Some(idx) = candidates.clone().find(|&idx| s.burst_available(idx)) {
+            return Some(idx);
+        }
+        let idx = candidates.next()?;
+        if demand {
+            s.demand(idx, idx == 0 && allowed[1]);
+            self.notify.notify_one();
+        }
+        Some(idx)
+    }
+
+    pub fn press_for_profile(
+        &self,
+        profile: Option<&ComputeProfile>,
+        model: Option<&str>,
+        heavy: bool,
+        excluded: &HashSet<BackendId>,
+    ) {
+        let Some(profile) = profile else {
+            return self.press(model);
+        };
+        let mut s = self.lock();
+        if heavy || self.floor_busy(&s) {
+            self.profile_rental(&mut s, profile, model, excluded, true);
+        }
+    }
+
+    fn floor_busy(&self, s: &State) -> bool {
+        let policy = &self.cfg.policy;
+        let limit = policy
+            .wake_concurrency
+            .unwrap_or_else(|| policy.tier0_slots.saturating_mul(7).div_ceil(10));
+        s.floor_streams + 1 >= limit && (policy.tier0_slots > 1 || s.floor_streams > 0)
+    }
+
     /// Choose a backend for a request. None means that the model has an owner,
     /// but no healthy backend can serve it.
     pub fn route(self: &Arc<Self>, model: Option<&str>, heavy: bool) -> Option<Lease> {
@@ -542,6 +702,7 @@ impl Fabric {
         let s = &mut *guard;
         let lease = |burst, dynamic, burst_eligible| Lease {
             fabric: self.clone(),
+            profile_listener: false,
             burst,
             dynamic,
             burst_eligible,
@@ -553,7 +714,7 @@ impl Fabric {
                 .into_iter()
                 .flatten()
                 .any(|slot| slot.model.as_deref() == model);
-        let registered = model.and_then(|m| s.registry.pick(m));
+        let registered = model.and_then(|m| s.pick_registered(m, None, &HashSet::new()));
         if !floor_owns && !burst_owns {
             if registered.is_some() {
                 return Some(lease(None, registered, false));
@@ -565,16 +726,10 @@ impl Fabric {
         // A rental that declares another model cannot serve this one.
         let eligible = self.eligible(s, model);
         let burst_eligible = eligible.is_some();
-        let limit = self
-            .cfg
-            .policy
-            .wake_concurrency
-            .unwrap_or_else(|| self.cfg.policy.tier0_slots.saturating_mul(7).div_ceil(10));
         if let Some(idx) = eligible
             && (heavy
                 || burst_owns
-                || (s.floor_streams + 1 >= limit
-                    && (self.cfg.policy.tier0_slots > 1 || s.floor_streams > 0))
+                || self.floor_busy(s)
                 || matches!(
                     s.rentals[idx].phase,
                     Phase::Draining(_) | Phase::Sleeping | Phase::SoftSleeping
@@ -582,7 +737,6 @@ impl Fabric {
         {
             self.wake(s, idx, model);
         }
-        s.activity = Instant::now();
         // Requests for models without any known owner may use a ready rental, but
         // never wake one.
         let target = eligible.or((!floor_owns && !burst_owns).then_some(s.selected));
@@ -591,6 +745,7 @@ impl Fabric {
         {
             s.rentals[idx].active_streams += 1;
             s.burst_streams += 1;
+            s.rentals[idx].activity = Instant::now();
             return Some(lease(Some(idx), None, true));
         }
         if registered.is_some() && (burst_owns || !s.floor_available()) {
@@ -600,6 +755,8 @@ impl Fabric {
             return None;
         }
         s.floor_streams += 1;
+        s.legacy_floor_streams += 1;
+        s.rentals[s.selected].activity = Instant::now();
         Some(lease(None, None, burst_eligible))
     }
     #[cfg(test)]
@@ -831,7 +988,8 @@ impl Fabric {
                 s.flush(now);
             }
             s.enforce(idx, slot, p);
-            let idle = s.idle();
+            let idle = s.rental_idle(idx);
+            let generation = s.generation;
             let r = &mut s.rentals[idx];
             let was_draining = matches!(r.phase, Phase::Draining(_));
             match r.phase {
@@ -859,7 +1017,7 @@ impl Fabric {
             r.watchdog_due |= watchdog;
             let target = r.stop_target.clone();
             let due_watchdog = r.watchdog_due;
-            (r.phase, s.generation, s.activity, due, target, due_watchdog)
+            (r.phase, generation, r.activity, due, target, due_watchdog)
         };
         if matches!(phase, Phase::Terminating(..)) {
             return Ok(false);
@@ -872,6 +1030,7 @@ impl Fabric {
             if r.phase != phase {
                 return Ok(true);
             }
+            let pending = std::mem::take(&mut r.wake_pending);
             match slept {
                 Some(true) => r.phase = Phase::SoftSleeping,
                 Some(false) => r.phase = Phase::Ready,
@@ -884,7 +1043,7 @@ impl Fabric {
                 }
             }
             r.wake_from_sleep = slept != Some(false);
-            if r.wake_pending {
+            if pending && r.phase == Phase::SoftSleeping {
                 let spills = r.spills;
                 s.demand(idx, spills);
             }
@@ -1170,6 +1329,9 @@ impl Fabric {
                 r.started = false;
             }
             Readiness::Ready => {
+                if phase == Phase::Waking {
+                    r.activity = Instant::now();
+                }
                 r.phase = Phase::Ready;
                 r.wake_from_sleep = false;
             }
@@ -1200,7 +1362,7 @@ impl Fabric {
             return Ok(());
         }
         let pinned = s.rentals[idx].active_streams > 0;
-        let idle = s.idle();
+        let idle = s.rental_idle(idx);
         let r = &mut s.rentals[idx];
         if healthy {
             r.reset_failures();
@@ -1308,8 +1470,8 @@ impl Fabric {
                 return Ok(());
             }
             if matches!(observed, Phase::Draining(_))
-                && (s.activity != activity
-                    || s.idle() < Duration::from_secs(self.cfg.policy.idle_stop_s))
+                && (s.rentals[idx].activity != activity
+                    || s.rental_idle(idx) < Duration::from_secs(self.cfg.policy.idle_stop_s))
             {
                 return Ok(());
             }
@@ -1343,7 +1505,7 @@ impl Fabric {
         r.record_identity(info);
         r.phase = Phase::Stopped;
         r.stop_sent = None;
-        let (pending, spills) = (r.wake_pending, r.spills);
+        let (pending, spills) = (std::mem::take(&mut r.wake_pending), r.spills);
         let event = match reason {
             Stop::BudgetExhausted => "budget_exhausted_destroyed",
             Stop::LeaseExpired => "lease_expired_destroyed",

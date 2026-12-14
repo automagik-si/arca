@@ -412,7 +412,7 @@ async fn unknown_status_defers_every_stop_except_lease_and_budget_deletes() {
         let (generation, activity) = {
             let mut s = f.lock();
             s.rentals[0].phase = phase;
-            (s.generation, s.activity)
+            (s.generation, s.rentals[0].activity)
         };
         f.stopping(0, reason, &info, phase, generation, activity)
             .await

@@ -4,6 +4,11 @@ use crate::{
     budget::Time,
     config::{endpoint as valid_endpoint, names_credential, valid_id},
 };
+use arca_provider::{
+    compute_profile::{BackendPosture, PlacementError, effective_custody},
+    policy::Connector,
+    wire::{Country, DataTier},
+};
 use chrono::TimeDelta;
 use reqwest::Url;
 use std::{
@@ -21,14 +26,6 @@ const MAX_LEASE_TTL_S: u64 = 3600;
 
 pub(super) const FLOOR_ID: &str = "tier0";
 pub(super) const PROVIDER: &str = "dynamic";
-
-#[derive(Clone, Copy, serde::Deserialize, serde::Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
-enum Tier {
-    Tier0,
-    Tier1,
-    Fallback,
-}
 
 /// The inference request that verifies each registered model.
 #[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -51,7 +48,12 @@ pub(crate) struct Registration {
     slot_id: String,
     endpoint: String,
     models: Vec<String>,
-    tier: Tier,
+    tier: BackendTier,
+    connector: Option<Connector>,
+    custody: Option<DataTier>,
+    country: Option<Country>,
+    #[serde(default)]
+    dpa_verified: bool,
     lease_ttl_s: u64,
     #[serde(default)]
     tags: Vec<String>,
@@ -72,7 +74,8 @@ fn names_valid(names: &[String], max: usize) -> bool {
 // A request sent back to this gateway would be routed here again without end.
 fn loops_back(url: &Url, listeners: impl Iterator<Item = SocketAddr>) -> bool {
     let host = url.host_str().unwrap_or_default();
-    let ip = if host.eq_ignore_ascii_case("localhost") {
+    let localhost = host.trim_end_matches('.').eq_ignore_ascii_case("localhost");
+    let ip = if localhost {
         Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
     } else {
         host.trim_matches(['[', ']']).parse::<IpAddr>().ok()
@@ -83,11 +86,33 @@ fn loops_back(url: &Url, listeners: impl Iterator<Item = SocketAddr>) -> bool {
     let local = ip.is_loopback() || ip.is_unspecified();
     listeners
         .filter(|at| Some(at.port()) == url.port_or_known_default())
-        .any(|at| at.ip() == ip || (local && (at.ip().is_unspecified() || ip.is_unspecified())))
+        .any(|at| {
+            let bound = at.ip().to_canonical();
+            bound == ip
+                || (localhost && bound.is_loopback())
+                || (local && (bound.is_unspecified() || ip.is_unspecified()))
+        })
 }
 
 impl Registration {
-    fn validate(&self) -> Result<Url> {
+    fn validate(&self) -> Result<(Url, BackendPosture)> {
+        let connector = self
+            .connector
+            .unwrap_or(if self.tier == BackendTier::Tier0_5 {
+                Connector::Notebook
+            } else {
+                Connector::RentalGpu
+            });
+        let claimed_custody = self.custody.unwrap_or(DataTier::SyntheticOnly);
+        effective_custody(connector, claimed_custody, self.dpa_verified)
+            .map_err(PlacementError::message)?;
+        let posture = BackendPosture {
+            connector,
+            claimed_custody,
+            country: self.country.clone(),
+            tier: self.tier,
+            dpa_verified: self.dpa_verified,
+        };
         if !valid_id(&self.slot_id) {
             return Err("invalid slot_id");
         }
@@ -110,15 +135,17 @@ impl Registration {
         {
             return Err("invalid endpoint");
         }
-        Url::parse(&self.endpoint)
+        let url = Url::parse(&self.endpoint)
             .ok()
             .filter(|url| url.port() != Some(0))
-            .ok_or("invalid endpoint")
+            .ok_or("invalid endpoint")?;
+        Ok((url, posture))
     }
 }
 
 struct Registered {
     slot: Registration,
+    posture: BackendPosture,
     origin: String,
     epoch: u64,
     expires: Instant,
@@ -135,11 +162,18 @@ impl Registered {
     fn active_streams(&self) -> usize {
         Arc::strong_count(&self.streams) - 1
     }
-    fn telemetry(&self) -> Value {
+    fn id(&self) -> BackendId {
+        BackendId::Registered(self.slot.slot_id.clone())
+    }
+    fn telemetry(&self, s: &State) -> Value {
         let mut v = json!({
             "slot_id": self.slot.slot_id,
             "source": "dynamic",
-            "tier": self.slot.tier,
+            "tier": self.posture.tier,
+            "connector": self.posture.connector,
+            "custody": self.posture.claimed_custody,
+            "country": self.posture.country,
+            "tripped_until_utc": s.tripped_until(&self.id()).map(|t| t.to_rfc3339()),
             "models": self.slot.models,
             "healthy": self.canary.passing(),
             "lease_expires_utc": self.expires_utc.to_rfc3339(),
@@ -150,8 +184,8 @@ impl Registered {
         self.canary.describe(&mut v);
         v
     }
-    fn describe(&self) -> Value {
-        let mut v = self.telemetry();
+    fn describe(&self, s: &State) -> Value {
+        let mut v = self.telemetry(s);
         v["endpoint"] = json!(self.origin);
         v["lease_ttl_s"] = json!(self.slot.lease_ttl_s);
         v["tags"] = json!(self.slot.tags);
@@ -162,8 +196,10 @@ impl Registered {
 }
 
 pub(crate) struct Route {
+    pub id: BackendId,
+    pub tier: BackendTier,
     pub endpoint: String,
-    _stream: Arc<()>,
+    stream: Arc<()>,
 }
 
 pub(super) struct Probe {
@@ -181,18 +217,25 @@ pub(super) struct Registry {
 }
 
 impl Registry {
-    fn serving(&self, model: &str) -> impl Iterator<Item = &Registered> {
+    pub fn owns(&self, model: &str) -> bool {
         self.slots
             .values()
-            .filter(move |r| r.live() && r.slot.models.iter().any(|m| m == model))
+            .any(|r| r.live() && r.slot.models.iter().any(|m| m == model))
     }
-    pub fn owns(&self, model: &str) -> bool {
-        self.serving(model).next().is_some()
+    pub fn current(&self, route: &Route) -> bool {
+        let BackendId::Registered(id) = &route.id else {
+            return false;
+        };
+        self.slots
+            .get(id)
+            .is_some_and(|r| Arc::ptr_eq(&r.streams, &route.stream))
     }
     /// Prefer the lowest tier, then the least loaded slot relative to its weight.
-    pub fn pick(&self, model: &str) -> Option<Route> {
-        self.serving(model)
-            .filter(|r| r.canary.passing())
+    fn pick(&self, model: &str, eligible: impl Fn(&Registered) -> bool) -> Option<Route> {
+        self.slots
+            .values()
+            .filter(|r| r.live() && r.canary.passing() && eligible(r))
+            .filter(|r| r.slot.models.iter().any(|m| m == model))
             .min_by(|a, b| {
                 let load = |r: &Registered, other: &Registered| {
                     (r.active_streams() as u128 + 1) * u128::from(other.slot.weight)
@@ -203,8 +246,10 @@ impl Registry {
                     .then_with(|| load(a, b).cmp(&load(b, a)))
             })
             .map(|r| Route {
+                id: r.id(),
+                tier: r.posture.tier,
                 endpoint: r.slot.endpoint.clone(),
-                _stream: Arc::clone(&r.streams),
+                stream: Arc::clone(&r.streams),
             })
     }
     pub fn active_streams(&self) -> usize {
@@ -230,6 +275,23 @@ impl Registry {
 }
 
 impl State {
+    fn allows_registered(&self, profile: Option<&ComputeProfile>, r: &Registered) -> bool {
+        profile.is_none_or(|p| {
+            evaluate_placement(p, &r.posture).is_ok() && self.tripped_until(&r.id()).is_none()
+        })
+    }
+
+    pub(super) fn pick_registered(
+        &self,
+        model: &str,
+        profile: Option<&ComputeProfile>,
+        excluded: &HashSet<BackendId>,
+    ) -> Option<Route> {
+        self.registry.pick(model, |r| {
+            self.allows_registered(profile, r) && !excluded.contains(&r.id())
+        })
+    }
+
     pub(super) fn slot_event(&mut self, event: &str, provider: &str, id: &str, failures: u32) {
         let at = self.clock().to_rfc3339();
         self.publish(json!({
@@ -245,6 +307,7 @@ impl State {
             .extract_if(.., |_, r| !r.live())
             .collect();
         for (id, r) in expired {
+            self.breakers.remove(&r.id());
             self.slot_event("slot_lease_expired", PROVIDER, &id, r.canary.failures());
         }
     }
@@ -262,8 +325,10 @@ impl Fabric {
         &self,
         mut slot: Registration,
     ) -> std::result::Result<(bool, Value), RegistryError> {
-        let url = slot.validate().map_err(RegistryError::Invalid)?;
-        let listeners = std::iter::once(self.cfg.listen).chain(self.cfg.admin_listen);
+        let (url, posture) = slot.validate().map_err(RegistryError::Invalid)?;
+        let listeners = std::iter::once(self.cfg.listen)
+            .chain(self.cfg.admin_listen)
+            .chain(self.cfg.profile_listeners.iter().map(|pl| pl.listen));
         if loops_back(&url, listeners) {
             return Err(RegistryError::Invalid("endpoint is this gateway"));
         }
@@ -280,14 +345,16 @@ impl Fabric {
         s.expire_registrations();
         let expires = Instant::now() + Duration::from_secs(slot.lease_ttl_s);
         let expires_utc = s.clock() + TimeDelta::seconds(slot.lease_ttl_s as i64);
-        if let Some(r) = s.registry.slots.get_mut(&slot.slot_id)
+        let id = slot.slot_id.clone();
+        if let Some(r) = s.registry.slots.get_mut(&id)
             && (&r.slot.endpoint, &r.slot.models, r.slot.canary)
                 == (&slot.endpoint, &slot.models, slot.canary)
         {
+            r.posture = posture;
             r.slot = slot;
             r.expires = expires;
             r.expires_utc = expires_utc;
-            return Ok((false, r.describe()));
+            return Ok((false, s.registry.slots[&id].describe(s)));
         }
         let created = !s.registry.slots.contains_key(&slot.slot_id);
         if created && s.registry.slots.len() >= MAX_SLOTS {
@@ -295,6 +362,7 @@ impl Fabric {
         }
         s.registry.epoch += 1;
         let registered = Registered {
+            posture,
             origin: url.origin().ascii_serialization(),
             epoch: s.registry.epoch,
             expires,
@@ -303,10 +371,9 @@ impl Fabric {
             streams: Arc::default(),
             slot,
         };
-        let described = registered.describe();
-        s.registry
-            .slots
-            .insert(registered.slot.slot_id.clone(), registered);
+        s.breakers.remove(&registered.id());
+        let described = registered.describe(s);
+        s.registry.slots.insert(id, registered);
         self.registered.notify_one();
         Ok((created, described))
     }
@@ -314,42 +381,56 @@ impl Fabric {
     pub fn deregister(&self, id: &str) -> bool {
         let mut s = self.lock();
         s.expire_registrations();
+        s.breakers.remove(&BackendId::Registered(id.to_owned()));
         s.registry.slots.remove(id).is_some()
     }
 
     pub fn registrations(&self) -> Value {
         let s = self.lock();
         let slots = s.registry.slots.values().filter(|r| r.live());
-        json!({"slots": slots.map(Registered::describe).collect::<Vec<_>>()})
+        json!({"slots": slots.map(|r| r.describe(&s)).collect::<Vec<_>>()})
     }
 
     /// Models that a healthy backend can serve now.
+    #[cfg(test)]
     pub fn models(&self) -> BTreeSet<String> {
+        self.models_for_profile(None)
+    }
+
+    pub fn models_for_profile(&self, profile: Option<&ComputeProfile>) -> BTreeSet<String> {
         let s = self.lock();
-        let floor = s.floor_available().then_some(&self.cfg.tier0);
+        let floor = s
+            .floor_available()
+            .then_some((&self.cfg.tier0, BackendTier::Tier0));
         let burst = (0..s.rentals.len())
             .filter(|idx| s.burst_available(*idx))
-            .map(|idx| self.slot(idx));
+            .map(|idx| (self.slot(idx), burst_tier(idx)));
         let registered = s
             .registry
             .slots
             .values()
-            .filter(|r| r.live() && r.canary.passing())
+            .filter(|r| r.live() && r.canary.passing() && s.allows_registered(profile, r))
             .flat_map(|r| &r.slot.models);
         floor
             .into_iter()
             .chain(burst)
-            .filter_map(|slot| slot.model.as_ref())
+            .filter(|(slot, tier)| s.allows_static(profile, slot, *tier))
+            .filter_map(|(slot, _)| slot.model.as_ref())
             .chain(registered)
             .cloned()
             .collect()
     }
 
     pub(super) fn slot_telemetry(&self, s: &State) -> Vec<Value> {
+        let posture = self.cfg.tier0.posture(BackendTier::Tier0);
         let mut floor = json!({
             "slot_id": FLOOR_ID,
             "source": "static",
-            "tier": Tier::Tier0,
+            "tier": posture.tier,
+            "connector": posture.connector,
+            "custody": posture.claimed_custody,
+            "country": posture.country,
+            "tripped_until_utc": s.tripped_until(&BackendId::Static(posture.tier)).map(|t| t.to_rfc3339()),
             "models": self.cfg.tier0.model.as_slice(),
             "healthy": s.floor_available(),
             "lease_expires_utc": null,
@@ -363,10 +444,15 @@ impl Fabric {
                 let ttl = TimeDelta::seconds(slot.lease_ttl(&self.cfg.policy) as i64);
                 (at + ttl).to_rfc3339()
             });
+            let posture = slot.posture(burst_tier(idx));
             let mut v = json!({
                 "slot_id": r.slot_id,
                 "source": "static",
-                "tier": if idx == 0 { Tier::Tier1 } else { Tier::Fallback },
+                "tier": posture.tier,
+                "connector": posture.connector,
+                "custody": posture.claimed_custody,
+                "country": posture.country,
+                "tripped_until_utc": s.tripped_until(&BackendId::Static(posture.tier)).map(|t| t.to_rfc3339()),
                 "models": slot.model.as_slice(),
                 "healthy": s.burst_available(idx),
                 "lease_expires_utc": expires,
@@ -383,7 +469,7 @@ impl Fabric {
                     .slots
                     .values()
                     .filter(|r| r.live())
-                    .map(Registered::telemetry),
+                    .map(|r| r.telemetry(s)),
             )
             .collect()
     }
