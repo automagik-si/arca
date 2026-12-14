@@ -264,6 +264,8 @@ struct State {
     generation: u64,
     activity: Instant,
     floor_streams: usize,
+    // Only the legacy listener keeps rentals warm while serving the floor.
+    legacy_floor_streams: usize,
     burst_streams: usize,
     floor_healthy: bool,
     floor_canary: Canary,
@@ -293,7 +295,7 @@ impl State {
         r.phase == Phase::Ready && !r.canary.evicted() && !self.blocked(idx)
     }
     fn idle(&self) -> Duration {
-        if self.floor_streams + self.burst_streams == 0 {
+        if self.legacy_floor_streams + self.burst_streams == 0 {
             self.activity.elapsed()
         } else {
             Duration::ZERO
@@ -354,6 +356,7 @@ pub(crate) struct Lease {
     pub dynamic: Option<Route>,
     // Whether the rental could serve this request, so queueing may wake it.
     pub burst_eligible: bool,
+    profile_listener: bool,
     pub permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -381,6 +384,10 @@ impl Drop for Lease {
             s.burst_streams -= 1;
         } else {
             s.floor_streams -= 1;
+            if self.profile_listener {
+                return;
+            }
+            s.legacy_floor_streams -= 1;
         }
         s.activity = Instant::now();
     }
@@ -472,6 +479,7 @@ impl Fabric {
                 generation: 0,
                 activity: Instant::now(),
                 floor_streams: 0,
+                legacy_floor_streams: 0,
                 burst_streams: 0,
                 floor_healthy: false,
                 floor_canary: Canary::default(),
@@ -578,32 +586,34 @@ impl Fabric {
             && s.allows_static(Some(profile), &self.cfg.tier0, BackendTier::Tier0)
             && (model.is_none() || model == self.cfg.tier0.model.as_deref());
         let registered = model.and_then(|m| s.pick_registered(m, Some(profile), excluded));
-        let rentals = self.profile_rentals(&s, profile, model, excluded);
-        let eligible = rentals.iter().position(|ok| *ok);
-        if let Some(idx) = eligible
-            && (heavy || (!floor && registered.is_none()) || self.floor_busy(&s))
-        {
-            s.demand(idx, idx == 0 && rentals[1]);
-            self.notify.notify_one();
-        }
-        let burst = (0..s.rentals.len()).find(|&idx| rentals[idx] && s.burst_available(idx));
+        let prefer_burst = heavy || self.floor_busy(&s);
+        let eligible = self.profile_rental(
+            &mut s,
+            profile,
+            model,
+            excluded,
+            prefer_burst || (!floor && registered.is_none()),
+        );
+        let burst = eligible.filter(|&idx| s.burst_available(idx));
         let lease = |burst, dynamic| Lease {
             fabric: self.clone(),
+            profile_listener: true,
             burst,
             dynamic,
             burst_eligible: eligible.is_some(),
             permit: None,
         };
-        if floor {
-            s.floor_streams += 1;
-            s.activity = Instant::now();
-            return Some(lease(None, None));
-        }
-        if registered
-            .as_ref()
-            .is_some_and(|r| burst.is_none_or(|idx| r.tier < burst_tier(idx)))
-        {
-            return Some(lease(None, registered));
+        if !prefer_burst || burst.is_none() {
+            if floor {
+                s.floor_streams += 1;
+                return Some(lease(None, None));
+            }
+            if registered
+                .as_ref()
+                .is_some_and(|r| burst.is_none_or(|idx| r.tier < burst_tier(idx)))
+            {
+                return Some(lease(None, registered));
+            }
         }
         let idx = burst?;
         s.rentals[idx].active_streams += 1;
@@ -612,36 +622,53 @@ impl Fabric {
         Some(lease(Some(idx), None))
     }
 
-    fn profile_rentals(
+    fn profile_rental(
         &self,
-        s: &State,
+        s: &mut State,
         profile: &ComputeProfile,
         model: Option<&str>,
         excluded: &HashSet<BackendId>,
-    ) -> [bool; 2] {
-        [0, 1].map(|idx| {
+        demand: bool,
+    ) -> Option<usize> {
+        let allowed = [0, 1].map(|idx| {
             let tier = burst_tier(idx);
             idx < s.rentals.len()
+                && !s.rentals[idx].retired
                 && !excluded.contains(&BackendId::Static(tier))
                 && s.allows_static(Some(profile), self.slot(idx), tier)
                 && (model.is_none() || self.slot(idx).model.as_deref() == model)
-        })
+        });
+        // Use an existing ready rental before starting another one.
+        let mut candidates = std::iter::once(s.selected)
+            .chain(0..s.rentals.len())
+            .filter(|&idx| allowed[idx]);
+        if let Some(idx) = candidates.clone().find(|&idx| s.burst_available(idx)) {
+            return Some(idx);
+        }
+        let idx = candidates.next()?;
+        if demand {
+            s.demand(idx, idx == 0 && allowed[1]);
+            if s.rentals[idx].phase == Phase::Waking {
+                s.activity = Instant::now();
+            }
+            self.notify.notify_one();
+        }
+        Some(idx)
     }
 
     pub fn press_for_profile(
         &self,
         profile: Option<&ComputeProfile>,
         model: Option<&str>,
+        heavy: bool,
         excluded: &HashSet<BackendId>,
     ) {
         let Some(profile) = profile else {
             return self.press(model);
         };
         let mut s = self.lock();
-        let rentals = self.profile_rentals(&s, profile, model, excluded);
-        if let Some(idx) = rentals.iter().position(|ok| *ok) {
-            s.demand(idx, idx == 0 && rentals[1]);
-            self.notify.notify_one();
+        if heavy || self.floor_busy(&s) {
+            self.profile_rental(&mut s, profile, model, excluded, true);
         }
     }
 
@@ -660,6 +687,7 @@ impl Fabric {
         let s = &mut *guard;
         let lease = |burst, dynamic, burst_eligible| Lease {
             fabric: self.clone(),
+            profile_listener: false,
             burst,
             dynamic,
             burst_eligible,
@@ -712,6 +740,7 @@ impl Fabric {
             return None;
         }
         s.floor_streams += 1;
+        s.legacy_floor_streams += 1;
         Some(lease(None, None, burst_eligible))
     }
     #[cfg(test)]

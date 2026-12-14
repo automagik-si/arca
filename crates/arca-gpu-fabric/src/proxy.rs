@@ -267,7 +267,7 @@ async fn gateway(
             {
                 Ok(Ok(permit)) => lease.permit = Some(permit),
                 _ if lease.burst_eligible => {
-                    f.press_for_profile(profile, requested.as_deref(), &excluded)
+                    f.press_for_profile(profile, requested.as_deref(), heavy, &excluded)
                 }
                 _ => {}
             }

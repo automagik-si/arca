@@ -12,7 +12,7 @@ pub(crate) enum BackendId {
 
 #[derive(Default)]
 pub(super) struct Breaker {
-    consecutive_failures: u32,
+    pub(super) consecutive_failures: u32,
     tripped_until: Option<Time>,
 }
 
@@ -60,9 +60,6 @@ impl Lease {
         }
         let now = s.breaker_now();
         let breaker = s.breakers.entry(id.clone()).or_default();
-        if breaker.tripped_until.is_some_and(|until| now >= until) {
-            breaker.consecutive_failures = 0;
-        }
         breaker.consecutive_failures = breaker.consecutive_failures.saturating_add(1);
         let delay = backoff(
             &self.fabric.cfg.policy,

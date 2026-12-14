@@ -316,6 +316,149 @@ async fn dev_gateway(cfg: Value) -> (Arc<Fabric>, String) {
     (f, url)
 }
 
+async fn stopped_rentals(dir: &Scratch, fallback: bool) -> Arc<Fabric> {
+    let endpoint = backend("shared", 200, &Hits::default()).await;
+    let mut cfg = config(dir, &endpoint.url, &endpoint.url);
+    cfg["tier1"]["mockRunning"] = json!(false);
+    cfg["tier1"]["connector"] = json!("rental_gpu");
+    cfg["tier1"]["dphUsd"] = json!(1);
+    cfg["policy"] = json!({"dailyBudgetUsd":10,"idleStopS":5,"drainGraceS":0});
+    if fallback {
+        cfg["fallback"] = cfg["tier1"].clone();
+        cfg["fallback"]["instanceId"] = json!("spare");
+    }
+    let cfg: Config = serde_json::from_value(cfg).unwrap();
+    cfg.validate().unwrap();
+    let f = Fabric::new(cfg).unwrap();
+    f.initialize().await;
+    f
+}
+
+async fn finish_wake(f: &Fabric, idx: usize) {
+    assert!(f.lock().rentals[idx].phase == Phase::Waking);
+    f.tick(idx, false).await.unwrap();
+    f.tick(idx, false).await.unwrap();
+    assert!(f.lock().burst_available(idx));
+}
+
+async fn finish_idle_stop(f: &Fabric, idx: usize) {
+    f.tick(idx, false).await.unwrap();
+    assert!(matches!(f.lock().rentals[idx].phase, Phase::Draining(_)));
+    f.tick(idx, false).await.unwrap();
+    f.tick(idx, false).await.unwrap();
+    assert!(f.lock().rentals[idx].phase == Phase::Stopped);
+}
+
+#[tokio::test]
+async fn profile_pressure_uses_ready_burst_and_floor_traffic_allows_idle_stop() {
+    let dir = Scratch::new();
+    let f = stopped_rentals(&dir, false).await;
+    let dev = ComputeProfile::builtin(ComputeProfileId::DevEvalCheap);
+    let br = ComputeProfile::builtin(ComputeProfileId::BrSovereignProd);
+    let route = |profile, heavy| {
+        f.route_for_profile(Some(profile), Some("shared"), heavy, &HashSet::new())
+            .unwrap()
+    };
+    assert!(route(&dev, false).floor());
+    f.press_for_profile(Some(&dev), Some("shared"), false, &HashSet::new());
+    assert!(f.lock().rentals[0].phase == Phase::Stopped);
+    assert!(route(&dev, true).floor());
+    finish_wake(&f, 0).await;
+    let heavy = route(&dev, true);
+    assert_eq!(heavy.burst, Some(0));
+    assert_eq!(f.status()["tier1"]["active_streams"], 1);
+    drop(heavy);
+    let light = route(&dev, false);
+    assert!(light.floor());
+    assert_eq!(route(&dev, false).burst, Some(0));
+    elapsed(3).await;
+    drop(light);
+    let sovereign = route(&br, true);
+    assert!(sovereign.floor());
+    elapsed(3).await;
+    assert!(route(&br, false).floor());
+    finish_idle_stop(&f, 0).await;
+    assert_eq!(f.status()["tier0"]["active_streams"], 1);
+}
+
+#[tokio::test]
+async fn profile_rewakes_selected_fallback_after_primary_retirement_and_idle() {
+    let dir = Scratch::new();
+    let f = stopped_rentals(&dir, true).await;
+    let dev = ComputeProfile::builtin(ComputeProfileId::DevEvalCheap);
+    let br = ComputeProfile::builtin(ComputeProfileId::BrSovereignProd);
+    let excluded = HashSet::new();
+    let route = |profile| {
+        f.route_for_profile(Some(profile), Some("shared"), true, &excluded)
+            .unwrap()
+    };
+    assert!(route(&dev).floor());
+    f.lock().rentals[0].phase = Phase::Stopping(Stop::Unschedulable);
+    f.tick(0, false).await.unwrap();
+    assert!(f.lock().rentals[0].retired);
+    assert_eq!(f.lock().selected, 1);
+    finish_wake(&f, 1).await;
+    elapsed(6).await;
+    finish_idle_stop(&f, 1).await;
+
+    assert!(route(&br).floor());
+    f.press_for_profile(Some(&br), Some("shared"), true, &excluded);
+    assert!(f.lock().rentals[1].phase == Phase::Stopped);
+    assert!(route(&dev).floor());
+    finish_wake(&f, 1).await;
+    assert_eq!(route(&dev).burst, Some(1));
+    elapsed(6).await;
+    finish_idle_stop(&f, 1).await;
+    f.press_for_profile(Some(&dev), Some("shared"), true, &excluded);
+    assert!(f.lock().rentals[1].phase == Phase::Waking);
+    assert!(f.lock().rentals[0].phase == Phase::Stopped);
+}
+
+#[tokio::test]
+async fn expired_cooldowns_escalate_until_a_successful_probe() {
+    let dir = Scratch::new();
+    let endpoint = backend("shared", 200, &Hits::default()).await;
+    let mut cfg = config(&dir, &endpoint.url, &endpoint.url);
+    cfg["policy"] = json!({"circuitBreakerBaseS":10,"circuitBreakerMaxS":90});
+    let (f, _) = dev_gateway(cfg).await;
+    let dev = ComputeProfile::builtin(ComputeProfileId::DevEvalCheap);
+    let probe = || {
+        f.route_for_profile(Some(&dev), Some("shared"), false, &HashSet::new())
+            .unwrap()
+    };
+    let id = BackendId::Static(BackendTier::Tier0);
+    // Fix the jitter seed and advance exactly to each next admissible probe.
+    tokio::time::pause();
+    {
+        let mut s = f.lock();
+        s.started = Instant::now();
+        s.started_utc = Time::UNIX_EPOCH;
+    }
+    let mut now = Time::UNIX_EPOCH;
+    let mut longest = 0;
+    for failures in 1..=1024 {
+        let lease = probe();
+        assert!(lease.floor());
+        lease.record_response(true);
+        drop(lease);
+        let until = f.lock().tripped_until(&id).unwrap();
+        let delay = (until - now).to_std().unwrap();
+        assert_eq!(f.lock().breakers[&id].consecutive_failures, failures);
+        assert!((10..=(10 << failures.min(4)).min(90)).contains(&delay.as_secs()));
+        tokio::time::advance(delay).await;
+        now = until;
+        longest = longest.max(delay.as_secs());
+        if longest == 90 {
+            break;
+        }
+    }
+    assert_eq!(longest, 90);
+    probe().record_response(false);
+    assert!(!f.lock().breakers.contains_key(&id));
+    probe().record_response(true);
+    assert_eq!(f.lock().breakers[&id].consecutive_failures, 1);
+}
+
 async fn register_ready(f: &Fabric, body: Value) {
     assert!(f.register(serde_json::from_value(body).unwrap()).is_ok());
     for target in f.due_canaries() {
