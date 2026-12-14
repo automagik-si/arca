@@ -46,46 +46,77 @@ impl State {
         if let Some(name) = window {
             receipt["window"] = json!(name);
         }
+        self.publish(receipt);
+    }
+
+    pub(super) fn publish(&mut self, receipt: Value) {
         self.journal.enqueue(receipt.clone());
-        if self.recent.len() == crate::journal::RECENT_LIMIT {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(receipt);
+        self.recent.push(receipt);
     }
 
     pub(super) fn event(&mut self, idx: usize, event: &str, saved: Option<f64>) {
+        self.flush(self.budget.now);
         self.record(idx, event, self.budget.now, Charge::default(), None, saved);
+    }
+
+    // Itemize the spend accrued since the previous receipt. Accounting stays exact
+    // between flushes: a restart resumes billing from the last persisted anchor.
+    pub(super) fn flush(&mut self, at: Time) {
+        for idx in 0..self.rentals.len() {
+            let pending = std::mem::take(&mut self.rentals[idx].pending);
+            if pending.total() > 0 {
+                self.record(idx, "spend_tick", at, pending, None, None);
+            }
+        }
+    }
+
+    // Receipts dropped during a stall may have held the only copy of a rental clock.
+    pub(super) fn resync(&mut self) {
+        if !self.journal.recovered_from_loss() {
+            return;
+        }
+        for idx in 0..self.rentals.len() {
+            if self.rentals[idx].paid {
+                let pending = std::mem::take(&mut self.rentals[idx].pending);
+                self.record(idx, "spend_tick", self.budget.now, pending, None, None);
+            }
+        }
+    }
+
+    pub(super) fn clock(&self) -> Time {
+        self.started_utc + TimeDelta::seconds(self.started.elapsed().as_secs() as i64)
     }
 
     // A monotonic clock drives both elapsed billing and TTLs. UTC anchors are
     // persisted so downtime counts, even when the service restarts mid-lease.
     pub(super) fn account(&mut self) {
-        let now = self.started_utc + TimeDelta::seconds(self.started.elapsed().as_secs() as i64);
+        let now = self.clock();
         self.budget.advance(now);
         let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
         let monday = midnight - TimeDelta::days(now.weekday().num_days_from_monday().into());
-        for idx in 0..self.rentals.len() {
-            // Only the current day, week and run need separate subtotals. This
-            // bounds replay work even after a long outage.
-            for until in [monday, midnight, now] {
+        // Only the current day, week and run need separate subtotals. This
+        // bounds replay work even after a long outage.
+        for until in [monday, midnight, now] {
+            let boundary = until == midnight || until == monday;
+            let at = if boundary {
+                until - TimeDelta::seconds(1)
+            } else {
+                until
+            };
+            let mut crossed = false;
+            for idx in 0..self.rentals.len() {
                 let r = &mut self.rentals[idx];
-                if !r.paid || r.meter.through.is_none_or(|at| at >= until) {
+                if r.paid && r.meter.through.is_some_and(|through| through < until) {
+                    crossed = true;
+                    let charge = r.meter.accrue(until, r.compute, r.storage);
+                    r.pending.add(charge);
+                    self.budget.add(at, charge);
+                }
+                if boundary || !self.rentals[idx].paid {
                     continue;
                 }
-                let charge = r.meter.accrue(until, r.compute, r.storage);
-                if charge.total() == 0 {
-                    continue;
-                }
-                let at = if until == midnight || until == monday {
-                    until - TimeDelta::seconds(1)
-                } else {
-                    until
-                };
-                self.budget.add(at, charge);
-                self.record(idx, "spend_tick", at, charge, None, None);
-            }
-            if self.rentals[idx].paid {
                 for window in self.budget.warnings() {
+                    self.flush(now);
                     self.record(
                         idx,
                         "budget_warning_80pct",
@@ -96,45 +127,49 @@ impl State {
                     );
                 }
             }
+            if boundary && crossed {
+                self.flush(at);
+            }
         }
+        self.resync();
     }
 
     pub(super) fn observe(&mut self, idx: usize, status: ProviderStatus) {
-        let r = &mut self.rentals[idx];
+        let r = &self.rentals[idx];
         if !r.paid {
             return;
         }
         let now = self.budget.now;
-        let m = &mut r.meter;
-        let event = match status {
+        let m = &r.meter;
+        let (event, lease, stopped) = match status {
             // Preserve either clock on ambiguity. Without one, assume paid compute.
             ProviderStatus::Unknown if m.lease.is_some() || m.stopped.is_some() => return,
             ProviderStatus::Deleted => {
                 if m.lease.is_none() && m.stopped.is_none() {
                     return;
                 }
-                m.lease = None;
-                m.stopped = None;
-                "rental_deleted"
+                ("rental_deleted", None, None)
             }
             ProviderStatus::Stopped | ProviderStatus::Exited if r.kind != Kind::Verda => {
                 if m.stopped.is_some() || (r.kind == Kind::CloudRun && m.lease.is_none()) {
                     return;
                 }
-                m.lease = None;
-                m.stopped = (r.kind != Kind::CloudRun).then_some(now);
-                "rental_stopped"
+                let stopped = (r.kind != Kind::CloudRun).then_some(now);
+                ("rental_stopped", None, stopped)
             }
             _ => {
                 if m.lease.is_some() {
                     return;
                 }
-                m.lease = Some(now);
-                m.stopped = None;
-                "lease_started"
+                ("lease_started", Some(now), None)
             }
         };
-        m.through = Some(now);
+        // Itemize earlier spend under the clocks that produced it.
+        self.flush(now);
+        let r = &mut self.rentals[idx];
+        r.meter.lease = lease;
+        r.meter.stopped = stopped;
+        r.meter.through = Some(now);
         r.reported = None;
         self.event(idx, event, None);
     }
@@ -201,6 +236,9 @@ impl State {
                 self.event(idx, event, None);
             }
             return;
+        }
+        if !matches!(self.rentals[idx].phase, Phase::Terminating(..)) {
+            self.flush(self.budget.now);
         }
         let r = &mut self.rentals[idx];
         // Forced drains cannot be cancelled by new demand. Give existing

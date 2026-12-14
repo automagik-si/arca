@@ -1,16 +1,18 @@
 mod accounting;
+mod canary;
+mod registry;
 
 use crate::{
     Config, Result,
-    budget::{Budget, Meter, Time},
+    budget::{Budget, Charge, Meter, Time},
     config::{Kind, Slot, micros as usd_to_micros},
-    journal::Journal,
+    journal::{Journal, Recent},
     provider::{InspectOutcome, Inspection, Provider, ProviderStatus, StartOutcome},
 };
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -18,6 +20,12 @@ use tokio::{
     sync::{Notify, Semaphore},
     time::Instant,
 };
+
+use canary::Canary;
+pub(crate) use registry::{Registration, RegistryError};
+use registry::{Registry, Route};
+
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -76,6 +84,11 @@ struct Rental {
     compute: u64,
     storage: u64,
     meter: Meter,
+    // Counted in the totals but not yet itemized in a receipt.
+    pending: Charge,
+    canary: Canary,
+    // An ambiguous start: when it was sent, and the stopped reads since then.
+    unconfirmed_start: Option<(Instant, u32)>,
     reported: Option<Stop>,
     blocked_at: Option<Time>,
     phase: Phase,
@@ -109,6 +122,9 @@ impl Rental {
             compute: slot.compute_micros()?,
             storage: slot.storage_micros()?,
             meter,
+            pending: Charge::default(),
+            canary: Canary::default(),
+            unconfirmed_start: None,
             reported: None,
             blocked_at: None,
             phase: Phase::Unready,
@@ -139,6 +155,30 @@ impl Rental {
         self.started = true;
         self.scheduling_since = Some(Instant::now());
         self.reset_failures();
+    }
+    // A stopped read can lag a start the provider accepted without acknowledging.
+    // Keep the lease until repeated reads across the reconcile window agree.
+    fn start_unsettled(&mut self, status: ProviderStatus, window: Duration) -> bool {
+        let Some((since, reads)) = &mut self.unconfirmed_start else {
+            return false;
+        };
+        match status {
+            ProviderStatus::Stopped | ProviderStatus::Exited
+                if !matches!(self.phase, Phase::Stopping(_)) =>
+            {
+                *reads = reads.saturating_add(1);
+                if *reads < 3 || since.elapsed() < window {
+                    return true;
+                }
+            }
+            ProviderStatus::Unknown => {
+                *reads = 0;
+                return false;
+            }
+            _ => {}
+        }
+        self.unconfirmed_start = None;
+        false
     }
     fn reset_failures(&mut self) {
         self.failed_since = None;
@@ -178,6 +218,8 @@ impl Rental {
         self.wake_retry = None;
         self.wake_failures = 0;
         self.wake_pending = false;
+        // Readiness verifies the new boot before any request reaches it.
+        self.canary.restart();
         self.reset_failures();
     }
 }
@@ -193,11 +235,20 @@ struct State {
     floor_streams: usize,
     burst_streams: usize,
     floor_healthy: bool,
-    recent: VecDeque<Value>,
+    floor_canary: Canary,
+    registry: Registry,
+    recent: Recent,
     journal: Journal,
 }
 
 impl State {
+    fn floor_available(&self) -> bool {
+        self.floor_healthy && !self.floor_canary.evicted()
+    }
+    fn burst_available(&self, idx: usize) -> bool {
+        let r = &self.rentals[idx];
+        r.phase == Phase::Ready && !r.canary.evicted() && !self.blocked(idx)
+    }
     fn idle(&self) -> Duration {
         if self.floor_streams + self.burst_streams == 0 {
             self.activity.elapsed()
@@ -236,20 +287,42 @@ pub(crate) struct Fabric {
     pub cfg: Config,
     pub upstream: Client,
     control: Client,
+    probe: Client,
     providers: Vec<Provider>,
     state: Mutex<State>,
     pub slots: Arc<Semaphore>,
     notify: Notify,
+    registered: Notify,
 }
 
 pub(crate) struct Lease {
     pub fabric: Arc<Fabric>,
     pub burst: Option<usize>,
+    // A registered slot holds its own stream count. Its traffic never keeps a rental warm.
+    pub dynamic: Option<Route>,
+    // Whether the rental could serve this request, so queueing may wake it.
+    pub burst_eligible: bool,
     pub permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Lease {
+    pub fn endpoint(&self) -> &str {
+        match (&self.dynamic, self.burst) {
+            (Some(route), _) => &route.endpoint,
+            (None, Some(idx)) => &self.fabric.slot(idx).endpoint,
+            (None, None) => &self.fabric.cfg.tier0.endpoint,
+        }
+    }
+    pub fn floor(&self) -> bool {
+        self.dynamic.is_none() && self.burst.is_none()
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if self.dynamic.is_some() {
+            return;
+        }
         let mut s = self.fabric.lock();
         if let Some(idx) = self.burst {
             s.rentals[idx].active_streams -= 1;
@@ -276,6 +349,9 @@ fn valid_completion(v: &Value) -> bool {
                 let content = &choice["message"]["content"];
                 text(&choice["text"])
                     || text(content)
+                    // Reasoning models can spend the whole probe before answering.
+                    || text(&choice["message"]["reasoning_content"])
+                    || text(&choice["message"]["reasoning"])
                     || content.as_array().is_some_and(|parts| {
                         parts
                             .iter()
@@ -288,15 +364,22 @@ fn valid_completion(v: &Value) -> bool {
 impl Fabric {
     pub fn new(cfg: Config) -> Result<Arc<Self>> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = || {
+        let client = |connect| {
             Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .http1_only()
-                .connect_timeout(Duration::from_secs(5))
+                .connect_timeout(connect)
         };
-        let upstream = client().build().map_err(|_| "cannot build proxy client")?;
-        let control = client()
+        // Limit only the connection. Streams have their own inactivity timeout.
+        let upstream = client(UPSTREAM_CONNECT_TIMEOUT)
+            .build()
+            .map_err(|_| "cannot build proxy client")?;
+        let probe = client(UPSTREAM_CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| "cannot build probe client")?;
+        let control = client(Duration::from_secs(5))
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|_| "cannot build control client")?;
@@ -321,9 +404,11 @@ impl Fabric {
             cfg,
             upstream,
             control,
+            probe,
             slots,
             providers,
             notify: Notify::new(),
+            registered: Notify::new(),
             state: Mutex::new(State {
                 rentals,
                 selected: 0,
@@ -332,6 +417,8 @@ impl Fabric {
                 floor_streams: 0,
                 burst_streams: 0,
                 floor_healthy: false,
+                floor_canary: Canary::default(),
+                registry: Registry::default(),
                 recent: hydrated.recent,
                 started: Instant::now(),
                 started_utc: hydrated.now,
@@ -388,59 +475,105 @@ impl Fabric {
             },
             "generation": s.generation,
             "idle_seconds": s.idle().as_secs_f64(),
-            "active_streams": s.floor_streams+s.burst_streams,
+            "active_streams": s.floor_streams + s.burst_streams + s.registry.active_streams(),
             "journal": s.journal.status(),
             "estimated_dph_usd": rate,
-            "recent_receipts": s.recent
+            "recent_receipts": s.recent.receipts(),
+            "slots": self.slot_telemetry(&s)
         })
     }
     pub fn ready(&self) -> bool {
-        self.lock().floor_healthy
+        self.lock().floor_available()
     }
-    pub fn admit(self: &Arc<Self>, heavy: bool) -> Lease {
-        let mut s = self.lock();
+
+    /// Choose a backend for a request. None means that the model has an owner,
+    /// but no healthy backend can serve it.
+    pub fn route(self: &Arc<Self>, model: Option<&str>, heavy: bool) -> Option<Lease> {
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        let lease = |burst, dynamic, burst_eligible| Lease {
+            fabric: self.clone(),
+            burst,
+            dynamic,
+            burst_eligible,
+            permit: None,
+        };
+        let floor_owns = model.is_none() || model == self.cfg.tier0.model.as_deref();
+        let burst_owns = !floor_owns
+            && [Some(&self.cfg.tier1), self.cfg.fallback.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|slot| slot.model.as_deref() == model);
+        let registered = model.and_then(|m| s.registry.pick(m));
+        if !floor_owns && !burst_owns {
+            if registered.is_some() {
+                return Some(lease(None, registered, false));
+            }
+            if model.is_some_and(|m| s.registry.owns(m)) {
+                return None;
+            }
+        }
         let idx = s.selected;
-        let phase = s.rentals[idx].phase;
+        let served = self.slot(idx).model.as_deref();
+        // A rental that declares another model cannot serve this one. Requests for
+        // models without any known owner keep using the configured tiers.
+        let compatible =
+            model.is_none() || served.is_none() || served == model || !(floor_owns || burst_owns);
+        let burst_eligible = compatible || burst_owns;
         let limit = self
             .cfg
             .policy
             .wake_concurrency
             .unwrap_or_else(|| self.cfg.policy.tier0_slots.saturating_mul(7).div_ceil(10));
-        if heavy
-            || (s.floor_streams + 1 >= limit
-                && (self.cfg.policy.tier0_slots > 1 || s.floor_streams > 0))
-            || matches!(
-                phase,
-                Phase::Draining(_) | Phase::Sleeping | Phase::SoftSleeping
-            )
+        if burst_eligible
+            && (heavy
+                || burst_owns
+                || (s.floor_streams + 1 >= limit
+                    && (self.cfg.policy.tier0_slots > 1 || s.floor_streams > 0))
+                || matches!(
+                    s.rentals[idx].phase,
+                    Phase::Draining(_) | Phase::Sleeping | Phase::SoftSleeping
+                ))
         {
             s.demand();
             self.notify.notify_one();
         }
-        let burst = (s.rentals[idx].phase == Phase::Ready && !s.blocked(idx)).then_some(idx);
-        if burst.is_some() {
+        s.activity = Instant::now();
+        if compatible && s.burst_available(idx) {
             s.rentals[idx].active_streams += 1;
             s.burst_streams += 1;
-        } else {
-            s.floor_streams += 1;
+            return Some(lease(Some(idx), None, true));
         }
-        s.activity = Instant::now();
-        Lease {
-            fabric: self.clone(),
-            burst,
-            permit: None,
+        if registered.is_some() && (burst_owns || !s.floor_available()) {
+            return Some(lease(None, registered, burst_eligible));
         }
+        if s.floor_canary.evicted() {
+            return None;
+        }
+        s.floor_streams += 1;
+        Some(lease(None, None, burst_eligible))
+    }
+    #[cfg(test)]
+    pub fn admit(self: &Arc<Self>, heavy: bool) -> Lease {
+        self.route(None, heavy).expect("available floor")
     }
     pub fn queue_pressure(&self) {
         self.lock().demand();
         self.notify.notify_one();
+    }
+    /// Persist the accounting before exit.
+    pub fn flush(&self) {
+        let mut s = self.lock();
+        s.account();
+        let now = s.budget.now;
+        s.flush(now);
     }
 
     async fn health(&self, slot: &Slot) -> bool {
         let health = format!("{}/health", slot.endpoint.trim_end_matches('/'));
         for url in std::iter::once(health.as_str()).chain(slot.heartbeat_url.as_deref()) {
             if !self
-                .control
+                .probe
                 .get(url)
                 .send()
                 .await
@@ -472,64 +605,16 @@ impl Fabric {
         if !self.health(slot).await {
             return false;
         }
-        let base = slot.endpoint.trim_end_matches('/');
-        #[derive(serde::Deserialize)]
-        struct Model {
-            id: String,
-        }
-        #[derive(serde::Deserialize)]
-        struct Models {
-            data: Vec<Model>,
-        }
-        let Ok(r) = self.control.get(format!("{base}/v1/models")).send().await else {
+        let Some(models) = self.listed_models(&slot.endpoint).await else {
             return false;
         };
-        if r.status() != StatusCode::OK {
-            return false;
-        }
-        let Ok(models) = r.json::<Models>().await else {
-            return false;
-        };
-        if models.data.iter().any(|m| m.id.trim().is_empty()) {
-            return false;
-        }
         let Some(model) = models
-            .data
             .iter()
-            .find(|m| slot.model.as_ref().is_none_or(|id| *id == m.id))
+            .find(|id| slot.model.as_ref().is_none_or(|want| want == *id))
         else {
             return false;
         };
-        if slot.canary {
-            let payload = json!({
-                "model": model.id,
-                "messages": [{"role": "user", "content": "ping"}],
-                "stream": false, "max_tokens": 16, "temperature": 0,
-            });
-            let Ok(r) = self
-                .control
-                .post(format!("{base}/v1/chat/completions"))
-                .json(&payload)
-                .send()
-                .await
-            else {
-                return false;
-            };
-            if r.status() != StatusCode::OK
-                || r.headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| {
-                        v.split(';').next().is_some_and(|mime| {
-                            mime.trim().eq_ignore_ascii_case("text/event-stream")
-                        })
-                    })
-                || !r.json::<Value>().await.is_ok_and(|v| valid_completion(&v))
-            {
-                return false;
-            }
-        }
-        true
+        !slot.canary || self.completes(&slot.endpoint, model).await
     }
     async fn is_sleeping(&self, slot: &Slot) -> Option<bool> {
         let base = slot.dev_sleep_url.as_ref()?.trim_end_matches('/');
@@ -635,6 +720,10 @@ impl Fabric {
             let mut s = self.lock();
             let p = &self.cfg.policy;
             s.account();
+            if watchdog {
+                let now = s.budget.now;
+                s.flush(now);
+            }
             s.enforce(idx, slot, p);
             let idle = s.idle();
             let r = &mut s.rentals[idx];
@@ -739,7 +828,10 @@ impl Fabric {
             s.rentals[idx].update_vast_rates(slot, &info);
             s.account();
             // A stopped/absent read can lag an acknowledged or ambiguous start.
-            let pending = matches!(phase, Phase::CreatePending { .. })
+            let window = Duration::from_secs(self.cfg.policy.create_reconcile_s.into());
+            let unsettled = s.rentals[idx].start_unsettled(info.status, window);
+            let pending = unsettled
+                || matches!(phase, Phase::CreatePending { .. })
                 || (phase == Phase::Waking && s.rentals[idx].started);
             if !pending
                 || !matches!(
@@ -782,7 +874,7 @@ impl Fabric {
                         | Phase::Stopping(_)
                 )
             {
-                r.billable = false;
+                r.billable = unsettled;
                 r.phase = Phase::Stopped;
                 r.reset_failures();
                 return Ok(true);
@@ -878,8 +970,16 @@ impl Fabric {
                     s.observe(idx, ProviderStatus::Loading);
                 }
                 match outcome {
-                    Ok(StartOutcome::Acknowledged) => true,
-                    Ok(StartOutcome::AmbiguousCreate) => {
+                    Ok(StartOutcome::Acknowledged) => {
+                        s.rentals[idx].unconfirmed_start = None;
+                        true
+                    }
+                    // Repeating a start is safe, so retry it while the lease runs.
+                    Ok(StartOutcome::Ambiguous) if slot.provider == Kind::Vast => {
+                        s.rentals[idx].unconfirmed_start = Some((Instant::now(), 0));
+                        false
+                    }
+                    Ok(StartOutcome::Ambiguous) => {
                         s.rentals[idx].phase = Phase::CreatePending {
                             since: Instant::now(),
                             empty_reads: 0,

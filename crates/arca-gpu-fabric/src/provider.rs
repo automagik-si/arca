@@ -113,7 +113,20 @@ pub(crate) enum InspectOutcome {
 
 pub(crate) enum StartOutcome {
     Acknowledged,
-    AmbiguousCreate,
+    // The provider may have accepted the request before its response was lost.
+    Ambiguous,
+}
+
+fn start_outcome(response: reqwest::Result<Response>) -> Result<StartOutcome> {
+    match response {
+        Ok(r) if r.status().is_success() && r.status() != StatusCode::MULTI_STATUS => {
+            Ok(StartOutcome::Acknowledged)
+        }
+        Ok(r) if r.status().is_client_error() && r.status() != StatusCode::REQUEST_TIMEOUT => {
+            Err("provider start refused")
+        }
+        _ => Ok(StartOutcome::Ambiguous),
+    }
 }
 
 fn create_marker(slot: &Slot, generation: u64) -> String {
@@ -422,13 +435,13 @@ impl Provider {
     ) -> Result<StartOutcome> {
         match slot.provider {
             Kind::Vast => {
-                self.action(
-                    slot,
-                    reqwest::Method::PUT,
-                    &format!("/instances/{}/", slot.instance_id),
-                    json!({"state":"running"}),
-                )
-                .await
+                let path = format!("/instances/{}/", slot.instance_id);
+                let request = self
+                    .request(slot, reqwest::Method::PUT, &path)?
+                    .json(&json!({"state":"running"}))
+                    .build()
+                    .map_err(|_| "invalid start request")?;
+                return start_outcome(self.http.execute(request).await);
             }
             Kind::Verda if prior.status == ProviderStatus::Deleted => {
                 let d = slot.deployment.as_ref().ok_or("missing Verda deployment")?;
@@ -437,18 +450,7 @@ impl Provider {
                     "description":create_marker(slot, generation), "location_code":d.location_code,
                     "image":d.os_volume_id, "ssh_key_ids":d.ssh_key_ids
                 })).build().map_err(|_| "invalid create request")?;
-                return match self.http.execute(request).await {
-                    Ok(r) if r.status().is_success() && r.status() != StatusCode::MULTI_STATUS => {
-                        Ok(StartOutcome::Acknowledged)
-                    }
-                    Ok(r)
-                        if r.status().is_client_error()
-                            && r.status() != StatusCode::REQUEST_TIMEOUT =>
-                    {
-                        Err("provider create refused")
-                    }
-                    _ => Ok(StartOutcome::AmbiguousCreate),
-                };
+                return start_outcome(self.http.execute(request).await);
             }
             Kind::Verda => {
                 self.action(

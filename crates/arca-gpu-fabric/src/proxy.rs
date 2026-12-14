@@ -1,24 +1,136 @@
-use crate::{Config, Result, scaler::Fabric};
+use crate::{
+    Config, Result,
+    scaler::{Fabric, Registration, RegistryError},
+};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
-    extract::{Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, Method, StatusCode, header},
+    middleware::{Next, from_fn},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{delete, get},
 };
 use futures_util::stream;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
 };
 
 const STATUS: &str = "/_arca/fabric/status";
+const SLOTS: &str = "/_arca/fabric/slots";
+const SLOT: &str = "/_arca/fabric/slots/{id}";
+const MAX_REGISTRATION: usize = 64 * 1024;
 
 async fn status(State(f): State<Arc<Fabric>>) -> Json<Value> {
     Json(f.status())
+}
+
+fn refuse(status: StatusCode, reason: &str) -> Response {
+    (status, Json(json!({"error": reason}))).into_response()
+}
+
+// The listener address is already loopback. Check the peer too, and refuse a
+// request when the server did not record one.
+async fn loopback_only(req: Request, next: Next) -> Response {
+    let local = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().to_canonical().is_loopback());
+    if local {
+        next.run(req).await
+    } else {
+        refuse(StatusCode::FORBIDDEN, "slot registry requires loopback")
+    }
+}
+
+async fn list_slots(State(f): State<Arc<Fabric>>) -> Json<Value> {
+    Json(f.registrations())
+}
+
+async fn register_slot(
+    State(f): State<Arc<Fabric>>,
+    body: std::result::Result<Json<Registration>, JsonRejection>,
+) -> Response {
+    let Json(slot) = match body {
+        Ok(slot) => slot,
+        Err(rejection) => return refuse(rejection.status(), "invalid slot registration"),
+    };
+    match f.register(slot) {
+        Ok((true, slot)) => (StatusCode::CREATED, Json(slot)).into_response(),
+        Ok((false, slot)) => Json(slot).into_response(),
+        Err(RegistryError::Invalid(reason)) => refuse(StatusCode::BAD_REQUEST, reason),
+        Err(RegistryError::Conflict(reason)) => refuse(StatusCode::CONFLICT, reason),
+    }
+}
+
+async fn deregister_slot(State(f): State<Arc<Fabric>>, Path(id): Path<String>) -> StatusCode {
+    if f.deregister(&id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+fn control_router() -> Router<Arc<Fabric>> {
+    Router::new()
+        .route(SLOTS, get(list_slots).post(register_slot))
+        .route(SLOT, delete(deregister_slot))
+        .layer(DefaultBodyLimit::max(MAX_REGISTRATION))
+        .route_layer(from_fn(loopback_only))
+        .route(STATUS, get(status))
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+// Audio uploads name their model in a form field, before or after the file.
+fn form_model(boundary: &str, body: &[u8]) -> Option<String> {
+    let delimiter = format!("--{boundary}");
+    let mut rest = &body[find(body, delimiter.as_bytes())? + delimiter.len()..];
+    let delimiter = format!("\r\n{delimiter}");
+    while let Some(part) = rest.strip_prefix(b"\r\n") {
+        let end = find(part, delimiter.as_bytes())?;
+        let head = find(&part[..end], b"\r\n\r\n")?;
+        let named = std::str::from_utf8(&part[..head]).is_ok_and(|head| {
+            head.split("\r\n").any(|line| {
+                line.split_once(':').is_some_and(|(name, value)| {
+                    name.trim().eq_ignore_ascii_case("content-disposition")
+                        && value
+                            .split(';')
+                            .any(|p| matches!(p.trim(), "name=\"model\"" | "name=model"))
+                })
+            })
+        });
+        if named {
+            let value = std::str::from_utf8(&part[head + 4..end]).ok()?;
+            return Some(value.trim().to_owned());
+        }
+        rest = &part[end + delimiter.len()..];
+    }
+    None
+}
+
+fn audio_model(headers: &HeaderMap, body: &[u8]) -> Option<String> {
+    let content_type = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let (mime, params) = content_type.split_once(';').unwrap_or((content_type, ""));
+    if mime.trim().eq_ignore_ascii_case("application/json") {
+        let v: Value = serde_json::from_slice(body).ok()?;
+        return v["model"].as_str().map(str::to_owned);
+    }
+    if !mime.trim().eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    let boundary = params.split(';').find_map(|p| {
+        let (name, value) = p.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("boundary")
+            .then(|| value.trim().trim_matches('"'))
+    })?;
+    form_model(boundary, body)
 }
 
 fn inference(path: &str) -> bool {
@@ -73,9 +185,7 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
             }
             "/v1/models" => {
                 let models: Vec<_> = f
-                    .cfg
-                    .tier0
-                    .model
+                    .models()
                     .iter()
                     .map(|id| json!({"object":"model","id":id}))
                     .collect();
@@ -100,13 +210,14 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
             _ => return StatusCode::BAD_REQUEST.into_response(),
         }
     };
-    let requested = input.as_ref().and_then(|v| v["model"].as_str());
-    let model_trigger = requested.is_some()
-        && requested != f.cfg.tier0.model.as_deref()
-        && [Some(&f.cfg.tier1), f.cfg.fallback.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|s| s.model.as_deref() == requested);
+    let requested = if audio {
+        audio_model(&parts.headers, &bytes)
+    } else {
+        input
+            .as_ref()
+            .and_then(|v| v["model"].as_str())
+            .map(str::to_owned)
+    };
     let completion = input
         .as_ref()
         .and_then(|v| {
@@ -117,14 +228,16 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let heavy = parts.headers.get("x-arca-tier").is_some_and(|v| v == "1")
-        || model_trigger
         || (!audio
             && (bytes.len().div_ceil(4) as u64).saturating_add(completion)
                 > f.cfg.policy.tier0_max_context as u64);
-    let mut lease = f.admit(heavy);
-    let slot = if let Some(idx) = lease.burst {
-        f.slot(idx)
-    } else {
+    let Some(mut lease) = f.route(requested.as_deref(), heavy) else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no healthy backend serves this model",
+        );
+    };
+    if lease.floor() {
         // Bound time in the floor's local admission queue. Continue on the floor while the rental boots.
         match tokio::time::timeout(
             Duration::from_millis(f.cfg.policy.wake_queue_ms),
@@ -133,14 +246,14 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
         .await
         {
             Ok(Ok(permit)) => lease.permit = Some(permit),
-            _ => f.queue_pressure(),
+            _ if lease.burst_eligible => f.queue_pressure(),
+            _ => {}
         }
-        &f.cfg.tier0
-    };
+    }
     let uri = parts.uri.path_and_query().expect("inference path").as_str();
     let request = f
         .upstream
-        .post(format!("{}{uri}", slot.endpoint.trim_end_matches('/')))
+        .post(format!("{}{uri}", lease.endpoint().trim_end_matches('/')))
         .headers(end_to_end(parts.headers))
         .body(bytes)
         .send();
@@ -195,11 +308,11 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
 }
 
 pub(super) fn inference_router(f: Arc<Fabric>, shared_admin: bool) -> Router {
-    let mut app = Router::new().fallback(gateway);
+    let mut app = Router::new();
     if shared_admin {
-        app = app.route(STATUS, get(status));
+        app = app.merge(control_router());
     }
-    app.with_state(f)
+    app.fallback(gateway).with_state(f)
 }
 
 pub async fn serve(cfg: Config) -> Result<()> {
@@ -225,7 +338,8 @@ pub async fn serve(cfg: Config) -> Result<()> {
         shutdown.send_replace(true);
     };
     let serve_http = |listener, router: Router, mut stop: watch::Receiver<bool>| async move {
-        axum::serve(listener, router)
+        let service = router.into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(listener, service)
             .with_graceful_shutdown(async move {
                 let _ = stop.wait_for(|v| *v).await;
             })
@@ -235,14 +349,7 @@ pub async fn serve(cfg: Config) -> Result<()> {
     let listeners = async {
         let admin_http = async {
             if let Some(listener) = admin {
-                serve_http(
-                    listener,
-                    Router::new()
-                        .route(STATUS, get(status))
-                        .with_state(f.clone()),
-                    rx.clone(),
-                )
-                .await?;
+                serve_http(listener, control_router().with_state(f.clone()), rx.clone()).await?;
             }
             Ok(())
         };
@@ -250,8 +357,16 @@ pub async fn serve(cfg: Config) -> Result<()> {
         Ok(())
     };
     let lifecycle = async {
-        tokio::select! { result=async {f.initialize().await; f.run().await}=>result, _=signal=>Ok(()) }
+        let result = tokio::select! {
+            result = async { f.initialize().await; f.run().await } => result,
+            () = f.clone().canaries() => Ok(()),
+            _ = signal => Ok(()),
+        };
+        // Persist now in case open streams outlast the time allowed for shutdown.
+        f.flush();
+        result
     };
-    tokio::try_join!(listeners, lifecycle)?;
-    Ok(())
+    let result = tokio::try_join!(listeners, lifecycle);
+    f.flush();
+    result.map(drop)
 }

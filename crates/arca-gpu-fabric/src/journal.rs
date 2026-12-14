@@ -8,29 +8,35 @@ use serde_json::Value;
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc::{Receiver, SyncSender, channel, sync_channel},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+// Receipts are far smaller. Never buffer an unbounded line from a damaged file.
+const MAX_LINE: u64 = 64 * 1024;
+// A write that takes longer than this has stalled.
+const STALL_LIMIT: Duration = Duration::from_secs(10);
 
 // Retain the valid JSONL prefix. A torn write can also leave a complete JSON value
 // without the newline that commits the record.
-pub(crate) fn valid_prefix(file: &mut File) -> io::Result<u64> {
-    scan_prefix(file, |_| {})
-}
-
-fn scan_prefix(file: &mut File, mut visit: impl FnMut(Value)) -> io::Result<u64> {
+fn scan_prefix(file: &mut File, mut visit: impl FnMut(Value) -> Result<()>) -> io::Result<u64> {
     let mut reader = BufReader::new(&*file);
     let mut line = Vec::new();
     let mut valid_end = 0;
     let mut damaged = false;
     loop {
         line.clear();
-        let n = reader.read_until(b'\n', &mut line)?;
+        let n = (&mut reader)
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)?;
+        if n as u64 > MAX_LINE {
+            return Err(io::Error::other("oversized journal line"));
+        }
         if n == 0 {
             break;
         }
@@ -44,7 +50,7 @@ fn scan_prefix(file: &mut File, mut visit: impl FnMut(Value)) -> io::Result<u64>
         if damaged {
             return Err(io::Error::other("interior journal corruption"));
         }
-        visit(value);
+        visit(value).map_err(io::Error::other)?;
         valid_end += n as u64;
     }
     Ok(valid_end)
@@ -57,18 +63,64 @@ struct Counters {
     closed: AtomicBool,
     ready: AtomicBool,
     degraded: AtomicBool,
+    // Set while the queue overflows. Any later synced write proves the writer recovered.
+    stalled: AtomicBool,
+    // Dropped receipts may have carried clocks or totals that no later receipt repeats.
+    lost: AtomicBool,
+    // Milliseconds since `opened`, or zero while no write is in flight.
+    writing_since: AtomicU64,
 }
 
 pub(crate) struct Journal {
     sender: Option<SyncSender<Value>>,
     counters: Arc<Counters>,
     finished: Receiver<()>,
+    opened: Instant,
+}
+
+fn millis(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
 }
 
 pub(crate) const RECENT_LIMIT: usize = 64;
+const RECENT_TICKS: usize = 4;
+
+/// The last lifecycle receipts, plus the latest spend tick per slot. Ticks have
+/// their own limit so that periodic accounting never evicts a lifecycle event.
+#[derive(Default)]
+pub(crate) struct Recent(VecDeque<Value>);
+
+impl Recent {
+    pub fn push(&mut self, receipt: Value) {
+        let tick = |r: &Value| r["event"] == "spend_tick";
+        let ticking = tick(&receipt);
+        let limit = if ticking {
+            let same = |r: &Value| {
+                tick(r)
+                    && r["slot_id"] == receipt["slot_id"]
+                    && r["provider"] == receipt["provider"]
+            };
+            self.0.retain(|r| !same(r));
+            RECENT_TICKS
+        } else {
+            RECENT_LIMIT
+        };
+        if self.0.iter().filter(|r| tick(r) == ticking).count() >= limit
+            && let Some(oldest) = self.0.iter().position(|r| tick(r) == ticking)
+        {
+            self.0.remove(oldest);
+        }
+        self.0.push_back(receipt);
+    }
+    pub fn receipts(&self) -> &VecDeque<Value> {
+        &self.0
+    }
+}
 
 pub(crate) struct HydratedState {
-    pub recent: VecDeque<Value>,
+    pub recent: Recent,
     pub totals: Totals,
     pub meters: Vec<Meter>,
     pub now: Time,
@@ -77,7 +129,7 @@ pub(crate) struct HydratedState {
 impl HydratedState {
     fn empty(cfg: &Config) -> Self {
         Self {
-            recent: VecDeque::new(),
+            recent: Recent::default(),
             totals: Totals::default(),
             meters: std::iter::once(&cfg.tier1)
                 .chain(cfg.fallback.iter())
@@ -87,22 +139,29 @@ impl HydratedState {
         }
     }
 
-    fn read(&mut self, cfg: &Config, v: Value) {
-        self.totals.restore(&v, self.now);
+    fn read(&mut self, cfg: &Config, v: Value) -> Result<()> {
+        self.totals.restore(&v, self.now)?;
         for (slot, meter) in std::iter::once(&cfg.tier1)
             .chain(cfg.fallback.iter())
             .zip(&mut self.meters)
         {
             let id = v.get("slot_id").unwrap_or(&v["instance_id"]);
             if id == &slot.instance_id && v["provider"] == slot.provider.name() {
-                meter.restore(&v);
+                meter.restore(&v, self.now)?;
             }
         }
-        if self.recent.len() == RECENT_LIMIT {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(v);
+        self.recent.push(v);
+        Ok(())
     }
+
+    fn scan(&mut self, cfg: &Config, file: &mut File) -> Result<u64> {
+        scan_prefix(file, |v| self.read(cfg, v)).map_err(|_| "cannot recover receipt journal")
+    }
+}
+
+// Preflight the same recovery that startup performs, without repairing the file.
+pub(crate) fn check(cfg: &Config, file: &mut File) -> Result<()> {
+    HydratedState::empty(cfg).scan(cfg, file).map(drop)
 }
 
 impl Journal {
@@ -114,8 +173,7 @@ impl Journal {
             separate_files(&file, cfg.credential_paths())?;
             rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
                 .map_err(|_| "journal already in use")?;
-            let end = scan_prefix(&mut file, |v| state.read(cfg, v))
-                .map_err(|_| "cannot recover receipt journal")?;
+            let end = state.scan(cfg, &mut file)?;
             if file.metadata().map_err(|_| "cannot inspect journal")?.len() != end {
                 file.set_len(end)
                     .and_then(|()| file.sync_data())
@@ -136,12 +194,30 @@ impl Journal {
     }
 
     pub fn unavailable(&self) -> bool {
-        self.counters.degraded.load(Relaxed) || self.counters.dropped.load(Relaxed) > 0
+        let since = self.counters.writing_since.load(Relaxed);
+        self.counters.degraded.load(Relaxed)
+            || self.counters.stalled.load(Relaxed)
+            || (since > 0
+                && u128::from(millis(self.opened).saturating_sub(since)) >= STALL_LIMIT.as_millis())
+    }
+
+    /// Report once, after recovery, that receipts were dropped.
+    pub fn recovered_from_loss(&self) -> bool {
+        !self.unavailable() && self.counters.lost.swap(false, Relaxed)
     }
 
     #[cfg(test)]
     pub(super) fn writer(file: File, end: u64) -> Self {
         Self::spawn(move || Ok((file, end)), append)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_write(
+        file: File,
+        end: u64,
+        write: impl FnMut(&mut File, &[u8]) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        Self::spawn(move || Ok((file, end)), write)
     }
 
     fn spawn(
@@ -152,6 +228,7 @@ impl Journal {
         let (done, finished) = channel();
         let counters = Arc::new(Counters::default());
         let worker = counters.clone();
+        let opened = Instant::now();
         let thread = std::thread::Builder::new()
             .name("fabric-receipts".into())
             .spawn(move || {
@@ -173,6 +250,7 @@ impl Journal {
                     let mut line = receipt.to_string().into_bytes();
                     line.push(b'\n');
                     loop {
+                        worker.writing_since.store(millis(opened), Relaxed);
                         // Restore the last synced boundary before retrying a partial write or failed sync.
                         let result = (|| {
                             if file.metadata()?.len() != end {
@@ -182,11 +260,14 @@ impl Journal {
                         })();
                         if result.is_ok() {
                             worker.degraded.store(false, Relaxed);
+                            worker.stalled.store(false, Relaxed);
+                            worker.writing_since.store(0, Relaxed);
                             end += line.len() as u64;
                             break;
                         }
                         worker.errors.fetch_add(1, Relaxed);
                         worker.degraded.store(true, Relaxed);
+                        worker.writing_since.store(0, Relaxed);
                         if worker.closed.load(Relaxed) {
                             return;
                         }
@@ -206,6 +287,7 @@ impl Journal {
             sender: Some(sender),
             counters,
             finished,
+            opened,
         }
     }
 
@@ -218,11 +300,13 @@ impl Journal {
             .is_err()
         {
             self.counters.dropped.fetch_add(1, Relaxed);
+            self.counters.lost.store(true, Relaxed);
+            self.counters.stalled.store(true, Relaxed);
         }
     }
 
     pub fn status(&self) -> Value {
-        let state = if self.counters.degraded.load(Relaxed) {
+        let state = if self.unavailable() {
             "degraded"
         } else if self.counters.ready.load(Relaxed) {
             "ready"
@@ -275,6 +359,86 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_write_blocks_until_it_syncs() {
+        let path = std::env::temp_dir().join(format!("fabric-writer-slow-{}", std::process::id()));
+        let file = File::options()
+            .append(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let (entered, waiting) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let mut writer = Journal::with_write(file, 0, move |file, line| {
+            entered.send(()).unwrap();
+            hold.recv().unwrap();
+            append(file, line)
+        });
+        writer.enqueue(json!({"n":0}));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!writer.unavailable());
+        // Age the write without waiting for it.
+        writer.opened -= STALL_LIMIT * 2;
+        assert!(writer.unavailable());
+        assert_eq!(writer.status()["state"], "degraded");
+        assert_eq!(writer.status()["dropped_receipts"], 0);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while writer.unavailable() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!writer.recovered_from_loss());
+        drop(writer);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn oversized_lines_fail_without_buffering_the_rest() {
+        let path = std::env::temp_dir().join(format!("fabric-long-line-{}", std::process::id()));
+        let long = format!("{{\"pad\":\"{}\"}}", "x".repeat(MAX_LINE as usize));
+        for (contents, valid) in [
+            (format!("{{}}\n{long}\n{{}}\n"), false),
+            (format!("{{}}\n{long}"), false),
+            (format!("{{}}\n{}", &long[..1024]), true),
+        ] {
+            fs::write(&path, contents).unwrap();
+            let mut seen = 0;
+            let end = scan_prefix(&mut File::open(&path).unwrap(), |_| {
+                seen += 1;
+                Ok(())
+            });
+            assert_eq!(end.ok(), valid.then_some(3));
+            assert_eq!(seen, 1);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn recent_ticks_never_evict_lifecycle_receipts() {
+        let mut recent = Recent::default();
+        for n in 0..RECENT_LIMIT {
+            recent.push(json!({"event":"lease_started","n":n}));
+        }
+        for n in 0..500 {
+            recent.push(json!({"event":"spend_tick","slot_id":format!("slot-{}", n % 2),"n":n}));
+        }
+        let count = |recent: &Recent, event: &str| {
+            let of_event = |r: &&Value| r["event"] == event;
+            recent.receipts().iter().filter(of_event).count()
+        };
+        assert_eq!(count(&recent, "lease_started"), RECENT_LIMIT);
+        assert_eq!(count(&recent, "spend_tick"), 2);
+        assert_eq!(recent.receipts().back().unwrap()["n"], 499);
+        recent.push(json!({"event":"rental_stopped"}));
+        assert_eq!(recent.receipts()[0]["n"], 1);
+        assert_eq!(count(&recent, "spend_tick"), 2);
+        for n in 0..10 {
+            recent.push(json!({"event":"spend_tick","slot_id":n}));
+        }
+        assert_eq!(count(&recent, "spend_tick"), RECENT_TICKS);
+    }
+
+    #[test]
     fn partial_append_failed_sync_and_queue_overflow_preserve_the_synced_prefix() {
         let path =
             std::env::temp_dir().join(format!("fabric-writer-faults-{}", std::process::id()));
@@ -311,6 +475,8 @@ mod tests {
             writer.enqueue(json!({"n":n}));
         }
         assert_eq!(writer.status()["dropped_receipts"], 1);
+        assert!(writer.unavailable());
+        assert!(!writer.recovered_from_loss());
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
         while fs::read(&path)
@@ -325,6 +491,11 @@ mod tests {
         }
         assert_eq!(writer.status()["write_errors"], 2);
         assert_eq!(writer.status()["state"], "ready");
+        // The count survives recovery, but it no longer blocks paid wakes.
+        assert_eq!(writer.status()["dropped_receipts"], 1);
+        assert!(!writer.unavailable());
+        assert!(writer.recovered_from_loss());
+        assert!(!writer.recovered_from_loss());
         drop(writer);
         let actual: Vec<Value> = fs::read_to_string(&path)
             .unwrap()

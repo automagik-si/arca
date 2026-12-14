@@ -1,6 +1,6 @@
 //! Drive the periodic reconciler through the public service entry point.
 use arca_gpu_fabric::{Config, serve};
-use axum::{Router, routing::get};
+use axum::{Json, Router, routing::get};
 use serde_json::{Value, json};
 use std::{fs, time::Duration};
 use tokio::net::TcpListener;
@@ -14,7 +14,12 @@ async fn running_service_keeps_admin_local_and_reconciles_without_requests() {
     tokio::spawn(async move {
         axum::serve(
             floor,
-            Router::new().route("/health", get(|| async { "ok" })),
+            Router::new()
+                .route("/health", get(|| async { "ok" }))
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(json!({"data":[{"id":"extra"}]})) }),
+                ),
         )
         .await
         .unwrap()
@@ -66,6 +71,26 @@ async fn running_service_keeps_admin_local_and_reconciles_without_requests() {
             .status(),
         404
     );
+    // The control listener registers a slot, and its canary makes the model public.
+    let slot = json!({"slot_id":"gpu-a","endpoint":endpoint,"models":["extra"],"tier":"tier1",
+        "lease_ttl_s":60,"canary":"models"});
+    for (addr, expected) in [(listen, 404), (admin_listen, 201)] {
+        let url = format!("http://{addr}/_arca/fabric/slots");
+        let response = client.post(url).json(&slot).send().await.unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let url = format!("http://{listen}/v1/models");
+            let models: Value = client.get(url).send().await.unwrap().json().await.unwrap();
+            if models["data"] == json!([{"object":"model","id":"extra"}]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     service.abort();
     assert!(service.await.unwrap_err().is_cancelled());
     fs::remove_dir_all(scratch).unwrap();

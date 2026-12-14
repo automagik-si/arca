@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::watch};
 
+mod presoak;
+mod registry;
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
@@ -243,7 +246,7 @@ async fn noise_burst_and_pinned_sse_across_readiness_and_drain() {
         .json()
         .await
         .unwrap();
-    assert_eq!(status.as_object().unwrap().len(), 9);
+    assert_eq!(status.as_object().unwrap().len(), 10);
     assert_eq!(
         status["tier1"],
         json!({"state":"stopped","dph_usd":0.0,"billable":false,"active_streams":0,

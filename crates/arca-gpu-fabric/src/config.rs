@@ -98,6 +98,7 @@ pub(crate) struct Policy {
     pub daily_budget_usd: f64,
     pub weekly_budget_usd: Option<f64>,
     pub per_run_budget_usd: Option<f64>,
+    pub canary_interval_s: u64,
 }
 
 impl Default for Policy {
@@ -123,6 +124,7 @@ impl Default for Policy {
             daily_budget_usd: 0.0,
             weekly_budget_usd: None,
             per_run_budget_usd: None,
+            canary_interval_s: 60,
         }
     }
 }
@@ -151,7 +153,7 @@ fn private_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn endpoint(raw: &str, private: bool, credential: bool) -> Result<()> {
+pub(crate) fn endpoint(raw: &str, private: bool, credential: bool) -> Result<()> {
     let url = Url::parse(raw).map_err(|_| "invalid endpoint URL")?;
     let ip = url
         .host_str()
@@ -179,6 +181,29 @@ pub(crate) fn valid_id(id: &str) -> bool {
         && !["secret", "api_key", "sk-"]
             .iter()
             .any(|s| id.to_ascii_lowercase().contains(s))
+}
+
+/// Status repeats free text, so refuse any that looks like it holds a credential.
+pub(crate) fn names_credential(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "secret",
+        "token",
+        "bearer",
+        "api_key",
+        "api-key",
+        "apikey",
+        "api key",
+        "sk-",
+        "password",
+        "authorization",
+        "private key",
+        "ghp_",
+        "github_pat_",
+        "credential",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 pub(crate) fn instance_id_valid(kind: Kind, id: &str) -> bool {
@@ -356,28 +381,10 @@ impl Slot {
         }
         if self.pinned != self.pin_reason.is_some()
             || self.pin_reason.as_ref().is_some_and(|reason| {
-                let lower = reason.to_ascii_lowercase();
                 reason.trim().is_empty()
                     || reason.len() > 256
                     || reason.chars().any(char::is_control)
-                    || [
-                        "secret",
-                        "token",
-                        "bearer",
-                        "api_key",
-                        "api-key",
-                        "apikey",
-                        "api key",
-                        "sk-",
-                        "password",
-                        "authorization",
-                        "private key",
-                        "ghp_",
-                        "github_pat_",
-                        "credential",
-                    ]
-                    .iter()
-                    .any(|marker| lower.contains(marker))
+                    || names_credential(reason)
             })
         {
             return Err("invalid pin reason");
@@ -407,8 +414,11 @@ impl Slot {
         if self.mock_running && self.provider != Kind::Mock {
             return Err("mockRunning requires a mock provider");
         }
-        if matches!(self.provider, Kind::Vast | Kind::Verda) && self.dph_usd <= 0.0 {
-            return Err("Vast and Verda require positive dphUsd");
+        // A rate that rounds to zero micros would escape the budget like a missing one.
+        if matches!(self.provider, Kind::Vast | Kind::Verda | Kind::CloudRun)
+            && self.compute_micros()? == 0
+        {
+            return Err("Vast, Verda and Cloud Run require positive dphUsd");
         }
         if self.provider == Kind::Verda {
             let d = self
@@ -465,8 +475,7 @@ impl Config {
     fn check_journal(&self) -> Result<()> {
         if let Some(mut file) = private_file(&self.receipts_path, FileUse::JournalCheck)? {
             separate_files(&file, self.credential_paths())?;
-            crate::journal::valid_prefix(&mut file)
-                .map_err(|_| "cannot recover receipt journal")?;
+            crate::journal::check(self, &mut file)?;
         }
         Ok(())
     }
@@ -518,6 +527,7 @@ impl Config {
             || p.tier0_slots == 0
             || p.tier0_slots > tokio::sync::Semaphore::MAX_PERMITS
             || p.wake_concurrency == Some(0)
+            || !(1..=3600).contains(&p.canary_interval_s)
             || p.soft_sleep_idle_s.is_some_and(|s| s >= p.idle_stop_s)
         {
             return Err("invalid GPU fabric policy");
