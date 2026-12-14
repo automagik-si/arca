@@ -2,6 +2,10 @@
 use crate::{traits::ProviderV1, wire::*};
 use std::collections::{BTreeMap, BTreeSet};
 
+// At 128 resources per page, this covers the GCP provider's 32,768-node limit.
+const MAX_REFRESH_PAGES: usize = 256;
+const MAX_REFRESH_BYTES: usize = 16 << 20;
+
 /// Grants remain in the broker. No credential material is returned.
 pub trait GrantBroker: Send + Sync {
     fn permits(&self, context: &Context, method: Method, now_ms: u64) -> bool;
@@ -75,8 +79,8 @@ impl Registry {
         let mut query = PageQuery::default();
         let mut cursors = BTreeSet::new();
         let mut keys = BTreeSet::new();
-        let mut remaining = 8usize << 20;
-        for _ in 0..64 {
+        let mut remaining = MAX_REFRESH_BYTES;
+        for _ in 0..MAX_REFRESH_PAGES {
             let page = match provider.discover(c, query.clone()).await {
                 Ok(p) => p,
                 Err(Failure::PolicyDenied) => return Err(Failure::PolicyDenied),
@@ -85,10 +89,13 @@ impl Registry {
             let size = serde_json::to_vec(&page)
                 .map_err(|_| Failure::Incomplete)?
                 .len();
-            if size > remaining || query.snapshot.as_ref().is_some_and(|s| *s != page.snapshot) {
+            let Some(left) = remaining.checked_sub(size) else {
+                return Ok(Event::InventoryPartial);
+            };
+            if query.snapshot.as_ref().is_some_and(|s| *s != page.snapshot) {
                 return Ok(Event::InventoryPartial);
             }
-            remaining -= size;
+            remaining = left;
             for o in &page.resources {
                 if !o.in_scope(&c.scope) {
                     return Err(Failure::PolicyDenied);

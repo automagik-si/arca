@@ -79,6 +79,83 @@ async fn observed_only_and_partial_on_denied_repeated_or_changed_page() {
     }
 }
 
+fn page_key(number: usize) -> ResourceKey {
+    ResourceKey {
+        external_id: id(&format!("unit-{number}")),
+        ..key()
+    }
+}
+
+fn snapshot(count: usize) -> Mock {
+    let mut mock = Mock::default();
+    let mut cursor = None;
+    for number in 1..=count {
+        let mut page = first();
+        page.resources[0].key = page_key(number);
+        page.next = (number < count).then(|| id(&format!("cursor-{number}")));
+        let next = page.next.clone();
+        mock.pages.insert(cursor, Ok(page));
+        cursor = next;
+    }
+    mock
+}
+
+#[tokio::test]
+async fn refresh_completes_66_and_256_page_snapshots() {
+    for count in [66, 256] {
+        let (provider, c) = client(snapshot(count));
+        let mut registry = Registry::default();
+        assert_eq!(
+            registry.refresh(&provider, &c).await,
+            Ok(Event::InventoryComplete)
+        );
+        assert_eq!(registry.status(&c.scope), Inventory::Complete);
+        assert!(registry.get(&c, &page_key(count)).unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn refresh_stops_before_page_257() {
+    let (provider, c) = client(snapshot(257));
+    let mut registry = Registry::default();
+    assert_eq!(
+        registry.refresh(&provider, &c).await,
+        Ok(Event::InventoryPartial)
+    );
+    assert_eq!(registry.status(&c.scope), Inventory::Partial);
+    assert!(registry.get(&c, &page_key(256)).unwrap().is_some());
+    assert!(registry.get(&c, &page_key(257)).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn refresh_refuses_the_page_exceeding_16_mib() {
+    let mut mock = snapshot(125);
+    let mut prefix_bytes = 0;
+    let mut last_bytes = 0;
+    for response in mock.pages.values_mut() {
+        let page = response.as_mut().unwrap();
+        page.resources[0].dependencies = vec![key(); 1000];
+        let bytes = serde_json::to_vec(page).unwrap().len();
+        if page.next.is_some() {
+            prefix_bytes += bytes;
+        } else {
+            last_bytes = bytes;
+        }
+    }
+    assert!(prefix_bytes <= 16 << 20);
+    assert!(prefix_bytes + last_bytes > 16 << 20);
+
+    let (provider, c) = client(mock);
+    let mut registry = Registry::default();
+    assert_eq!(
+        registry.refresh(&provider, &c).await,
+        Ok(Event::InventoryPartial)
+    );
+    assert_eq!(registry.status(&c.scope), Inventory::Partial);
+    assert!(registry.get(&c, &page_key(124)).unwrap().is_some());
+    assert!(registry.get(&c, &page_key(125)).unwrap().is_none());
+}
+
 #[tokio::test]
 async fn reject_tenant_collisions_in_context_resources_and_edges() {
     for edge in [true, false] {
