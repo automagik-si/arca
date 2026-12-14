@@ -467,6 +467,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "arca-provider-aws"
+version = "0.132.0"
+dependencies = [
+ "arca-kernel",
+ "arca-plugin-host",
+ "arca-provider",
+ "axum",
+ "base64 0.23.1",
+ "hex",
+ "libc",
+ "p256",
+ "quick-xml",
+ "reqwest",
+ "ring",
+ "rsa",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tokio",
+ "webpki-roots",
+]
+
+[[package]]
 name = "arca-provider-gcp"
 version = "0.132.0"
 dependencies = [
