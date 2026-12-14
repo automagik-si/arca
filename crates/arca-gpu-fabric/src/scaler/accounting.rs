@@ -15,6 +15,16 @@ impl State {
         let r = &self.rentals[idx];
         let m = &r.meter;
         let t = &self.budget.totals;
+        // Count only spend whose rental clock is already on record. A crash between
+        // two slots' receipts then replays the second charge once, not twice.
+        let unitemized = self
+            .rentals
+            .iter()
+            .fold(0_u64, |sum, r| sum.saturating_add(r.pending.total()));
+        let itemized = |spent: u64| match spent {
+            u64::MAX => spent,
+            _ => spent.saturating_sub(unitemized),
+        };
         // Accounting belongs to the stable configured slot even across redeploys.
         let id = if saved.is_some() {
             &r.receipt_id
@@ -34,14 +44,15 @@ impl State {
             "lease_started_utc": m.lease.map(|t| t.to_rfc3339()),
             "stopped_since_utc": m.stopped.map(|t| t.to_rfc3339()),
             "accounted_utc": m.through.map(|t| t.to_rfc3339()),
+            "unconfirmed_start": m.unconfirmed_start,
             "compute_remainder": m.compute_remainder,
             "storage_remainder": m.storage_remainder,
             "compute_micros": charge.compute,
             "storage_micros": charge.storage,
             "transfer_micros": charge.transfer,
-            "daily_total_micros": t.daily.spent,
-            "weekly_total_micros": t.weekly.spent,
-            "run_total_micros": t.run.spent
+            "daily_total_micros": itemized(t.daily.spent),
+            "weekly_total_micros": itemized(t.weekly.spent),
+            "run_total_micros": itemized(t.run.spent)
         });
         if let Some(name) = window {
             receipt["window"] = json!(name);

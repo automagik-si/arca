@@ -22,13 +22,12 @@ const MAX_LINE: u64 = 64 * 1024;
 // A write that takes longer than this has stalled.
 const STALL_LIMIT: Duration = Duration::from_secs(10);
 
-// Retain the valid JSONL prefix. A torn write can also leave a complete JSON value
-// without the newline that commits the record.
+// Retain the valid JSONL prefix. The newline commits a record, so only a tail without
+// one is a torn write. Corruption in a committed record needs an operator.
 fn scan_prefix(file: &mut File, mut visit: impl FnMut(Value) -> Result<()>) -> io::Result<u64> {
     let mut reader = BufReader::new(&*file);
     let mut line = Vec::new();
     let mut valid_end = 0;
-    let mut damaged = false;
     loop {
         line.clear();
         let n = (&mut reader)
@@ -37,19 +36,13 @@ fn scan_prefix(file: &mut File, mut visit: impl FnMut(Value) -> Result<()>) -> i
         if n as u64 > MAX_LINE {
             return Err(io::Error::other("oversized journal line"));
         }
-        if n == 0 {
+        if line.last() != Some(&b'\n') {
             break;
         }
         let value = serde_json::from_slice::<Value>(&line)
             .ok()
-            .filter(Value::is_object);
-        let Some(value) = value.filter(|_| line.last() == Some(&b'\n')) else {
-            damaged = true;
-            continue;
-        };
-        if damaged {
-            return Err(io::Error::other("interior journal corruption"));
-        }
+            .filter(Value::is_object)
+            .ok_or_else(|| io::Error::other("corrupt journal record"))?;
         visit(value).map_err(io::Error::other)?;
         valid_end += n as u64;
     }

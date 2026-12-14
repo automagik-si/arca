@@ -24,6 +24,9 @@ pub(crate) struct Meter {
     pub through: Option<Time>,
     pub compute_remainder: u64,
     pub storage_remainder: u64,
+    // The provider may have accepted a start that opened this lease without
+    // acknowledging it. Persisted so that a restart keeps distrusting stopped reads.
+    pub unconfirmed_start: bool,
 }
 
 impl Meter {
@@ -38,6 +41,7 @@ impl Meter {
                 .or(self.stopped);
             self.compute_remainder = v["compute_remainder"].as_u64().unwrap_or_default();
             self.storage_remainder = v["storage_remainder"].as_u64().unwrap_or_default();
+            self.unconfirmed_start = v["unconfirmed_start"] == true;
         }
         Ok(())
     }

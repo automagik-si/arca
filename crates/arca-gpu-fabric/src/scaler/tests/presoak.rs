@@ -414,3 +414,368 @@ async fn unknown_status_defers_every_stop_except_lease_and_budget_deletes() {
         assert_eq!(f.lock().rentals[0].stop_sent.is_some(), deletes == 1);
     }
 }
+
+#[tokio::test]
+async fn ambiguous_vast_start_survives_a_restart_and_a_stale_stopped_read() {
+    let floor = ok_server().await;
+    let dir = Scratch::new();
+    let (api, fixture) = ambiguous_vast(Some(StatusCode::BAD_GATEWAY)).await;
+    let slot = json!({"provider":"vast","dphUsd":0.0036,"endpoint":floor,"instanceId":"42",
+        "apiBase":api,"tokenFile":dir.credential()});
+    let policy = json!({"dailyBudgetUsd":1,"leaseTtlS":20});
+    let f = fabric(&dir, &floor, slot.clone(), policy.clone(), None).await;
+    drop(f.admit(true));
+    step(&f, false).await;
+    assert_eq!(events(&f.status(), "lease_started").len(), 1);
+    drop(f);
+    wait_journal_closed(&dir.0.join("journal"));
+    assert_eq!(receipts(&dir).last().unwrap()["unconfirmed_start"], true);
+
+    // The first read after the restart still reports the state before the start.
+    let f = fabric(&dir, &floor, slot, policy, None).await;
+    assert!(f.status()["tier1"]["lease_started_utc"].is_string());
+    assert_eq!(f.status()["tier1"]["billable"], true);
+    *fixture.record.lock().unwrap() = json!({"actual_status":"exited","cur_state":"running"});
+    step(&f, true).await;
+    assert_eq!(fixture.deletes.load(SeqCst), 0);
+    for _ in 0..22 {
+        step(&f, false).await;
+    }
+    assert!(fixture.deletes.load(SeqCst) >= 1);
+    // A stale stopped read during the deletion does not close the lease either.
+    *fixture.record.lock().unwrap() = json!({"actual_status":"stopped","cur_state":"stopped"});
+    step(&f, false).await;
+    assert!(f.status()["tier1"]["lease_started_utc"].is_string());
+    // Only the reading before the start closed a clock.
+    assert_eq!(events(&f.status(), "rental_stopped").len(), 1);
+}
+
+#[tokio::test]
+async fn a_confirmed_vast_start_is_no_longer_protected_after_a_restart() {
+    let floor = ok_server().await;
+    let dir = Scratch::new();
+    let (api, fixture) = ambiguous_vast(Some(StatusCode::BAD_GATEWAY)).await;
+    let slot = json!({"provider":"vast","dphUsd":0.0036,"endpoint":floor,"instanceId":"42",
+        "apiBase":api,"tokenFile":dir.credential()});
+    let policy = json!({"dailyBudgetUsd":1});
+    let f = fabric(&dir, &floor, slot.clone(), policy.clone(), None).await;
+    drop(f.admit(true));
+    step(&f, false).await;
+    *fixture.record.lock().unwrap() = json!({"actual_status":"running","cur_state":"running"});
+    step(&f, false).await;
+    f.flush();
+    drop(f);
+    wait_journal_closed(&dir.0.join("journal"));
+    assert_eq!(receipts(&dir).last().unwrap()["unconfirmed_start"], false);
+    *fixture.record.lock().unwrap() = json!({"actual_status":"stopped","cur_state":"stopped"});
+    let f = fabric(&dir, &floor, slot, policy, None).await;
+    assert!(f.status()["tier1"]["lease_started_utc"].is_null());
+    assert_eq!(f.status()["tier1"]["billable"], false);
+}
+
+#[tokio::test]
+async fn an_unknown_read_restarts_the_whole_stopped_confirmation_window() {
+    let floor = ok_server().await;
+    let dir = Scratch::new();
+    let (api, fixture) = ambiguous_vast(Some(StatusCode::BAD_GATEWAY)).await;
+    let slot = json!({"provider":"vast","dphUsd":0.0036,"endpoint":floor,"instanceId":"42",
+        "apiBase":api,"tokenFile":dir.credential()});
+    let policy = json!({"dailyBudgetUsd":1,"createReconcileS":60});
+    let f = fabric(&dir, &floor, slot, policy, None).await;
+    drop(f.admit(true));
+    step(&f, false).await;
+    f.lock().rentals[0].wake_retry = Some(Instant::now() + Duration::from_secs(600));
+    let leased = || f.status()["tier1"]["lease_started_utc"].is_string();
+    for _ in 0..58 {
+        step(&f, false).await;
+    }
+    *fixture.record.lock().unwrap() = json!({"actual_status":"exited","cur_state":"running"});
+    step(&f, false).await;
+    *fixture.record.lock().unwrap() = json!({"actual_status":"stopped","cur_state":"stopped"});
+    // The first three reads span two seconds. The window ends 60 seconds after the first.
+    for second in 0..58 {
+        step(&f, false).await;
+        assert!(leased(), "{second}");
+    }
+    for _ in 0..4 {
+        step(&f, false).await;
+    }
+    assert!(!leased());
+    assert_eq!(fixture.starts.load(SeqCst), 1);
+    assert_eq!(fixture.deletes.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_crash_after_any_line_of_a_two_slot_flush_bills_each_second_once() {
+    let dir = Scratch::new();
+    let floor = ok_server().await;
+    let path = dir.0.join("journal");
+    let start = "2026-01-07T12:00:00Z".parse::<Time>().unwrap();
+    let anchors: String = ["first", "second"]
+        .map(|id| {
+            let anchor = json!({"event":"lease_started","provider":"mock","slot_id":id,
+                "timestamp_utc":start.to_rfc3339(),"lease_started_utc":start.to_rfc3339(),
+                "compute_micros":0,"storage_micros":0,"run_total_micros":0});
+            format!("{anchor}\n")
+        })
+        .concat();
+    let cfg = json!({"listen":"127.0.0.1:0","receiptsPath":path,
+        "tier0":{"provider":"owned","endpoint":floor},
+        "tier1":running(&floor, "first"),"fallback":running(&floor, "second"),
+        "policy":{"dailyBudgetUsd":1,"perRunBudgetUsd":0.00016}});
+    // Replay the journal as if it were opened 60 seconds after the last known clocks.
+    let replay = |journal: &str| {
+        fs::write(&path, journal).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg: Config = serde_json::from_value(cfg.clone()).unwrap();
+        let f = Fabric::new(cfg).unwrap();
+        {
+            let mut s = f.lock();
+            s.started = Instant::now();
+            s.started_utc = start + chrono::TimeDelta::seconds(60);
+            s.budget.now = s.started_utc;
+        }
+        f.flush();
+        let budget = f.status()["budget"].clone();
+        drop(f);
+        wait_journal_closed(&path);
+        assert_eq!(budget["run_spent_micros"], 120);
+        assert_eq!(budget["blocked"], false);
+        fs::read_to_string(&path).unwrap()
+    };
+    let full = replay(&anchors);
+    let lines: Vec<_> = full.split_inclusive('\n').collect();
+    assert_eq!(lines.len(), 4);
+    for kept in 2..=lines.len() {
+        let recovered = replay(&lines[..kept].concat());
+        assert_eq!(recovered.lines().count(), 4, "{kept}");
+        let written = receipts(&dir);
+        assert_eq!(itemized(&written), 120, "{kept}");
+        for end in 1..=written.len() {
+            assert_eq!(
+                written[end - 1]["run_total_micros"],
+                itemized(&written[..end])
+            );
+        }
+    }
+}
+
+// Health answers only once released, so a check stays in flight until then.
+async fn hung_backend() -> (String, Arc<Notify>, tokio::sync::watch::Sender<bool>) {
+    let entered = Arc::new(Notify::new());
+    let (release, held) = watch::channel(false);
+    let seen = entered.clone();
+    let wait = move || {
+        seen.notify_one();
+        let mut held = held.clone();
+        async move {
+            let _ = held.wait_for(|open| *open).await;
+            StatusCode::OK
+        }
+    };
+    let url = server(
+        Router::new()
+            .route("/v1/models", models())
+            .route("/health", get(wait.clone()))
+            .route("/sleep", post(wait)),
+    )
+    .await;
+    (url, entered, release)
+}
+
+#[tokio::test]
+async fn accounting_and_caps_continue_while_a_health_check_hangs() {
+    let dir = Scratch::new();
+    let floor = ok_server().await;
+    let (burst, entered, release) = hung_backend().await;
+    let policy = json!({"dailyBudgetUsd":0.000002});
+    let f = fabric(&dir, &floor, running(&burst, "first"), policy, None).await;
+    let service = tokio::spawn({
+        let f = f.clone();
+        async move { f.run().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(f.status()["budget"]["blocked"], false);
+    elapsed(2).await;
+    // The health request times out after five seconds, so it is still in flight here.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while f.lock().rentals[0].phase != Phase::Stopping(Stop::BudgetExhausted) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let status = f.status();
+    assert_eq!(status["budget"]["blocked"], true);
+    assert!(status["budget"]["daily_spent_micros"].as_u64().unwrap() >= 2);
+    assert_eq!(events(&status, "budget_warning_80pct").len(), 1);
+    assert!(events(&status, "budget_exhausted_destroyed").is_empty());
+    release.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while events(&f.status(), "budget_exhausted_destroyed").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    service.abort();
+}
+
+#[tokio::test]
+async fn a_late_network_reply_never_revives_a_rental_claimed_by_a_cap() {
+    let floor = ok_server().await;
+    for phase in [
+        Phase::Waking,
+        Phase::RecoveringSleep {
+            asleep_observed: true,
+        },
+        Phase::Sleeping,
+    ] {
+        let dir = Scratch::new();
+        let (burst, entered, release) = hung_backend().await;
+        let mut slot = running(&burst, "first");
+        slot["devSleepUrl"] = json!(burst);
+        let policy = json!({"dailyBudgetUsd":0.000002});
+        let f = fabric(&dir, &floor, slot, policy, None).await;
+        {
+            let r = &mut f.lock().rentals[0];
+            r.phase = phase;
+            r.started = true;
+        }
+        let late = tokio::spawn({
+            let f = f.clone();
+            async move { f.tick(0, false).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        elapsed(2).await;
+        f.enforce_limits(false);
+        assert_eq!(f.status()["tier1"]["state"], "stopping");
+        release.send_replace(true);
+        late.await.unwrap().unwrap();
+        assert!(f.lock().rentals[0].phase == Phase::Stopping(Stop::BudgetExhausted));
+    }
+}
+
+#[tokio::test]
+async fn demand_wakes_only_a_rental_that_serves_the_model() {
+    let floor = ok_server().await;
+    // Requested model, then whether tier1 and the fallback wake for it.
+    for (model, woken) in [
+        (Some("spare"), [false, true]),
+        (Some("large"), [true, false]),
+        (Some("floor"), [false, false]),
+        (Some("unheard-of"), [false, false]),
+        (None, [true, false]),
+    ] {
+        let dir = Scratch::new();
+        let (mut primary, mut fallback) = (mock(&floor), mock(&floor));
+        primary["model"] = json!("large");
+        fallback["model"] = json!("spare");
+        fallback["instanceId"] = json!("alternative");
+        let policy = json!({"dailyBudgetUsd":10});
+        let f = fabric(&dir, &floor, primary, policy, Some(fallback)).await;
+        let lease = f.route(model, true).unwrap();
+        assert!(lease.floor());
+        assert_eq!(lease.burst_eligible, woken.contains(&true), "{model:?}");
+        // The same request then waits too long for the floor.
+        f.press(model);
+        for idx in [0, 1] {
+            f.tick(idx, false).await.unwrap();
+        }
+        let leased: Vec<_> = f.status()["slots"].as_array().unwrap()[1..]
+            .iter()
+            .map(|slot| slot["lease_expires_utc"].is_string())
+            .collect();
+        assert_eq!(leased, woken, "{model:?}");
+        assert_eq!(f.status()["generation"], u64::from(woken.contains(&true)));
+    }
+}
+
+#[tokio::test]
+async fn a_ready_fallback_serves_its_own_model_beside_the_primary() {
+    let dir = Scratch::new();
+    let floor = ok_server().await;
+    let spare = server(
+        Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"spare"}]})) }),
+            ),
+    )
+    .await;
+    let (mut primary, mut fallback) = (mock(&floor), mock(&spare));
+    primary["model"] = json!("large");
+    fallback["model"] = json!("spare");
+    fallback["instanceId"] = json!("alternative");
+    let policy = json!({"dailyBudgetUsd":10});
+    let f = fabric(&dir, &floor, primary, policy, Some(fallback)).await;
+    drop(f.route(Some("spare"), false));
+    for _ in 0..2 {
+        f.tick(0, false).await.unwrap();
+        f.tick(1, false).await.unwrap();
+    }
+    assert_eq!(f.route(Some("spare"), false).unwrap().burst, Some(1));
+    assert!(f.route(Some("floor"), true).unwrap().floor());
+    assert!(f.models().contains("spare"));
+    assert!(f.lock().rentals[0].phase == Phase::Stopped);
+}
+
+#[tokio::test]
+async fn an_unschedulable_primary_hands_over_only_demand_the_fallback_serves() {
+    let floor = ok_server().await;
+    for (model, woken) in [(Some("large"), false), (None, true)] {
+        let dir = Scratch::new();
+        let (mut primary, mut fallback) = (mock(&floor), mock(&floor));
+        primary["model"] = json!("large");
+        fallback["model"] = json!("spare");
+        fallback["instanceId"] = json!("alternative");
+        let policy = json!({"dailyBudgetUsd":10});
+        let f = fabric(&dir, &floor, primary, policy, Some(fallback)).await;
+        drop(f.route(model, true));
+        f.lock().rentals[0].phase = Phase::Stopping(Stop::Unschedulable);
+        f.tick(0, false).await.unwrap();
+        let s = f.lock();
+        assert_eq!(s.selected, 1);
+        assert_eq!(s.rentals[1].phase == Phase::Waking, woken, "{model:?}");
+    }
+}
+
+#[tokio::test]
+async fn only_an_unterminated_tail_is_repaired() {
+    let floor = ok_server().await;
+    for (contents, repaired) in [
+        ("{}\n{\"bad\"}\n", None),
+        ("{}\nbad-json\n{\"event\":", None),
+        ("{}\n[]\n", None),
+        ("{}\n{\"event\":\"torn", Some("{}\n")),
+        ("{}\n{\"event\":\"torn\"}", Some("{}\n")),
+    ] {
+        let dir = Scratch::new();
+        let path = dir.0.join("journal");
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg: Config = serde_json::from_value(json!({"listen":"127.0.0.1:0",
+            "receiptsPath":path,"tier0":{"provider":"owned","endpoint":floor},
+            "tier1":mock(&floor),"policy":{"dailyBudgetUsd":1}}))
+        .unwrap();
+        assert_eq!(cfg.validate().is_ok(), repaired.is_some(), "{contents:?}");
+        let f = Fabric::new(cfg).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            repaired.unwrap_or(contents)
+        );
+        f.initialize().await;
+        assert_eq!(f.lock().journal.unavailable(), repaired.is_none());
+        drop(f.admit(true));
+        assert_eq!(f.status()["generation"], u64::from(repaired.is_some()));
+        drop(f);
+        if repaired.is_none() {
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        }
+    }
+}

@@ -246,7 +246,7 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
         .await
         {
             Ok(Ok(permit)) => lease.permit = Some(permit),
-            _ if lease.burst_eligible => f.queue_pressure(),
+            _ if lease.burst_eligible => f.press(requested.as_deref()),
             _ => {}
         }
     }

@@ -1466,7 +1466,7 @@ async fn journal_repairs_torn_tail_and_write_failure_does_not_block_fallback() {
     let path = dir.0.join("journal");
     let prefix = b"{\"event\":\"previous\"}\n";
     let mut damaged = prefix.to_vec();
-    damaged.extend_from_slice(b"bad-json\n{\"event\":");
+    damaged.extend_from_slice(b"{\"event\":");
     fs::write(&path, damaged).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let floor = ok_server().await;

@@ -328,7 +328,7 @@ impl Fabric {
         let s = self.lock();
         let floor = s.floor_available().then_some(&self.cfg.tier0);
         let burst = (0..s.rentals.len())
-            .filter(|idx| *idx == s.selected && s.burst_available(*idx))
+            .filter(|idx| s.burst_available(*idx))
             .map(|idx| self.slot(idx));
         let registered = s
             .registry

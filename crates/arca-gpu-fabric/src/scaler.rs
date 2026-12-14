@@ -87,8 +87,8 @@ struct Rental {
     // Counted in the totals but not yet itemized in a receipt.
     pending: Charge,
     canary: Canary,
-    // An ambiguous start: when it was sent, and the stopped reads since then.
-    unconfirmed_start: Option<(Instant, u32)>,
+    // Consecutive stopped reads of an unconfirmed start, and when they began.
+    stopped_reads: Option<(Instant, u32)>,
     reported: Option<Stop>,
     blocked_at: Option<Time>,
     phase: Phase,
@@ -109,6 +109,8 @@ struct Rental {
     wake_retry: Option<Instant>,
     wake_failures: u32,
     wake_pending: bool,
+    // The fallback can serve demand behind this boot, so it may wake instead.
+    spills: bool,
     retired: bool,
     dry_reported: bool,
 }
@@ -124,7 +126,7 @@ impl Rental {
             meter,
             pending: Charge::default(),
             canary: Canary::default(),
-            unconfirmed_start: None,
+            stopped_reads: None,
             reported: None,
             blocked_at: None,
             phase: Phase::Unready,
@@ -145,6 +147,7 @@ impl Rental {
             wake_retry: None,
             wake_failures: 0,
             wake_pending: false,
+            spills: false,
             retired: false,
             dry_reported: false,
         })
@@ -157,28 +160,33 @@ impl Rental {
         self.reset_failures();
     }
     // A stopped read can lag a start the provider accepted without acknowledging.
-    // Keep the lease until repeated reads across the reconcile window agree.
+    // Keep the lease until consecutive reads across the reconcile window agree, or
+    // until a forced deletion is confirmed.
     fn start_unsettled(&mut self, status: ProviderStatus, window: Duration) -> bool {
-        let Some((since, reads)) = &mut self.unconfirmed_start else {
+        if !self.meter.unconfirmed_start {
             return false;
-        };
+        }
+        let halted = matches!(self.phase, Phase::Stopping(reason) if !reason.destroy());
         match status {
-            ProviderStatus::Stopped | ProviderStatus::Exited
-                if !matches!(self.phase, Phase::Stopping(_)) =>
-            {
+            ProviderStatus::Stopped | ProviderStatus::Exited if !halted => {
+                let (since, reads) = self.stopped_reads.get_or_insert((Instant::now(), 0));
                 *reads = reads.saturating_add(1);
                 if *reads < 3 || since.elapsed() < window {
                     return true;
                 }
             }
             ProviderStatus::Unknown => {
-                *reads = 0;
+                self.stopped_reads = None;
                 return false;
             }
             _ => {}
         }
-        self.unconfirmed_start = None;
+        self.unconfirmed(false);
         false
+    }
+    fn unconfirmed(&mut self, start: bool) {
+        self.meter.unconfirmed_start = start;
+        self.stopped_reads = None;
     }
     fn reset_failures(&mut self) {
         self.failed_since = None;
@@ -256,12 +264,21 @@ impl State {
             Duration::ZERO
         }
     }
-    fn demand(&mut self) {
+    // Wake one rental for demand that it can serve. `spills` marks demand that the
+    // fallback could serve too.
+    fn demand(&mut self, idx: usize, spills: bool) {
         self.account();
-        if self.block_wake(self.selected) {
+        if self.block_wake(idx) {
             return;
         }
-        let r = &mut self.rentals[self.selected];
+        let r = &mut self.rentals[idx];
+        let new_boot = !r.wake_pending
+            && match r.phase {
+                Phase::Stopped => true,
+                Phase::Stopping(reason) => reason != Stop::Unschedulable,
+                _ => false,
+            };
+        r.spills = spills || (r.spills && !new_boot);
         match r.phase {
             Phase::Stopped if !r.retired => {
                 self.generation += 1;
@@ -387,11 +404,16 @@ impl Fabric {
         let burst = std::iter::once(&cfg.tier1).chain(cfg.fallback.iter());
         let (journal, hydrated) = Journal::open_and_hydrate(&cfg);
         let budget = Budget::new(&cfg.policy, hydrated.totals, hydrated.now)?;
-        let rentals = burst
+        let mut rentals = burst
             .clone()
             .zip(hydrated.meters)
             .map(|(slot, meter)| Rental::new(slot, meter))
             .collect::<Result<Vec<_>>>()?;
+        // The demand behind an adopted boot is unknown. Assume it was for tier1's model.
+        rentals[0].spills = cfg
+            .fallback
+            .as_ref()
+            .is_some_and(|f| f.model.is_none() || f.model == cfg.tier1.model);
         let mut scopes = HashMap::new();
         let mut providers = Vec::new();
         for slot in burst {
@@ -436,6 +458,22 @@ impl Fabric {
         } else {
             self.cfg.fallback.as_ref().expect("configured fallback")
         }
+    }
+
+    fn serves(&self, idx: usize, model: Option<&str>) -> bool {
+        let served = self.slot(idx).model.as_deref();
+        model.is_none() || served.is_none() || served == model
+    }
+    /// The rental that demand for this model may wake. Prefer the selected one.
+    fn eligible(&self, s: &State, model: Option<&str>) -> Option<usize> {
+        std::iter::once(s.selected)
+            .chain(0..s.rentals.len())
+            .find(|idx| self.serves(*idx, model))
+    }
+    fn wake(&self, s: &mut State, idx: usize, model: Option<&str>) {
+        let spills = idx == 0 && self.cfg.fallback.is_some() && self.serves(1, model);
+        s.demand(idx, spills);
+        self.notify.notify_one();
     }
 
     pub fn status(&self) -> Value {
@@ -513,19 +551,15 @@ impl Fabric {
                 return None;
             }
         }
-        let idx = s.selected;
-        let served = self.slot(idx).model.as_deref();
-        // A rental that declares another model cannot serve this one. Requests for
-        // models without any known owner keep using the configured tiers.
-        let compatible =
-            model.is_none() || served.is_none() || served == model || !(floor_owns || burst_owns);
-        let burst_eligible = compatible || burst_owns;
+        // A rental that declares another model cannot serve this one.
+        let eligible = self.eligible(s, model);
+        let burst_eligible = eligible.is_some();
         let limit = self
             .cfg
             .policy
             .wake_concurrency
             .unwrap_or_else(|| self.cfg.policy.tier0_slots.saturating_mul(7).div_ceil(10));
-        if burst_eligible
+        if let Some(idx) = eligible
             && (heavy
                 || burst_owns
                 || (s.floor_streams + 1 >= limit
@@ -535,11 +569,15 @@ impl Fabric {
                     Phase::Draining(_) | Phase::Sleeping | Phase::SoftSleeping
                 ))
         {
-            s.demand();
-            self.notify.notify_one();
+            self.wake(s, idx, model);
         }
         s.activity = Instant::now();
-        if compatible && s.burst_available(idx) {
+        // Requests for models without any known owner may use a ready rental, but
+        // never wake one.
+        let target = eligible.or((!floor_owns && !burst_owns).then_some(s.selected));
+        if let Some(idx) = target
+            && s.burst_available(idx)
+        {
             s.rentals[idx].active_streams += 1;
             s.burst_streams += 1;
             return Some(lease(Some(idx), None, true));
@@ -557,9 +595,16 @@ impl Fabric {
     pub fn admit(self: &Arc<Self>, heavy: bool) -> Lease {
         self.route(None, heavy).expect("available floor")
     }
+    #[cfg(test)]
     pub fn queue_pressure(&self) {
-        self.lock().demand();
-        self.notify.notify_one();
+        self.press(None);
+    }
+    /// A request for this model waited too long for the floor.
+    pub fn press(&self, model: Option<&str>) {
+        let mut s = self.lock();
+        if let Some(idx) = self.eligible(&s, model) {
+            self.wake(&mut s, idx, model);
+        }
     }
     /// Persist the accounting before exit.
     pub fn flush(&self) {
@@ -671,12 +716,17 @@ impl Fabric {
                 let mut s = self.lock();
                 s.rentals[idx].update_vast_rates(self.slot(idx), &info);
                 s.account();
-                s.observe(idx, info.status);
+                let unsettled =
+                    s.rentals[idx].start_unsettled(info.status, self.reconcile_window());
+                if !unsettled {
+                    s.observe(idx, info.status);
+                }
+                let off = info.off(self.slot(idx).provider);
                 let r = &mut s.rentals[idx];
-                r.billable = !info.off(self.slot(idx).provider);
+                r.billable = unsettled || !off;
                 r.rate = info.rate;
                 r.receipt_id = info.receipt_id;
-                if !r.billable {
+                if off {
                     r.phase = Phase::Stopped;
                 } else if info.status == ProviderStatus::Scheduling {
                     r.adopt_scheduling();
@@ -686,6 +736,46 @@ impl Fabric {
     }
 
     pub async fn run(&self) -> Result<()> {
+        tokio::select! {
+            result = self.reconcile() => result,
+            () = self.accounting() => Ok(()),
+        }
+    }
+
+    // Meter spend and enforce its limits on a clock of their own, so that no
+    // provider or health request can delay them.
+    async fn accounting(&self) {
+        let mut flush =
+            tokio::time::interval(Duration::from_secs(self.cfg.policy.reconcile_interval_s));
+        let mut sweep = tokio::time::interval(Duration::from_millis(200));
+        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let flush = tokio::select! { _=flush.tick()=>true,_=sweep.tick()=>false };
+            self.enforce_limits(flush);
+        }
+    }
+
+    fn enforce_limits(&self, flush: bool) {
+        let mut s = self.lock();
+        let before = s.budget.blocked();
+        s.account();
+        if flush {
+            let now = s.budget.now;
+            s.flush(now);
+        }
+        let mut changed = s.budget.blocked() != before;
+        for idx in 0..s.rentals.len() {
+            let phase = s.rentals[idx].phase;
+            s.enforce(idx, self.slot(idx), &self.cfg.policy);
+            changed |= s.rentals[idx].phase != phase;
+        }
+        if changed {
+            self.notify.notify_one();
+        }
+    }
+
+    async fn reconcile(&self) -> Result<()> {
         let mut reconcile =
             tokio::time::interval(Duration::from_secs(self.cfg.policy.reconcile_interval_s));
         let mut scale = tokio::time::interval(Duration::from_millis(200));
@@ -712,6 +802,10 @@ impl Fabric {
     fn wake_horizon(&self) -> Duration {
         let policy = &self.cfg.policy;
         Duration::from_secs(policy.boot_grace_s.max(policy.scheduling_timeout_s))
+    }
+
+    fn reconcile_window(&self) -> Duration {
+        Duration::from_secs(self.cfg.policy.create_reconcile_s.into())
     }
 
     async fn tick(&self, idx: usize, watchdog: bool) -> Result<bool> {
@@ -762,6 +856,10 @@ impl Fabric {
             let slept = self.sleep_action(slot, true).await;
             let mut s = self.lock();
             let r = &mut s.rentals[idx];
+            // A lease or budget limit may have claimed the rental during the request.
+            if r.phase != phase {
+                return Ok(true);
+            }
             match slept {
                 Some(true) => r.phase = Phase::SoftSleeping,
                 Some(false) => r.phase = Phase::Ready,
@@ -774,8 +872,9 @@ impl Fabric {
                 }
             }
             r.wake_from_sleep = slept != Some(false);
-            if r.wake_pending && s.selected == idx {
-                s.demand();
+            if r.wake_pending {
+                let spills = r.spills;
+                s.demand(idx, spills);
             }
             return Ok(false);
         }
@@ -828,8 +927,7 @@ impl Fabric {
             s.rentals[idx].update_vast_rates(slot, &info);
             s.account();
             // A stopped/absent read can lag an acknowledged or ambiguous start.
-            let window = Duration::from_secs(self.cfg.policy.create_reconcile_s.into());
-            let unsettled = s.rentals[idx].start_unsettled(info.status, window);
+            let unsettled = s.rentals[idx].start_unsettled(info.status, self.reconcile_window());
             let pending = unsettled
                 || matches!(phase, Phase::CreatePending { .. })
                 || (phase == Phase::Waking && s.rentals[idx].started);
@@ -896,14 +994,25 @@ impl Fabric {
                 let recover = async {
                     // A false snapshot cannot order a wake after the timed-out sleep.
                     if asleep_observed || self.is_sleeping(slot).await == Some(true) {
-                        self.lock().rentals[idx].phase = Phase::RecoveringSleep {
-                            asleep_observed: true,
-                        };
+                        {
+                            let mut s = self.lock();
+                            let r = &mut s.rentals[idx];
+                            if r.phase != phase {
+                                return;
+                            }
+                            r.phase = Phase::RecoveringSleep {
+                                asleep_observed: true,
+                            };
+                        }
                         self.waking(idx, &info, generation).await;
                     }
                 };
                 if remaining.is_zero() || tokio::time::timeout(remaining, recover).await.is_err() {
-                    self.lock().rentals[idx].phase = Phase::Stopping(Stop::SleepRecovery);
+                    let mut s = self.lock();
+                    let r = &mut s.rentals[idx];
+                    if matches!(r.phase, Phase::RecoveringSleep { .. }) {
+                        r.phase = Phase::Stopping(Stop::SleepRecovery);
+                    }
                 }
             }
             Phase::CreatePending { since, empty_reads }
@@ -912,10 +1021,7 @@ impl Fabric {
                 let mut s = self.lock();
                 let r = &mut s.rentals[idx];
                 let empty_reads = empty_reads.saturating_add(1);
-                r.phase = if empty_reads >= 3
-                    && since.elapsed()
-                        >= Duration::from_secs(self.cfg.policy.create_reconcile_s.into())
-                {
+                r.phase = if empty_reads >= 3 && since.elapsed() >= self.reconcile_window() {
                     Phase::Waking
                 } else {
                     Phase::CreatePending { since, empty_reads }
@@ -934,9 +1040,10 @@ impl Fabric {
 
     async fn waking(&self, idx: usize, info: &Inspection, generation: u64) {
         let slot = self.slot(idx);
-        let (started, from_sleep) = {
+        let (phase, started, from_sleep) = {
             let s = self.lock();
-            (s.rentals[idx].started, s.rentals[idx].wake_from_sleep)
+            let r = &s.rentals[idx];
+            (r.phase, r.started, r.wake_from_sleep)
         };
         if !started {
             if self.lock().rentals[idx]
@@ -966,24 +1073,23 @@ impl Fabric {
                 self.lock().rentals[idx].billable = true;
                 let outcome = self.providers[idx].start(slot, info, generation).await;
                 let mut s = self.lock();
-                if outcome.is_ok() {
+                if let Ok(outcome) = &outcome {
+                    let ambiguous = matches!(outcome, StartOutcome::Ambiguous);
+                    s.rentals[idx].unconfirmed(ambiguous && slot.provider == Kind::Vast);
                     s.observe(idx, ProviderStatus::Loading);
                 }
                 match outcome {
-                    Ok(StartOutcome::Acknowledged) => {
-                        s.rentals[idx].unconfirmed_start = None;
-                        true
-                    }
+                    Ok(StartOutcome::Acknowledged) => true,
                     // Repeating a start is safe, so retry it while the lease runs.
-                    Ok(StartOutcome::Ambiguous) if slot.provider == Kind::Vast => {
-                        s.rentals[idx].unconfirmed_start = Some((Instant::now(), 0));
-                        false
-                    }
+                    Ok(StartOutcome::Ambiguous) if slot.provider == Kind::Vast => false,
                     Ok(StartOutcome::Ambiguous) => {
-                        s.rentals[idx].phase = Phase::CreatePending {
-                            since: Instant::now(),
-                            empty_reads: 0,
-                        };
+                        let r = &mut s.rentals[idx];
+                        if r.phase == phase {
+                            r.phase = Phase::CreatePending {
+                                since: Instant::now(),
+                                empty_reads: 0,
+                            };
+                        }
                         return;
                     }
                     Err(_) => false,
@@ -1025,6 +1131,10 @@ impl Fabric {
         };
         let mut s = self.lock();
         let r = &mut s.rentals[idx];
+        // A lease or budget limit may have claimed the rental during the checks.
+        if r.phase != phase {
+            return;
+        }
         let expired = r.boot.elapsed() >= self.wake_horizon();
         if expired && matches!(r.phase, Phase::RecoveringSleep { .. }) {
             r.phase = Phase::Stopping(Stop::SleepRecovery);
@@ -1209,7 +1319,7 @@ impl Fabric {
         r.record_identity(info);
         r.phase = Phase::Stopped;
         r.stop_sent = None;
-        let pending = r.wake_pending;
+        let (pending, spills) = (r.wake_pending, r.spills);
         let event = match reason {
             Stop::BudgetExhausted => "budget_exhausted_destroyed",
             Stop::LeaseExpired => "lease_expired_destroyed",
@@ -1233,9 +1343,11 @@ impl Fabric {
         }
         if reason == Stop::Unschedulable && idx == 0 && self.cfg.fallback.is_some() {
             s.selected = 1;
-            s.demand();
-        } else if pending && s.selected == idx {
-            s.demand();
+            if spills {
+                s.demand(1, false);
+            }
+        } else if pending {
+            s.demand(idx, spills);
         }
         Ok(())
     }
