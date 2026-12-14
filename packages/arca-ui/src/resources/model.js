@@ -4,7 +4,8 @@ const clock = date => new Date(date).toLocaleTimeString('pt-BR', { hour: '2-digi
 
 function approvalHref(card) {
   if (typeof card?.id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(card.id) ||
-      card.status !== 'pending' || card.stepUpRequired !== true || !card.changes?.length) return null;
+      card.status !== 'pending' || card.stepUpRequired !== true ||
+      !Array.isArray(card.changes) || card.changes.length === 0) return null;
   const path = '/ap/' + card.id;
   if (card.approvalUrl !== path || location.protocol !== 'https:') return null;
   return trustedHttpsHref(location.origin + path, location.origin);

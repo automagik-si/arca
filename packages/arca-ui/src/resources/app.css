@@ -126,6 +126,9 @@ progress::-moz-progress-bar { background: var(--fill); border-radius: 20px; }
 .shield ul { margin: 0; padding-left: 20px; }
 .retire { cursor: pointer; font-size: .9rem; gap: 6px; }
 .retire input { accent-color: var(--bt-accent); width: 20px; height: 20px; }
+.safety-check { flex-wrap: nowrap; }
+.check-label { flex: 1; min-width: 0; }
+.safety-check .arca-pill { white-space: nowrap; flex-shrink: 0; }
 [aria-busy=true] { cursor: progress; }
 dialog {
   background: var(--st-paper);

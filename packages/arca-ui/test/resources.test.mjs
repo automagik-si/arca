@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { chromium } from 'playwright';
 
 const origin = 'https://arca.example';
@@ -176,6 +177,90 @@ async function verifyProposal(page) {
   await button(page, 'Fechar').click();
 }
 
+async function verifyChecklist(page) {
+  await page.evaluate(() => document.fonts.ready);
+  const statuses = page.getByText(/^(Confirmado|Pendente)$/);
+  assert.equal(await statuses.count(), 4);
+  for (const status of await statuses.all()) {
+    const layout = await status.evaluate(pill => {
+      const row = pill.parentElement;
+      const range = document.createRange();
+      range.selectNodeContents(row.firstChild);
+      const label = range.getBoundingClientRect();
+      range.selectNodeContents(pill);
+      const badge = pill.getBoundingClientRect();
+      return {
+        lines: range.getClientRects().length,
+        beside: label.right <= badge.left && label.top < badge.bottom && badge.top < label.bottom,
+        aligned: Math.abs(badge.right - row.getBoundingClientRect().right) < 1,
+        fits: pill.scrollWidth <= pill.clientWidth && row.scrollWidth <= row.clientWidth,
+      };
+    });
+    assert.deepEqual(layout, { lines: 1, beside: true, aligned: true, fits: true });
+  }
+}
+
+test('approvalHref requires a non-empty array of changes', async () => {
+  const trusted = await readFile(new URL('../src/trusted-url.js', import.meta.url), 'utf8');
+  const model = await readFile(new URL('../src/resources/model.js', import.meta.url), 'utf8');
+  const approvalHref = runInNewContext(trusted + '\n' + model + '\napprovalHref', { URL, location: new URL(origin) });
+  for (const changes of ['abc', { length: 1 }, []]) {
+    assert.equal(approvalHref({ ...card, changes }), null);
+  }
+  assert.equal(approvalHref(card), origin + card.approvalUrl);
+});
+
+test('plan requests preserve disabled buttons on failure and success', async t => {
+  const { page, open, state } = await fixture(t);
+  await open('#absorb');
+  await button(page, 'Descobrir recursos').click();
+  const changeSource = await button(page, 'Trocar origem').elementHandle();
+  await changeSource.evaluate(node => { node.disabled = true; });
+  const create = button(page, 'Criar plano e prova →');
+  state.plan.retireIds = ['banco'];
+  await create.click();
+  await page.getByRole('alert').waitFor();
+  assert.ok(await changeSource.isDisabled());
+  assert.ok(await create.isEnabled());
+  delete state.plan.retireIds;
+  await create.click();
+  await visible(page, 'Prova de eficiência');
+  // The successful response replaces the stage. Check the original button.
+  assert.ok(await changeSource.evaluate(node => node.disabled));
+});
+
+for (const [reason, blocked] of [
+  ['an incomplete safety check', { sharedExcluded: false }],
+  ['a stale quote', { quote: 'StaleQuote' }],
+]) {
+  test('re-enabling the cutover button cannot bypass ' + reason, async t => {
+    const { page, open, state, posts } = await fixture(t);
+    Object.assign(state.plan, blocked);
+    await open('#absorb');
+    await button(page, 'Descobrir recursos').click();
+    await button(page, 'Criar plano e prova →').click();
+    await button(page, 'Verificar corte →').click();
+    const cut = button(page, 'Propor corte com Passkey');
+    assert.ok(await cut.isDisabled());
+    await cut.evaluate(node => { node.disabled = false; });
+    await cut.click();
+    assert.equal(await page.getByRole('dialog').count(), 0);
+    assert.deepEqual(posts.map(post => post.api), ['absorb/discover', 'absorb/plan']);
+  });
+}
+
+test('mobile cutover keeps confirmed and pending pills beside their labels', async t => {
+  const { page, open, state } = await fixture(t, { viewport: { width: 390, height: 844 } });
+  state.plan.sharedExcluded = false;
+  await open('#absorb');
+  await button(page, 'Descobrir recursos').click();
+  await button(page, 'Criar plano e prova →').click();
+  await button(page, 'Verificar corte →').click();
+  await visible(page, 'Pendente');
+  await verifyChecklist(page);
+  await inspect(page);
+});
+
 for (const [size, viewport] of [['desktop', { width: 1440, height: 900 }], ['mobile', { width: 390, height: 844 }]]) {
   for (const colorScheme of ['light', 'dark']) {
     const prefix = size + '-' + colorScheme + '-';
@@ -257,6 +342,7 @@ for (const [size, viewport] of [['desktop', { width: 1440, height: 900 }], ['mob
       assert.deepEqual(posts.pop(), { api: 'absorb/plan', body: { inventoryId: 'inventario', retireIds: ['app'] } });
       await inspect(page, prefix + 'absorb-plan');
       await button(page, 'Verificar corte →').click();
+      await verifyChecklist(page);
       await inspect(page, prefix + 'absorb-cutover');
       await button(page, 'Propor corte com Passkey').click();
       await verifyProposal(page);

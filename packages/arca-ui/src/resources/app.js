@@ -323,7 +323,7 @@ function absorption({ absorption }) {
   }
 
   async function request(path, body, render) {
-    const controls = [...stage.querySelectorAll('button,select,input:not(:disabled)')];
+    const controls = [...stage.querySelectorAll('button:not(:disabled),select:not(:disabled),input:not(:disabled)')];
     for (const control of controls) control.disabled = true;
     stage.setAttribute('aria-busy', 'true');
     error.textContent = '';
@@ -407,17 +407,23 @@ function absorption({ absorption }) {
 
   function preflight(plan, back) {
     const checklist = box('card stack', title('Corte seguro'), note(plan.recommendation));
-    const cut = button('Propor corte com Passkey', () => action('AbsorbCutover', plan.id), 'arca-button-primary');
+    let blocked = false;
     for (const [key, name] of safetyChecks) {
       const ready = plan[key] === true;
-      if (!ready) cut.disabled = true;
-      checklist.append(box('row between', name, badge(ready ? 'Confirmado' : 'Pendente', ready)));
+      if (!ready) blocked = true;
+      checklist.append(box('row safety-check', element('span', 'check-label', name),
+        badge(ready ? 'Confirmado' : 'Pendente', ready)));
     }
     if (plan.quote !== 'Fresh') {
-      cut.disabled = true;
+      blocked = true;
       checklist.append(note('Preço expirado. Gere um novo plano para continuar.'));
     }
-    if (cut.disabled) checklist.append(note('O corte fica bloqueado até a conclusão das verificações.'));
+    if (blocked) checklist.append(note('O corte fica bloqueado até a conclusão das verificações.'));
+    const cut = button('Propor corte com Passkey', () => {
+      if (blocked) return;
+      action('AbsorbCutover', plan.id);
+    }, 'arca-button-primary');
+    cut.disabled = blocked;
     show(2, checklist, box('row between', button('Voltar ao plano', back), cut));
   }
   stage.tabIndex = -1;
