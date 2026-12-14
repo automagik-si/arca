@@ -70,6 +70,10 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
 /// them. A hash is of a file exactly as a release shipped it, so an owner's edit never matches one.
 pub const EARLIER: &[(&str, &str)] = &[
     (
+        "workit.json",
+        "0d57460189a62565d37e0621e93e7ccc2cf288e94829e815ed5c49146bf534b1",
+    ),
+    (
         "arca-edge.json",
         "7e351760a688bb61d5ec4f0f9514c3d3418f906453ea5e88c9cc6050f60e0886",
     ),

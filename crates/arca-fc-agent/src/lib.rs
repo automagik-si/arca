@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 
 mod rng;
 mod workload;
-pub use workload::{AllowedSignal, AppStart, FunctionStart, MAX_INVOKE_PAYLOAD};
+pub use workload::{
+    AllowedSignal, AppStart, EphemeralMount, FunctionStart, MAX_INVOKE_PAYLOAD, ephemeral_mounts_ok,
+};
 pub mod system;
 
 /// The vsock port the agent listens on.

@@ -651,6 +651,7 @@ impl ServiceHandler {
         let mut config = ServiceConfig {
             runtime: crate::service::Runtime::Incus,
             workload_app: None,
+            ephemeral_mounts: Vec::new(),
             workload_pool: None,
             workload_routes: BTreeMap::new(),
             id: None,

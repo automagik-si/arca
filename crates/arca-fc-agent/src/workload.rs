@@ -26,6 +26,14 @@ const TEMPLATE: &str = "/etc/arca/workload.json";
 const APP: &str = "arca-app.service";
 const FUNCTION: &str = "arca-function.service";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EphemeralMount {
+    pub path: String,
+    pub size_mib: u32,
+    pub mode: String,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppStart {
@@ -39,6 +47,8 @@ pub struct AppStart {
     pub health_path: String,
     pub health_port: u16,
     pub data_mount: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ephemeral_mounts: Vec<EphemeralMount>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exec: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -406,6 +416,54 @@ fn data_mount_ok(path: &str) -> bool {
             })
 }
 
+/// The host and guest validate the same paths and bounds before preparing any mounts.
+pub fn ephemeral_mounts_ok(mounts: &[EphemeralMount], data_mount: &str) -> bool {
+    if mounts.is_empty() {
+        return true;
+    }
+    if mounts.len() > 8 || (!data_mount.is_empty() && !data_mount_ok(data_mount)) {
+        return false;
+    }
+    let mut total = 0;
+    for (index, mount) in mounts.iter().enumerate() {
+        let path = Path::new(&mount.path);
+        let overlaps = |other: &str| path.starts_with(other) || Path::new(other).starts_with(path);
+        if !absolute(&mount.path)
+            || mount
+                .path
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            || matches!(mount.path.as_str(), "/" | "/run")
+            || ["/dev", "/proc", "/sys", "/etc", "/tmp", SECRETS, RUNTIME]
+                .iter()
+                .any(|reserved| path.starts_with(reserved))
+            || (!data_mount.is_empty() && overlaps(data_mount))
+            || mounts[..index].iter().any(|other| overlaps(&other.path))
+            || !matches!(mount.mode.as_str(), "0700" | "0750" | "0755")
+            || !(1..=512).contains(&mount.size_mib)
+        {
+            return false;
+        }
+        total += mount.size_mib;
+    }
+    total <= 512
+}
+
+fn mount_ephemeral(
+    machine: &dyn Machine,
+    mount: &EphemeralMount,
+    launch: &Launch,
+) -> Result<(), String> {
+    let target = format!("{ROOT}{}", mount.path);
+    machine.workload_target(&target, false)?;
+    let options = format!(
+        "rw,nodev,nosuid,noexec,size={}m,mode={}",
+        mount.size_mib, mount.mode
+    );
+    machine.run("mount", &["-t", "tmpfs", "-o", &options, "tmpfs", &target])?;
+    chown(machine, &target, launch)
+}
+
 fn mount_data(
     machine: &dyn Machine,
     device: ImageDevice,
@@ -504,6 +562,7 @@ impl Workload {
         if self.attempted
             || !command_ok(&command)
             || (!start.data_mount.is_empty() && !data_mount_ok(&start.data_mount))
+            || !ephemeral_mounts_ok(&start.ephemeral_mounts, &start.data_mount)
             || !start.secrets.keys().all(|name| cx_secret_name(name))
             || (!start.health_path.is_empty()
                 && (start.health_port == 0 || !start.health_path.starts_with('/')))
@@ -532,6 +591,9 @@ impl Workload {
         mount_root(machine, device)?;
         if !start.data_mount.is_empty() {
             mount_data(machine, device, true, &start.data_mount, &launch)?;
+        }
+        for mount in &start.ephemeral_mounts {
+            mount_ephemeral(machine, mount, &launch)?;
         }
         mount_secrets(machine, &start.secrets, &launch)?;
         seal_root(machine)?;
@@ -768,6 +830,7 @@ pub(crate) fn app_fixture() -> AppStart {
         health_path: "/healthz".into(),
         health_port: 8080,
         data_mount: "/data".into(),
+        ephemeral_mounts: Vec::new(),
         exec: BTreeMap::new(),
         secret_env: BTreeMap::new(),
     }
@@ -776,6 +839,129 @@ pub(crate) fn app_fixture() -> AppStart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ephemeral_mounts_are_optional_and_strict_on_the_wire() {
+        let old = serde_json::to_value(app_fixture()).unwrap();
+        assert!(old.get("ephemeralMounts").is_none());
+        assert!(
+            serde_json::from_value::<AppStart>(old)
+                .unwrap()
+                .ephemeral_mounts
+                .is_empty()
+        );
+        let mut mount =
+            serde_json::json!({"path":"/run/workit-artifacts","sizeMib":128,"mode":"0700"});
+        assert_eq!(
+            serde_json::from_value::<EphemeralMount>(mount.clone())
+                .unwrap()
+                .size_mib,
+            128
+        );
+        mount["options"] = "exec".into();
+        assert!(serde_json::from_value::<EphemeralMount>(mount).is_err());
+    }
+
+    #[test]
+    fn ephemeral_mounts_require_distinct_normalized_targets() {
+        let mount = |path: &str| EphemeralMount {
+            path: path.into(),
+            size_mib: 1,
+            mode: "0700".into(),
+        };
+        for path in [
+            "",
+            "/",
+            "/run",
+            "/dev",
+            "/dev/x",
+            "/sys/x",
+            "/proc",
+            "/etc/x",
+            "/tmp/x",
+            "/run/arca-secrets",
+            "/run/arca-secrets/foo",
+            "/run/arca-workload",
+            "/run/arca-workload/x",
+            "/data",
+            "/data/sub",
+            "relative",
+            "//run/x",
+            "/run/x/",
+            "/run//x",
+            "/run/./x",
+            "/run/../x",
+            "/run/x\0",
+            "/run/a b",
+            "/run/a\n",
+            "/run/\u{85}",
+            "/run/\u{a0}",
+        ] {
+            assert!(!ephemeral_mounts_ok(&[mount(path)], "/data"), "{path:?}");
+        }
+        assert!(!ephemeral_mounts_ok(&[mount("/var")], "/var/data"));
+        for other in ["/run/a", "/run/a/b"] {
+            let mut pair = [mount("/run/a"), mount(other)];
+            assert!(!ephemeral_mounts_ok(&pair, ""));
+            pair.reverse();
+            assert!(!ephemeral_mounts_ok(&pair, ""));
+        }
+        assert!(ephemeral_mounts_ok(
+            &[
+                mount("/run/a"),
+                mount("/run/ab"),
+                mount("/database"),
+                mount("/run/arca-secrets-extra")
+            ],
+            "/data"
+        ));
+    }
+
+    #[test]
+    fn ephemeral_mounts_bound_count_size_and_permissions() {
+        let mut mounts: Vec<_> = (0..8)
+            .map(|i| EphemeralMount {
+                path: format!("/run/a{i}"),
+                size_mib: 64,
+                mode: "0700".into(),
+            })
+            .collect();
+        assert!(ephemeral_mounts_ok(&mounts, ""));
+        mounts[0].size_mib += 1;
+        assert!(!ephemeral_mounts_ok(&mounts, ""));
+        mounts[0].size_mib = 1;
+        mounts.push(EphemeralMount {
+            path: "/run/extra".into(),
+            ..mounts[0].clone()
+        });
+        assert!(!ephemeral_mounts_ok(&mounts, ""));
+        let mut mount = mounts.pop().unwrap();
+        for size in [0, 513, u32::MAX] {
+            mount.size_mib = size;
+            assert!(!ephemeral_mounts_ok(std::slice::from_ref(&mount), ""));
+        }
+        mount.size_mib = 512;
+        for mode in [
+            "0700",
+            "0750",
+            "0755",
+            "0777",
+            "1777",
+            "4700",
+            "4755",
+            "2755",
+            "700",
+            "abcd",
+            "0780",
+            "0700,exec",
+        ] {
+            mount.mode = mode.into();
+            assert_eq!(
+                ephemeral_mounts_ok(std::slice::from_ref(&mount), ""),
+                matches!(mode, "0700" | "0750" | "0755")
+            );
+        }
+    }
 
     #[test]
     fn launch_refuses_reserved_uid_and_gid() {

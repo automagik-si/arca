@@ -8184,10 +8184,25 @@ pub fn summary_service_reconfigure(v: &Value) -> String {
     }
 }
 
+fn workload_binding_schema() -> Value {
+    json!({
+        "additionalProperties": false,
+        "description": "For a Firecracker app, action_propose binds the stable ID, image and current ephemeral mounts to the owner's passkey approval.",
+        "properties": {
+            "ephemeralMounts": {"type": "array", "maxItems": 8, "items": {"type": "object"}},
+            "id": {"maxLength": 128, "minLength": 1, "type": "string"},
+            "image": {"maxLength": 512, "minLength": 1, "type": "string"}
+        },
+        "required": ["id", "image"],
+        "type": "object"
+    })
+}
+
 fn service_reconfigure_params() -> Value {
     with_tenant(with_confirm(json!({
         "additionalProperties": false,
         "properties": {
+            "workload": workload_binding_schema(),
             "runtimeTemplateDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The template content digest bound by a Firecracker runtime-change approval." },
             "runtime": { "enum": ["incus", "firecracker"], "type": "string", "description": "Execution runtime selected by the owner approval." },
             "approval": {
@@ -8216,6 +8231,7 @@ fn template_changes_schema(who: &str) -> Value {
                 ("to", true, string())
             ]),
             "entrypoint": { "type": "object" },
+            "ephemeralMounts": { "type": "object", "description": "Previous and new Firecracker tmpfs mounts, with paths, sizes in MiB and modes." },
             "limits": {
                 "type": "object",
                 "additionalProperties": false,
@@ -8347,18 +8363,9 @@ fn service_update_params_base() -> Value {
                 "type": "boolean",
                 "const": true
             },
-            "workload": {
-                "additionalProperties": false,
-                "description": "For a Firecracker app, action_propose fills this in: the app's stable ID and the image the update starts, so the owner's card binds that app and that image and only the owner's passkey approves it. A caller never states it. A card for an app removed and made again under the same name is refused.",
-                "properties": {
-                    "id": {"maxLength": 128, "minLength": 1, "type": "string"},
-                    "image": {"maxLength": 512, "minLength": 1, "type": "string"}
-                },
-                "required": ["id", "image"],
-                "type": "object"
-            },
+            "workload": workload_binding_schema(),
             "withTemplate": {
-                "description": "Say true to apply these settings from the CURRENT template during the rebuild (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
+                "description": "With a new digest, apply template settings in the same restart. Firecracker apps refresh ephemeral mounts and environment variables naming them. Containers refresh environment, link values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint and /run storage. The owner approves the digest and changes together through action_propose. A failed start restores the old image and settings. Omit or set false to keep the current settings. Incompatible with follow and noNewPrivileges.",
                 "type": "boolean"
             }
         },
