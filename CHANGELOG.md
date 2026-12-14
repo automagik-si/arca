@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.134.0 (2026-12-14)
+
+- fix(provider-gcp): correct Cloud Run discovery and handle disabled APIs (#574)
+
 ## 0.133.1 (2026-12-14)
 
 - feat(ui): add resource costs, providers, GPU controls and absorption plans (#573)
