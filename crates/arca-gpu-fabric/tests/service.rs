@@ -26,7 +26,7 @@ async fn running_service_keeps_admin_local_and_reconciles_without_requests() {
     fs::write(&path,json!({
         "listen":listen,"adminListen":admin_listen,"receiptsPath":scratch.join("receipts"),
         "tier0":{"provider":"owned","endpoint":endpoint},
-        "tier1":{"provider":"mock","mockRunning":true,"instanceId":"test","dphUsd":1.0,"endpoint":format!("{endpoint}/unhealthy")},
+        "tier1":{"provider":"mock","mockRunning":true,"instanceId":"test","dphUsd":0.0,"endpoint":format!("{endpoint}/unhealthy")},
         "policy":{"reconcileIntervalS":1,"zombieGraceS":2,"bootGraceS":0}
     }).to_string()).unwrap();
     let cfg = Config::load(path.to_str().unwrap()).unwrap();
@@ -49,6 +49,11 @@ async fn running_service_keeps_admin_local_and_reconciles_without_requests() {
     })
     .await
     .unwrap();
+    assert_eq!(last["budget"]["daily_budget_micros"], 0);
+    assert_eq!(last["budget"]["blocked"], true);
+    assert_eq!(last["tier1"]["lease_ttl_s"], 7200);
+    assert_eq!(last["tier1"]["stopped_disk_ttl_s"], 7200);
+    assert_eq!(last["tier1"]["pinned"], false);
     assert_eq!(last["generation"], 0);
     assert_eq!(last["estimated_dph_usd"], 0.0);
     assert_eq!(last["recent_receipts"][0]["event"], "zombie_auto_stopped");
