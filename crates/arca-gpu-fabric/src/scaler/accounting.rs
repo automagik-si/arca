@@ -115,7 +115,7 @@ impl State {
                 m.stopped = None;
                 "rental_deleted"
             }
-            ProviderStatus::Stopped | ProviderStatus::Exited => {
+            ProviderStatus::Stopped | ProviderStatus::Exited if r.kind != Kind::Verda => {
                 if m.stopped.is_some() || (r.kind == Kind::CloudRun && m.lease.is_none()) {
                     return;
                 }

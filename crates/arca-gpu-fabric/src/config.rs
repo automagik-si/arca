@@ -280,7 +280,7 @@ pub(crate) fn separate_files<'a>(
 
 // Round the decimal representation once at the configuration boundary.
 // Parsing the fixed-point digits also checks the upper bound without a lossy cast.
-fn micros(usd: f64) -> Result<u64> {
+pub(crate) fn micros(usd: f64) -> Result<u64> {
     if !usd.is_finite() || usd < 0.0 {
         return Err("invalid USD amount");
     }
@@ -407,10 +407,10 @@ impl Slot {
         if self.mock_running && self.provider != Kind::Mock {
             return Err("mockRunning requires a mock provider");
         }
+        if matches!(self.provider, Kind::Vast | Kind::Verda) && self.dph_usd <= 0.0 {
+            return Err("Vast and Verda require positive dphUsd");
+        }
         if self.provider == Kind::Verda {
-            if self.dph_usd <= 0.0 {
-                return Err("Verda requires positive dphUsd");
-            }
             let d = self
                 .deployment
                 .as_ref()

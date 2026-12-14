@@ -448,13 +448,13 @@ async fn ambiguous_sleep_recycles_vast_if_wake_or_readiness_never_recovers() {
                 async { StatusCode::OK }
             })
         )).await;
-        let slot = json!({"provider":"vast","endpoint":endpoint,"instanceId":"42","apiBase":api,
+        let slot = json!({"provider":"vast","dphUsd":1.0,"endpoint":endpoint,"instanceId":"42","apiBase":api,
             "tokenFile":dir.credential(),"sleepModeEnabled":true,"devSleepUrl":endpoint});
         let f = fabric(
             &dir,
             &floor,
             slot,
-            json!({"softSleepIdleS":2,"idleStopS":60,
+            json!({"dailyBudgetUsd":10,"softSleepIdleS":2,"idleStopS":60,
             "bootGraceS":0,"schedulingTimeoutS":6,"zombieGraceS":0}),
             None,
         )
@@ -478,7 +478,7 @@ async fn ambiguous_sleep_recycles_vast_if_wake_or_readiness_never_recovers() {
         let status = f.status();
         assert_eq!(status["tier1"]["state"], "stopping");
         assert_eq!(status["tier1"]["billable"], true);
-        assert_eq!(status["recent_receipts"], json!([]));
+        assert!(events(&status, "sleep_recovery_stopped").is_empty());
 
         stopped.store(true, SeqCst);
         step(&f, false).await;
@@ -486,7 +486,7 @@ async fn ambiguous_sleep_recycles_vast_if_wake_or_readiness_never_recovers() {
         assert_eq!(status["tier1"]["state"], "stopped");
         assert_eq!(status["tier1"]["billable"], false);
         assert_eq!(status["estimated_dph_usd"], 0.0);
-        let receipt = &status["recent_receipts"][0];
+        let receipt = events(&status, "sleep_recovery_stopped")[0];
         assert_eq!(receipt["event"], "sleep_recovery_stopped");
         assert_eq!(receipt["billable"], false);
         assert_eq!(receipt["saved_dph_usd"], 1.0);
@@ -498,7 +498,7 @@ async fn ambiguous_sleep_recycles_vast_if_wake_or_readiness_never_recovers() {
         drop(f);
         let journal = fs::read_to_string(dir.0.join("journal")).unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(journal.trim()).unwrap(),
+            serde_json::from_str::<Value>(journal.lines().last().unwrap()).unwrap(),
             *receipt
         );
     }
@@ -593,7 +593,7 @@ async fn scheduling_vast_slot_is_stopped_before_fallback_wakes() {
             s.1.push(requested.into());s.0=match requested {"running"=>"scheduling","stopped"=>"stopped",_=>panic!("unexpected action")}.into();
             StatusCode::OK
         }}))).await;
-    let slot = json!({"provider":"vast","endpoint":floor,"instanceId":"42","apiBase":format!("{api}/api/v0"),"tokenFile":dir.credential()});
+    let slot = json!({"provider":"vast","dphUsd":1.0,"endpoint":floor,"instanceId":"42","apiBase":format!("{api}/api/v0"),"tokenFile":dir.credential()});
     let f = fabric(
         &dir,
         &floor,
@@ -889,7 +889,7 @@ async fn a_delayed_stopped_inspection_cannot_overwrite_a_new_generation() {
         }),
     ))
     .await;
-    let f=fabric(&dir,&floor,json!({"provider":"vast","endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()}),json!({}),None).await;
+    let f=fabric(&dir,&floor,json!({"provider":"vast","dphUsd":1.0,"endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()}),json!({"dailyBudgetUsd":10}),None).await;
     elapsed(1).await;
     let worker = f.clone();
     let inspect = tokio::spawn(async move {
@@ -915,7 +915,7 @@ async fn restart_adopts_a_scheduling_rental_without_issuing_start() {
         }}).put(move|Json(body):Json<Value>|{let flag=write.clone();async move{
             assert_eq!(body,json!({"state":"stopped"}));flag.store(true,SeqCst);
         }}))).await;
-    let slot = json!({"provider":"vast","instanceId":"42","endpoint":floor,"tokenFile":dir.credential(),"apiBase":api});
+    let slot = json!({"provider":"vast","dphUsd":1.0,"instanceId":"42","endpoint":floor,"tokenFile":dir.credential(),"apiBase":api});
     let f = fabric(
         &dir,
         &floor,
@@ -981,8 +981,8 @@ async fn vast_contract_readback_is_required_to_clear_billing() {
         }),
     ))
     .await;
-    let slot = json!({"provider":"vast","endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()});
-    let f = fabric(&dir, &floor, slot, json!({}), None).await;
+    let slot = json!({"provider":"vast","dphUsd":1.0,"endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()});
+    let f = fabric(&dir, &floor, slot, json!({"dailyBudgetUsd":10}), None).await;
     for (data, billable) in [
         (
             json!({"actual_status":"offline","cur_state":"running","intended_status":"stopped"}),
@@ -1048,7 +1048,16 @@ async fn vast_contract_readback_is_required_to_clear_billing() {
             "nullable fields {mask}"
         );
     }
-    assert_eq!(f.status()["recent_receipts"], json!([]));
+    assert!(
+        f.status()["recent_receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| matches!(
+                r["event"].as_str(),
+                Some("lease_started" | "rental_stopped" | "spend_tick")
+            ))
+    );
 }
 
 #[tokio::test]
@@ -1146,7 +1155,7 @@ async fn shared_inspection_budget_honors_retry_after_and_transient_backoff() {
         }),
     ))
     .await;
-    let primary = json!({"provider":"vast","endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()});
+    let primary = json!({"provider":"vast","dphUsd":1.0,"endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()});
     let mut fallback = primary.clone();
     fallback["instanceId"] = json!("43");
     let f = fabric(&dir, &floor, primary, json!({}), Some(fallback)).await;
@@ -1204,7 +1213,7 @@ async fn late_demand_during_idle_inspection_keeps_warm_rental() {
         ),
     )
     .await;
-    let f=fabric(&dir,&floor,json!({"provider":"vast","endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()}),json!({"idleStopS":3,"drainGraceS":0}),None).await;
+    let f=fabric(&dir,&floor,json!({"provider":"vast","dphUsd":1.0,"endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()}),json!({"dailyBudgetUsd":10,"idleStopS":3,"drainGraceS":0}),None).await;
     elapsed(2).await;
     step(&f, true).await;
     elapsed(4).await;
@@ -1247,8 +1256,15 @@ async fn scheduling_during_a_burst_lease_defers_stop_until_release() {
         ),
     )
     .await;
-    let slot = json!({"provider":"vast","endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()});
-    let f = fabric(&dir, &floor, slot, json!({"schedulingTimeoutS":2}), None).await;
+    let slot = json!({"provider":"vast","dphUsd":1.0,"endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()});
+    let f = fabric(
+        &dir,
+        &floor,
+        slot,
+        json!({"dailyBudgetUsd":10,"schedulingTimeoutS":2}),
+        None,
+    )
+    .await;
     elapsed(2).await;
     step(&f, true).await;
     let lease = f.admit(false);
@@ -1266,10 +1282,7 @@ async fn scheduling_during_a_burst_lease_defers_stop_until_release() {
         elapsed(3).await;
         step(&f, true).await;
     }
-    assert_eq!(
-        f.status()["recent_receipts"][0]["event"],
-        "slot_unschedulable"
-    );
+    assert_eq!(events(&f.status(), "slot_unschedulable").len(), 1);
 }
 
 #[tokio::test]
@@ -1281,7 +1294,7 @@ async fn wake_reconciles_rejected_and_unacknowledged_start_before_retry() {
     let api=server(Router::new().route("/instances/42/",get(move || {
         let running=read.load(SeqCst)>=2; async move { Json(json!({"cur_state":if running {"running"} else {"stopped"},"actual_status":if running {"running"} else {"exited"}})) }
     }).put(move || { write.fetch_add(1,SeqCst); async {StatusCode::BAD_GATEWAY} }))).await;
-    let f=fabric(&dir,&floor,json!({"provider":"vast","endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()}),json!({}),None).await;
+    let f=fabric(&dir,&floor,json!({"provider":"vast","dphUsd":1.0,"endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()}),json!({"dailyBudgetUsd":10}),None).await;
     drop(f.admit(true));
     for _ in 0..6 {
         elapsed(5).await;
@@ -1488,8 +1501,7 @@ fn config_preflights_private_paths_identities_rates_and_control_targets() {
     let dir = Scratch::new();
     let credential = dir.credential();
     let endpoint = "http://127.0.0.1:8080";
-    let primary =
-        json!({"provider":"vast","instanceId":"42","endpoint":endpoint,"tokenFile":credential});
+    let primary = json!({"provider":"vast","dphUsd":1.0,"instanceId":"42","endpoint":endpoint,"tokenFile":credential});
     let mut cfg = json!({"listen":"127.0.0.1:0","receiptsPath":dir.0.join("journal"),
         "tier0":{"provider":"owned","endpoint":endpoint},"tier1":primary,"fallback":primary});
     let validate = |v: &Value| {
@@ -1561,8 +1573,15 @@ async fn recovered_scheduling_cancels_first_stop() {
         ),
     )
     .await;
-    let slot = json!({"provider":"vast","endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()});
-    let f = fabric(&dir, &floor, slot, json!({"schedulingTimeoutS":1}), None).await;
+    let slot = json!({"provider":"vast","dphUsd":1.0,"endpoint":floor,"instanceId":"42","apiBase":api,"tokenFile":dir.credential()});
+    let f = fabric(
+        &dir,
+        &floor,
+        slot,
+        json!({"dailyBudgetUsd":10,"schedulingTimeoutS":1}),
+        None,
+    )
+    .await;
     step(&f, false).await;
     assert_eq!(f.status()["tier1"]["state"], "stopping");
     running.store(true, SeqCst);
@@ -1597,7 +1616,7 @@ async fn independent_control_scopes_and_target_failures_allow_fallback_inspectio
         } else {
             server(Router::new().route("/instances/43/", fallback_route)).await
         };
-        let slot = |id, base| json!({"provider":"vast","endpoint":floor,"instanceId":id,"apiBase":base,"tokenFile":dir.credential()});
+        let slot = |id, base| json!({"provider":"vast","dphUsd":1.0,"endpoint":floor,"instanceId":id,"apiBase":base,"tokenFile":dir.credential()});
         let f = fabric(
             &dir,
             &floor,
@@ -1930,7 +1949,7 @@ async fn floor_serves_inference_while_initial_provider_read_is_pending() {
         .local_addr()
         .unwrap();
     let cfg:Config=serde_json::from_value(json!({"listen":addr,"receiptsPath":dir.0.join("journal"),
-        "tier0":{"provider":"owned","endpoint":floor},"tier1":{"provider":"vast","apiBase":api,"instanceId":"42",
+        "tier0":{"provider":"owned","endpoint":floor},"tier1":{"provider":"vast","dphUsd":1.0,"apiBase":api,"instanceId":"42",
         "tokenFile":dir.credential(),"endpoint":floor}})).unwrap();
     let service = tokio::spawn(crate::serve(cfg));
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -1956,6 +1975,7 @@ async fn floor_serves_inference_while_initial_provider_read_is_pending() {
 #[derive(Default)]
 struct VastFixture {
     running: AtomicBool,
+    prices: Mutex<(Option<f64>, Option<f64>)>,
     absent: AtomicBool,
     starts: AtomicUsize,
     deletes: AtomicUsize,
@@ -1979,7 +1999,14 @@ async fn paid_vast(dir: &Scratch, endpoint: &str, running: bool) -> (Value, Arc<
                 } else {
                     StatusCode::OK
                 };
-                async move { (code, Json(json!({"actual_status":state,"cur_state":state}))) }
+                let (compute, storage) = *read.prices.lock().unwrap();
+                async move {
+                    (
+                        code,
+                        Json(json!({"actual_status":state,"cur_state":state,
+                        "dph_base":compute,"storage_cost":storage})),
+                    )
+                }
             })
             .put(move |Json(body): Json<Value>| {
                 assert_eq!(body, json!({"state":"running"}));
@@ -2002,6 +2029,63 @@ async fn paid_vast(dir: &Scratch, endpoint: &str, running: bool) -> (Value, Arc<
 }
 
 #[tokio::test]
+async fn vast_requires_positive_compute_with_or_without_paid_storage() {
+    let dir = Scratch::new();
+    let floor = ok_server().await;
+    let (mut slot, _) = paid_vast(&dir, &floor, false).await;
+    slot.as_object_mut().unwrap().remove("dphUsd");
+    let validate = |slot: &Value| {
+        let cfg: Config = serde_json::from_value(json!({"listen":"127.0.0.1:0",
+            "receiptsPath":dir.0.join("journal"),"tier0":{"provider":"owned","endpoint":floor},
+            "tier1":slot}))
+        .unwrap();
+        cfg.validate_service()
+    };
+    assert!(validate(&slot).is_err());
+    slot["storageDphUsd"] = json!(0.1);
+    slot["dphUsd"] = json!(0.0);
+    assert!(validate(&slot).is_err());
+    slot["dphUsd"] = json!(0.0036);
+    assert!(validate(&slot).is_ok());
+}
+
+#[tokio::test]
+async fn vast_accrues_the_higher_rate_until_compute_or_disk_expiry() {
+    let floor = ok_server().await;
+    for (running, event, initial, floor_rate, raised) in [
+        (true, "lease_expired_destroyed", 4, 2, 6),
+        (false, "stopped_disk_auto_destroyed", 5, 3, 7),
+    ] {
+        let dir = Scratch::new();
+        let (mut slot, api) = paid_vast(&dir, &floor, running).await;
+        slot["dphUsd"] = json!(0.0072);
+        slot["storageDphUsd"] = json!(0.0108);
+        *api.prices.lock().unwrap() = (Some(0.0144), Some(0.018));
+        let policy = json!({"dailyBudgetUsd":1,"leaseTtlS":3,"stoppedDiskTtlS":3});
+        let f = fabric(&dir, &floor, slot, policy, None).await;
+        *api.prices.lock().unwrap() = (Some(0.0036), Some(0.0036));
+        step(&f, true).await;
+        assert_eq!(f.status()["budget"]["run_spent_micros"], initial);
+        *api.prices.lock().unwrap() = (Some(0.0216), Some(0.0252));
+        step(&f, true).await;
+        assert_eq!(
+            f.status()["budget"]["run_spent_micros"],
+            initial + floor_rate
+        );
+        assert_eq!(api.deletes.load(SeqCst), 0);
+        step(&f, true).await;
+        assert_eq!(
+            f.status()["budget"]["run_spent_micros"],
+            initial + floor_rate + raised
+        );
+        assert_eq!(api.deletes.load(SeqCst), 1);
+        api.absent.store(true, SeqCst);
+        step(&f, false).await;
+        assert_eq!(events(&f.status(), event).len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn zero_budget_deduplicates_blocked_demand_and_keeps_the_floor_available() {
     let dir = Scratch::new();
     let floor = server(
@@ -2011,7 +2095,10 @@ async fn zero_budget_deduplicates_blocked_demand_and_keeps_the_floor_available()
     )
     .await;
     let (slot, api) = paid_vast(&dir, &floor, false).await;
+    *api.prices.lock().unwrap() = (Some(1.0), None);
     let f = fabric(&dir, &floor, slot.clone(), json!({}), None).await;
+    assert_eq!(f.status()["budget"]["daily_budget_micros"], 0);
+    assert_eq!(f.status()["tier1"]["state"], "stopped");
     let gateway = server(inference_router(f.clone(), true)).await;
     for _ in 0..3 {
         let response = f
@@ -2124,6 +2211,85 @@ async fn disk_expiry_honors_pin_and_dry_run_and_survives_restart() {
             step(&f, true).await;
             assert_eq!(events(&f.status(), "stopped_disk_auto_destroyed").len(), 1);
         }
+    }
+}
+
+#[tokio::test]
+async fn verda_offline_compute_stays_billable_until_budget_or_six_hour_deletion() {
+    let floor = ok_server().await;
+    let id = "00000000-0000-4000-8000-000000000001";
+    for (status, pinned, exhaust) in [
+        ("offline", false, true),
+        ("offline", true, true),
+        ("stopped", false, false),
+        ("stopped", true, true),
+        ("shutdown", false, false),
+        ("exited", true, false),
+    ] {
+        let dir = Scratch::new();
+        let deleted = Arc::new(AtomicBool::new(false));
+        let (read, write) = (deleted.clone(), deleted.clone());
+        let api = server(
+            Router::new().route(
+                "/instances",
+                get(move || {
+                    let listing = if read.load(SeqCst) {
+                        json!([])
+                    } else {
+                        json!([{"id":id,"os_volume_id":"volume","status":status}])
+                    };
+                    async move { Json(listing) }
+                })
+                .put(move |Json(body): Json<Value>| {
+                    assert_eq!(body["action"], "delete");
+                    assert_eq!(body["id"], id);
+                    write.store(true, SeqCst);
+                    async { StatusCode::ACCEPTED }
+                }),
+            ),
+        )
+        .await;
+        let mut slot = json!({"provider":"verda","instanceId":id,"endpoint":floor,
+            "dphUsd":0.0036,"tokenFile":dir.credential(),"apiBase":api,
+            "deployment":{"osVolumeId":"volume","instanceType":"gpu","locationCode":"zone","hostname":"burst"}});
+        if pinned {
+            slot["pinned"] = json!(true);
+            slot["pinReason"] = json!("keep warm");
+        }
+        let mut policy = json!({"dailyBudgetUsd":1,"leaseTtlS":21600,"idleStopS":30000});
+        if exhaust {
+            policy["perRunBudgetUsd"] = json!(0.000002);
+        }
+        let f = fabric(&dir, &floor, slot, policy, None).await;
+        let start = f.status()["tier1"]["lease_started_utc"].clone();
+        assert!(start.is_string());
+        step(&f, true).await;
+        step(&f, true).await;
+        let snapshot = f.status();
+        assert_eq!(snapshot["tier1"]["lease_started_utc"], start);
+        assert!(snapshot["tier1"]["stopped_since_utc"].is_null());
+        assert_eq!(snapshot["budget"]["run_spent_micros"], 2);
+        assert_eq!(events(&snapshot, "spend_tick")[0]["compute_micros"], 1);
+        assert_eq!(snapshot["budget"]["blocked"], exhaust);
+        assert_eq!(
+            events(&snapshot, "budget_exhausted_pinned_alert").len(),
+            usize::from(pinned && exhaust)
+        );
+        let event = if exhaust && !pinned {
+            "budget_exhausted_destroyed"
+        } else {
+            elapsed(21600 - 2 - 1).await; // One second before the hard cap.
+            f.tick(0, false).await.unwrap();
+            assert!(!deleted.load(SeqCst));
+            step(&f, true).await;
+            assert_eq!(f.status()["budget"]["run_spent_micros"], 21600);
+            "lease_expired_destroyed"
+        };
+        assert!(deleted.load(SeqCst));
+        assert_eq!(f.status()["tier1"]["lease_started_utc"], start);
+        step(&f, false).await;
+        assert!(f.status()["tier1"]["lease_started_utc"].is_null());
+        assert_eq!(events(&f.status(), event).len(), 1);
     }
 }
 

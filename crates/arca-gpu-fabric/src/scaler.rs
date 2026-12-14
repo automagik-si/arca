@@ -3,7 +3,7 @@ mod accounting;
 use crate::{
     Config, Result,
     budget::{Budget, Meter, Time},
-    config::{Kind, Slot},
+    config::{Kind, Slot, micros as usd_to_micros},
     journal::Journal,
     provider::{InspectOutcome, Inspection, Provider, ProviderStatus, StartOutcome},
 };
@@ -144,6 +144,21 @@ impl Rental {
         self.failed_since = None;
         self.failures = 0;
         self.dry_reported = false;
+    }
+    fn update_vast_rates(&mut self, slot: &Slot, info: &Inspection) {
+        if self.kind != Kind::Vast {
+            return;
+        }
+        // An out-of-range quote must exhaust credit rather than drop the charge.
+        let update = |rate: &mut u64, configured: f64, live: f64| {
+            if live.is_finite() && live > 0.0 {
+                *rate = usd_to_micros(configured.max(live)).unwrap_or(u64::MAX);
+            }
+        };
+        update(&mut self.compute, slot.dph_usd, info.rate);
+        if let Some(storage) = info.storage_cost {
+            update(&mut self.storage, slot.storage_dph_usd, storage);
+        }
     }
     fn record_identity(&mut self, info: &Inspection) {
         if self.receipt_id != "burst-slot" {
@@ -569,6 +584,7 @@ impl Fabric {
                 provider.inspect(self.slot(idx), None, None).await
             {
                 let mut s = self.lock();
+                s.rentals[idx].update_vast_rates(self.slot(idx), &info);
                 s.account();
                 s.observe(idx, info.status);
                 let r = &mut s.rentals[idx];
@@ -720,6 +736,7 @@ impl Fabric {
                 }
                 return Ok(true);
             }
+            s.rentals[idx].update_vast_rates(slot, &info);
             s.account();
             // A stopped/absent read can lag an acknowledged or ambiguous start.
             let pending = matches!(phase, Phase::CreatePending { .. })
