@@ -57,6 +57,8 @@ impl State {
         if let Some(name) = window {
             receipt["window"] = json!(name);
         }
+        let r = &mut self.rentals[idx];
+        r.recorded_unconfirmed = r.meter.unconfirmed_start;
         self.publish(receipt);
     }
 
@@ -78,6 +80,16 @@ impl State {
             if pending.total() > 0 {
                 self.record(idx, "spend_tick", at, pending, None, None);
             }
+        }
+    }
+
+    // Persist a confirmed start at once, even if its charge still rounds to zero.
+    // A restart would otherwise distrust stopped reads and delete a stopped rental.
+    pub(super) fn record_confirmation(&mut self, idx: usize) {
+        let r = &mut self.rentals[idx];
+        if r.recorded_unconfirmed && !r.meter.unconfirmed_start {
+            let pending = std::mem::take(&mut r.pending);
+            self.record(idx, "spend_tick", self.budget.now, pending, None, None);
         }
     }
 

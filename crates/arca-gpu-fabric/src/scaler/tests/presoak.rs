@@ -238,7 +238,7 @@ async fn unreadable_rental_clock_fails_preflight_and_blocks_paid_wakes() {
 }
 
 struct StartFixture {
-    reply: Option<StatusCode>,
+    reply: Mutex<Option<StatusCode>>,
     record: Mutex<Value>,
     starts: AtomicUsize,
     deletes: AtomicUsize,
@@ -246,7 +246,7 @@ struct StartFixture {
 
 async fn ambiguous_vast(reply: Option<StatusCode>) -> (String, Arc<StartFixture>) {
     let fixture = Arc::new(StartFixture {
-        reply,
+        reply: Mutex::new(reply),
         record: Mutex::new(json!({"actual_status":"stopped","cur_state":"stopped"})),
         starts: AtomicUsize::new(0),
         deletes: AtomicUsize::new(0),
@@ -261,7 +261,7 @@ async fn ambiguous_vast(reply: Option<StatusCode>) -> (String, Arc<StartFixture>
             })
             .put(move || {
                 start.starts.fetch_add(1, SeqCst);
-                let reply = start.reply;
+                let reply = *start.reply.lock().unwrap();
                 async move {
                     match reply {
                         Some(status) => status,
@@ -339,6 +339,13 @@ async fn ambiguous_vast_lease_ends_only_after_repeated_stopped_reads() {
     assert!(f.status()["tier1"]["stopped_since_utc"].is_string());
     assert_eq!(fixture.starts.load(SeqCst), 1);
     assert_eq!(fixture.deletes.load(SeqCst), 0);
+    drop(f);
+    wait_journal_closed(&dir.0.join("journal"));
+    // The closing receipt also carries the settled start, so nothing follows it.
+    let written = receipts(&dir);
+    let last = written.last().unwrap();
+    assert_eq!(last["event"], "rental_stopped");
+    assert_eq!(last["unconfirmed_start"], false);
 }
 
 #[tokio::test]
@@ -471,6 +478,70 @@ async fn a_confirmed_vast_start_is_no_longer_protected_after_a_restart() {
     let f = fabric(&dir, &floor, slot, policy, None).await;
     assert!(f.status()["tier1"]["lease_started_utc"].is_null());
     assert_eq!(f.status()["tier1"]["billable"], false);
+}
+
+#[tokio::test]
+async fn a_confirmed_start_is_recorded_once_and_before_any_flush() {
+    let floor = ok_server().await;
+    for confirmation in ["running read", "acknowledged retry", "read after restart"] {
+        let dir = Scratch::new();
+        let (api, fixture) = ambiguous_vast(Some(StatusCode::BAD_GATEWAY)).await;
+        // A tenth of a micro per second, so every charge in this test rounds to zero.
+        let slot = json!({"provider":"vast","dphUsd":0.00036,"endpoint":floor,"instanceId":"42",
+            "apiBase":api,"tokenFile":dir.credential(),"pinned":true,"pinReason":"kept"});
+        let policy = json!({"dailyBudgetUsd":1,"leaseTtlS":20});
+        let restart = || fabric(&dir, &floor, slot.clone(), policy.clone(), None);
+        let mut f = restart().await;
+        drop(f.admit(true));
+        step(&f, false).await;
+        assert!(f.lock().rentals[0].meter.unconfirmed_start);
+        if confirmation == "acknowledged retry" {
+            *fixture.reply.lock().unwrap() = Some(StatusCode::OK);
+            while fixture.starts.load(SeqCst) < 2 {
+                step(&f, false).await;
+            }
+            assert!(!f.lock().rentals[0].recorded_unconfirmed);
+        }
+        *fixture.record.lock().unwrap() = json!({"actual_status":"running","cur_state":"running"});
+        if confirmation == "read after restart" {
+            drop(f);
+            wait_journal_closed(&dir.0.join("journal"));
+            f = restart().await;
+            assert!(!f.lock().rentals[0].recorded_unconfirmed);
+        }
+        // Later running reads, with or without the periodic flush, add nothing.
+        for watchdog in [false, true, true, true] {
+            step(&f, watchdog).await;
+            assert!(!f.lock().rentals[0].recorded_unconfirmed);
+        }
+        assert_eq!(f.status()["budget"]["run_spent_micros"], 0);
+        drop(f);
+        wait_journal_closed(&dir.0.join("journal"));
+        let written = receipts(&dir);
+        let transitions: Vec<_> = written
+            .iter()
+            .map(|r| (r["event"].as_str().unwrap(), r["unconfirmed_start"] == true))
+            .collect();
+        assert_eq!(
+            transitions,
+            [
+                ("rental_stopped", false),
+                ("lease_started", true),
+                ("spend_tick", false)
+            ],
+            "{confirmation}"
+        );
+
+        // The pinned rental was then stopped on purpose. Its old lease must not delete it.
+        *fixture.record.lock().unwrap() = json!({"actual_status":"stopped","cur_state":"stopped"});
+        let f = restart().await;
+        assert!(f.status()["tier1"]["lease_started_utc"].is_null());
+        elapsed(20).await;
+        for _ in 0..3 {
+            step(&f, true).await;
+        }
+        assert_eq!(fixture.deletes.load(SeqCst), 0, "{confirmation}");
+    }
 }
 
 #[tokio::test]
@@ -723,6 +794,111 @@ async fn a_ready_fallback_serves_its_own_model_beside_the_primary() {
     assert!(f.route(Some("floor"), true).unwrap().floor());
     assert!(f.models().contains("spare"));
     assert!(f.lock().rentals[0].phase == Phase::Stopped);
+}
+
+#[tokio::test]
+async fn waking_the_fallback_never_strands_a_pending_primary_create() {
+    let floor = ok_server().await;
+    let serving = |model: &'static str| {
+        server(
+            Router::new()
+                .route("/health", get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/models",
+                    get(move || async move { Json(json!({"data":[{"id":model}]})) }),
+                ),
+        )
+    };
+    let (large, spare) = (serving("large").await, serving("spare").await);
+    // The fallback wakes while the create is in flight, or after its reply was lost.
+    for in_flight in [true, false] {
+        let dir = Scratch::new();
+        let markers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let visible = Arc::new(AtomicBool::new(false));
+        let (submitted, reply) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (read, shown, write) = (markers.clone(), visible.clone(), markers.clone());
+        let (arrived, release) = (submitted.clone(), reply.clone());
+        let api = server(
+            Router::new().route(
+                "/instances",
+                get(move || {
+                    let records = if shown.load(SeqCst) {
+                        json!([{"id":"00000000-0000-4000-8000-000000000002","os_volume_id":"volume",
+                            "description":read.lock().unwrap()[0],"status":"running"}])
+                    } else {
+                        json!([])
+                    };
+                    async move { Json(records) }
+                })
+                .post(move |Json(body): Json<Value>| {
+                    let marker = body["description"].as_str().unwrap().to_owned();
+                    write.lock().unwrap().push(marker);
+                    let (arrived, release) = (arrived.clone(), release.clone());
+                    async move {
+                        arrived.notify_one();
+                        release.notified().await;
+                        StatusCode::BAD_GATEWAY
+                    }
+                }),
+            ),
+        )
+        .await;
+        // One thousand micros per second each.
+        let primary = json!({"provider":"verda","instanceId":"00000000-0000-4000-8000-000000000001",
+            "endpoint":large,"model":"large","dphUsd":3.6,"leaseTtlS":600,
+            "tokenFile":dir.credential(),"apiBase":api,"deployment":{"osVolumeId":"volume",
+            "instanceType":"gpu","locationCode":"zone","hostname":"burst"}});
+        let fallback = json!({"provider":"mock","instanceId":"alternative","endpoint":spare,
+            "model":"spare","dphUsd":3.6,"leaseTtlS":60});
+        let policy = json!({"dailyBudgetUsd":0.3,"createReconcileS":15});
+        let f = fabric(&dir, &floor, primary, policy, Some(fallback)).await;
+        let wake_fallback = || {
+            drop(f.route(Some("spare"), true));
+            assert_eq!(f.status()["generation"], 2);
+        };
+        drop(f.route(Some("large"), true));
+        elapsed(1).await;
+        let (ticked, ()) = tokio::join!(f.tick(0, false), async {
+            submitted.notified().await;
+            if in_flight {
+                wake_fallback();
+            }
+            reply.notify_one();
+        });
+        ticked.unwrap();
+        if !in_flight {
+            wake_fallback();
+        }
+        // The create stays invisible for two reads, then shows its original marker.
+        for _ in 0..2 {
+            step(&f, false).await;
+            f.tick(1, false).await.unwrap();
+            assert!(matches!(
+                f.lock().rentals[0].phase,
+                Phase::CreatePending { generation: 1, .. }
+            ));
+        }
+        visible.store(true, SeqCst);
+        for _ in 0..2 {
+            step(&f, false).await;
+        }
+        let marker = format!("fabric-{}-1", f.slot(0).instance_id);
+        assert_eq!(*markers.lock().unwrap(), [marker]);
+        assert_eq!(f.status()["generation"], 2);
+        for (idx, model) in ["large", "spare"].into_iter().enumerate() {
+            assert!(f.lock().rentals[idx].phase == Phase::Ready, "{model}");
+            assert_eq!(f.route(Some(model), false).unwrap().burst, Some(idx));
+        }
+        // Only the fallback reaches its own, shorter lease limit.
+        elapsed(60).await;
+        f.enforce_limits(false);
+        assert!(f.lock().rentals[0].phase == Phase::Ready);
+        assert!(f.lock().rentals[1].phase == Phase::Stopping(Stop::LeaseExpired));
+        // Both rentals then exhaust the budget that they share.
+        elapsed(120).await;
+        f.enforce_limits(false);
+        assert!(f.lock().rentals[0].phase == Phase::Stopping(Stop::BudgetExhausted));
+    }
 }
 
 #[tokio::test]

@@ -52,8 +52,16 @@ enum Phase {
     Stopped,
     Unready,
     Waking,
-    RecoveringSleep { asleep_observed: bool },
-    CreatePending { since: Instant, empty_reads: u32 },
+    RecoveringSleep {
+        asleep_observed: bool,
+    },
+    CreatePending {
+        since: Instant,
+        empty_reads: u32,
+        // The generation in the submitted create marker. Demand for another rental
+        // may advance the shared counter before this create becomes visible.
+        generation: u64,
+    },
     Ready,
     Draining(Instant),
     Terminating(Stop, Instant),
@@ -89,6 +97,8 @@ struct Rental {
     canary: Canary,
     // Consecutive stopped reads of an unconfirmed start, and when they began.
     stopped_reads: Option<(Instant, u32)>,
+    // Whether the last receipt still describes the start as unconfirmed.
+    recorded_unconfirmed: bool,
     reported: Option<Stop>,
     blocked_at: Option<Time>,
     phase: Phase,
@@ -123,6 +133,7 @@ impl Rental {
             paid: slot.paid(),
             compute: slot.compute_micros()?,
             storage: slot.storage_micros()?,
+            recorded_unconfirmed: meter.unconfirmed_start,
             meter,
             pending: Charge::default(),
             canary: Canary::default(),
@@ -721,6 +732,7 @@ impl Fabric {
                 if !unsettled {
                     s.observe(idx, info.status);
                 }
+                s.record_confirmation(idx);
                 let off = info.off(self.slot(idx).provider);
                 let r = &mut s.rentals[idx];
                 r.billable = unsettled || !off;
@@ -891,7 +903,10 @@ impl Fabric {
             return Ok(false);
         }
         let provider = &self.providers[idx];
-        let create_generation = matches!(phase, Phase::CreatePending { .. }).then_some(generation);
+        let create_generation = match phase {
+            Phase::CreatePending { generation, .. } => Some(generation),
+            _ => None,
+        };
         let result = provider
             .inspect(slot, target.as_deref(), create_generation)
             .await;
@@ -939,6 +954,7 @@ impl Fabric {
             {
                 s.observe(idx, info.status);
             }
+            s.record_confirmation(idx);
             let r = &mut s.rentals[idx];
             if phase == Phase::Stopping(Stop::StoppedDisk)
                 && !matches!(
@@ -1015,16 +1031,22 @@ impl Fabric {
                     }
                 }
             }
-            Phase::CreatePending { since, empty_reads }
-                if info.status == ProviderStatus::Deleted =>
-            {
+            Phase::CreatePending {
+                since,
+                empty_reads,
+                generation,
+            } if info.status == ProviderStatus::Deleted => {
                 let mut s = self.lock();
                 let r = &mut s.rentals[idx];
                 let empty_reads = empty_reads.saturating_add(1);
                 r.phase = if empty_reads >= 3 && since.elapsed() >= self.reconcile_window() {
                     Phase::Waking
                 } else {
-                    Phase::CreatePending { since, empty_reads }
+                    Phase::CreatePending {
+                        since,
+                        empty_reads,
+                        generation,
+                    }
                 };
             }
             Phase::CreatePending { .. } => {
@@ -1077,6 +1099,7 @@ impl Fabric {
                     let ambiguous = matches!(outcome, StartOutcome::Ambiguous);
                     s.rentals[idx].unconfirmed(ambiguous && slot.provider == Kind::Vast);
                     s.observe(idx, ProviderStatus::Loading);
+                    s.record_confirmation(idx);
                 }
                 match outcome {
                     Ok(StartOutcome::Acknowledged) => true,
@@ -1088,6 +1111,7 @@ impl Fabric {
                             r.phase = Phase::CreatePending {
                                 since: Instant::now(),
                                 empty_reads: 0,
+                                generation,
                             };
                         }
                         return;
