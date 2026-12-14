@@ -4,6 +4,13 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.136.0 (2026-12-14)
+
+- fix(arca-ui): guard cutover proposals and keep checklist badges aligned (#583)
+- fix(provider-gcp): skip SQL Admin for Cloud Run targets without SQL volumes (#581)
+- fix(provider): raise registry refresh limits to 256 pages and 16 MiB (#579)
+- feat(gpu-fabric): bound paid leases and stopped disks with durable budgets (#577)
+
 ## 0.135.0 (2026-12-14)
 
 - feat(provider-aws): gate native compute lifecycle on passkey approvals (#575)
