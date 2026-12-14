@@ -21,6 +21,7 @@ pub struct Mock {
     pub fault: &'static str,
     pub exchanges: usize,
     pub reads: usize,
+    pub run_paths: Vec<String>,
     pub cached: usize,
     pub requests: usize,
     pub lifecycle: bool,
@@ -159,6 +160,36 @@ fn route(server: &Server, method: Method, uri: Uri, headers: HeaderMap, body: By
         .is_some_and(|q| q.contains("pageToken=second%2Bpage"));
     let n = if next { "b" } else { "a" };
     let facet = path.rsplit('/').next().unwrap();
+    if facet == "services" {
+        state.run_paths.push(path.to_owned());
+    }
+    let denial = match (state.fault, facet) {
+        ("run-disabled" | "both-disabled" | "wrong-status", "services")
+        | ("disabled-child", "users")
+        | ("disabled-required", "firewalls") => Some("SERVICE_DISABLED"),
+        ("sql-disabled" | "both-disabled" | "disabled-with-dependency", "instances")
+            if path.starts_with("/sql/") =>
+        {
+            Some("SERVICE_DISABLED")
+        }
+        ("disabled-later", "services") if next => Some("SERVICE_DISABLED"),
+        ("run-iam", "services") => Some("IAM_PERMISSION_DENIED"),
+        ("sql-iam", "instances") if path.starts_with("/sql/") => Some("IAM_PERMISSION_DENIED"),
+        _ => None,
+    };
+    if let Some(reason) = denial {
+        let status = if state.fault == "wrong-status" {
+            "UNKNOWN"
+        } else {
+            "PERMISSION_DENIED"
+        };
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":{"status":status,"message":CANARY,
+                "details":[{"reason":reason}]}})),
+        )
+            .into_response();
+    }
     if facet == "disks" && next {
         match state.fault {
             "deny" => return denied(),
@@ -196,7 +227,17 @@ fn route(server: &Server, method: Method, uri: Uri, headers: HeaderMap, body: By
         ("empty-sql", "instances") if path.starts_with("/sql/") => json!({}),
         ("empty-children", "databases") => json!({"kind":"sql#databasesList"}),
         ("empty-children", "users") => json!({"kind":"sql#usersList"}),
-        ("empty-children", "services") if path.contains("test-a") => json!({}),
+        ("uppercase", "b") => json!({"items":[{"name":"demo-bucket",
+            "location":"SOUTHAMERICA-EAST1","storageClass":"STANDARD"}]}),
+        ("many-quotas", "regions") => {
+            let quotas: Vec<_> = (0..113)
+                .map(|i| json!({"metric":format!("QUOTA_{i}"),"limit":4,"usage":1}))
+                .collect();
+            let regions: Vec<_> = (0..74)
+                .map(|i| json!({"name":format!("test-{i}"),"quotas":quotas}))
+                .collect();
+            json!({"items":regions})
+        }
         ("null", "services") => json!({"services":null}),
         ("non-array", "b") => json!({"kind":"storage#buckets","items":{}}),
         ("unexpected", "services") => json!({"unknown":[]}),
@@ -253,25 +294,26 @@ fn route(server: &Server, method: Method, uri: Uri, headers: HeaderMap, body: By
             json!({"name":n,"region":region,"databaseVersion":"POSTGRES_16","settings":{"availabilityType":"REGIONAL"}})
         }
         "databases" | "users" => json!({"name":format!("{CANARY}-{n}")}),
-        "locations" => json!({"locationId":region}),
         "services" => {
-            let n = match state.fault {
-                "empty-name" => "",
-                "child-name" => "a/b",
-                _ => n,
+            let regions: &[&str] = match path {
+                "/v2/projects/sample/locations/-/services" => &["a", "b"],
+                "/v2/projects/sample/locations/test-a/services" => &["a"],
+                "/v2/projects/sample/locations/test-b/services" => &["b"],
+                _ => return denied(),
             };
-            let r = if path.contains("test-a") { "a" } else { "b" };
-            json!({"name":format!("projects/sample/locations/test-{r}/services/{n}"),"ingress":"internal",
-                "template":{"scaling":{"minInstanceCount":0,"maxInstanceCount":2},
-                    "containers":[{"resources":{"limits":{"cpu":"1","memory":"2Gi","nvidia.com/gpu":"1"}}}],
-                    "volumes":[{"cloudSqlInstance":{"instances":[format!("sample:test-{r}:{r}")]}}]}})
+            let services: Vec<_> = regions
+                .iter()
+                .filter(|&&r| state.fault != "empty-children" || r != "a")
+                .map(|r| run_service(state.fault, r, n))
+                .collect();
+            json!(services)
         }
         _ => return denied(),
     };
     let mut page = if path.contains("aggregated") {
         json!({"items":{zone:{facet:[row]},"unused":{"warning":{"code":"NO_RESULTS_ON_PAGE"}}}})
-    } else if matches!(facet, "services" | "locations") {
-        json!({facet:[row]})
+    } else if facet == "services" {
+        json!({"services":row})
     } else {
         json!({"items":[row]})
     };
@@ -279,6 +321,33 @@ fn route(server: &Server, method: Method, uri: Uri, headers: HeaderMap, body: By
         page["nextPageToken"] = json!("second+page");
     }
     Json(page).into_response()
+}
+
+fn run_service(fault: &str, region: &str, name: &str) -> Value {
+    let name = match fault {
+        "empty-name" => "",
+        "child-name" => "a/b",
+        _ => name,
+    };
+    let project = match fault {
+        "foreign-run" => "other",
+        "long-number" => &"1".repeat(33),
+        _ if region == "b" => "123456789012",
+        _ => "sample",
+    };
+    let sql = if fault == "foreign-sql" {
+        "other"
+    } else {
+        "sample"
+    };
+    let mut row = json!({"name":format!("projects/{project}/locations/test-{region}/services/{name}"),
+        "ingress":"internal","template":{"scaling":{"minInstanceCount":0,"maxInstanceCount":2},
+        "containers":[{"resources":{"limits":{"cpu":"1","memory":"2Gi","nvidia.com/gpu":"1"}}}]}});
+    if fault != "sql-disabled" {
+        row["template"]["volumes"] = json!([{"cloudSqlInstance":{
+            "instances":[format!("{sql}:test-{region}:{region}")]}}]);
+    }
+    row
 }
 
 pub fn issue_rsa(server: &Server, claims: Value) -> String {

@@ -142,15 +142,17 @@ impl Collection<'_> {
 pub struct Export<'a> {
     http: &'a Http,
     token: &'a str,
+    full_scan: bool,
     pages: usize,
     bytes: usize,
 }
 
 impl<'a> Export<'a> {
-    pub fn new(http: &'a Http, token: &'a str) -> Self {
+    pub fn new(http: &'a Http, token: &'a str, full_scan: bool) -> Self {
         Self {
             http,
             token,
+            full_scan,
             pages: 256,
             bytes: 8 << 20,
         }
@@ -171,7 +173,7 @@ impl<'a> Export<'a> {
         let mut url = base.clone();
         let mut seen = BTreeSet::new();
         let mut rows = Vec::new();
-        for _ in 0..64 {
+        for index in 0..64 {
             self.pages = self.pages.checked_sub(1).ok_or(Failure::Incomplete)?;
             let response = self
                 .http
@@ -181,7 +183,27 @@ impl<'a> Export<'a> {
                 .send()
                 .await
                 .map_err(|_| Failure::Incomplete)?;
-            let (list, size) = body::<ListPage>(response, self.bytes.min(2 << 20)).await?;
+            let limit = self.bytes.min(2 << 20);
+            // A denial after pagination starts, or on a child of a known
+            // instance, cannot establish that the whole facet is empty.
+            if response.status() == 403
+                && self.full_scan
+                && index == 0
+                && matches!(
+                    (service, &collection),
+                    ("run", Collection::Services)
+                        | ("sqladmin", Collection::Sql("sql#instancesList"))
+                )
+            {
+                let (body, size) = bounded_json::<Value>(response, limit).await?;
+                self.bytes -= size;
+                return if service_disabled(&body["error"]) {
+                    Ok(Vec::new())
+                } else {
+                    Err(Failure::Incomplete)
+                };
+            }
+            let (list, size) = body::<ListPage>(response, limit).await?;
             let mut page = Value::Object(list.fields);
             self.bytes = self.bytes.checked_sub(size).ok_or(Failure::Incomplete)?;
             check_page(&page)?;
@@ -215,6 +237,13 @@ impl<'a> Export<'a> {
         }
         Err(Failure::Incomplete)
     }
+}
+
+fn service_disabled(error: &Value) -> bool {
+    error["status"] == "PERMISSION_DENIED"
+        && error["details"]
+            .as_array()
+            .is_some_and(|details| details.iter().any(|d| d["reason"] == "SERVICE_DISABLED"))
 }
 
 fn check_page(page: &Value) -> Result<()> {

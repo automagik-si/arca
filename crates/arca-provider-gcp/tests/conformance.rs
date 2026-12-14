@@ -86,6 +86,113 @@ async fn sealed_provider_discovers_observes_and_quotes() {
 }
 
 #[tokio::test]
+async fn run_lists_all_regions_then_observes_a_numbered_service_regionally() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    let page = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+    let services: Vec<_> = page
+        .resources
+        .iter()
+        .filter(|o| o.key.kind.as_str() == "cloud-run")
+        .collect();
+    let regions: Vec<_> = services.iter().map(|o| o.key.region.as_str()).collect();
+    assert_eq!(regions, ["test-a", "test-a", "test-b", "test-b"]);
+    let service = services[2];
+    let observed = p.observe(&f.ctx, service.key.clone()).await.unwrap();
+    assert_eq!(observed.revision, service.revision);
+    assert_eq!(observed.dependencies, service.dependencies);
+    let wildcard = "/v2/projects/sample/locations/-/services";
+    let regional = "/v2/projects/sample/locations/test-b/services";
+    assert_eq!(
+        f.server.lock().unwrap().run_paths,
+        [wildcard, wildcard, regional, regional]
+    );
+}
+
+#[tokio::test]
+async fn disabled_optional_apis_are_empty_only_during_discovery() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    let page = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+    for (fault, kind) in [
+        ("run-disabled", "cloud-run"),
+        ("sql-disabled", "cloud-sql-shared"),
+        ("sql-disabled", "cloud-run"),
+    ] {
+        let key = page
+            .resources
+            .iter()
+            .find(|o| o.key.kind.as_str() == kind)
+            .unwrap()
+            .key
+            .clone();
+        f.server.lock().unwrap().fault = fault;
+        assert_eq!(p.observe(&f.ctx, key).await, Err(Failure::Incomplete));
+    }
+    for (fault, run_disabled, sql_disabled) in [
+        ("run-disabled", true, false),
+        ("sql-disabled", false, true),
+        ("both-disabled", true, true),
+    ] {
+        f.server.lock().unwrap().fault = fault;
+        let page = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+        assert!(!page.partial && page.next.is_none());
+        let has = |kind| page.resources.iter().any(|o| o.key.kind.as_str() == kind);
+        assert!(has("disk"));
+        assert_eq!(has("cloud-run"), !run_disabled);
+        assert_eq!(has("cloud-sql-shared"), !sql_disabled);
+    }
+}
+
+#[tokio::test]
+async fn bucket_region_matches_lowercase_residency_policy() {
+    let f = Fixture::new().await;
+    f.server.lock().unwrap().fault = "uppercase";
+    let p = f.start().await.unwrap();
+    let page = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+    let bucket = page
+        .resources
+        .iter()
+        .find(|o| o.key.kind.as_str() == "bucket")
+        .unwrap();
+    assert_eq!(bucket.key.region.as_str(), "southamerica-east1");
+    assert!(p.observe(&f.ctx, bucket.key.clone()).await.is_ok());
+}
+
+#[tokio::test]
+async fn regional_quotas_page_in_order_beyond_the_old_node_limit() {
+    let f = Fixture::new().await;
+    f.server.lock().unwrap().fault = "many-quotas";
+    let p = f.start().await.unwrap();
+    let mut page = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+    let snapshot = page.snapshot.clone();
+    let mut keys = Vec::new();
+    loop {
+        assert!(!page.partial);
+        assert_eq!(page.snapshot, snapshot);
+        assert!(page.resources.len() <= 128);
+        keys.extend(page.resources.into_iter().map(|o| o.key));
+        let Some(cursor) = page.next else { break };
+        assert_eq!(keys.len() % 128, 0);
+        page = p
+            .discover(
+                &f.ctx,
+                PageQuery {
+                    snapshot: Some(snapshot.clone()),
+                    cursor: Some(cursor),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(
+        keys.iter().filter(|k| k.kind.as_str() == "quota").count(),
+        74 * 113
+    );
+}
+
+#[tokio::test]
 async fn empty_collections_preserve_the_rest_of_discovery() {
     let f = Fixture::new().await;
     let p = f.start().await.unwrap();
@@ -138,6 +245,16 @@ async fn loss_of_a_page_invalidates_previous_completeness() {
         "missing-scope",
         "empty-name",
         "child-name",
+        "foreign-run",
+        "long-number",
+        "foreign-sql",
+        "run-iam",
+        "sql-iam",
+        "disabled-child",
+        "disabled-later",
+        "disabled-required",
+        "disabled-with-dependency",
+        "wrong-status",
         "foreign-disk",
         "null",
         "non-array",
