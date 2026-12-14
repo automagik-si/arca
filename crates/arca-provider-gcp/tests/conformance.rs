@@ -109,6 +109,67 @@ async fn run_lists_all_regions_then_observes_a_numbered_service_regionally() {
     );
 }
 
+fn run_key(f: &Fixture, name: &str) -> ResourceKey {
+    ResourceKey {
+        scope: f.ctx.scope.clone(),
+        kind: id("cloud-run"),
+        region: id("test-b"),
+        external_id: id(&Digest::of(name.as_bytes()).to_hex()),
+    }
+}
+
+#[tokio::test]
+async fn sql_free_run_skips_disabled_sql_even_with_a_sql_backed_sibling() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    for fault in ["sql-disabled", "mixed-disabled"] {
+        f.server.lock().unwrap().fault = fault;
+        let key = run_key(&f, "b");
+        let observed = p.observe(&f.ctx, key.clone()).await.unwrap();
+        assert_eq!(observed.key, key);
+        assert!(observed.dependencies.is_empty());
+        assert_eq!(f.server.lock().unwrap().sql_reads, 0);
+    }
+}
+
+#[tokio::test]
+async fn sql_backed_run_requires_sql_to_classify_its_dependency() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    let key = run_key(&f, "a");
+    for (fault, kind) in [("", "cloud-sql-shared"), ("empty-children", "cloud-sql")] {
+        f.server.lock().unwrap().fault = fault;
+        let before = f.server.lock().unwrap().sql_reads;
+        let observed = p.observe(&f.ctx, key.clone()).await.unwrap();
+        assert!(f.server.lock().unwrap().sql_reads > before);
+        assert_eq!(observed.dependencies.len(), 1);
+        assert_eq!(observed.dependencies[0].kind, id(kind));
+    }
+    for fault in ["mixed-disabled", "sql-iam", "disabled-child"] {
+        f.server.lock().unwrap().fault = fault;
+        let before = f.server.lock().unwrap().sql_reads;
+        assert_eq!(
+            p.observe(&f.ctx, key.clone()).await,
+            Err(Failure::Incomplete)
+        );
+        assert!(f.server.lock().unwrap().sql_reads > before);
+    }
+}
+
+#[tokio::test]
+async fn regional_run_rejects_wrong_region_and_malformed_siblings_after_the_target() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    for fault in ["wrong-region", "malformed-sibling"] {
+        f.server.lock().unwrap().fault = fault;
+        assert_eq!(
+            p.observe(&f.ctx, run_key(&f, "a")).await,
+            Err(Failure::Incomplete),
+            "{fault}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn disabled_optional_apis_are_empty_only_during_discovery() {
     let f = Fixture::new().await;
@@ -117,7 +178,7 @@ async fn disabled_optional_apis_are_empty_only_during_discovery() {
     for (fault, kind) in [
         ("run-disabled", "cloud-run"),
         ("sql-disabled", "cloud-sql-shared"),
-        ("sql-disabled", "cloud-run"),
+        ("disabled-with-dependency", "cloud-run"),
     ] {
         let key = page
             .resources
@@ -662,6 +723,33 @@ async fn snapshot_cursors_are_scoped_and_never_refetch_a_prefix() {
     assert!(second.next.is_none() && !second.partial);
     assert!(first.resources.last().unwrap().key < second.resources.first().unwrap().key);
     assert_eq!(reads, f.server.lock().unwrap().reads);
+}
+
+#[tokio::test]
+async fn run_observation_checks_rs256_before_exchange_or_inventory_reads() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    let jwt = mock::issue_rsa(&f.server, f.claims.clone());
+    let (message, signature) = jwt.rsplit_once('.').unwrap();
+    let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+    signature[0] ^= 1;
+    f.write(
+        "subject.jwt",
+        &format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)),
+    );
+    let key = run_key(&f, "a");
+    assert_eq!(
+        p.observe(&f.ctx, key.clone()).await,
+        Err(Failure::PolicyDenied)
+    );
+    assert_eq!(f.server.lock().unwrap().exchanges, 0);
+    assert_eq!(f.server.lock().unwrap().reads, 0);
+
+    f.write("subject.jwt", &jwt);
+    assert_eq!(p.observe(&f.ctx, key.clone()).await.unwrap().key, key);
+    assert_eq!(f.server.lock().unwrap().exchanges, 1);
 }
 
 #[tokio::test]

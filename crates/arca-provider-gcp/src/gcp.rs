@@ -196,7 +196,7 @@ impl<'a> Export<'a> {
                 )
             {
                 let (body, size) = bounded_json::<Value>(response, limit).await?;
-                self.bytes -= size;
+                self.bytes = self.bytes.checked_sub(size).ok_or(Failure::Incomplete)?;
                 return if service_disabled(&body["error"]) {
                     Ok(Vec::new())
                 } else {

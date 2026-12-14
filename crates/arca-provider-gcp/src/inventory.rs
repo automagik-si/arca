@@ -203,6 +203,18 @@ impl Graph<'_> {
         self.insert(key, facts, deps)
     }
 
+    async fn load_sql(&mut self, api: &mut Export<'_>) -> Result<()> {
+        let project = self.scope.provider_account.as_str();
+        let base = format!("sql/v1beta4/projects/{project}/instances");
+        for row in api
+            .list("sqladmin", &base, Sql("sql#instancesList"))
+            .await?
+        {
+            self.sql(api, &base, &row).await?;
+        }
+        Ok(())
+    }
+
     async fn sql(&mut self, api: &mut Export<'_>, base: &str, row: &Value) -> Result<()> {
         let name = label(text(row, "name")?)?;
         let region = label(text(row, "region")?)?;
@@ -250,7 +262,12 @@ impl Graph<'_> {
         Ok(())
     }
 
-    fn run(&mut self, requested_region: Option<&str>, row: &Value) -> Result<()> {
+    async fn run(
+        &mut self,
+        api: &mut Export<'_>,
+        target: Option<&ResourceKey>,
+        row: &Value,
+    ) -> Result<()> {
         let parts: Vec<_> = text(row, "name")?.split('/').collect();
         let ["projects", project, "locations", region, "services", name] = parts.as_slice() else {
             return Err(BAD);
@@ -263,7 +280,7 @@ impl Graph<'_> {
         }
         let region = label(region)?;
         let name = label(name)?;
-        if requested_region.is_some_and(|requested| requested != region) {
+        if target.is_some_and(|key| key.region.as_str() != region) {
             return Err(BAD);
         }
         let template = &row["template"];
@@ -276,8 +293,15 @@ impl Graph<'_> {
         if limits.is_empty() {
             return Err(BAD);
         }
+        let key = self.key("cloud-run", region, name)?;
+        let volumes = array(template, "volumes")?;
+        // Discovery already loaded SQL. A regional sibling must still validate,
+        // but only the requested service can require SQL classification.
+        if target == Some(&key) && volumes.iter().any(|v| v.get("cloudSqlInstance").is_some()) {
+            self.load_sql(api).await?;
+        }
         let mut deps = Vec::new();
-        for volume in array(template, "volumes")? {
+        for volume in volumes {
             for sql in array(&volume["cloudSqlInstance"], "instances")? {
                 let parts: Vec<_> = sql.as_str().ok_or(BAD)?.split(':').collect();
                 let [project, loc, db] = parts.as_slice() else {
@@ -297,7 +321,7 @@ impl Graph<'_> {
             }
         }
         self.insert(
-            self.key("cloud-run", region, name)?,
+            key,
             json!({
                 "scaling":row["scaling"],"min":template["scaling"]["minInstanceCount"],
                 "max":template["scaling"]["maxInstanceCount"], "limits":limits,
@@ -358,17 +382,8 @@ pub async fn scan(
             graph.insert(key, facts, vec![])?;
         }
     }
-    if needs(&[
-        "cloud-sql",
-        "cloud-sql-shared",
-        "sql-database",
-        "sql-user",
-        "cloud-run",
-    ]) {
-        let sql = format!("sql/v1beta4/projects/{project}/instances");
-        for row in api.list("sqladmin", &sql, Sql("sql#instancesList")).await? {
-            graph.sql(&mut api, &sql, &row).await?;
-        }
+    if needs(&["cloud-sql", "cloud-sql-shared", "sql-database", "sql-user"]) {
+        graph.load_sql(&mut api).await?;
     }
     if needs(&["quota"]) {
         for row in api
@@ -396,7 +411,7 @@ pub async fn scan(
             region.unwrap_or("-")
         );
         for service in api.list("run", &path, Services).await? {
-            graph.run(region, &service)?;
+            graph.run(&mut api, target, &service).await?;
         }
     }
     let nodes = graph.nodes;
