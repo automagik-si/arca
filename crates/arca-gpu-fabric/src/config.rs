@@ -63,6 +63,13 @@ pub(crate) struct Slot {
     #[serde(default)]
     pub dph_usd: f64,
     #[serde(default)]
+    pub storage_dph_usd: f64,
+    #[serde(default)]
+    pub pinned: bool,
+    pub pin_reason: Option<String>,
+    pub lease_ttl_s: Option<u64>,
+    pub stopped_disk_ttl_s: Option<u64>,
+    #[serde(default)]
     pub mock_running: bool,
     #[serde(default)]
     pub min_instances: u32,
@@ -86,6 +93,11 @@ pub(crate) struct Policy {
     pub response_header_timeout_s: u32,
     pub stream_inactivity_s: u32,
     pub dry_run: bool,
+    pub stopped_disk_ttl_s: u64,
+    pub lease_ttl_s: u64,
+    pub daily_budget_usd: f64,
+    pub weekly_budget_usd: Option<f64>,
+    pub per_run_budget_usd: Option<f64>,
 }
 
 impl Default for Policy {
@@ -106,6 +118,11 @@ impl Default for Policy {
             response_header_timeout_s: 30,
             stream_inactivity_s: 60,
             dry_run: false,
+            stopped_disk_ttl_s: 7200,
+            lease_ttl_s: 7200,
+            daily_budget_usd: 0.0,
+            weekly_budget_usd: None,
+            per_run_budget_usd: None,
         }
     }
 }
@@ -261,7 +278,58 @@ pub(crate) fn separate_files<'a>(
     Ok(())
 }
 
+// Round the decimal representation once at the configuration boundary.
+// Parsing the fixed-point digits also checks the upper bound without a lossy cast.
+pub(crate) fn micros(usd: f64) -> Result<u64> {
+    if !usd.is_finite() || usd < 0.0 {
+        return Err("invalid USD amount");
+    }
+    let decimal = usd.abs().to_string();
+    let (whole, fractional) = decimal.split_once('.').unwrap_or((&decimal, ""));
+    let fraction = format!("{fractional:0<7}");
+    let digits = format!("{whole}{}", &fraction[..6]);
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_add(u64::from(fraction.as_bytes()[6] >= b'5')))
+        .ok_or("USD amount exceeds micros range")
+}
+
+impl Policy {
+    pub fn daily_budget_micros(&self) -> Result<u64> {
+        micros(self.daily_budget_usd)
+    }
+    pub fn weekly_budget_micros(&self) -> Result<u64> {
+        match self.weekly_budget_usd {
+            Some(usd) => micros(usd),
+            None => self
+                .daily_budget_micros()?
+                .checked_mul(7)
+                .ok_or("weekly budget overflow"),
+        }
+    }
+    pub fn per_run_budget_micros(&self) -> Result<Option<u64>> {
+        self.per_run_budget_usd.map(micros).transpose()
+    }
+}
+
 impl Slot {
+    pub fn paid(&self) -> bool {
+        self.provider != Kind::Owned && (self.dph_usd > 0.0 || self.storage_dph_usd > 0.0)
+    }
+    pub fn compute_micros(&self) -> Result<u64> {
+        micros(self.dph_usd)
+    }
+    pub fn storage_micros(&self) -> Result<u64> {
+        micros(self.storage_dph_usd)
+    }
+    pub fn lease_ttl(&self, policy: &Policy) -> u64 {
+        self.lease_ttl_s.unwrap_or(policy.lease_ttl_s)
+    }
+    pub fn disk_ttl(&self, policy: &Policy) -> u64 {
+        self.stopped_disk_ttl_s.unwrap_or(policy.stopped_disk_ttl_s)
+    }
+
     pub(crate) fn api_base(&self) -> Result<String> {
         let raw = self.api_base.as_deref().unwrap_or(match self.provider {
             Kind::Vast => "https://console.vast.ai/api/v0",
@@ -286,10 +354,43 @@ impl Slot {
         if self.sleep_mode_enabled && self.dev_sleep_url.is_none() {
             return Err("sleep mode requires devSleepUrl");
         }
+        if self.pinned != self.pin_reason.is_some()
+            || self.pin_reason.as_ref().is_some_and(|reason| {
+                let lower = reason.to_ascii_lowercase();
+                reason.trim().is_empty()
+                    || reason.len() > 256
+                    || reason.chars().any(char::is_control)
+                    || [
+                        "secret",
+                        "token",
+                        "bearer",
+                        "api_key",
+                        "api-key",
+                        "apikey",
+                        "api key",
+                        "sk-",
+                        "password",
+                        "authorization",
+                        "private key",
+                        "ghp_",
+                        "github_pat_",
+                        "credential",
+                    ]
+                    .iter()
+                    .any(|marker| lower.contains(marker))
+            })
+        {
+            return Err("invalid pin reason");
+        }
+        if self.lease_ttl_s.is_some_and(|s| !(1..=21600).contains(&s))
+            || self.stopped_disk_ttl_s == Some(0)
+        {
+            return Err("invalid rental lifetime");
+        }
+        self.compute_micros()?;
+        self.storage_micros()?;
         if floor != (self.provider == Kind::Owned)
-            || !self.dph_usd.is_finite()
-            || self.dph_usd < 0.0
-            || (floor && self.dph_usd != 0.0)
+            || (floor && (self.dph_usd != 0.0 || self.storage_dph_usd != 0.0))
             || self.min_instances != 0
         {
             return Err("invalid tier provider, rate or minimum instances");
@@ -306,10 +407,10 @@ impl Slot {
         if self.mock_running && self.provider != Kind::Mock {
             return Err("mockRunning requires a mock provider");
         }
+        if matches!(self.provider, Kind::Vast | Kind::Verda) && self.dph_usd <= 0.0 {
+            return Err("Vast and Verda require positive dphUsd");
+        }
         if self.provider == Kind::Verda {
-            if self.dph_usd <= 0.0 {
-                return Err("Verda requires positive dphUsd");
-            }
             let d = self
                 .deployment
                 .as_ref()
@@ -382,7 +483,12 @@ impl Config {
         let slots = std::iter::once(&self.tier1).chain(self.fallback.iter());
         for path in slots.clone().filter_map(|s| s.token_file.as_ref()) {
             let credential = token(path)?;
-            if slots.clone().any(|s| s.instance_id.contains(&credential)) {
+            if slots.clone().chain([&self.tier0]).any(|s| {
+                s.instance_id.contains(&credential)
+                    || s.pin_reason
+                        .as_ref()
+                        .is_some_and(|r| r.contains(&credential))
+            }) {
                 return Err("invalid instance identifier");
             }
         }
@@ -398,7 +504,12 @@ impl Config {
             return Err("fallback requires a distinct instance");
         }
         let p = &self.policy;
-        if p.response_header_timeout_s == 0
+        p.daily_budget_micros()?;
+        p.weekly_budget_micros()?;
+        p.per_run_budget_micros()?;
+        if p.stopped_disk_ttl_s == 0
+            || !(1..=21600).contains(&p.lease_ttl_s)
+            || p.response_header_timeout_s == 0
             || p.stream_inactivity_s == 0
             || p.reconcile_interval_s == 0
             || p.create_reconcile_s == 0
@@ -419,6 +530,23 @@ impl Config {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn decimal_micros_round_once_and_reject_out_of_range_amounts() {
+        assert_eq!(micros(0.00000049), Ok(0));
+        assert_eq!(micros(0.0000005), Ok(1));
+        assert_eq!(micros(1.2345675), Ok(1_234_568));
+        assert_eq!(micros(-0.0), Ok(0));
+        for amount in [f64::MAX, f64::INFINITY, f64::NAN, -1.0] {
+            assert!(micros(amount).is_err());
+        }
+        let policy = Policy {
+            daily_budget_usd: 3e12,
+            ..Policy::default()
+        };
+        assert!(policy.daily_budget_micros().is_ok());
+        assert!(policy.weekly_budget_micros().is_err());
+    }
 
     #[test]
     fn sleep_endpoint_requires_a_private_literal() {

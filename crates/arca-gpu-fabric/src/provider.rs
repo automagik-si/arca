@@ -123,6 +123,7 @@ fn create_marker(slot: &Slot, generation: u64) -> String {
 pub(crate) struct Provider {
     http: Client,
     active: AtomicBool,
+    destroyed: AtomicBool,
     budget: Arc<Mutex<InspectionBudget>>,
     target_budget: Mutex<InspectionBudget>,
 }
@@ -133,6 +134,7 @@ impl Provider {
             http,
             budget,
             target_budget: Mutex::default(),
+            destroyed: AtomicBool::new(false),
             active: AtomicBool::new(slot.mock_running || slot.provider == Kind::Owned),
         }
     }
@@ -186,9 +188,20 @@ struct VastRecord {
     dph_base: Option<f64>,
     storage_cost: Option<f64>,
     storage_total_cost: Option<f64>,
+    disk_space: Option<f64>,
 }
 
 impl VastRecord {
+    fn hourly_storage_rate(&self) -> Option<f64> {
+        if let Some(hourly) = self.storage_total_cost {
+            return (hourly.is_finite() && hourly >= 0.0).then_some(hourly);
+        }
+        // Vast quotes storage_cost per GB per month, not per hour.
+        let valid = |r: &f64| r.is_finite() && *r >= 0.0;
+        let hourly = self.storage_cost.filter(valid)? * self.disk_space.filter(valid)? / 720.0;
+        hourly.is_finite().then_some(hourly)
+    }
+
     fn compute_rate(&self) -> Option<f64> {
         if let Some(base) = self.dph_base.filter(|r| r.is_finite() && *r > 0.0) {
             return Some(base);
@@ -222,6 +235,7 @@ impl VastRecord {
         match ProviderStatus::parse(actual) {
             ProviderStatus::Running => ProviderStatus::Running,
             ProviderStatus::Loading => ProviderStatus::Loading,
+            ProviderStatus::Deleted if current == "deleted" => ProviderStatus::Deleted,
             _ => ProviderStatus::Unknown,
         }
     }
@@ -251,17 +265,31 @@ impl Provider {
                     &format!("/instances/{}/", slot.instance_id),
                 )?)
                 .await?;
+                // Only interpret absence as deletion after a targeted DELETE.
+                let destroyed = self.destroyed.load(Ordering::Acquire);
+                let status = response.status();
+                if status == StatusCode::NOT_FOUND && destroyed {
+                    info.status = ProviderStatus::Deleted;
+                    return Ok(info);
+                }
                 let value: Value = inspect_response(response)?
                     .json()
                     .await
                     .map_err(|_| "invalid instance record")?;
+                if destroyed
+                    && status == StatusCode::OK
+                    && value.get("instances").is_some_and(Value::is_null)
+                {
+                    info.status = ProviderStatus::Deleted;
+                    return Ok(info);
+                }
                 let record = value.get("instances").unwrap_or(&value);
                 let v: VastRecord = serde_json::from_value(record.clone())
                     .map_err(|_| "invalid Vast instance record")?;
                 info.status = v.status();
                 info.rate = v.compute_rate().unwrap_or(slot.dph_usd);
                 info.gpu_util = v.gpu_util;
-                info.storage_cost = v.storage_cost.or(v.storage_total_cost);
+                info.storage_cost = v.hourly_storage_rate();
             }
             Kind::Verda => {
                 // IDs change on redeploy. The retained OS volume identifies this slot across restarts.
@@ -326,7 +354,9 @@ impl Provider {
                 }
             }
             Kind::Owned | Kind::Mock | Kind::CloudRun => {
-                info.status = if self.active.load(Ordering::Acquire) {
+                info.status = if self.destroyed.load(Ordering::Acquire) {
+                    ProviderStatus::Deleted
+                } else if self.active.load(Ordering::Acquire) {
                     ProviderStatus::Running
                 } else {
                     ProviderStatus::Stopped
@@ -430,12 +460,37 @@ impl Provider {
                 .await
             }
             Kind::Mock | Kind::CloudRun => {
+                self.destroyed.store(false, Ordering::Release);
                 self.active.store(true, Ordering::Release);
                 Ok(())
             }
             Kind::Owned => Ok(()),
         }
         .map(|()| StartOutcome::Acknowledged)
+    }
+
+    pub fn prepare_destroy(&self, slot: &Slot, id: &str) -> Result<Option<reqwest::Request>> {
+        let request = match slot.provider {
+            Kind::Vast => self.request(slot, reqwest::Method::DELETE, &format!("/instances/{id}/"))?,
+            Kind::Verda => self.request(slot, reqwest::Method::PUT, "/instances")?
+                .json(&json!({"action":"delete","id":id,"volume_ids":[],"delete_permanently":slot.deployment.is_none()})),
+            Kind::Mock | Kind::CloudRun => return Ok(None),
+            Kind::Owned => return Err("owned floor cannot be destroyed"),
+        };
+        request
+            .build()
+            .map(Some)
+            .map_err(|_| "invalid destroy request")
+    }
+
+    pub async fn submit_destroy(&self, request: Option<reqwest::Request>) {
+        if let Some(request) = request {
+            // Keep inspecting until deletion is confirmed, even after a lost acknowledgement.
+            let _ = self.http.execute(request).await;
+        } else {
+            self.active.store(false, Ordering::Release);
+        }
+        self.destroyed.store(true, Ordering::Release);
     }
 
     pub fn prepare_stop(&self, slot: &Slot, id: &str) -> Result<Option<reqwest::Request>> {

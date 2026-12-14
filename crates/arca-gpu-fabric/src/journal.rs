@@ -1,9 +1,12 @@
 use crate::{
     Config, Result,
+    budget::{Meter, Time, Totals},
     config::{FileUse, private_file, separate_files},
 };
+use chrono::Timelike;
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, BufRead, BufReader, Write},
     sync::{
@@ -17,6 +20,10 @@ use std::{
 // Retain the valid JSONL prefix. A torn write can also leave a complete JSON value
 // without the newline that commits the record.
 pub(crate) fn valid_prefix(file: &mut File) -> io::Result<u64> {
+    scan_prefix(file, |_| {})
+}
+
+fn scan_prefix(file: &mut File, mut visit: impl FnMut(Value)) -> io::Result<u64> {
     let mut reader = BufReader::new(&*file);
     let mut line = Vec::new();
     let mut valid_end = 0;
@@ -27,15 +34,18 @@ pub(crate) fn valid_prefix(file: &mut File) -> io::Result<u64> {
         if n == 0 {
             break;
         }
-        let complete = line.last() == Some(&b'\n')
-            && serde_json::from_slice::<Value>(&line).is_ok_and(|v| v.is_object());
-        if !complete {
+        let value = serde_json::from_slice::<Value>(&line)
+            .ok()
+            .filter(Value::is_object);
+        let Some(value) = value.filter(|_| line.last() == Some(&b'\n')) else {
             damaged = true;
-        } else if damaged {
+            continue;
+        };
+        if damaged {
             return Err(io::Error::other("interior journal corruption"));
-        } else {
-            valid_end += n as u64;
         }
+        visit(value);
+        valid_end += n as u64;
     }
     Ok(valid_end)
 }
@@ -55,27 +65,78 @@ pub(crate) struct Journal {
     finished: Receiver<()>,
 }
 
+pub(crate) const RECENT_LIMIT: usize = 64;
+
+pub(crate) struct HydratedState {
+    pub recent: VecDeque<Value>,
+    pub totals: Totals,
+    pub meters: Vec<Meter>,
+    pub now: Time,
+}
+
+impl HydratedState {
+    fn empty(cfg: &Config) -> Self {
+        Self {
+            recent: VecDeque::new(),
+            totals: Totals::default(),
+            meters: std::iter::once(&cfg.tier1)
+                .chain(cfg.fallback.iter())
+                .map(|_| Meter::default())
+                .collect(),
+            now: chrono::Utc::now().with_nanosecond(0).unwrap_or_default(),
+        }
+    }
+
+    fn read(&mut self, cfg: &Config, v: Value) {
+        self.totals.restore(&v, self.now);
+        for (slot, meter) in std::iter::once(&cfg.tier1)
+            .chain(cfg.fallback.iter())
+            .zip(&mut self.meters)
+        {
+            let id = v.get("slot_id").unwrap_or(&v["instance_id"]);
+            if id == &slot.instance_id && v["provider"] == slot.provider.name() {
+                meter.restore(&v);
+            }
+        }
+        if self.recent.len() == RECENT_LIMIT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(v);
+    }
+}
+
 impl Journal {
-    pub fn open(cfg: &Config) -> Self {
-        let path = cfg.receipts_path.clone();
-        let credentials: Vec<_> = cfg.credential_paths().cloned().collect();
-        Self::spawn(
-            move || {
-                let mut file =
-                    private_file(&path, FileUse::JournalAppend)?.ok_or("missing journal")?;
-                separate_files(&file, credentials.iter())?;
-                rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                    .map_err(|_| "journal already in use")?;
-                let end = valid_prefix(&mut file).map_err(|_| "cannot recover receipt journal")?;
-                if file.metadata().map_err(|_| "cannot inspect journal")?.len() != end {
-                    file.set_len(end)
-                        .and_then(|()| file.sync_data())
-                        .map_err(|_| "cannot repair journal")?;
-                }
-                Ok((file, end))
-            },
-            append,
-        )
+    pub fn open_and_hydrate(cfg: &Config) -> (Self, HydratedState) {
+        let mut state = HydratedState::empty(cfg);
+        let opened = (|| {
+            let mut file = private_file(&cfg.receipts_path, FileUse::JournalAppend)?
+                .ok_or("missing journal")?;
+            separate_files(&file, cfg.credential_paths())?;
+            rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                .map_err(|_| "journal already in use")?;
+            let end = scan_prefix(&mut file, |v| state.read(cfg, v))
+                .map_err(|_| "cannot recover receipt journal")?;
+            if file.metadata().map_err(|_| "cannot inspect journal")?.len() != end {
+                file.set_len(end)
+                    .and_then(|()| file.sync_data())
+                    .map_err(|_| "cannot repair journal")?;
+            }
+            Ok((file, end))
+        })();
+        let failed = opened.is_err();
+        let journal = Self::spawn(move || opened, append);
+        if failed {
+            journal.counters.degraded.store(true, Relaxed);
+            state = HydratedState::empty(cfg);
+        }
+        if !state.meters.iter().any(|meter| meter.lease.is_some()) {
+            state.totals.run = Default::default();
+        }
+        (journal, state)
+    }
+
+    pub fn unavailable(&self) -> bool {
+        self.counters.degraded.load(Relaxed) || self.counters.dropped.load(Relaxed) > 0
     }
 
     #[cfg(test)]
@@ -132,6 +193,7 @@ impl Journal {
                         std::thread::sleep(Duration::from_secs(1));
                     }
                 }
+                drop(file);
                 let _ = done.send(());
             })
             .ok();
