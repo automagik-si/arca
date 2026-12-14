@@ -1,4 +1,5 @@
 mod accounting;
+mod breaker;
 mod canary;
 mod registry;
 
@@ -9,10 +10,11 @@ use crate::{
     journal::{Journal, Recent},
     provider::{InspectOutcome, Inspection, Provider, ProviderStatus, StartOutcome},
 };
+use arca_provider::compute_profile::{BackendTier, ComputeProfile, evaluate_placement};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -21,6 +23,8 @@ use tokio::{
     time::Instant,
 };
 
+pub(crate) use breaker::BackendId;
+use breaker::Breaker;
 use canary::Canary;
 pub(crate) use registry::{Registration, RegistryError};
 use registry::{Registry, Route};
@@ -82,6 +86,14 @@ impl Phase {
             Self::SoftSleeping => "soft_sleeping",
             Self::Stopping(_) => "stopping",
         }
+    }
+}
+
+fn burst_tier(idx: usize) -> BackendTier {
+    if idx == 0 {
+        BackendTier::Tier1
+    } else {
+        BackendTier::Fallback
     }
 }
 
@@ -256,11 +268,23 @@ struct State {
     floor_healthy: bool,
     floor_canary: Canary,
     registry: Registry,
+    breakers: HashMap<BackendId, Breaker>,
     recent: Recent,
     journal: Journal,
 }
 
 impl State {
+    fn allows_static(
+        &self,
+        profile: Option<&ComputeProfile>,
+        slot: &Slot,
+        tier: BackendTier,
+    ) -> bool {
+        profile.is_none_or(|p| {
+            evaluate_placement(p, &slot.posture(tier)).is_ok()
+                && self.tripped_until(&BackendId::Static(tier)).is_none()
+        })
+    }
     fn floor_available(&self) -> bool {
         self.floor_healthy && !self.floor_canary.evicted()
     }
@@ -452,6 +476,7 @@ impl Fabric {
                 floor_healthy: false,
                 floor_canary: Canary::default(),
                 registry: Registry::default(),
+                breakers: HashMap::new(),
                 recent: hydrated.recent,
                 started: Instant::now(),
                 started_utc: hydrated.now,
@@ -535,6 +560,99 @@ impl Fabric {
         self.lock().floor_available()
     }
 
+    /// Profile listeners require a declared match for a named model. The legacy
+    /// listener retains its permissive floor and selected-rental behavior.
+    pub fn route_for_profile(
+        self: &Arc<Self>,
+        profile: Option<&ComputeProfile>,
+        model: Option<&str>,
+        heavy: bool,
+        excluded: &HashSet<BackendId>,
+    ) -> Option<Lease> {
+        let Some(profile) = profile else {
+            return self.route(model, heavy);
+        };
+        let mut s = self.lock();
+        let floor = s.floor_available()
+            && !excluded.contains(&BackendId::Static(BackendTier::Tier0))
+            && s.allows_static(Some(profile), &self.cfg.tier0, BackendTier::Tier0)
+            && (model.is_none() || model == self.cfg.tier0.model.as_deref());
+        let registered = model.and_then(|m| s.pick_registered(m, Some(profile), excluded));
+        let rentals = self.profile_rentals(&s, profile, model, excluded);
+        let eligible = rentals.iter().position(|ok| *ok);
+        if let Some(idx) = eligible
+            && (heavy || (!floor && registered.is_none()) || self.floor_busy(&s))
+        {
+            s.demand(idx, idx == 0 && rentals[1]);
+            self.notify.notify_one();
+        }
+        let burst = (0..s.rentals.len()).find(|&idx| rentals[idx] && s.burst_available(idx));
+        let lease = |burst, dynamic| Lease {
+            fabric: self.clone(),
+            burst,
+            dynamic,
+            burst_eligible: eligible.is_some(),
+            permit: None,
+        };
+        if floor {
+            s.floor_streams += 1;
+            s.activity = Instant::now();
+            return Some(lease(None, None));
+        }
+        if registered
+            .as_ref()
+            .is_some_and(|r| burst.is_none_or(|idx| r.tier < burst_tier(idx)))
+        {
+            return Some(lease(None, registered));
+        }
+        let idx = burst?;
+        s.rentals[idx].active_streams += 1;
+        s.burst_streams += 1;
+        s.activity = Instant::now();
+        Some(lease(Some(idx), None))
+    }
+
+    fn profile_rentals(
+        &self,
+        s: &State,
+        profile: &ComputeProfile,
+        model: Option<&str>,
+        excluded: &HashSet<BackendId>,
+    ) -> [bool; 2] {
+        [0, 1].map(|idx| {
+            let tier = burst_tier(idx);
+            idx < s.rentals.len()
+                && !excluded.contains(&BackendId::Static(tier))
+                && s.allows_static(Some(profile), self.slot(idx), tier)
+                && (model.is_none() || self.slot(idx).model.as_deref() == model)
+        })
+    }
+
+    pub fn press_for_profile(
+        &self,
+        profile: Option<&ComputeProfile>,
+        model: Option<&str>,
+        excluded: &HashSet<BackendId>,
+    ) {
+        let Some(profile) = profile else {
+            return self.press(model);
+        };
+        let mut s = self.lock();
+        let rentals = self.profile_rentals(&s, profile, model, excluded);
+        if let Some(idx) = rentals.iter().position(|ok| *ok) {
+            s.demand(idx, idx == 0 && rentals[1]);
+            self.notify.notify_one();
+        }
+    }
+
+    fn floor_busy(&self, s: &State) -> bool {
+        let policy = &self.cfg.policy;
+        let limit = policy
+            .wake_concurrency
+            .unwrap_or_else(|| policy.tier0_slots.saturating_mul(7).div_ceil(10));
+        s.floor_streams + 1 >= limit && (policy.tier0_slots > 1 || s.floor_streams > 0)
+    }
+
     /// Choose a backend for a request. None means that the model has an owner,
     /// but no healthy backend can serve it.
     pub fn route(self: &Arc<Self>, model: Option<&str>, heavy: bool) -> Option<Lease> {
@@ -553,7 +671,7 @@ impl Fabric {
                 .into_iter()
                 .flatten()
                 .any(|slot| slot.model.as_deref() == model);
-        let registered = model.and_then(|m| s.registry.pick(m));
+        let registered = model.and_then(|m| s.pick_registered(m, None, &HashSet::new()));
         if !floor_owns && !burst_owns {
             if registered.is_some() {
                 return Some(lease(None, registered, false));
@@ -565,16 +683,10 @@ impl Fabric {
         // A rental that declares another model cannot serve this one.
         let eligible = self.eligible(s, model);
         let burst_eligible = eligible.is_some();
-        let limit = self
-            .cfg
-            .policy
-            .wake_concurrency
-            .unwrap_or_else(|| self.cfg.policy.tier0_slots.saturating_mul(7).div_ceil(10));
         if let Some(idx) = eligible
             && (heavy
                 || burst_owns
-                || (s.floor_streams + 1 >= limit
-                    && (self.cfg.policy.tier0_slots > 1 || s.floor_streams > 0))
+                || self.floor_busy(s)
                 || matches!(
                     s.rentals[idx].phase,
                     Phase::Draining(_) | Phase::Sleeping | Phase::SoftSleeping

@@ -16,6 +16,7 @@ use std::{
 use tokio::{net::TcpListener, sync::watch};
 
 mod presoak;
+mod profiles;
 mod registry;
 
 struct Scratch(PathBuf);

@@ -1,9 +1,10 @@
 use crate::{
     Config, Result,
-    scaler::{Fabric, Registration, RegistryError},
+    scaler::{Fabric, Lease, Registration, RegistryError},
 };
+use arca_provider::compute_profile::ComputeProfile;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, to_bytes},
     extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, Method, StatusCode, header},
@@ -13,7 +14,7 @@ use axum::{
 };
 use futures_util::stream;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -169,7 +170,12 @@ fn end_to_end(mut headers: HeaderMap) -> HeaderMap {
     headers
 }
 
-async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
+async fn gateway(
+    State(f): State<Arc<Fabric>>,
+    profile: Option<Extension<Arc<ComputeProfile>>>,
+    req: Request,
+) -> Response {
+    let profile = profile.as_ref().map(|Extension(p)| p.as_ref());
     let path = req.uri().path();
     if req.method() == Method::HEAD || req.method() == Method::OPTIONS {
         return StatusCode::NO_CONTENT.into_response();
@@ -185,7 +191,7 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
             }
             "/v1/models" => {
                 let models: Vec<_> = f
-                    .models()
+                    .models_for_profile(profile)
                     .iter()
                     .map(|id| json!({"object":"model","id":id}))
                     .collect();
@@ -197,7 +203,17 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
     if req.method() != Method::POST || !inference(path) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    if profile.is_some() {
+        for key in [
+            "x-arca-custody",
+            "x-arca-profile",
+            "x-arca-country",
+            "x-arca-tier",
+        ] {
+            parts.headers.remove(key);
+        }
+    }
     let Ok(bytes) = to_bytes(body, 64 * 1024 * 1024).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -231,45 +247,82 @@ async fn gateway(State(f): State<Arc<Fabric>>, req: Request) -> Response {
         || (!audio
             && (bytes.len().div_ceil(4) as u64).saturating_add(completion)
                 > f.cfg.policy.tier0_max_context as u64);
-    let Some(mut lease) = f.route(requested.as_deref(), heavy) else {
-        return refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no healthy backend serves this model",
-        );
-    };
-    if lease.floor() {
-        // Bound time in the floor's local admission queue. Continue on the floor while the rental boots.
-        match tokio::time::timeout(
-            Duration::from_millis(f.cfg.policy.wake_queue_ms),
-            f.slots.clone().acquire_owned(),
+    let uri = parts.uri.path_and_query().expect("inference path").as_str();
+    let headers = end_to_end(parts.headers);
+    let policy = &f.cfg.policy;
+    let mut excluded = HashSet::new();
+    let mut last_failure = None;
+    // Only a pinned listener has a placement policy under which replay is safe.
+    for _ in 0..policy.max_pre_first_byte_attempts {
+        let Some(mut lease) = f.route_for_profile(profile, requested.as_deref(), heavy, &excluded)
+        else {
+            break;
+        };
+        if lease.floor() {
+            match tokio::time::timeout(
+                Duration::from_millis(policy.wake_queue_ms),
+                f.slots.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => lease.permit = Some(permit),
+                _ if lease.burst_eligible => {
+                    f.press_for_profile(profile, requested.as_deref(), &excluded)
+                }
+                _ => {}
+            }
+        }
+        let request = f
+            .upstream
+            .post(format!("{}{uri}", lease.endpoint().trim_end_matches('/')))
+            .headers(headers.clone())
+            .body(bytes.clone())
+            .send();
+        let failure = match tokio::time::timeout(
+            Duration::from_secs(policy.response_header_timeout_s.into()),
+            request,
         )
         .await
         {
-            Ok(Ok(permit)) => lease.permit = Some(permit),
-            _ if lease.burst_eligible => f.press(requested.as_deref()),
-            _ => {}
+            Ok(Ok(response))
+                if profile.is_some() && matches!(response.status().as_u16(), 529 | 503 | 502) =>
+            {
+                response.status()
+            }
+            Ok(Ok(response)) => {
+                if profile.is_some() {
+                    lease.record_response(false);
+                }
+                return stream_response(lease, response);
+            }
+            Ok(Err(_)) => StatusCode::BAD_GATEWAY,
+            Err(_) => StatusCode::GATEWAY_TIMEOUT,
+        };
+        if profile.is_none() {
+            return failure.into_response();
         }
+        lease.record_response(true);
+        excluded.insert(lease.id());
+        last_failure = Some(failure);
     }
-    let uri = parts.uri.path_and_query().expect("inference path").as_str();
-    let request = f
-        .upstream
-        .post(format!("{}{uri}", lease.endpoint().trim_end_matches('/')))
-        .headers(end_to_end(parts.headers))
-        .body(bytes)
-        .send();
-    let upstream = match tokio::time::timeout(
-        Duration::from_secs(f.cfg.policy.response_header_timeout_s.into()),
-        request,
+    if let Some(status) = last_failure {
+        return status.into_response();
+    }
+    refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        if profile.is_some() {
+            "no eligible backend serves this model for compute profile"
+        } else {
+            "no healthy backend serves this model"
+        },
     )
-    .await
-    {
-        Ok(Ok(response)) => response,
-        Ok(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
-        Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
-    };
+}
+
+// Response headers commit the attempt. The stream pump never replays a request.
+fn stream_response(lease: Lease, upstream: reqwest::Response) -> Response {
     let status = upstream.status();
     let headers = end_to_end(upstream.headers().clone());
-    let inactivity = Duration::from_secs(f.cfg.policy.stream_inactivity_s.into());
+    let inactivity = Duration::from_secs(lease.fabric.cfg.policy.stream_inactivity_s.into());
     let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
         let _lease = lease;
@@ -315,7 +368,7 @@ pub(super) fn inference_router(f: Arc<Fabric>, shared_admin: bool) -> Router {
     app.fallback(gateway).with_state(f)
 }
 
-pub async fn serve(cfg: Config) -> Result<()> {
+pub async fn serve(mut cfg: Config) -> Result<()> {
     cfg.validate_service()?;
     let public = TcpListener::bind(cfg.listen)
         .await
@@ -328,6 +381,17 @@ pub async fn serve(cfg: Config) -> Result<()> {
         ),
         _ => None,
     };
+    let mut profiles = Vec::new();
+    for pl in &mut cfg.profile_listeners {
+        let listener = TcpListener::bind(pl.listen)
+            .await
+            .map_err(|_| "cannot bind profile listener")?;
+        // Port zero is assigned at bind time. Reject registrations pointing to it too.
+        pl.listen = listener
+            .local_addr()
+            .map_err(|_| "cannot read profile address")?;
+        profiles.push((listener, ComputeProfile::builtin(pl.profile)));
+    }
     let f = Fabric::new(cfg)?;
     let app = inference_router(f.clone(), admin.is_none());
     let (shutdown, rx) = watch::channel(false);
@@ -346,16 +410,19 @@ pub async fn serve(cfg: Config) -> Result<()> {
             .await
             .map_err(|_| "fabric listener failed")
     };
-    let listeners = async {
-        let admin_http = async {
-            if let Some(listener) = admin {
-                serve_http(listener, control_router().with_state(f.clone()), rx.clone()).await?;
-            }
-            Ok(())
-        };
-        tokio::try_join!(serve_http(public, app, rx.clone()), admin_http)?;
-        Ok(())
-    };
+    let mut servers = vec![serve_http(public, app, rx.clone())];
+    if let Some(listener) = admin {
+        servers.push(serve_http(
+            listener,
+            control_router().with_state(f.clone()),
+            rx.clone(),
+        ));
+    }
+    for (listener, profile) in profiles {
+        let router = inference_router(f.clone(), false).layer(Extension(Arc::new(profile)));
+        servers.push(serve_http(listener, router, rx.clone()));
+    }
+    let listeners = futures_util::future::try_join_all(servers);
     let lifecycle = async {
         let result = tokio::select! {
             result = async { f.initialize().await; f.run().await } => result,

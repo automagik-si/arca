@@ -3,6 +3,7 @@
 
 pub mod broker;
 pub mod client;
+pub mod compute_profile;
 pub mod elastic;
 pub mod journal;
 pub mod mock;

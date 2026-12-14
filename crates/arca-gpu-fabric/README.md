@@ -69,11 +69,23 @@ Optional fields:
 - `tags` holds up to 16 labels.
 - `canary` selects the check for each model: `chat` (the default), `embeddings`, or `models` to check only that the backend lists the model.
 
-A request goes to a slot that serves its `model`, starting with the lowest tier (`tier0`, then `tier1`, then `fallback`). The configured floor and burst slots take priority for their own models. A registered slot serves those models while the burst slot wakes or the floor is unavailable. A request wakes only a burst slot that serves its model or declares none. Requests for registered models never wake a paid rental unless the burst slot also declares the model. If every slot for a model is unhealthy, the gateway returns 503. `GET /v1/models` lists only models that a healthy slot can serve now.
+On the default listener, registered slots that serve the requested `model` are ordered by tier (`tier0`, `tier0_5`, `tier1`, `fallback`). The configured floor and burst slots take priority for their own models. A registered slot serves those models while the burst slot wakes or the floor is unavailable. A request wakes only a burst slot that serves its model or declares none. Requests for registered models never wake a paid rental unless the burst slot also declares the model. If every slot for a model is unhealthy, the gateway returns 503. `GET /v1/models` lists only models that a healthy slot can serve now.
 
 A new slot receives requests after its first canary passes. Changing its endpoint, models or canary repeats that check. The gateway then checks each registered slot, the floor and any ready burst slot every `policy.canaryIntervalS` seconds (default 60, from 1 to 3600). It checks again within five seconds of a failure. Two consecutive failures evict the slot and one pass restores it. Configured slots use their readiness checks, including inference when `canary` is true. Canary requests do not count as activity, so they never postpone an idle stop.
 
 The `slots` list in `/_arca/fabric/status` reports health, canary results, streams and lease expiry for every slot. The rental cost of a registered slot is `null` because the service that registered it owns the rental. That service must also stop the rental.
+
+## Compute profiles
+
+Each entry in `profileListeners` binds a distinct `listen` socket to one `profile`. Restrict access to each socket according to its intended callers. The original `listen` socket retains its existing routing and single-attempt behavior. Profile sockets strip the caller's `X-Arca-Profile`, `X-Arca-Custody`, `X-Arca-Country` and `X-Arca-Tier` headers. They apply the same placement rules to inference and model discovery. Declare the model on each static slot that should serve named requests.
+
+- `br_sovereign_prod` requires verified BR residency and at least enterprise custody on owner or enterprise cloud backends. It allows the floor, tier 1 and fallback.
+- `br_sovereign_24x7_small` applies the same requirements and excludes fallback.
+- `dev_eval_cheap` allows synthetic data on all four tiers without a residency requirement. It excludes unreviewed connectors.
+
+Set `connector`, `custody` and `country` on static slots or registrations. Supply only verified country codes. Enterprise cloud requires `dpaVerified` on static slots or `dpa_verified` on registrations to claim `enterprise_dpa`. Registrations default to `synthetic_only` and infer `notebook` for `tier0_5` or `rental_gpu` elsewhere. The registry trusts the local operator to verify these declarations.
+
+Profile requests try eligible slots in tier order. An upstream 529, 503, 502, transport failure or response header timeout temporarily skips that slot across profile listeners. The gateway tries up to `policy.maxPreFirstByteAttempts` distinct slots (default 3) and stops retrying when it accepts response headers. The jittered delay uses `policy.circuitBreakerBaseS` (default 30) and `policy.circuitBreakerMaxS` (default 90). Check `tripped_until_utc` in slot telemetry. The breaker leaves leases and canary health intact.
 
 ## Burst providers
 
