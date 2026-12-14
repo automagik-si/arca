@@ -123,6 +123,33 @@ async fn lifecycle_receipts_follow_an_itemized_snapshot() {
 }
 
 #[tokio::test]
+async fn receipts_that_change_no_clock_still_itemize_pending_spend() {
+    let dir = Scratch::new();
+    let floor = ok_server().await;
+    let mut slot = running(&floor, "first");
+    slot["pinned"] = json!(true);
+    slot["pinReason"] = json!("keep warm");
+    let policy = json!({"dailyBudgetUsd":0.00001});
+    let f = fabric(&dir, &floor, slot, policy, None).await;
+    for _ in 0..15 {
+        elapsed(1).await;
+        f.tick(0, false).await.unwrap();
+    }
+    drop(f.admit(true));
+    drop(f);
+    wait_journal_closed(&dir.0.join("journal"));
+    let written = receipts(&dir);
+    for (event, spent) in [
+        ("budget_exhausted_pinned_alert", 10),
+        ("budget_blocked", 15),
+    ] {
+        let at = written.iter().position(|r| r["event"] == event).unwrap();
+        assert_eq!(written[at]["run_total_micros"], spent, "{event}");
+        assert_eq!(itemized(&written[..at]), spent, "{event}");
+    }
+}
+
+#[tokio::test]
 async fn journal_stall_blocks_wakes_then_recovers_with_a_fresh_snapshot() {
     let dir = Scratch::new();
     let floor = ok_server().await;
