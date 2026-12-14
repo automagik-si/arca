@@ -69,8 +69,18 @@ impl Http {
     }
 }
 
-pub async fn body<T: DeserializeOwned>(mut response: Response, limit: usize) -> Result<(T, usize)> {
-    if response.status() != 200 || response.content_length().is_some_and(|n| n > limit as u64) {
+pub async fn body<T: DeserializeOwned>(response: Response, limit: usize) -> Result<(T, usize)> {
+    if response.status() != 200 {
+        return Err(Failure::Incomplete);
+    }
+    bounded_json(response, limit).await
+}
+
+pub async fn bounded_json<T: DeserializeOwned>(
+    mut response: Response,
+    limit: usize,
+) -> Result<(T, usize)> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
         return Err(Failure::Incomplete);
     }
     let mut bytes = Vec::new();

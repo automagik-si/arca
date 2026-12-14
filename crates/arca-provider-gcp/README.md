@@ -34,3 +34,25 @@ quota, completion time and gross compute, transfer and overhead totals.
 Each amount uses `currencyCode`, string `units` and integer `nanos`. Only
 a verified credit amount, including explicit zero, permits an effective
 price. See the `rate` fixture for the exact fields.
+
+## Native lifecycle library
+
+The stdio session remains read-only. A synchronous journal host can use
+`lifecycle::GcpLifecycleBroker` with the same private directory and a separate
+trusted Ed25519 image signing public key.
+
+1. Pin the OCI digest in the verified policy's endpoint revision or host image.
+   Sign the bytes of `Intent::attestation()` for the exact image reference and
+   optional project-local boot image. A VM boot image must provide Docker,
+   startup script support, registry access and any required GPU drivers.
+2. Use `Intent::op_id()` as the proposal operation ID. Reserve the proposal,
+   bind the card arguments, verified policy, intent and signature, then call
+   `Journal::dispatch` with the owner's passkey approval.
+3. Keep the creation ID and latest external ID and fence as `Owner`. Scaling
+   updates the original service. Release uses its observed inventory key.
+   Keep the same broker for reconciliation while release is pending.
+
+After restart, rebinding the original inputs permits readback without another
+create. A restored binding cannot authorize deletion. If cleanup still needs
+writes, obtain another approved release. The journal keeps the hold until
+readback establishes absence. See `tests/lifecycle.rs` for offline examples.

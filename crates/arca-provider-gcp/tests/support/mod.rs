@@ -4,7 +4,7 @@ use arca_provider::{StdioClient, client::Clock, policy::*, registry::GrantBroker
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -95,7 +95,12 @@ impl Drop for Fixture {
 impl Fixture {
     pub async fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let work = std::env::temp_dir().join(format!(
+        // A CI runner may mount its temporary directory on a separate device.
+        let mut parent = std::env::temp_dir();
+        if fs::metadata(&parent).unwrap().dev() != fs::metadata(BIN).unwrap().dev() {
+            parent = std::path::Path::new(BIN).parent().unwrap().to_owned();
+        }
+        let work = parent.join(format!(
             "gcp-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -117,7 +122,10 @@ impl Fixture {
             Method::Inventory,
         ]
         .into();
-        let image = Digest::of(&fs::read(BIN).unwrap());
+        static IMAGE: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
+        let image = IMAGE
+            .get_or_init(|| Digest::of(&fs::read(BIN).unwrap()))
+            .clone();
         let spec = endpoint();
         let host = HostPolicy {
             tenant: scope.tenant.clone(),
@@ -189,8 +197,7 @@ impl Fixture {
     }
 
     fn install(&self, image: &Digest, methods: &Capabilities) {
-        fs::copy(BIN, self.work.join(NAME)).unwrap();
-        fs::set_permissions(self.work.join(NAME), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::hard_link(BIN, self.work.join(NAME)).unwrap();
         self.write("arca-provider-gcp.toml",&format!(
             "name = \"{NAME}\"\nexecutable = \"{NAME}\"\nprotocol = \"{PROTOCOL}\"\nsha256 = \"{}\"\ncapabilities = {}\n",
             image.to_hex(),json!(methods)));
