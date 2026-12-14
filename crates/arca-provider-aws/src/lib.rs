@@ -79,7 +79,7 @@ fn private_file(work: &Path, path: &str) -> Result<String> {
     file.take(256 * 1024 + 1)
         .read_to_string(&mut data)
         .map_err(|_| Failure::PolicyDenied)?;
-    if data.len() > 256 * 1024 || forbidden(&data) {
+    if data.len() > 256 * 1024 {
         return Err(Failure::PolicyDenied);
     }
     Ok(data)
@@ -123,7 +123,9 @@ enum Input {
 impl Config {
     fn load(work: &Path) -> Result<Self> {
         let raw = private_file(work, "aws.json")?;
-        if forbidden(&parse::<Value>(&raw)?.to_string()) {
+        // Scan configuration here. JWT header and claims are scanned after
+        // decoding in sts::segment, since the signature is opaque.
+        if forbidden(&raw) || forbidden(&parse::<Value>(&raw)?.to_string()) {
             return Err(Failure::PolicyDenied);
         }
         parse(&raw)

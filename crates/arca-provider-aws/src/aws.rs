@@ -346,7 +346,7 @@ impl<'a> Export<'a> {
                 return Err(BAD);
             }
             rows.extend(collections[index].take().ok_or(BAD)?);
-            let Some(token) = tokens.next(page.next_token)? else {
+            let Some(token) = tokens.next(page.next_token.unwrap_or_default())? else {
                 return Ok(rows);
             };
             params["nextToken"] = Value::String(token);
@@ -367,7 +367,7 @@ pub enum Ecs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EcsPage {
     #[serde(default)]
-    next_token: String,
+    next_token: Option<String>,
     #[serde(default)]
     failures: Vec<Value>,
     cluster_arns: Option<Vec<Value>>,

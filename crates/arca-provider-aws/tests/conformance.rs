@@ -113,6 +113,70 @@ async fn sealed_provider_discovers_observes_and_quotes() {
 }
 
 #[tokio::test]
+async fn terminated_instances_do_not_change_live_inventory() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    let before = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+    f.server.lock().unwrap().fault = "terminated";
+    let page = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+    assert!(!page.partial && page.next.is_none());
+    assert_eq!(page.snapshot, before.snapshot);
+    let vm = page
+        .resources
+        .iter()
+        .find(|o| o.key.kind.as_str() == "ec2")
+        .unwrap();
+    let observed = p.observe(&f.ctx, vm.key.clone()).await.unwrap();
+    assert_eq!(observed.revision, vm.revision);
+    let graph = p.inventory(&f.ctx, vm.key.clone()).await.unwrap();
+    assert!(graph.resources.iter().any(|o| o.key.kind.as_str() == "ebs"));
+}
+
+#[tokio::test]
+async fn blackhole_routes_survive_nat_deletion_without_dangling_edges() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    let before = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+    let table = before
+        .resources
+        .iter()
+        .find(|o| o.key.kind.as_str() == "route-table")
+        .unwrap();
+    f.server.lock().unwrap().fault = "deleted-nat";
+    let deleted = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+    let changed = deleted
+        .resources
+        .iter()
+        .find(|o| o.key == table.key)
+        .unwrap();
+    assert_ne!(changed.revision, table.revision);
+    assert_eq!(changed.dependencies, table.dependencies);
+    assert_eq!(deleted.resources.len(), before.resources.len());
+    f.server.lock().unwrap().fault = "blackhole";
+    let aged_out = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+    assert_eq!(aged_out.snapshot, deleted.snapshot);
+}
+
+#[tokio::test]
+async fn gateway_load_balancer_depends_on_its_subnet() {
+    let f = Fixture::new().await;
+    f.server.lock().unwrap().fault = "gateway";
+    let p = f.start().await.unwrap();
+    let page = p.discover(&f.ctx, PageQuery::default()).await.unwrap();
+    let gateway = page
+        .resources
+        .iter()
+        .find(|o| o.key.kind.as_str() == "gwlb")
+        .unwrap();
+    assert!(
+        gateway
+            .dependencies
+            .iter()
+            .any(|k| k.kind.as_str() == "subnet")
+    );
+}
+
+#[tokio::test]
 async fn empty_collections_preserve_the_rest_of_discovery() {
     let f = Fixture::new().await;
     let p = f.start().await.unwrap();
@@ -155,6 +219,10 @@ async fn loss_of_a_page_invalidates_previous_completeness() {
         "repeat",
         "foreign",
         "detached",
+        "attached-terminated",
+        "foreign-terminated",
+        "missing-nat",
+        "missing-nat-subnet",
         "failures",
         "lost",
         "json",
@@ -313,6 +381,27 @@ async fn strict_stdio_refuses_writes_and_unknown_methods_and_keeps_secrets_local
         panic!("denied page accepted")
     };
     assert_eq!(data, Some(json!(Failure::Incomplete)));
+}
+
+#[tokio::test]
+async fn iam_prefixes_in_verified_signatures_are_not_credentials() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    let jwt = mock::issue_with_iam_markers(&f.server);
+    assert!(jwt.rsplit_once('.').unwrap().1.contains("AKIAASIA"));
+    f.write("subject.jwt", &jwt);
+    p.quote(&f.ctx, &endpoint()).await.unwrap();
+    let mut claims = f.claims.clone();
+    claims["nonce"] = json!(format!("AKIA{}", "X".repeat(16)));
+    f.write(
+        "subject.jwt",
+        &issue(&f.server, "second", "ES256", claims, true),
+    );
+    assert_eq!(
+        p.quote(&f.ctx, &endpoint()).await,
+        Err(Failure::PolicyDenied)
+    );
+    assert_eq!(f.server.lock().unwrap().exchanges, 1);
 }
 
 #[tokio::test]

@@ -62,6 +62,27 @@ pub fn issue(server: &Server, kid: &str, alg: &str, claims: Value, publish: bool
     jwt
 }
 
+pub fn issue_with_iam_markers(server: &Server) -> String {
+    use p256::ecdsa::VerifyingKey;
+
+    let mut server = server.lock().unwrap();
+    let (message, signature) = server.jwt.rsplit_once('.').unwrap();
+    // Keep the valid R coordinate, choose S with both markers at a base64
+    // boundary, then recover the matching test public key for this message.
+    let mut bytes = URL_SAFE_NO_PAD.decode(signature).unwrap();
+    bytes[32] = 1;
+    bytes[33..39].copy_from_slice(&URL_SAFE_NO_PAD.decode("AKIAASIA").unwrap());
+    let sig = Signature::from_slice(&bytes).unwrap();
+    let key =
+        VerifyingKey::recover_from_msg(message.as_bytes(), &sig, 0u8.try_into().unwrap()).unwrap();
+    let point = key.to_encoded_point(false);
+    let jwt = format!("{message}.{}", URL_SAFE_NO_PAD.encode(bytes));
+    server.jwk["x"] = json!(URL_SAFE_NO_PAD.encode(point.x().unwrap()));
+    server.jwk["y"] = json!(URL_SAFE_NO_PAD.encode(point.y().unwrap()));
+    server.jwt = jwt;
+    server.jwt.clone()
+}
+
 pub fn issue_rsa(server: &Server, claims: Value) -> String {
     use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
     use rsa::{RsaPrivateKey, pkcs8::EncodePrivateKey, rand_core::OsRng, traits::PublicKeyParts};
@@ -321,20 +342,56 @@ fn ecs(op: &str, input: &Value, fault: &str) -> Response {
     if input.get("nextToken").is_none() {
         return Json(json!({(field):[],"nextToken":"more"})).into_response();
     }
-    Json(json!({(field):[arn]})).into_response()
+    Json(json!({(field):[arn],"nextToken":null})).into_response()
 }
 
 fn query(action: &str, token: Option<&str>, fault: &str) -> String {
+    let extra_route = match fault {
+        "blackhole" | "deleted-nat" => {
+            "<item><natGatewayId>nat-old</natGatewayId><state>blackhole</state></item>"
+        }
+        "missing-nat" => "<item><natGatewayId>nat-old</natGatewayId><state>active</state></item>",
+        _ => "",
+    };
+    let terminated = match fault {
+        "terminated" | "attached-terminated" | "foreign-terminated" => {
+            let owner = if fault == "foreign-terminated" {
+                "<ownerId>foreign</ownerId>"
+            } else {
+                ""
+            };
+            format!(
+                "<item><instanceId>i-old</instanceId>{owner}
+                <instanceState><code>48</code><name>terminated</name></instanceState>
+                <instanceType>t4g.large</instanceType>
+                <placement><availabilityZone>us-east-1a</availabilityZone></placement></item>"
+            )
+        }
+        _ => String::new(),
+    };
+    let extra_attachment = if fault == "attached-terminated" {
+        "<item><instanceId>i-old</instanceId></item>"
+    } else {
+        ""
+    };
     let (collection, rows) = match action {
         "DescribeSubnets" => ("subnetSet",["a", "b"].map(|z| format!("<item><subnetId>subnet-{z}</subnetId><vpcId>vpc-a</vpcId><availabilityZone>us-east-1{z}</availabilityZone></item>")).concat()),
-        "DescribeNatGateways" => ("natGatewaySet",["a", "b"].map(|z| format!("<item><natGatewayId>nat-{z}</natGatewayId><subnetId>subnet-{z}</subnetId><vpcId>vpc-a</vpcId><state>available</state></item>")).concat()),
-        "DescribeRouteTables" => ("routeTableSet", "<item><routeTableId>rtb-a</routeTableId><vpcId>vpc-a</vpcId>
+        "DescribeNatGateways" => {
+            let mut gateways = ["a", "b"].map(|z| format!("<item><natGatewayId>nat-{z}</natGatewayId><subnetId>subnet-{z}</subnetId><vpcId>vpc-a</vpcId><state>available</state></item>")).concat();
+            if matches!(fault, "deleted-nat" | "missing-nat-subnet") {
+                let state = if fault == "deleted-nat" { "deleted" } else { "available" };
+                gateways.push_str(&format!("<item><natGatewayId>nat-old</natGatewayId>
+                    <subnetId>subnet-old</subnetId><vpcId>vpc-a</vpcId><state>{state}</state></item>"));
+            }
+            ("natGatewaySet", gateways)
+        }
+        "DescribeRouteTables" => ("routeTableSet", format!("<item><routeTableId>rtb-a</routeTableId><vpcId>vpc-a</vpcId>
             <associationSet><item><subnetId>subnet-a</subnetId></item></associationSet>
             <routeSet><item><natGatewayId>nat-b</natGatewayId></item><item><gatewayId>igw-a</gatewayId></item>
-            <item><vpcPeeringConnectionId>pcx-one</vpcPeeringConnectionId></item></routeSet></item>".to_owned()),
+            <item><vpcPeeringConnectionId>pcx-one</vpcPeeringConnectionId></item>{extra_route}</routeSet></item>")),
         "DescribeVolumes" => ("volumeSet", format!("<item><volumeId>vol-a</volumeId><availabilityZone>us-east-1a</availabilityZone>
             <volumeType>gp3</volumeType><size>90</size><encrypted>true</encrypted><attachmentSet>
-            <item><instanceId>i-a</instanceId><instanceOwnerId>{}</instanceOwnerId></item></attachmentSet></item>",
+            <item><instanceId>i-a</instanceId><instanceOwnerId>{}</instanceOwnerId></item>{extra_attachment}</attachmentSet></item>",
             if fault == "foreign" { "444455556666" } else { "111122223333" })),
         "DescribeInstances" => ("reservationSet", format!("<item><ownerId>111122223333</ownerId><instancesSet>{}</instancesSet></item>",
             [("a","t4g.large","disabled"),("b","c7g.metal","disabled"),("c","m8i.large","enabled")].map(|(id,machine,nested)|format!(
@@ -342,7 +399,7 @@ fn query(action: &str, token: Option<&str>, fault: &str) -> String {
             <instanceType>{machine}</instanceType><cpuOptions><nestedVirtualization>{nested}</nestedVirtualization></cpuOptions>
             <subnetId>subnet-a</subnetId><vpcId>vpc-a</vpcId><instanceState><name>running</name></instanceState>
             <blockDeviceMapping>{}</blockDeviceMapping></item>",
-                if id=="a" && fault!="detached" { "<item><ebs><volumeId>vol-a</volumeId></ebs></item>" } else { "" })).concat())),
+                if id=="a" && fault!="detached" { "<item><ebs><volumeId>vol-a</volumeId></ebs></item>" } else { "" })).concat() + &terminated)),
         "DescribeDBInstances" => ("DBInstances", format!("<DBInstance><DBInstanceIdentifier>shared</DBInstanceIdentifier>
             <DBInstanceArn>arn:aws:rds:us-east-1:111122223333:db:shared</DBInstanceArn>
             <Engine>postgres</Engine><EngineVersion>16</EngineVersion><DBInstanceClass>db.t4g.medium</DBInstanceClass>
@@ -354,6 +411,12 @@ fn query(action: &str, token: Option<&str>, fault: &str) -> String {
             <LoadBalancerName>web</LoadBalancerName><Type>application</Type><Scheme>internal</Scheme><VpcId>vpc-a</VpcId>
             <AvailabilityZones><member><ZoneName>us-east-1a</ZoneName><SubnetId>subnet-a</SubnetId></member></AvailabilityZones></member>".to_owned()),
         _ => return "<Error/>".into(),
+    };
+    let rows = match action {
+        "DescribeLoadBalancers" if fault == "gateway" => rows
+            .replace("/app/", "/gwy/")
+            .replace("application", "gateway"),
+        _ => rows,
     };
     let marker = match action {
         "DescribeDBInstances" => "Marker",

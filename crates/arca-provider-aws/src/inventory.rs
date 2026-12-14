@@ -133,6 +133,10 @@ impl Graph<'_> {
         for row in api.list(Query::Nat).await? {
             self.owner(&row)?;
             let name = label(row.text("natGatewayId")?)?;
+            let state = row.text("state")?;
+            if state == "deleted" {
+                continue;
+            }
             let vpc = label(row.text("vpcId")?)?;
             let subnet = row.text("subnetId")?;
             let dep = self.subnet(subnet, vpc, row.maybe("availabilityZone")?)?;
@@ -140,7 +144,7 @@ impl Graph<'_> {
             gateways.insert(name.to_owned(), vpc.to_owned());
             self.insert(
                 self.key("nat-gateway", name)?,
-                json!([vpc, az, row.text("state")?]),
+                json!([vpc, az, state]),
                 vec![dep],
             )?;
         }
@@ -170,10 +174,12 @@ impl Graph<'_> {
                     facts.insert(&field.name, route.text(&field.name)?);
                 }
                 if let Some(nat) = route.maybe("natGatewayId")? {
-                    if gateways.get(nat).map(String::as_str) != Some(vpc) {
-                        return Err(BAD);
+                    match gateways.get(label(nat)?) {
+                        Some(network) if network == vpc => deps.push(self.key("nat-gateway", nat)?),
+                        // A deleted target can outlive its gateway in the route facts.
+                        None if route.maybe("state")? == Some("blackhole") => {}
+                        _ => return Err(BAD),
                     }
-                    deps.push(self.key("nat-gateway", nat)?);
                 }
                 for (field, kind) in [
                     ("gatewayId", "internet-gateway"),
@@ -239,6 +245,11 @@ impl Graph<'_> {
             for row in reservation.child("instancesSet")?.rows("item")? {
                 self.owner(row)?;
                 let vm = label(row.text("instanceId")?)?;
+                let state = row.child("instanceState")?.text("name")?;
+                if state == "terminated" {
+                    // Leave any reported volume attachments unmatched for the final check.
+                    continue;
+                }
                 let az = self.zone(row.child("placement")?.text("availabilityZone")?)?;
                 let mut deps =
                     vec![self.subnet(row.text("subnetId")?, row.text("vpcId")?, Some(az))?];
@@ -269,12 +280,7 @@ impl Graph<'_> {
                 };
                 self.insert(
                     self.key(kind, vm)?,
-                    json!([
-                        az,
-                        machine,
-                        nested,
-                        row.child("instanceState")?.text("name")?
-                    ]),
+                    json!([az, machine, nested, state]),
                     deps,
                 )?;
             }
@@ -347,6 +353,7 @@ impl Graph<'_> {
         let kind = match row.text("Type")? {
             "application" => "alb",
             "network" => "nlb",
+            "gateway" => "gwlb",
             _ => return Err(BAD),
         };
         self.insert(
