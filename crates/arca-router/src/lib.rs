@@ -2,6 +2,8 @@
 
 mod proxy;
 
+pub use proxy::{sanitize_hop_headers, websocket_upgrade};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
@@ -232,6 +234,7 @@ impl Router {
                     .timer(TokioTimer::new())
                     .header_read_timeout(Duration::from_secs(10))
                     .serve_connection(TokioIo::new(stream), http)
+                    .with_upgrades()
                     .await;
             });
         }
@@ -273,20 +276,21 @@ impl Router {
         };
         let upstream = match instance {
             Instance::App(address) => {
+                let abort = lease.abort.clone();
                 let answer = proxy::send(
                     request,
                     SocketAddr::new(address, route.entry.target_port),
                     peer,
                     from_edge,
-                    lease.abort.clone(),
+                    lease,
                     self.connect_timeout,
                     self.response_header_timeout,
                 )
                 .await;
                 match answer {
-                    Ok(answer) => answer,
+                    Ok(answer) => return answer,
                     Err(ProxyError::DeadBackend) => {
-                        if !*lease.abort.borrow() {
+                        if !*abort.borrow() {
                             self.force_release(&route.entry.backend, true);
                         }
                         return unavailable();

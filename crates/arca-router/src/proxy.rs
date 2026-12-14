@@ -4,21 +4,39 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response, Version, header};
+use axum::http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version, header,
+};
 use hyper::body::{Frame, SizeHint};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
 use super::{Lease, ProxyError, aborted};
 
-fn strip_hop(headers: &mut HeaderMap) {
-    let nominated: Vec<_> = headers
+fn connection_fields(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
+    headers
         .get_all(header::CONNECTION)
         .iter()
         .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
-        .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
+        .map(<[u8]>::trim_ascii)
+}
+
+/// Whether the peer nominated a single WebSocket protocol for HTTP upgrade.
+pub fn websocket_upgrade(headers: &HeaderMap) -> bool {
+    let mut protocols = headers.get_all(header::UPGRADE).iter();
+    protocols
+        .next()
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && protocols.next().is_none()
+        && connection_fields(headers).any(|name| name.eq_ignore_ascii_case(b"upgrade"))
+}
+
+/// Remove hop-by-hop fields and restore only the negotiated WebSocket upgrade.
+pub fn sanitize_hop_headers(headers: &mut HeaderMap, upgrade: bool) {
+    let nominated: Vec<_> = connection_fields(headers)
+        .filter_map(|name| HeaderName::from_bytes(name).ok())
         .collect();
     for name in nominated {
         headers.remove(name);
@@ -36,6 +54,10 @@ fn strip_hop(headers: &mut HeaderMap) {
     ] {
         headers.remove(name);
     }
+    if upgrade {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
 }
 
 pub(super) async fn send(
@@ -43,12 +65,17 @@ pub(super) async fn send(
     target: SocketAddr,
     peer: IpAddr,
     from_edge: bool,
-    abort: watch::Receiver<bool>,
+    lease: Lease,
     connect_timeout: Duration,
     response_header_timeout: Duration,
 ) -> Result<Response<Body>, ProxyError> {
     let host = request.headers().get(header::HOST).cloned();
-    strip_hop(request.headers_mut());
+    let abort = lease.abort.clone();
+    let upgrade = request.method() == Method::GET
+        && request.version() == Version::HTTP_11
+        && websocket_upgrade(request.headers());
+    let client = upgrade.then(|| hyper::upgrade::on(&mut request));
+    sanitize_hop_headers(request.headers_mut(), upgrade);
     if let Some(host) = host {
         request.headers_mut().insert(header::HOST, host);
     }
@@ -71,7 +98,7 @@ pub(super) async fn send(
         tokio::spawn(async move {
             tokio::select! {
                 () = aborted(disconnect) => {}
-                _ = connection => {}
+                _ = connection.with_upgrades() => {}
             }
         });
         sender.ready().await.map_err(|_| ProxyError::DeadBackend)?;
@@ -88,7 +115,7 @@ pub(super) async fn send(
             let _ = uploaded.await;
             sleep(response_header_timeout).await;
         };
-        let answer = tokio::select! {
+        let mut answer = tokio::select! {
             biased;
             answer = sender.send_request(request) => answer,
             () = header_deadline => return Err(ProxyError::ResponseTimeout),
@@ -100,9 +127,30 @@ pub(super) async fn send(
                 ProxyError::UpstreamError
             }
         })?;
-        let (mut parts, body) = answer.into_parts();
-        strip_hop(&mut parts.headers);
-        Ok(Response::from_parts(parts, Body::new(Guarded(body))))
+        let switched = answer.status() == StatusCode::SWITCHING_PROTOCOLS;
+        if switched {
+            let client = client
+                .filter(|_| websocket_upgrade(answer.headers()))
+                .ok_or(ProxyError::UpstreamError)?;
+            let upstream = hyper::upgrade::on(&mut answer);
+            // A 101 has no response body. Hold the lease until the tunnel closes or the app drains.
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = aborted(lease.abort.clone()) => {}
+                    () = async {
+                        if let Ok((client, upstream)) = tokio::try_join!(client, upstream) {
+                            let _ = tokio::io::copy_bidirectional(
+                                &mut TokioIo::new(client), &mut TokioIo::new(upstream),
+                            ).await;
+                        }
+                    } => {}
+                }
+            });
+            sanitize_hop_headers(answer.headers_mut(), true);
+            return Ok(answer.map(|_| Body::empty()));
+        }
+        sanitize_hop_headers(answer.headers_mut(), false);
+        Ok(answer.map(|body| leased(Body::new(Guarded(body)), lease)))
     };
     tokio::select! {
         biased;
@@ -262,7 +310,7 @@ impl<B: HttpBody<Data = Bytes> + Unpin> HttpBody for Guarded<B> {
             frame.map(|frame| {
                 frame.map(|frame| match frame.into_trailers() {
                     Ok(mut trailers) => {
-                        strip_hop(&mut trailers);
+                        sanitize_hop_headers(&mut trailers, false);
                         Frame::trailers(trailers)
                     }
                     Err(frame) => frame,

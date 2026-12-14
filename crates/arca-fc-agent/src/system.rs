@@ -1187,6 +1187,15 @@ mod tests {
 
     #[test]
     fn workit_secrets_are_private_and_owned_by_its_oci_user() {
+        assert_app_secret_files(include_str!("../../../templates/workit.json"), 10001);
+    }
+
+    #[test]
+    fn alex_secrets_are_private_and_owned_by_its_oci_user() {
+        assert_app_secret_files(include_str!("../../../templates/alex.json"), 1000);
+    }
+
+    fn assert_app_secret_files(json: &str, id: u32) {
         let machine = Record::default();
         let app = SystemGuest::from_cmdline(
             Role::App,
@@ -1194,10 +1203,9 @@ mod tests {
             "arca.role=app arca.image=erofs",
         );
         let mut start = workload::app_fixture();
-        let template: serde_json::Value =
-            serde_json::from_str(include_str!("../../../templates/workit.json")).unwrap();
-        start.uid = 10001;
-        start.gid = 10001;
+        let template: serde_json::Value = serde_json::from_str(json).unwrap();
+        start.uid = id;
+        start.gid = id;
         start.secrets = template["secrets"]
             .as_array()
             .unwrap()
@@ -1213,12 +1221,12 @@ mod tests {
         );
         assert!(round(&app, &Request::AppStart(start.clone())).ok);
         let steps = machine.steps();
-        let launch = assert_userdb_launch(&steps, 10001, 10001);
+        let launch = assert_userdb_launch(&steps, id, id);
         for key in start.secrets.keys() {
             let path = format!("/run/arca-secrets/{key}");
             assert!(steps[..launch].contains(&format!("write {path} 400 \"fixture\"")));
             assert!(
-                steps[..launch].contains(&format!("run chown --no-dereference 10001:10001 {path}"))
+                steps[..launch].contains(&format!("run chown --no-dereference {id}:{id} {path}"))
             );
         }
     }
