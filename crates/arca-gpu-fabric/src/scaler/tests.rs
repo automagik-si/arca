@@ -10,7 +10,7 @@ use std::{
     convert::Infallible,
     fs,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
 };
 use tokio::{net::TcpListener, sync::watch};
@@ -37,6 +37,25 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// Journal::drop can return while the detached writer still holds the lock and flushes receipts.
+fn wait_journal_closed(path: &Path) {
+    use rustix::fs::{FlockOperation, flock};
+    use std::time::Instant;
+
+    let file = fs::File::open(path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return,
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                assert!(Instant::now() < deadline, "journal still locked: {path:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("cannot lock journal {path:?}: {err}"),
+        }
     }
 }
 
@@ -496,6 +515,7 @@ async fn ambiguous_sleep_recycles_vast_if_wake_or_readiness_never_recovers() {
             status["generation"].as_u64().unwrap() + 1
         );
         drop(f);
+        wait_journal_closed(&dir.0.join("journal"));
         let journal = fs::read_to_string(dir.0.join("journal")).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(journal.lines().last().unwrap()).unwrap(),
@@ -751,6 +771,7 @@ async fn verda_waits_for_absence_then_reuses_os_volume_on_wake() {
     );
     assert!(!f.status().to_string().contains(replacement));
     drop(f);
+    wait_journal_closed(&dir.0.join("journal"));
     let journal = fs::read_to_string(dir.0.join("journal")).unwrap();
     assert!(journal.contains("burst-slot"));
     assert!(!journal.contains(replacement));
@@ -2185,6 +2206,7 @@ async fn disk_expiry_honors_pin_and_dry_run_and_survives_restart() {
         f.tick(0, true).await.unwrap();
         assert_eq!(f.status()["budget"]["daily_spent_micros"], 4);
         drop(f);
+        wait_journal_closed(&dir.0.join("journal"));
         let f = fabric(&dir, &floor, slot, policy, None).await;
         let status = f.status();
         assert_eq!(status["tier1"]["stopped_since_utc"], since);
@@ -2306,6 +2328,7 @@ async fn pinned_budget_alert_cannot_override_a_mandatory_lease() {
     let start = f.status()["tier1"]["lease_started_utc"].clone();
     assert!(start.is_string());
     drop(f);
+    wait_journal_closed(&dir.0.join("journal"));
     let f = fabric(&dir, &floor, slot, json!({}), None).await;
     step(&f, true).await;
     step(&f, true).await;
