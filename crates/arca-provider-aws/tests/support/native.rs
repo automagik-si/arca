@@ -34,7 +34,6 @@ impl Cloud {
                 "POST" if uri.path().starts_with("/2017-03-31/tags/") => "TagFunction",
                 "GET" => "GetFunction",
                 "DELETE" => "DeleteFunction",
-                "PUT" if uri.path().ends_with("/configuration") => "UpdateFunctionConfiguration",
                 "PUT" if uri.path().ends_with("/code") => "UpdateFunctionCode",
                 "PUT" if uri.path().ends_with("/concurrency") => "PutFunctionConcurrency",
                 _ => return StatusCode::BAD_REQUEST.into_response(),
@@ -105,13 +104,6 @@ impl Cloud {
             "GetFunction" => Json(self.function.clone()).into_response(),
             "PutFunctionConcurrency" => {
                 self.function["Concurrency"] = input;
-                Json(json!({})).into_response()
-            }
-            "UpdateFunctionConfiguration" => {
-                let cfg = &mut self.function["Configuration"];
-                assert_eq!(input["RevisionId"], cfg["RevisionId"]);
-                cfg["Timeout"] = input["Timeout"].clone();
-                cfg["RevisionId"] = json!("configured");
                 Json(json!({})).into_response()
             }
             "UpdateFunctionCode" => {

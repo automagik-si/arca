@@ -25,14 +25,6 @@ impl Operation {
         let Spec::Endpoint(e) = &self.spec else {
             return Err(Unknown);
         };
-        if self.function_timeout(row, owner, role)? != e.timeout_ms.div_ceil(1000) {
-            return Err(Unknown);
-        }
-        Ok(())
-    }
-
-    // A scale can change the timeout, but only on the verified previous function.
-    fn function_timeout(&self, row: &Value, owner: &Owner, role: &str) -> Result<u64> {
         let cfg = &row["Configuration"];
         let vpc = &cfg["VpcConfig"];
         if cfg["FunctionArn"] != self.function_arn()
@@ -40,6 +32,7 @@ impl Operation {
             || cfg["Architectures"] != json!([if self.arm() { "arm64" } else { "x86_64" }])
             || cfg["PackageType"] != "Image"
             || cfg["Role"] != role
+            || cfg["Timeout"] != e.timeout_ms.div_ceil(1000)
             || vpc["SubnetIds"] != json!([self.intent.subnet])
             || vpc["SecurityGroupIds"] != json!([self.intent.security_group])
             || vpc["Ipv6AllowedForDualStack"] == true
@@ -50,10 +43,7 @@ impl Operation {
         {
             return Err(Unknown);
         }
-        cfg["Timeout"]
-            .as_u64()
-            .filter(|t| (1..=900).contains(t))
-            .ok_or(Unknown)
+        Ok(())
     }
 
     pub(super) async fn write_lambda(&self, api: &mut Api<'_>) -> Result<()> {
@@ -85,44 +75,13 @@ impl Operation {
             self.function_matches(&row, &self.owner, api.role)?;
         } else {
             let old = self.intent.previous.as_ref().ok_or(Unknown)?;
-            let Some(mut row) = api.lambda(Method::GET, &path, Value::Null).await? else {
+            let Some(row) = api.lambda(Method::GET, &path, Value::Null).await? else {
                 return Ok(());
             };
+            self.function_matches(&row, old, api.role)?;
             if self.action == ProviderRelease {
-                self.function_matches(&row, old, api.role)?;
                 api.lambda(Method::DELETE, &path, Value::Null).await?;
                 return Ok(());
-            }
-            let timeout = e.timeout_ms.div_ceil(1000);
-            if self.function_timeout(&row, old, api.role)? != timeout {
-                let revision = row["Configuration"]["RevisionId"].as_str().ok_or(Unknown)?;
-                let config = json!({"Timeout":timeout,"RevisionId":revision});
-                match api
-                    .lambda(Method::PUT, &format!("{path}/configuration"), config)
-                    .await
-                {
-                    Err(Unknown) => lost = true,
-                    other => {
-                        other?;
-                    }
-                };
-                // Wait for the configuration and its new revision before updating code.
-                for attempt in 0..5 {
-                    if attempt != 0 {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    }
-                    row = api
-                        .lambda(Method::GET, &path, Value::Null)
-                        .await?
-                        .ok_or(Unknown)?;
-                    if row["Configuration"]["LastUpdateStatus"] != "InProgress" {
-                        break;
-                    }
-                }
-                if row["Configuration"]["LastUpdateStatus"] != "Successful" {
-                    return Err(Unknown);
-                }
-                self.function_matches(&row, old, api.role)?;
             }
             if old.image != self.intent.image {
                 let revision = row["Configuration"]["RevisionId"].as_str().ok_or(Unknown)?;

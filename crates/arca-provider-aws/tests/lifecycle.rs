@@ -113,7 +113,6 @@ fn native_update_scale_and_release() {
         };
         e.placement.scale.max = 4;
         if kind == "lambda" {
-            e.timeout_ms = 1501;
             e.revision = Digest::of(b"revision");
             rig.intent.image = format!("fixture/worker@sha256:{}", e.revision.to_hex());
         } else {
@@ -124,20 +123,44 @@ fn native_update_scale_and_release() {
         let state = rig.server.lock().unwrap();
         let cloud = &state.native;
         assert!(cloud.task.is_null() && cloud.service.is_null() && cloud.function.is_null());
-        if kind == "lambda" {
-            assert!(
-                cloud
-                    .calls
-                    .iter()
-                    .any(|(op, v)| op == "UpdateFunctionConfiguration" && v["Timeout"] == 2)
-            );
-        }
         assert!(cloud.calls.iter().any(|(op, v)| if kind == "lambda" {
-            op == "UpdateFunctionCode" && v["RevisionId"] == "configured"
+            op == "UpdateFunctionCode" && v["RevisionId"] == "first"
         } else {
             op == "UpdateService" && v["desiredCount"] == 3
         }));
     }
+}
+
+#[test]
+fn lambda_timeout_change_blocks_scale_before_writes_and_allows_release() {
+    let mut rig = Rig::new("lambda");
+    rig.apply(ProviderProvision, Phase::Committed);
+    let committed = rig.spec.clone();
+    let before = rig.server.lock().unwrap().native.calls.len();
+    let Spec::Endpoint(e) = &mut rig.spec else {
+        unreachable!()
+    };
+    e.timeout_ms = 1501;
+
+    // Dispatch without advancing the committed owner on an ambiguous scale.
+    let mut scale = rig.prepare(ProviderScale);
+    scale.bind(&rig).unwrap();
+    assert_eq!(rig.dispatch(&mut scale, true), Ok(Phase::Ambiguous));
+    let row = rig.journal.operation(&scale.card.external_op_id).unwrap();
+    assert_eq!(row.reserved_micros, 31);
+    {
+        let state = rig.server.lock().unwrap();
+        let cloud = &state.native;
+        // Count even requests rejected before the mock could record an operation.
+        assert_eq!(state.reads, cloud.calls.len());
+        let calls = &cloud.calls[before..];
+        assert!(!calls.is_empty() && calls.iter().all(|(op, _)| op == "GetFunction"));
+        assert_eq!(cloud.function["Configuration"]["Timeout"], 1);
+    }
+
+    rig.spec = committed;
+    rig.apply(ProviderRelease, Phase::Released);
+    assert!(rig.server.lock().unwrap().native.function.is_null());
 }
 
 #[test]
