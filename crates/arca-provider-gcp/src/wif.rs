@@ -161,7 +161,20 @@ fn label(id: &Id) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+pub enum AccessMode {
+    Inventory,
+    Lifecycle,
+}
+
 impl Federation {
+    pub fn runtime_account(&self) -> String {
+        format!(
+            "{}@{}.iam.gserviceaccount.com",
+            self.runtime.account.as_str(),
+            self.runtime.project.as_str()
+        )
+    }
+
     fn identity(&self, role: IdentityRole, project: &Id) -> Result<&Identity> {
         let (l, r) = (&self.lifecycle, &self.runtime);
         let identity = match role {
@@ -220,12 +233,14 @@ impl Federation {
     pub async fn exchange(
         &mut self,
         http: &Http,
-        role: IdentityRole,
+        mode: AccessMode,
         project: &Id,
+        work: &std::path::Path,
     ) -> Result<String> {
+        let role = IdentityRole::Lifecycle;
         let identity = self.identity(role, project)?;
         http.oidc(&self.issuer)?;
-        let assertion = crate::private_file("subject.jwt")?;
+        let assertion = crate::private_file(work, "subject.jwt")?;
         let assertion = assertion.trim();
         let (message, signature) = assertion.rsplit_once('.').ok_or(DENIED)?;
         let (head, payload) = message.split_once('.').ok_or(DENIED)?;
@@ -275,11 +290,15 @@ impl Federation {
             return Err(DENIED);
         }
         let path = format!("v1/projects/-/serviceAccounts/{account}:generateAccessToken");
+        let scope = match mode {
+            AccessMode::Inventory => format!("{CLOUD}.read-only"),
+            AccessMode::Lifecycle => CLOUD.to_owned(),
+        };
         let access: Access = post(
             http.client
                 .post(http.api("iamcredentials", &path)?)
                 .bearer_auth(sts.access_token),
-            json!({"scope":[format!("{CLOUD}.read-only")],"lifetime":"600s"}),
+            json!({"scope":[scope],"lifetime":"600s"}),
         )
         .await?;
         if access.token.trim().is_empty() {

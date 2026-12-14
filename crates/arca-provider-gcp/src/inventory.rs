@@ -114,8 +114,23 @@ impl Graph<'_> {
                         continue;
                     }
                     let source = text(disk, "source")?;
-                    let (scope, disk) = source.rsplit_once("/disks/").ok_or(BAD)?;
-                    deps.push(self.key("disk", last(scope)?, disk)?);
+                    let parts: Vec<_> = source.split('/').collect();
+                    let [
+                        ..,
+                        "projects",
+                        project,
+                        "zones" | "regions",
+                        location,
+                        "disks",
+                        disk,
+                    ] = parts.as_slice()
+                    else {
+                        return Err(BAD);
+                    };
+                    if *project != self.scope.provider_account.as_str() {
+                        return Err(BAD);
+                    }
+                    deps.push(self.key("disk", label(location)?, label(disk)?)?);
                 }
                 for gpu in array(&row, "guestAccelerators")? {
                     count(&gpu["acceleratorCount"])?;
@@ -241,7 +256,7 @@ impl Graph<'_> {
             "projects/{}/locations/{region}/services/",
             self.scope.provider_account.as_str()
         );
-        let name = full.strip_prefix(&prefix).ok_or(BAD)?;
+        let name = label(full.strip_prefix(&prefix).ok_or(BAD)?)?;
         let template = &row["template"];
         let limits: Vec<_> = template["containers"]
             .as_array()

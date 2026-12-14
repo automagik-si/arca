@@ -470,17 +470,21 @@ dependencies = [
 name = "arca-provider-gcp"
 version = "0.132.0"
 dependencies = [
+ "arca-approval",
  "arca-kernel",
  "arca-plugin-host",
  "arca-provider",
  "axum",
  "base64 0.23.1",
+ "libc",
  "p256",
  "reqwest",
  "ring",
+ "rsa",
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tokio",
  "webpki-roots",
 ]

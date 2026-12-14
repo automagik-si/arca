@@ -136,6 +136,9 @@ async fn loss_of_a_page_invalidates_previous_completeness() {
         "broken",
         "missing",
         "missing-scope",
+        "empty-name",
+        "child-name",
+        "foreign-disk",
         "null",
         "non-array",
         "unexpected",
@@ -542,4 +545,38 @@ async fn snapshot_cursors_are_scoped_and_never_refetch_a_prefix() {
     assert!(second.next.is_none() && !second.partial);
     assert!(first.resources.last().unwrap().key < second.resources.first().unwrap().key);
     assert_eq!(reads, f.server.lock().unwrap().reads);
+}
+
+#[tokio::test]
+async fn rsa_assertion_is_verified_before_exchange() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    let jwt = mock::issue_rsa(&f.server, f.claims.clone());
+    f.write("subject.jwt", &jwt);
+    assert_eq!(p.quote(&f.ctx, &endpoint()).await.unwrap().len(), 1);
+    let (message, signature) = jwt.rsplit_once('.').unwrap();
+    let altered = if signature.starts_with('A') { "B" } else { "A" };
+    f.write(
+        "subject.jwt",
+        &format!("{message}.{altered}{}", &signature[1..]),
+    );
+    assert_eq!(
+        p.quote(&f.ctx, &endpoint()).await,
+        Err(Failure::PolicyDenied)
+    );
+    assert_eq!(f.server.lock().unwrap().exchanges, 1);
+}
+
+#[tokio::test]
+async fn assertion_symlink_is_refused() {
+    let f = Fixture::new().await;
+    let p = f.start().await.unwrap();
+    let path = f.work.join("subject.jwt");
+    std::fs::rename(&path, f.work.join("original")).unwrap();
+    std::os::unix::fs::symlink("original", path).unwrap();
+    assert_eq!(
+        p.quote(&f.ctx, &endpoint()).await,
+        Err(Failure::PolicyDenied)
+    );
+    assert_eq!(f.server.lock().unwrap().exchanges, 0);
 }

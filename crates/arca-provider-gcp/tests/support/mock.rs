@@ -22,6 +22,11 @@ pub struct Mock {
     pub exchanges: usize,
     pub reads: usize,
     pub cached: usize,
+    pub requests: usize,
+    pub lifecycle: bool,
+    pub leaked: bool,
+    pub writes: Vec<(Method, Uri, Value)>,
+    pub resources: std::collections::BTreeMap<String, Value>,
 }
 
 pub type Server = Arc<Mutex<Mock>>;
@@ -66,7 +71,22 @@ async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let delay = server.lock().unwrap().fault == "timeout"
+        && method == Method::POST
+        && uri.path().ends_with("/services");
+    let response = route(&server, method, uri, headers, body);
+    if delay {
+        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    }
+    response
+}
+
+fn route(server: &Server, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let mut state = server.lock().unwrap();
+    state.requests += 1;
+    state.leaked |= headers.iter().any(|(name, value)| {
+        name != "authorization" && value.to_str().unwrap_or("").contains(CANARY)
+    });
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     let path = uri.path();
     let denied = || (StatusCode::FORBIDDEN, CANARY).into_response();
@@ -83,6 +103,14 @@ async fn handle(
             return StatusCode::NOT_MODIFIED.into_response();
         }
         return ([("etag", tag)], Json(json!({"keys":[state.jwk]}))).into_response();
+    }
+    if state.lifecycle && (path.starts_with("/compute/") || path.starts_with("/v2/")) {
+        if auth != Some("Bearer lifecycle-fixture")
+            && !(method == Method::GET && auth == Some(format!("Bearer read-{CANARY}").as_str()))
+        {
+            return denied();
+        }
+        return compute(&mut state, method, uri, body);
     }
     if method == Method::POST {
         let Ok(data) = serde_json::from_slice::<Value>(&body) else {
@@ -105,11 +133,19 @@ async fn handle(
         if path.starts_with("/v1/projects/-/serviceAccounts/reader@sample.")
             && path.ends_with(":generateAccessToken")
             && auth == Some(format!("Bearer sts-{CANARY}").as_str())
-            && data["scope"][0]
-                .as_str()
-                .is_some_and(|s| s.ends_with(".read-only"))
             && state.fault != "iam"
         {
+            if state.lifecycle
+                && data["scope"] == json!(["https://www.googleapis.com/auth/cloud-platform"])
+            {
+                return Json(json!({"accessToken":"lifecycle-fixture"})).into_response();
+            }
+            if !data["scope"][0]
+                .as_str()
+                .is_some_and(|s| s.ends_with(".read-only"))
+            {
+                return denied();
+            }
             return Json(json!({"accessToken":format!("read-{CANARY}")})).into_response();
         }
         return denied();
@@ -184,6 +220,11 @@ async fn handle(
             .collect();
         return Json(json!({"items":buckets})).into_response();
     }
+    let project = if state.fault == "foreign-disk" {
+        "other"
+    } else {
+        "sample"
+    };
     let zone = "zones/test-1-a";
     let region = format!("test-{n}");
     let row = match facet {
@@ -191,7 +232,7 @@ async fn handle(
             json!({"name":n,"zone":zone,"status":"RUNNING",
             "machineType":"e2-small","tags":{"items":[n]},"networkInterfaces":[{"name":CANARY}],
             "advancedMachineFeatures":{"enableNestedVirtualization":next},
-            "disks":[{"source":format!("{zone}/disks/{n}")}],
+            "disks":[{"source":format!("projects/{project}/{zone}/disks/{n}")}],
             "guestAccelerators":[{"acceleratorType":n,"acceleratorCount":1}]})
         }
         "disks" => json!({"name":n,"zone":zone,"type":"pd-standard","sizeGb":"80","users":[n],
@@ -214,6 +255,11 @@ async fn handle(
         "databases" | "users" => json!({"name":format!("{CANARY}-{n}")}),
         "locations" => json!({"locationId":region}),
         "services" => {
+            let n = match state.fault {
+                "empty-name" => "",
+                "child-name" => "a/b",
+                _ => n,
+            };
             let r = if path.contains("test-a") { "a" } else { "b" };
             json!({"name":format!("projects/sample/locations/test-{r}/services/{n}"),"ingress":"internal",
                 "template":{"scaling":{"minInstanceCount":0,"maxInstanceCount":2},
@@ -233,4 +279,151 @@ async fn handle(
         page["nextPageToken"] = json!("second+page");
     }
     Json(page).into_response()
+}
+
+pub fn issue_rsa(server: &Server, claims: Value) -> String {
+    use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+    use rsa::{RsaPrivateKey, pkcs8::EncodePrivateKey, rand_core::OsRng, traits::PublicKeyParts};
+
+    let key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let signer = RsaKeyPair::from_pkcs8(key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
+    let encode = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
+    let message = format!(
+        "{}.{}",
+        encode(json!({"kid":"rsa","alg":"RS256"})),
+        encode(claims)
+    );
+    let mut signature = vec![0; key.size()];
+    signer
+        .sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            message.as_bytes(),
+            &mut signature,
+        )
+        .unwrap();
+    let mut state = server.lock().unwrap();
+    state.jwk = json!({"kid":"rsa","alg":"RS256","kty":"RSA","use":"sig",
+        "n":URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()), "e":URL_SAFE_NO_PAD.encode(key.e().to_bytes_be())});
+    state.jwt = format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature));
+    state.jwt.clone()
+}
+
+fn built_in_gpu(machine: &str) -> Option<(&'static str, u32)> {
+    Some(match machine {
+        "g4-standard-48" => ("nvidia-rtx-pro-6000", 1),
+        "g2-standard-4" | "g2-standard-8" | "g2-standard-12" | "g2-standard-16"
+        | "g2-standard-32" => ("nvidia-l4", 1),
+        "g2-standard-24" => ("nvidia-l4", 2),
+        "g2-standard-48" => ("nvidia-l4", 4),
+        "g2-standard-96" => ("nvidia-l4", 8),
+        "a2-highgpu-1g" => ("nvidia-tesla-a100", 1),
+        "a2-highgpu-2g" => ("nvidia-tesla-a100", 2),
+        "a2-highgpu-4g" => ("nvidia-tesla-a100", 4),
+        "a2-highgpu-8g" => ("nvidia-tesla-a100", 8),
+        "a3-highgpu-8g" => ("nvidia-h100-80gb", 8),
+        _ => return None,
+    })
+}
+
+fn compute(state: &mut Mock, method: Method, uri: Uri, body: Bytes) -> Response {
+    let path = uri.path();
+    if method == Method::GET {
+        if state.fault == "unavailable" {
+            return (StatusCode::SERVICE_UNAVAILABLE, CANARY).into_response();
+        }
+        return match state.resources.get(path) {
+            Some(row) => Json(row.clone()).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    let mut data = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    state
+        .writes
+        .push((method.clone(), uri.clone(), data.clone()));
+    if method == Method::DELETE {
+        if state.fault != "linger" || !path.contains("/disks/") {
+            state.resources.remove(path);
+        }
+        return Json(json!({"status":"PENDING"})).into_response();
+    }
+    if state.fault == "stock" && !path.ends_with("/reservations") {
+        return (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"error":{"message":CANARY,"errors":[{"reason":"ZONE_RESOURCE_POOL_EXHAUSTED"}]}}))).into_response();
+    }
+    if state.fault == "conflict" {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":{"message":CANARY,"status":"ALREADY_EXISTS"}})),
+        )
+            .into_response();
+    }
+    let resource = if path.starts_with("/v2/") {
+        let full = if method == Method::PATCH {
+            if data["etag"] != "current" || !state.resources.contains_key(path) {
+                return StatusCode::CONFLICT.into_response();
+            }
+            path.to_owned()
+        } else {
+            let name = uri.query().unwrap().strip_prefix("serviceId=").unwrap();
+            format!("{path}/{name}")
+        };
+        data["etag"] = json!("current");
+        data["name"] = json!(full.trim_start_matches("/v2/"));
+        data["terminalCondition"] = json!({"state":"CONDITION_SUCCEEDED"});
+        full
+    } else {
+        let name = data["name"].as_str().unwrap().to_owned();
+        let properties = if path.ends_with("/reservations") {
+            &data["specificReservation"]["instanceProperties"]
+        } else {
+            &data
+        };
+        let machine = properties["machineType"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap();
+        let family = machine.split('-').next().unwrap();
+        if matches!(family, "g4" | "g2" | "a2" | "a3")
+            && properties.get("guestAccelerators").is_some()
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        if let Some(zone) = path.strip_suffix("/instances") {
+            let init = &data["disks"][0]["initializeParams"];
+            let disk_type = match family {
+                "c4a" | "g4" | "a3" => "hyperdisk-balanced",
+                "g2" | "a2" | "e2" => "pd-balanced",
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            let location = zone.rsplit('/').next().unwrap();
+            if init["diskType"] != format!("zones/{location}/diskTypes/{disk_type}") {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let gpu = built_in_gpu(machine);
+            let disk = init["diskName"].as_str().unwrap();
+            let disk_path = format!("{zone}/disks/{disk}");
+            state.resources.insert(
+                disk_path.clone(),
+                json!({"name":disk,"labels":init["labels"],"sourceImage":init["sourceImage"]}),
+            );
+            data["disks"] = json!([{"source":disk_path,"boot":true}]);
+            if let Some((gpu, count)) = gpu {
+                data["guestAccelerators"] = json!([{"acceleratorType":format!("{zone}/acceleratorTypes/{gpu}"),"acceleratorCount":count}]);
+            }
+            let subnet = &mut data["networkInterfaces"][0]["subnetwork"];
+            *subnet = json!(format!("/compute/v1/{}", subnet.as_str().unwrap()));
+            data["status"] = json!("RUNNING");
+        } else {
+            data["status"] = json!("READY");
+        }
+        format!("{path}/{name}")
+    };
+    state.resources.insert(resource, data);
+    Json(json!({"status":"PENDING"})).into_response()
 }
