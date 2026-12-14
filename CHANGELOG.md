@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.135.0 (2026-12-14)
+
+- feat(provider-aws): gate native compute lifecycle on passkey approvals (#575)
+
 ## 0.134.0 (2026-12-14)
 
 - fix(provider-gcp): correct Cloud Run discovery and handle disabled APIs (#574)
