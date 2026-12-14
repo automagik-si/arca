@@ -22,7 +22,10 @@ The optional `test_loopback` socket address redirects all Google APIs to the
 same loopback fixture. Both issuer and JWKS must then use that origin.
 
 Discovery returns ordered observations. Poll with the snapshot digest.
-A failed facet invalidates the scan. Source names become digest IDs and
+Full scans treat a disabled Cloud Run or Cloud SQL API as empty only
+when the initial list returns a 403 with `PERMISSION_DENIED` and
+`SERVICE_DISABLED`. IAM denials, missing dependencies and failed
+targeted reads still invalidate the result. Source names become digest IDs and
 revision digests cover the selected resource facts. Database, user and
 service nodes depend on their SQL instance. When converting observations
 to planner resources, set `shared` for `cloud-sql-shared`. Discovery never

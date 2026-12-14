@@ -81,7 +81,7 @@ impl Graph<'_> {
             cost_micros: Field::Unknown(Reason::Missing),
             dependencies: deps,
         };
-        if self.nodes.len() >= 8192 || self.nodes.insert(key, obs).is_some() {
+        if self.nodes.len() >= 32_768 || self.nodes.insert(key, obs).is_some() {
             return Err(BAD);
         }
         Ok(())
@@ -250,13 +250,22 @@ impl Graph<'_> {
         Ok(())
     }
 
-    fn run(&mut self, region: &str, row: &Value) -> Result<()> {
-        let full = text(row, "name")?;
-        let prefix = format!(
-            "projects/{}/locations/{region}/services/",
-            self.scope.provider_account.as_str()
-        );
-        let name = label(full.strip_prefix(&prefix).ok_or(BAD)?)?;
+    fn run(&mut self, requested_region: Option<&str>, row: &Value) -> Result<()> {
+        let parts: Vec<_> = text(row, "name")?.split('/').collect();
+        let ["projects", project, "locations", region, "services", name] = parts.as_slice() else {
+            return Err(BAD);
+        };
+        // Run can canonicalize the project ID to its numeric project number.
+        let numbered =
+            (1..=32).contains(&project.len()) && project.bytes().all(|b| b.is_ascii_digit());
+        if *project != self.scope.provider_account.as_str() && !numbered {
+            return Err(BAD);
+        }
+        let region = label(region)?;
+        let name = label(name)?;
+        if requested_region.is_some_and(|requested| requested != region) {
+            return Err(BAD);
+        }
         let template = &row["template"];
         let limits: Vec<_> = template["containers"]
             .as_array()
@@ -277,6 +286,8 @@ impl Graph<'_> {
                 if *project != self.scope.provider_account.as_str() {
                     return Err(BAD);
                 }
+                let loc = label(loc)?;
+                let db = label(db)?;
                 let shared = self.key("cloud-sql-shared", loc, db)?;
                 deps.push(if self.nodes.contains_key(&shared) {
                     shared
@@ -305,7 +316,7 @@ pub async fn scan(
     token: &str,
     target: Option<&ResourceKey>,
 ) -> Result<Snapshot> {
-    let mut api = Export::new(http, token);
+    let mut api = Export::new(http, token, target.is_none());
     let mut graph = Graph {
         scope,
         time: now_ms()?,
@@ -337,7 +348,8 @@ pub async fn scan(
     if needs(&["bucket"]) {
         let path = format!("storage/v1/b?project={project}");
         for bucket in api.list("storage", &path, Buckets).await? {
-            let key = graph.key("bucket", text(&bucket, "location")?, text(&bucket, "name")?)?;
+            let location = text(&bucket, "location")?.to_ascii_lowercase();
+            let key = graph.key("bucket", &location, text(&bucket, "name")?)?;
             let facts = json!({
                 "class":text(&bucket,"storageClass")?,
                 "versioning":bucket["versioning"]["enabled"],
@@ -378,16 +390,13 @@ pub async fn scan(
         }
     }
     if needs(&["cloud-run"]) {
-        let locations = format!("v2/projects/{project}/locations");
-        for row in api.list("run", &locations, Required("locations")).await? {
-            let region = label(text(&row, "locationId")?)?;
-            if target.is_some_and(|k| k.region.as_str() != region) {
-                continue;
-            }
-            let path = format!("{locations}/{region}/services");
-            for service in api.list("run", &path, Services).await? {
-                graph.run(region, &service)?;
-            }
+        let region = target.map(|key| label(key.region.as_str())).transpose()?;
+        let path = format!(
+            "v2/projects/{project}/locations/{}/services",
+            region.unwrap_or("-")
+        );
+        for service in api.list("run", &path, Services).await? {
+            graph.run(region, &service)?;
         }
     }
     let nodes = graph.nodes;
