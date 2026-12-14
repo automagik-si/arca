@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.133.1 (2026-12-14)
+
+- feat(ui): add resource costs, providers, GPU controls and absorption plans (#573)
+
 ## 0.133.0 (2026-12-14)
 
 - feat(provider-aws): add federated read-only inventory and native quotes (#571)
