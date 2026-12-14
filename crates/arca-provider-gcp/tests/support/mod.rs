@@ -124,7 +124,10 @@ impl Fixture {
         .into();
         static IMAGE: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
         let image = IMAGE
-            .get_or_init(|| Digest::of(&fs::read(BIN).unwrap()))
+            .get_or_init(|| {
+                fs::set_permissions(BIN, fs::Permissions::from_mode(0o700)).unwrap();
+                Digest::of(&fs::read(BIN).unwrap())
+            })
             .clone();
         let spec = endpoint();
         let host = HostPolicy {

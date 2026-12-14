@@ -257,13 +257,16 @@ impl Operation {
 
     fn instance(&self, api: &Api) -> Result<Value> {
         let vm = self.intent.vm.as_ref().ok_or(Invalid)?;
+        let disk_type = match vm.machine.split_once('-').ok_or(Invalid)?.0 {
+            "c4a" | "g4" | "a3" => "hyperdisk-balanced",
+            "g2" | "a2" | "e2" => "pd-balanced",
+            _ => return Err(Invalid),
+        };
         let mut disk = json!({"diskName":self.disk().name,"labels":self.owner.labels(),
+            "diskType":format!("zones/{}/diskTypes/{disk_type}", vm.zone),
             "sourceImage":format!("global/images/{}",vm.boot_image)});
         if self.disk_gib != 0 {
             disk["diskSizeGb"] = json!(self.disk_gib.to_string());
-        }
-        if vm.machine.starts_with("c4a-") || vm.machine.starts_with("g4-") {
-            disk["diskType"] = json!(format!("zones/{}/diskTypes/hyperdisk-balanced", vm.zone));
         }
         let mut body = json!({
             "name":self.owner.name(),"labels":self.owner.labels(),
@@ -275,8 +278,7 @@ impl Operation {
                 {"key":"arca-attestation","value":self.attestation},{"key":"arca-operation","value":self.owner.external},
                 {"key":"startup-script","value":self.startup()}]}
         });
-        if let Some(cap) = &vm.capacity {
-            body["guestAccelerators"] = json!([{"acceleratorType":format!("zones/{}/acceleratorTypes/{}",vm.zone,cap.accelerator),"acceleratorCount":cap.count}]);
+        if vm.capacity.is_some() {
             body["scheduling"] = json!({"onHostMaintenance":"TERMINATE"});
             body["reservationAffinity"] = json!({"consumeReservationType":"SPECIFIC_RESERVATION",
                 "key":"compute.googleapis.com/reservation-name","values":[self.reservation().ok_or(Invalid)?.name]});
@@ -337,7 +339,7 @@ impl Operation {
                 && nic.get("ipv6AccessConfigs").is_none()
                 && nic["subnetwork"]
                     .as_str()
-                    .is_some_and(|s| s.ends_with(&self.subnet()))
+                    .is_some_and(|s| s.ends_with(&format!("/{}", self.subnet())))
                 && row["advancedMachineFeatures"]
                     .get("enableNestedVirtualization")
                     .is_none_or(|v| v == false)
@@ -348,8 +350,8 @@ impl Operation {
                 && item("arca-operation", &owner.external.to_hex())
         } else {
             let t = &row["template"];
-            let resource = self.resource("services", owner.name());
-            row["name"] == resource.path().trim_start_matches("v2/")
+            let path = self.resource("services", owner.name()).path();
+            row["name"] == path.strip_prefix("v2/").unwrap_or(&path)
                 && row["ingress"] == "INGRESS_TRAFFIC_INTERNAL_ONLY"
                 && row["scaling"]
                     .get("minInstanceCount")
@@ -377,11 +379,10 @@ impl Operation {
     async fn provision(&mut self, api: &Api, primary: &Resource) -> Result<()> {
         let external = &self.owner.external;
         if let Some(vm) = &self.intent.vm {
-            if let Some(cap) = &vm.capacity {
+            if vm.capacity.is_some() {
                 let reservation = self.reservation().ok_or(Invalid)?;
                 let data = json!({"name":reservation.name,"description":self.owner.tags(),"specificReservationRequired":true,
-                    "specificReservation":{"count":"1","instanceProperties":{"machineType":vm.machine,
-                        "guestAccelerators":[{"acceleratorType":cap.accelerator,"acceleratorCount":cap.count}]}}});
+                    "specificReservation":{"count":"1","instanceProperties":{"machineType":vm.machine}}});
                 self.recovery = Recovery::ReservationOnly;
                 reservation
                     .write(api, external, Method::POST, &data)
@@ -481,7 +482,8 @@ impl Operation {
                             primary.write(api, external, Method::DELETE, &row).await?;
                         } else {
                             let mut update = self.service(api);
-                            update["name"] = json!(primary.path().trim_start_matches("v2/"));
+                            let path = primary.path();
+                            update["name"] = json!(path.strip_prefix("v2/").unwrap_or(&path));
                             update["etag"] = json!(row["etag"].as_str().ok_or(Uncertain)?);
                             match primary.write(api, external, Method::PATCH, &update).await {
                                 Err(Stock) => self.recovery = Recovery::ScaleRejected,

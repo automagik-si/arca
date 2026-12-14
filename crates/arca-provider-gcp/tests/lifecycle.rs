@@ -48,8 +48,16 @@ fn native_requests() {
                 body["disks"][0]["initializeParams"]["labels"],
                 body["labels"]
             );
+            assert_eq!(
+                body["disks"][0]["initializeParams"]["diskType"],
+                if kind == "e2" {
+                    "zones/test-1-a/diskTypes/pd-balanced"
+                } else {
+                    "zones/test-1-a/diskTypes/hyperdisk-balanced"
+                }
+            );
             assert_eq!(body["metadata"]["items"][0]["value"], rig.intent.image);
-            if let Some(cap) = &vm.capacity {
+            if vm.capacity.is_some() {
                 let (_, url, reservation) = &state.writes[0];
                 assert!(url.path().ends_with("/reservations"));
                 assert!(
@@ -62,11 +70,11 @@ fn native_requests() {
                     body["reservationAffinity"]["values"][0],
                     reservation["name"]
                 );
-                assert_eq!(
-                    reservation["specificReservation"]["instanceProperties"]["guestAccelerators"]
-                        [0]["acceleratorType"],
-                    cap.accelerator
-                );
+                let properties = &reservation["specificReservation"]["instanceProperties"];
+                assert_eq!(properties["machineType"], vm.machine);
+                assert!(properties.get("guestAccelerators").is_none());
+                assert!(body.get("guestAccelerators").is_none());
+                assert_eq!(body["scheduling"]["onHostMaintenance"], "TERMINATE");
             }
         } else {
             assert_eq!(url.path(), "/v2/projects/sample/locations/test-1/services");
@@ -134,6 +142,39 @@ fn scale_and_release_follow_the_same_service_and_latest_fence() {
                     .unwrap()
             )
         );
+    }
+}
+
+#[test]
+fn release_uses_a_fresh_inventory_fence_after_takeover() {
+    let mut rig = Rig::with_takeover("run-cpu", true);
+    rig.apply(ProviderProvision, Phase::Committed);
+    assert_eq!(rig.intent.previous.as_ref().unwrap().fence, (2, 2));
+
+    let mut stale = Rig::new("run-cpu");
+    stale.intent.previous = rig.intent.previous.clone();
+    assert_eq!(stale.lease.fence(), (1, 1));
+    assert_eq!(
+        stale.prepare(ProviderScale).bind(&stale),
+        Err(Error::Denied)
+    );
+    assert_eq!(stale.server.lock().unwrap().requests, 0);
+
+    rig.apply(ProviderRelease, Phase::Released);
+    assert_eq!(rig.lease.fence(), (1, 1));
+    let state = rig.server.lock().unwrap();
+    assert_eq!(state.writes[0].2["labels"]["arca-fence"], "2-2");
+    assert_eq!(state.writes[1].0, "DELETE");
+    assert!(state.resources.is_empty());
+}
+
+#[test]
+fn release_rejects_an_incomplete_owner_fence() {
+    for fence in [(0, 1), (1, 0)] {
+        let mut rig = Rig::new("run-cpu");
+        rig.apply(ProviderProvision, Phase::Committed);
+        rig.intent.previous.as_mut().unwrap().fence = fence;
+        assert_eq!(rig.prepare(ProviderRelease).bind(&rig), Err(Error::Denied));
     }
 }
 
@@ -416,10 +457,11 @@ fn restored_card_cannot_initiate_cleanup_and_foreign_disks_are_never_deleted() {
 
 #[test]
 fn private_accelerator_families_match_their_reserved_capacity() {
-    for (machine, gpu, count) in [
-        ("g2-standard-4", "nvidia-l4", 1),
-        ("a2-highgpu-1g", "nvidia-tesla-a100", 1),
-        ("a3-highgpu-8g", "nvidia-h100-80gb", 8),
+    for (machine, gpu, count, disk) in [
+        ("g2-standard-4", "nvidia-l4", 1, "pd-balanced"),
+        ("g2-standard-48", "nvidia-l4", 4, "pd-balanced"),
+        ("a2-highgpu-1g", "nvidia-tesla-a100", 1, "pd-balanced"),
+        ("a3-highgpu-8g", "nvidia-h100-80gb", 8, "hyperdisk-balanced"),
     ] {
         let mut rig = Rig::new("regional-gpu");
         let vm = rig.intent.vm.as_mut().unwrap();
@@ -431,11 +473,30 @@ fn private_accelerator_families_match_their_reserved_capacity() {
             unreachable!()
         };
         e.accelerator = Some(journal::id(gpu));
-        rig.apply(ProviderProvision, Phase::Committed);
-        let state = rig.server.lock().unwrap();
+        let mut created = rig.apply(ProviderProvision, Phase::Committed);
+        let mut state = rig.server.lock().unwrap();
+        let properties = &state.writes[0].2["specificReservation"]["instanceProperties"];
+        assert_eq!(properties["machineType"], machine);
+        assert!(properties.get("guestAccelerators").is_none());
+        let instance = &state.writes[1].2;
+        assert!(instance.get("guestAccelerators").is_none());
+        assert_eq!(instance["scheduling"]["onHostMaintenance"], "TERMINATE");
         assert_eq!(
-            state.writes[1].2["guestAccelerators"][0]["acceleratorCount"],
-            count
+            instance["disks"][0]["initializeParams"]["diskType"],
+            format!("zones/test-1-a/diskTypes/{disk}")
+        );
+        let path = format!(
+            "{}/{}",
+            state.writes[1].1.path(),
+            instance["name"].as_str().unwrap()
+        );
+        let row = state.resources.get_mut(&path).unwrap();
+        assert_eq!(row["guestAccelerators"][0]["acceleratorCount"], count);
+        row["guestAccelerators"][0]["acceleratorCount"] = json!(count + 1);
+        drop(state);
+        assert_eq!(
+            created.broker.readback(&created.card.external_op_id),
+            Observation::Unknown
         );
     }
 }

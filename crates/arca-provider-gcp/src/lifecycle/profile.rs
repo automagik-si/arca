@@ -105,8 +105,10 @@ impl Intent {
         }
         match (&self.previous, action) {
             (None, ProviderProvision) => (),
-            (Some(old), ProviderRelease | ProviderScale)
-                if old.fence.0 <= fence.0 && old.fence.1 <= fence.1 => {}
+            (Some(old), ProviderScale) if old.fence.0 <= fence.0 && old.fence.1 <= fence.1 => {}
+            // The inventory lease has its own sequence. Check the approved
+            // owner's fence against the live labels before deletion.
+            (Some(old), ProviderRelease) if old.fence.0 > 0 && old.fence.1 > 0 => {}
             _ => return Err(Error::Denied),
         }
         let (repo, hash) = self.image.split_once("@sha256:").ok_or(Error::Denied)?;

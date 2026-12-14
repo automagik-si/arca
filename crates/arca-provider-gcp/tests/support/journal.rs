@@ -208,6 +208,10 @@ impl Drop for Rig {
 
 impl Rig {
     pub fn new(kind: &str) -> Self {
+        Self::with_takeover(kind, false)
+    }
+
+    pub fn with_takeover(kind: &str, takeover: bool) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let work = std::env::temp_dir().join(format!(
             "native-{}-{}",
@@ -322,14 +326,16 @@ impl Rig {
                 }),
             }),
         };
+        let scope_key = ScopeKey::new(&key, ElasticityTier::E2, Some(&id("one"))).unwrap();
+        if takeover {
+            Journal::open(&work.join("db"), At(999))
+                .unwrap()
+                .acquire(&scope_key, 1)
+                .unwrap();
+        }
         let mut journal = Journal::open(&work.join("db"), At(1000)).unwrap();
         journal.set_budget(&scope.tenant, 100).unwrap();
-        let lease = journal
-            .acquire(
-                &ScopeKey::new(&key, ElasticityTier::E2, Some(&id("one"))).unwrap(),
-                10 * TICK,
-            )
-            .unwrap();
+        let lease = journal.acquire(&scope_key, 10 * TICK).unwrap();
         Self {
             _runtime: runtime,
             work,

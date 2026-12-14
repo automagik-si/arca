@@ -309,6 +309,23 @@ pub fn issue_rsa(server: &Server, claims: Value) -> String {
     state.jwt.clone()
 }
 
+fn built_in_gpu(machine: &str) -> Option<(&'static str, u32)> {
+    Some(match machine {
+        "g4-standard-48" => ("nvidia-rtx-pro-6000", 1),
+        "g2-standard-4" | "g2-standard-8" | "g2-standard-12" | "g2-standard-16"
+        | "g2-standard-32" => ("nvidia-l4", 1),
+        "g2-standard-24" => ("nvidia-l4", 2),
+        "g2-standard-48" => ("nvidia-l4", 4),
+        "g2-standard-96" => ("nvidia-l4", 8),
+        "a2-highgpu-1g" => ("nvidia-tesla-a100", 1),
+        "a2-highgpu-2g" => ("nvidia-tesla-a100", 2),
+        "a2-highgpu-4g" => ("nvidia-tesla-a100", 4),
+        "a2-highgpu-8g" => ("nvidia-tesla-a100", 8),
+        "a3-highgpu-8g" => ("nvidia-h100-80gb", 8),
+        _ => return None,
+    })
+}
+
 fn compute(state: &mut Mock, method: Method, uri: Uri, body: Bytes) -> Response {
     let path = uri.path();
     if method == Method::GET {
@@ -360,8 +377,35 @@ fn compute(state: &mut Mock, method: Method, uri: Uri, body: Bytes) -> Response 
         full
     } else {
         let name = data["name"].as_str().unwrap().to_owned();
+        let properties = if path.ends_with("/reservations") {
+            &data["specificReservation"]["instanceProperties"]
+        } else {
+            &data
+        };
+        let machine = properties["machineType"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap();
+        let family = machine.split('-').next().unwrap();
+        if matches!(family, "g4" | "g2" | "a2" | "a3")
+            && properties.get("guestAccelerators").is_some()
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         if let Some(zone) = path.strip_suffix("/instances") {
             let init = &data["disks"][0]["initializeParams"];
+            let disk_type = match family {
+                "c4a" | "g4" | "a3" => "hyperdisk-balanced",
+                "g2" | "a2" | "e2" => "pd-balanced",
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            let location = zone.rsplit('/').next().unwrap();
+            if init["diskType"] != format!("zones/{location}/diskTypes/{disk_type}") {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let gpu = built_in_gpu(machine);
             let disk = init["diskName"].as_str().unwrap();
             let disk_path = format!("{zone}/disks/{disk}");
             state.resources.insert(
@@ -369,6 +413,11 @@ fn compute(state: &mut Mock, method: Method, uri: Uri, body: Bytes) -> Response 
                 json!({"name":disk,"labels":init["labels"],"sourceImage":init["sourceImage"]}),
             );
             data["disks"] = json!([{"source":disk_path,"boot":true}]);
+            if let Some((gpu, count)) = gpu {
+                data["guestAccelerators"] = json!([{"acceleratorType":format!("{zone}/acceleratorTypes/{gpu}"),"acceleratorCount":count}]);
+            }
+            let subnet = &mut data["networkInterfaces"][0]["subnetwork"];
+            *subnet = json!(format!("/compute/v1/{}", subnet.as_str().unwrap()));
             data["status"] = json!("RUNNING");
         } else {
             data["status"] = json!("READY");
