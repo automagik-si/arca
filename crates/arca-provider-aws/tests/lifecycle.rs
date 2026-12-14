@@ -72,7 +72,7 @@ fn signed_native_requests() {
                     service["networkConfiguration"]["awsvpcConfiguration"]["assignPublicIp"],
                     "DISABLED"
                 );
-                assert_eq!(service["clientToken"], external);
+                assert_eq!(service["clientToken"], &external[..36]);
                 assert_eq!(task["containerDefinitions"][0]["image"], rig.intent.image);
                 assert_eq!(task["tags"], service["tags"]);
             }
@@ -113,6 +113,7 @@ fn native_update_scale_and_release() {
         };
         e.placement.scale.max = 4;
         if kind == "lambda" {
+            e.timeout_ms = 1501;
             e.revision = Digest::of(b"revision");
             rig.intent.image = format!("fixture/worker@sha256:{}", e.revision.to_hex());
         } else {
@@ -123,11 +124,79 @@ fn native_update_scale_and_release() {
         let state = rig.server.lock().unwrap();
         let cloud = &state.native;
         assert!(cloud.task.is_null() && cloud.service.is_null() && cloud.function.is_null());
+        if kind == "lambda" {
+            assert!(
+                cloud
+                    .calls
+                    .iter()
+                    .any(|(op, v)| op == "UpdateFunctionConfiguration" && v["Timeout"] == 2)
+            );
+        }
         assert!(cloud.calls.iter().any(|(op, v)| if kind == "lambda" {
-            op == "UpdateFunctionCode" && v["RevisionId"] == "first"
+            op == "UpdateFunctionCode" && v["RevisionId"] == "configured"
         } else {
             op == "UpdateService" && v["desiredCount"] == 3
         }));
+    }
+}
+
+#[test]
+fn lambda_release_requires_typed_absence() {
+    for fault in ["coral", "namespace", "other", "no-header"] {
+        let mut rig = Rig::new("lambda");
+        rig.apply(ProviderProvision, Phase::Committed);
+        rig.server.lock().unwrap().fault = fault;
+        let absent = matches!(fault, "coral" | "namespace");
+        let phase = if absent {
+            Phase::Released
+        } else {
+            Phase::Ambiguous
+        };
+        let mut step = rig.apply(ProviderRelease, phase);
+        let external = &step.card.external_op_id;
+        let row = rig.journal.operation(external).unwrap();
+        if absent {
+            assert_eq!(step.broker.readback(external), Observation::Absent);
+            assert_eq!((row.reserved_micros, row.committed_micros), (0, 0));
+        } else {
+            assert_eq!(step.broker.readback(external), Observation::Unknown);
+            assert_eq!(row.reserved_micros, 31);
+        }
+    }
+}
+
+#[test]
+fn lambda_capacity_sources_independently_trigger_absence_check() {
+    for fault in ["capacity-header", "capacity-message", "capacity-body"] {
+        let mut rig = Rig::new("lambda");
+        rig.server.lock().unwrap().fault = fault;
+        let step = rig.apply(ProviderProvision, Phase::Released);
+        let row = rig.journal.operation(&step.card.external_op_id).unwrap();
+        assert_eq!((row.reserved_micros, row.committed_micros), (0, 0));
+        assert_eq!(
+            rig.server.lock().unwrap().native.calls.last().unwrap().0,
+            "GetFunction"
+        );
+    }
+}
+
+#[test]
+fn readback_rejects_timeout_and_root_volume_drift() {
+    for kind in ["lambda", "t4g"] {
+        let mut rig = Rig::new(kind);
+        let mut step = rig.apply(ProviderProvision, Phase::Committed);
+        {
+            let mut state = rig.server.lock().unwrap();
+            if kind == "lambda" {
+                state.native.function["Configuration"]["Timeout"] = json!(2);
+            } else {
+                state.native.disk["BlockDeviceMapping.1.Ebs.VolumeSize"] = json!("41");
+            }
+        }
+        assert_eq!(
+            step.broker.readback(&step.card.external_op_id),
+            Observation::Unknown
+        );
     }
 }
 

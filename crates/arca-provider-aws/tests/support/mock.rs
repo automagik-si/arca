@@ -236,11 +236,16 @@ fn reply(server: Server, method: Method, uri: Uri, headers: HeaderMap, body: Byt
     let action = params.get("Action").copied().unwrap_or_default();
     if action == "AssumeRoleWithWebIdentity" {
         s.exchanges += 1;
+        let session = if s.native.enabled {
+            "arca-lifecycle"
+        } else {
+            "arca-inventory"
+        };
         if headers.contains_key("authorization")
             || fault == "sts"
             || params.get("Version") != Some(&"2011-06-15")
             || params.get("RoleArn") != Some(&"arn%3Aaws%3Aiam%3A%3A111122223333%3Arole%2Freader")
-            || params.get("RoleSessionName") != Some(&"arca-inventory")
+            || params.get("RoleSessionName") != Some(&session)
             || params.get("WebIdentityToken") != Some(&s.jwt.as_str())
         {
             return denied();

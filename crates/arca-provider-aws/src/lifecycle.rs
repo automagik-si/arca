@@ -9,6 +9,7 @@ mod profile;
 use crate::{
     Config,
     aws::{Export, Http},
+    sts::AccessMode,
 };
 use api::{Api, Fault, Result as ApiResult};
 use arca_approval::ArcaAction::{self, ProviderProvision, ProviderRelease, ProviderScale};
@@ -164,7 +165,10 @@ impl AwsLifecycleBroker {
             let region = &self.config.region;
             let scope = &self.config.scope.provider_account;
             let federation = &mut self.config.federation;
-            let Ok(creds) = federation.exchange(&http, scope, region, &self.work).await else {
+            let Ok(creds) = federation
+                .exchange(&http, scope, region, &self.work, AccessMode::Lifecycle)
+                .await
+            else {
                 return Observation::Unknown;
             };
             let Ok(role) = federation.runtime_role(scope, region) else {

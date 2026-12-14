@@ -146,7 +146,8 @@ impl Operation {
         if let Some(d) = &row
             && (!identifier(d.text("volumeId")?, "vol-")
                 || d.text("availabilityZone")? != self.vm()?.zone
-                || d.text("encrypted")? != "true")
+                || d.text("encrypted")? != "true"
+                || matches!(&self.spec, Spec::Host(h) if d.text("size")? != h.disk_gib.to_string()))
         {
             return Err(Unknown);
         }

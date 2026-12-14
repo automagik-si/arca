@@ -22,6 +22,17 @@ impl Operation {
     }
 
     fn function_matches(&self, row: &Value, owner: &Owner, role: &str) -> Result<()> {
+        let Spec::Endpoint(e) = &self.spec else {
+            return Err(Unknown);
+        };
+        if self.function_timeout(row, owner, role)? != e.timeout_ms.div_ceil(1000) {
+            return Err(Unknown);
+        }
+        Ok(())
+    }
+
+    // A scale can change the timeout, but only on the verified previous function.
+    fn function_timeout(&self, row: &Value, owner: &Owner, role: &str) -> Result<u64> {
         let cfg = &row["Configuration"];
         let vpc = &cfg["VpcConfig"];
         if cfg["FunctionArn"] != self.function_arn()
@@ -33,13 +44,16 @@ impl Operation {
             || vpc["SecurityGroupIds"] != json!([self.intent.security_group])
             || vpc["Ipv6AllowedForDualStack"] == true
             || row["Code"]["ResolvedImageUri"] != owner.image
-            || row["Code"].get("Error").is_some()
-            || row.get("TagsError").is_some()
+            || row["Code"].get("Error").is_some_and(|v| !v.is_null())
+            || row.get("TagsError").is_some_and(|v| !v.is_null())
             || !self.tags(owner)?.iter().all(|(k, v)| row["Tags"][k] == *v)
         {
             return Err(Unknown);
         }
-        Ok(())
+        cfg["Timeout"]
+            .as_u64()
+            .filter(|t| (1..=900).contains(t))
+            .ok_or(Unknown)
     }
 
     pub(super) async fn write_lambda(&self, api: &mut Api<'_>) -> Result<()> {
@@ -71,13 +85,44 @@ impl Operation {
             self.function_matches(&row, &self.owner, api.role)?;
         } else {
             let old = self.intent.previous.as_ref().ok_or(Unknown)?;
-            let Some(row) = api.lambda(Method::GET, &path, Value::Null).await? else {
+            let Some(mut row) = api.lambda(Method::GET, &path, Value::Null).await? else {
                 return Ok(());
             };
-            self.function_matches(&row, old, api.role)?;
             if self.action == ProviderRelease {
+                self.function_matches(&row, old, api.role)?;
                 api.lambda(Method::DELETE, &path, Value::Null).await?;
                 return Ok(());
+            }
+            let timeout = e.timeout_ms.div_ceil(1000);
+            if self.function_timeout(&row, old, api.role)? != timeout {
+                let revision = row["Configuration"]["RevisionId"].as_str().ok_or(Unknown)?;
+                let config = json!({"Timeout":timeout,"RevisionId":revision});
+                match api
+                    .lambda(Method::PUT, &format!("{path}/configuration"), config)
+                    .await
+                {
+                    Err(Unknown) => lost = true,
+                    other => {
+                        other?;
+                    }
+                };
+                // Wait for the configuration and its new revision before updating code.
+                for attempt in 0..5 {
+                    if attempt != 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    row = api
+                        .lambda(Method::GET, &path, Value::Null)
+                        .await?
+                        .ok_or(Unknown)?;
+                    if row["Configuration"]["LastUpdateStatus"] != "InProgress" {
+                        break;
+                    }
+                }
+                if row["Configuration"]["LastUpdateStatus"] != "Successful" {
+                    return Err(Unknown);
+                }
+                self.function_matches(&row, old, api.role)?;
             }
             if old.image != self.intent.image {
                 let revision = row["Configuration"]["RevisionId"].as_str().ok_or(Unknown)?;
@@ -306,7 +351,7 @@ impl Operation {
             self.recovery = Recovery::Observe;
             let service = json!({
                 "cluster": "default", "serviceName": name,
-                "clientToken": self.owner.external.to_hex(), "taskDefinition": arn,
+                "clientToken": &self.owner.external.to_hex()[..36], "taskDefinition": arn,
                 "desiredCount": self.intent.desired, "tags": tags,
                 "capacityProviderStrategy": [{"capacityProvider":"FARGATE_SPOT","weight":1}],
                 "networkConfiguration": self.spot_network()

@@ -34,6 +34,7 @@ impl Cloud {
                 "POST" if uri.path().starts_with("/2017-03-31/tags/") => "TagFunction",
                 "GET" => "GetFunction",
                 "DELETE" => "DeleteFunction",
+                "PUT" if uri.path().ends_with("/configuration") => "UpdateFunctionConfiguration",
                 "PUT" if uri.path().ends_with("/code") => "UpdateFunctionCode",
                 "PUT" if uri.path().ends_with("/concurrency") => "PutFunctionConcurrency",
                 _ => return StatusCode::BAD_REQUEST.into_response(),
@@ -60,8 +61,25 @@ impl Cloud {
             return (StatusCode::SERVICE_UNAVAILABLE, CANARY).into_response();
         }
         let result = match op.as_str() {
+            "CreateFunction" if fault == "capacity-header" => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("x-amzn-errortype", "lambda#CapacityLimitExceeded:coral")],
+                Json(json!({"Message":"retry later"})),
+            )
+                .into_response(),
+            "CreateFunction" if fault == "capacity-message" => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [("x-amzn-errortype", "ServiceException:coral")],
+                Json(json!({"Message":"Insufficient capacity"})),
+            )
+                .into_response(),
+            "CreateFunction" if fault == "capacity-body" => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"__type":"lambda#InsufficientCapacity:coral"})),
+            )
+                .into_response(),
             "CreateFunction" => {
-                self.function = json!({"Configuration":input,"Code":{"ResolvedImageUri":input["Code"]["ImageUri"]},"Tags":input["Tags"]});
+                self.function = json!({"Configuration":input,"Code":{"ResolvedImageUri":input["Code"]["ImageUri"],"Error":null},"Tags":input["Tags"],"TagsError":null});
                 let cfg = &mut self.function["Configuration"];
                 cfg["FunctionArn"] = json!(format!(
                     "arn:aws:lambda:us-east-1:111122223333:function:{}",
@@ -72,14 +90,28 @@ impl Cloud {
                 cfg["RevisionId"] = json!("first");
                 (StatusCode::CREATED, Json(json!({}))).into_response()
             }
-            "GetFunction" if self.function.is_null() => (
-                StatusCode::NOT_FOUND,
-                [("x-amzn-errortype", "ResourceNotFoundException")],
-            )
-                .into_response(),
+            "GetFunction" if self.function.is_null() => {
+                let code = match fault {
+                    "coral" => {
+                        "ResourceNotFoundException:http://internal.amazon.com/coral/model/#com.amazonaws.awslambda"
+                    }
+                    "namespace" => "com.amazonaws.awslambda#ResourceNotFoundException:",
+                    "other" => "OtherException:coral#ResourceNotFoundException",
+                    "no-header" => return StatusCode::NOT_FOUND.into_response(),
+                    _ => "ResourceNotFoundException",
+                };
+                (StatusCode::NOT_FOUND, [("x-amzn-errortype", code)]).into_response()
+            }
             "GetFunction" => Json(self.function.clone()).into_response(),
             "PutFunctionConcurrency" => {
                 self.function["Concurrency"] = input;
+                Json(json!({})).into_response()
+            }
+            "UpdateFunctionConfiguration" => {
+                let cfg = &mut self.function["Configuration"];
+                assert_eq!(input["RevisionId"], cfg["RevisionId"]);
+                cfg["Timeout"] = input["Timeout"].clone();
+                cfg["RevisionId"] = json!("configured");
                 Json(json!({})).into_response()
             }
             "UpdateFunctionCode" => {
@@ -110,7 +142,7 @@ impl Cloud {
                 } else {
                     json!([self.task["taskDefinition"]["taskDefinitionArn"]])
                 };
-                Json(json!({"taskDefinitionArns":arns})).into_response()
+                Json(json!({"taskDefinitionArns":arns,"nextToken":null})).into_response()
             }
             "DescribeTaskDefinition" => Json(self.task.clone()).into_response(),
             "DeregisterTaskDefinition" => {
@@ -118,6 +150,9 @@ impl Cloud {
                 Json(json!({})).into_response()
             }
             "CreateService" => {
+                let token = input["clientToken"].as_str().unwrap();
+                assert!((1..=36).contains(&token.len()));
+                assert!(token.bytes().all(|b| (33..=126).contains(&b)));
                 let arn = format!(
                     "arn:aws:ecs:us-east-1:111122223333:service/default/{}",
                     input["serviceName"].as_str().unwrap()
@@ -201,7 +236,8 @@ impl Cloud {
                 let mut rows=String::new();
                 if !self.disk.is_null(){
                     let (state,attached)=if self.instance.is_null(){("available","")}else{("in-use","<item><instanceId>i-12345678</instanceId></item>")};
-                    rows=format!("<item><volumeId>vol-12345678</volumeId><availabilityZone>us-east-1a</availabilityZone>
+                    let size=self.disk["BlockDeviceMapping.1.Ebs.VolumeSize"].as_str().unwrap_or("8");
+                    rows=format!("<item><volumeId>vol-12345678</volumeId><size>{size}</size><availabilityZone>us-east-1a</availabilityZone>
                         <encrypted>true</encrypted><status>{state}</status><attachmentSet>{attached}</attachmentSet>{}</item>",tags(&self.disk,2,fault));
                 }
                 body=format!("<volumeSet>{rows}</volumeSet>");

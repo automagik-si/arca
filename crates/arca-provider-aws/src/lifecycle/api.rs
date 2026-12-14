@@ -23,13 +23,35 @@ pub(super) struct Api<'a> {
     pub role: &'a str,
 }
 
-fn capacity(status: u16, bytes: &[u8]) -> bool {
+fn error_code(raw: &str) -> &str {
+    raw.split(':')
+        .next()
+        .unwrap_or(raw)
+        .rsplit('#')
+        .next()
+        .unwrap_or(raw)
+        .trim_ascii()
+}
+
+fn error_header(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get("x-amzn-errortype")?
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+fn capacity(status: u16, header: Option<&str>, bytes: &[u8]) -> bool {
     let code = |v: &str| {
         matches!(
-            v.rsplit('#').next(),
-            Some("InsufficientInstanceCapacity" | "InsufficientCapacity" | "CapacityLimitExceeded")
+            error_code(v),
+            "InsufficientInstanceCapacity" | "InsufficientCapacity" | "CapacityLimitExceeded"
         )
     };
+    if header.is_some_and(code) {
+        return true;
+    }
     let message = |v: &str| {
         matches!(status, 409 | 503)
             && (v.to_ascii_lowercase().contains("insufficient capacity")
@@ -45,7 +67,9 @@ fn capacity(status: u16, bytes: &[u8]) -> bool {
         return ["code", "Code", "__type"]
             .iter()
             .any(|k| v[k].as_str().is_some_and(code))
-            || v["message"].as_str().is_some_and(message);
+            || ["message", "Message"]
+                .iter()
+                .any(|k| v[k].as_str().is_some_and(message));
     }
     false
 }
@@ -63,7 +87,7 @@ impl Api<'_> {
         if !status.is_success() {
             return Err(
                 if matches!(action, "RunInstances" | "CreateCapacityReservation")
-                    && capacity(status.as_u16(), &bytes)
+                    && capacity(status.as_u16(), None, &bytes)
                 {
                     Stock
                 } else {
@@ -81,13 +105,14 @@ impl Api<'_> {
             .signed("ecs", Method::POST, "/", Some(&target), body.to_string())
             .await?;
         let status = response.status();
+        let header = error_header(&response);
         let bytes = bounded(response, 2 << 20).await?;
         if !status.is_success() {
             return Err(
                 if matches!(
                     op,
                     "CreateService" | "UpdateService" | "RegisterTaskDefinition"
-                ) && capacity(status.as_u16(), &bytes)
+                ) && capacity(status.as_u16(), header.as_deref(), &bytes)
                 {
                     Stock
                 } else {
@@ -96,7 +121,10 @@ impl Api<'_> {
             );
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| Unknown)?;
-        if !value.is_object() || value.get("__type").is_some() || value.get("nextToken").is_some() {
+        if !value.is_object()
+            || value.get("__type").is_some()
+            || value.get("nextToken").is_some_and(|v| !v.is_null())
+        {
             return Err(Unknown);
         }
         Ok(value)
@@ -118,11 +146,9 @@ impl Api<'_> {
             .signed("lambda", method.clone(), path, None, data)
             .await?;
         let status = response.status();
-        let missing = status == 404
-            && response
-                .headers()
-                .get("x-amzn-errortype")
-                .is_some_and(|v| v == "ResourceNotFoundException");
+        let header = error_header(&response);
+        let missing =
+            status == 404 && header.as_deref().map(error_code) == Some("ResourceNotFoundException");
         let bytes = bounded(response, 2 << 20).await?;
         if method == Method::GET && missing {
             return Ok(None);
@@ -131,7 +157,7 @@ impl Api<'_> {
             return Err(
                 if method != Method::GET
                     && method != Method::DELETE
-                    && capacity(status.as_u16(), &bytes)
+                    && capacity(status.as_u16(), header.as_deref(), &bytes)
                 {
                     Stock
                 } else {

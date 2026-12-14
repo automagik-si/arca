@@ -184,6 +184,7 @@ impl Plugin {
                 &scope.provider_account,
                 &cfg.region,
                 Path::new("."),
+                sts::AccessMode::ReadOnly,
             )
             .await?;
         match read {
