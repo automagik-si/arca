@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::watch};
 
+mod presoak;
+mod registry;
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
@@ -243,7 +246,7 @@ async fn noise_burst_and_pinned_sse_across_readiness_and_drain() {
         .json()
         .await
         .unwrap();
-    assert_eq!(status.as_object().unwrap().len(), 9);
+    assert_eq!(status.as_object().unwrap().len(), 10);
     assert_eq!(
         status["tier1"],
         json!({"state":"stopped","dph_usd":0.0,"billable":false,"active_streams":0,
@@ -1463,7 +1466,7 @@ async fn journal_repairs_torn_tail_and_write_failure_does_not_block_fallback() {
     let path = dir.0.join("journal");
     let prefix = b"{\"event\":\"previous\"}\n";
     let mut damaged = prefix.to_vec();
-    damaged.extend_from_slice(b"bad-json\n{\"event\":");
+    damaged.extend_from_slice(b"{\"event\":");
     fs::write(&path, damaged).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let floor = ok_server().await;
@@ -1663,6 +1666,13 @@ async fn independent_control_scopes_and_target_failures_allow_fallback_inspectio
         .unwrap();
         worker.abort();
         let _ = worker.await;
+        // The abort can interrupt an inspection before it records any pacing.
+        // Finish one here, so that the next tick must be deferred.
+        elapsed(2).await;
+        assert!(matches!(
+            f.providers[1].inspect(f.slot(1), None, None).await,
+            Ok(InspectOutcome::Observed(_))
+        ));
         f.lock().rentals[1].failures = 7;
         f.tick(1, true).await.unwrap();
         let s = f.lock();

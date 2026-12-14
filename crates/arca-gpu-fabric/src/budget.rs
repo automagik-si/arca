@@ -5,8 +5,16 @@ use serde_json::{Value, json};
 
 pub(crate) type Time = DateTime<Utc>;
 
-pub(crate) fn timestamp(value: &Value) -> Option<Time> {
-    Some(DateTime::parse_from_rfc3339(value.as_str()?).ok()?.to_utc())
+// A wall clock that stepped backwards must not make a persisted age negative.
+fn timestamp(v: &Value, field: &str, now: Time) -> Result<Option<Time>> {
+    match &v[field] {
+        Value::Null => Ok(None),
+        value => value
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|at| Some(at.to_utc().min(now)))
+            .ok_or("invalid journal timestamp"),
+    }
 }
 
 #[derive(Default)]
@@ -16,18 +24,26 @@ pub(crate) struct Meter {
     pub through: Option<Time>,
     pub compute_remainder: u64,
     pub storage_remainder: u64,
+    // The provider may have accepted a start that opened this lease without
+    // acknowledging it. Persisted so that a restart keeps distrusting stopped reads.
+    pub unconfirmed_start: bool,
 }
 
 impl Meter {
-    pub fn restore(&mut self, v: &Value) {
+    pub fn restore(&mut self, v: &Value, now: Time) -> Result<()> {
         if v.get("lease_started_utc").is_some() || v.get("stopped_since_utc").is_some() {
-            self.lease = timestamp(&v["lease_started_utc"]);
-            self.stopped = timestamp(&v["stopped_since_utc"]);
-            self.through =
-                timestamp(&v["accounted_utc"]).or_else(|| timestamp(&v["timestamp_utc"]));
+            self.lease = timestamp(v, "lease_started_utc", now)?;
+            self.stopped = timestamp(v, "stopped_since_utc", now)?;
+            // Bill from the rental's own start if the receipt lacks a later anchor.
+            self.through = timestamp(v, "accounted_utc", now)?
+                .or(timestamp(v, "timestamp_utc", now)?)
+                .or(self.lease)
+                .or(self.stopped);
             self.compute_remainder = v["compute_remainder"].as_u64().unwrap_or_default();
             self.storage_remainder = v["storage_remainder"].as_u64().unwrap_or_default();
+            self.unconfirmed_start = v["unconfirmed_start"] == true;
         }
+        Ok(())
     }
 
     pub fn accrue(&mut self, until: Time, compute: u64, storage: u64) -> Charge {
@@ -69,6 +85,11 @@ pub(crate) struct Charge {
 }
 
 impl Charge {
+    pub fn add(&mut self, other: Self) {
+        self.compute = self.compute.saturating_add(other.compute);
+        self.storage = self.storage.saturating_add(other.storage);
+        self.transfer = self.transfer.saturating_add(other.transfer);
+    }
     pub fn total(self) -> u64 {
         self.compute
             .saturating_add(self.storage)
@@ -105,20 +126,24 @@ pub(crate) struct Totals {
 }
 
 impl Totals {
-    pub fn restore(&mut self, v: &Value, now: Time) {
-        let Some(at) = timestamp(&v["timestamp_utc"]) else {
-            return;
+    pub fn restore(&mut self, v: &Value, now: Time) -> Result<()> {
+        let Some(at) = timestamp(v, "timestamp_utc", now)? else {
+            return Ok(());
         };
-        let amount = |field: &str| v.get(field).map_or(0, |n| n.as_u64().unwrap_or(u64::MAX));
+        let amount = |field: &str| v.get(field).map(|n| n.as_u64().unwrap_or(u64::MAX));
         let charge = Charge {
-            compute: amount("compute_micros"),
-            storage: amount("storage_micros"),
-            transfer: amount("transfer_micros"),
+            compute: amount("compute_micros").unwrap_or(0),
+            storage: amount("storage_micros").unwrap_or(0),
+            transfer: amount("transfer_micros").unwrap_or(0),
         };
         let warning = v["event"] == "budget_warning_80pct";
+        // A recorded total already includes its own charge and may include charges
+        // another slot has yet to itemize, so adding both would count spend twice.
         let restore = |w: &mut Window, name: &str, field: &str| {
-            w.add(charge.total());
-            w.spent = w.spent.max(amount(field));
+            match amount(field) {
+                Some(total) => w.spent = w.spent.max(total),
+                None => w.add(charge.total()),
+            }
             w.warned |= warning && v["window"] == name;
         };
         if at.date_naive() == now.date_naive() {
@@ -127,7 +152,7 @@ impl Totals {
         if at.iso_week() == now.iso_week() {
             restore(&mut self.weekly, "weekly", "weekly_total_micros");
         }
-        if let Some(total) = v["run_total_micros"].as_u64() {
+        if let Some(total) = amount("run_total_micros") {
             if total < self.run.spent {
                 self.run.warned = false;
             }
@@ -136,6 +161,7 @@ impl Totals {
             self.run.add(charge.total());
         }
         self.run.warned |= warning && v["window"] == "run";
+        Ok(())
     }
 }
 
@@ -249,5 +275,71 @@ mod tests {
         );
         assert_eq!(budget.totals.daily.spent, u64::MAX);
         assert!(budget.blocked());
+    }
+
+    #[test]
+    fn restore_clamps_future_clocks_and_rejects_unreadable_ones() {
+        let now = Utc::now();
+        let ahead = (now + chrono::TimeDelta::days(9)).to_rfc3339();
+        let mut meter = Meter::default();
+        let receipt = json!({"timestamp_utc":ahead,"lease_started_utc":ahead,
+            "stopped_since_utc":null,"accounted_utc":ahead});
+        meter.restore(&receipt, now).unwrap();
+        assert_eq!((meter.lease, meter.through), (Some(now), Some(now)));
+        assert_eq!(meter.stopped, None);
+        // Spend dated after a clock step still counts against the current windows.
+        let mut totals = Totals::default();
+        totals
+            .restore(&json!({"timestamp_utc":ahead,"compute_micros":7}), now)
+            .unwrap();
+        assert_eq!((totals.daily.spent, totals.weekly.spent), (7, 7));
+
+        let valid = now.to_rfc3339();
+        for field in [
+            "timestamp_utc",
+            "lease_started_utc",
+            "stopped_since_utc",
+            "accounted_utc",
+        ] {
+            for bad in [json!("yesterday"), json!(""), json!(17), json!({})] {
+                let mut receipt = json!({"lease_started_utc":valid,"stopped_since_utc":valid});
+                receipt[field] = bad;
+                assert!(Meter::default().restore(&receipt, now).is_err(), "{field}");
+            }
+        }
+        assert!(
+            Totals::default()
+                .restore(&json!({"timestamp_utc":"yesterday"}), now)
+                .is_err()
+        );
+        // A lease without an accounting anchor is billed from its start.
+        let hour = chrono::TimeDelta::hours(1);
+        let mut meter = Meter::default();
+        meter
+            .restore(&json!({"lease_started_utc":(now - hour).to_rfc3339()}), now)
+            .unwrap();
+        assert_eq!(meter.accrue(now, 3600, 0).compute, 3600);
+    }
+
+    #[test]
+    fn recorded_totals_are_authoritative_and_saturate() {
+        let now = Utc::now();
+        let at = now.to_rfc3339();
+        let restore = |receipts: &[Value]| {
+            let mut totals = Totals::default();
+            for r in receipts {
+                totals.restore(r, now).unwrap();
+            }
+            (totals.daily.spent, totals.weekly.spent, totals.run.spent)
+        };
+        let tick = |charge: u64, total: Value| {
+            json!({"timestamp_utc":at,"compute_micros":charge,"daily_total_micros":total,
+                "weekly_total_micros":total,"run_total_micros":total})
+        };
+        // The first slot's receipt already totals the second slot's unitemized charge.
+        assert_eq!(restore(&[tick(5, json!(9)), tick(4, json!(9))]), (9, 9, 9));
+        for bad in [json!(-1), json!(1.5), json!("9"), Value::Null] {
+            assert_eq!(restore(&[tick(5, bad)]), (u64::MAX, u64::MAX, u64::MAX));
+        }
     }
 }
