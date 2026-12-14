@@ -152,6 +152,14 @@ fn valid_region(region: &Id) -> bool {
 }
 
 impl Federation {
+    pub fn runtime_role(&self, scope: &Id, region: &Id) -> Result<&str> {
+        self.identity(scope, region)?;
+        if !self.runtime.allowed_regions.contains(region) {
+            return Err(DENIED);
+        }
+        Ok(&self.runtime.role_arn)
+    }
+
     fn identity(&self, scope: &Id, region: &Id) -> Result<&Identity> {
         let (l, r) = (&self.lifecycle, &self.runtime);
         let prefix = format!("arn:aws:iam::{}:role/", scope.as_str());
