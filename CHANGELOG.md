@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.137.0 (2026-12-14)
+
+- feat(gpu-fabric): add leased slot registry and harden unattended billing (#584)
+
 ## 0.136.0 (2026-12-14)
 
 - fix(arca-ui): guard cutover proposals and keep checklist badges aligned (#583)
