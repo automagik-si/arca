@@ -3383,13 +3383,20 @@
                     "type": "integer"
                   },
                   "withTemplate": {
-                    "description": "Say true to apply these settings from the CURRENT template during the rebuild (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
+                    "description": "With a new digest, apply template settings in the same restart. Firecracker apps refresh ephemeral mounts and environment variables naming them. Containers refresh environment, link values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint and /run storage. The owner approves the digest and changes together through action_propose. A failed start restores the old image and settings. Omit or set false to keep the current settings. Incompatible with follow and noNewPrivileges.",
                     "type": "boolean"
                   },
                   "workload": {
                     "additionalProperties": false,
-                    "description": "For a Firecracker app, action_propose fills this in: the app's stable ID and the image the update starts, so the owner's card binds that app and that image and only the owner's passkey approves it. A caller never states it. A card for an app removed and made again under the same name is refused.",
+                    "description": "For a Firecracker app, action_propose binds the stable ID, image and current ephemeral mounts to the owner's passkey approval.",
                     "properties": {
+                      "ephemeralMounts": {
+                        "items": {
+                          "type": "object"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
                       "id": {
                         "maxLength": 128,
                         "minLength": 1,
@@ -3452,6 +3459,34 @@
                     "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
                     "pattern": "^[a-z2-7]{8}$",
                     "type": "string"
+                  },
+                  "workload": {
+                    "additionalProperties": false,
+                    "description": "For a Firecracker app, action_propose binds the stable ID, image and current ephemeral mounts to the owner's passkey approval.",
+                    "properties": {
+                      "ephemeralMounts": {
+                        "items": {
+                          "type": "object"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "id": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "image": {
+                        "maxLength": 512,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "image"
+                    ],
+                    "type": "object"
                   }
                 },
                 "required": [
@@ -10071,6 +10106,10 @@
                 },
                 "type": "array"
               },
+              "ephemeralMounts": {
+                "description": "Previous and new Firecracker tmpfs mounts, with paths, sizes in MiB and modes.",
+                "type": "object"
+              },
               "inference": {
                 "additionalProperties": false,
                 "properties": {
@@ -10245,7 +10284,7 @@
           "name": "withTemplate",
           "required": false,
           "schema": {
-            "description": "Say true to apply these settings from the CURRENT template during the rebuild (environment, links' values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint, whether /run is memory): one owner card, one restart. Only an approved proposal runs it (propose it with action_propose): the card shows the new digest and every setting that changes, secrets by name only, and the approval binds both. The settings are written while the service is stopped after the rebuild, then it is started once; if anything fails, the old image and the old settings are put back. Give it with a digest the service does not run yet; not with follow or noNewPrivileges. Absent or false: the update keeps the service's settings, as without it.",
+            "description": "With a new digest, apply template settings in the same restart. Firecracker apps refresh ephemeral mounts and environment variables naming them. Containers refresh environment, link values, declared secrets, ports, rawLxc, no-new-privileges, entrypoint and /run storage. The owner approves the digest and changes together through action_propose. A failed start restores the old image and settings. Omit or set false to keep the current settings. Incompatible with follow and noNewPrivileges.",
             "type": "boolean"
           }
         },
@@ -10254,8 +10293,15 @@
           "required": false,
           "schema": {
             "additionalProperties": false,
-            "description": "For a Firecracker app, action_propose fills this in: the app's stable ID and the image the update starts, so the owner's card binds that app and that image and only the owner's passkey approves it. A caller never states it. A card for an app removed and made again under the same name is refused.",
+            "description": "For a Firecracker app, action_propose binds the stable ID, image and current ephemeral mounts to the owner's passkey approval.",
             "properties": {
+              "ephemeralMounts": {
+                "items": {
+                  "type": "object"
+                },
+                "maxItems": 8,
+                "type": "array"
+              },
               "id": {
                 "maxLength": 128,
                 "minLength": 1,
@@ -10431,6 +10477,10 @@
                 },
                 "type": "array"
               },
+              "ephemeralMounts": {
+                "description": "Previous and new Firecracker tmpfs mounts, with paths, sizes in MiB and modes.",
+                "type": "object"
+              },
               "inference": {
                 "additionalProperties": false,
                 "properties": {
@@ -10556,6 +10606,38 @@
             "description": "Optional. The tenant to act in: the verb then sees and changes only that tenant's project. Left out, it acts in the token's bound tenant, or in the node's own project when the token has no tenant binding. A node without kernel.tenants has no tenants.",
             "pattern": "^[a-z2-7]{8}$",
             "type": "string"
+          }
+        },
+        {
+          "name": "workload",
+          "required": false,
+          "schema": {
+            "additionalProperties": false,
+            "description": "For a Firecracker app, action_propose binds the stable ID, image and current ephemeral mounts to the owner's passkey approval.",
+            "properties": {
+              "ephemeralMounts": {
+                "items": {
+                  "type": "object"
+                },
+                "maxItems": 8,
+                "type": "array"
+              },
+              "id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "image": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "image"
+            ],
+            "type": "object"
           }
         }
       ],
