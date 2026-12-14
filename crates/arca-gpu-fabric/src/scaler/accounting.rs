@@ -101,12 +101,14 @@ impl State {
 
     pub(super) fn observe(&mut self, idx: usize, status: ProviderStatus) {
         let r = &mut self.rentals[idx];
-        if !r.paid || status == ProviderStatus::Unknown {
+        if !r.paid {
             return;
         }
         let now = self.budget.now;
         let m = &mut r.meter;
         let event = match status {
+            // Preserve either clock on ambiguity. Without one, assume paid compute.
+            ProviderStatus::Unknown if m.lease.is_some() || m.stopped.is_some() => return,
             ProviderStatus::Deleted => {
                 if m.lease.is_none() && m.stopped.is_none() {
                     return;

@@ -188,9 +188,20 @@ struct VastRecord {
     dph_base: Option<f64>,
     storage_cost: Option<f64>,
     storage_total_cost: Option<f64>,
+    disk_space: Option<f64>,
 }
 
 impl VastRecord {
+    fn hourly_storage_rate(&self) -> Option<f64> {
+        if let Some(hourly) = self.storage_total_cost {
+            return (hourly.is_finite() && hourly >= 0.0).then_some(hourly);
+        }
+        // Vast quotes storage_cost per GB per month, not per hour.
+        let valid = |r: &f64| r.is_finite() && *r >= 0.0;
+        let hourly = self.storage_cost.filter(valid)? * self.disk_space.filter(valid)? / 720.0;
+        hourly.is_finite().then_some(hourly)
+    }
+
     fn compute_rate(&self) -> Option<f64> {
         if let Some(base) = self.dph_base.filter(|r| r.is_finite() && *r > 0.0) {
             return Some(base);
@@ -255,9 +266,9 @@ impl Provider {
                 )?)
                 .await?;
                 // Only interpret absence as deletion after a targeted DELETE.
-                if response.status() == StatusCode::NOT_FOUND
-                    && self.destroyed.load(Ordering::Acquire)
-                {
+                let destroyed = self.destroyed.load(Ordering::Acquire);
+                let status = response.status();
+                if status == StatusCode::NOT_FOUND && destroyed {
                     info.status = ProviderStatus::Deleted;
                     return Ok(info);
                 }
@@ -265,13 +276,20 @@ impl Provider {
                     .json()
                     .await
                     .map_err(|_| "invalid instance record")?;
+                if destroyed
+                    && status == StatusCode::OK
+                    && value.get("instances").is_some_and(Value::is_null)
+                {
+                    info.status = ProviderStatus::Deleted;
+                    return Ok(info);
+                }
                 let record = value.get("instances").unwrap_or(&value);
                 let v: VastRecord = serde_json::from_value(record.clone())
                     .map_err(|_| "invalid Vast instance record")?;
                 info.status = v.status();
                 info.rate = v.compute_rate().unwrap_or(slot.dph_usd);
                 info.gpu_util = v.gpu_util;
-                info.storage_cost = v.storage_cost.or(v.storage_total_cost);
+                info.storage_cost = v.hourly_storage_rate();
             }
             Kind::Verda => {
                 // IDs change on redeploy. The retained OS volume identifies this slot across restarts.

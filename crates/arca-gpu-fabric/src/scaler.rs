@@ -1081,7 +1081,8 @@ impl Fabric {
             }
             let r = &mut s.rentals[idx];
             if !off {
-                if info.status == ProviderStatus::Unknown
+                if (info.status == ProviderStatus::Unknown
+                    && !matches!(reason, Stop::LeaseExpired | Stop::BudgetExhausted))
                     || r.stop_sent
                         .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
                 {
