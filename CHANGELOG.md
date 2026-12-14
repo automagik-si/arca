@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.138.0 (2026-12-14)
+
+- feat(gpu-fabric): enforce compute profiles and retry before streaming (#587)
+
 ## 0.137.0 (2026-12-14)
 
 - feat(gpu-fabric): add leased slot registry and harden unattended billing (#584)
