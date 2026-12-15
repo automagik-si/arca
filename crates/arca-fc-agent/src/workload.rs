@@ -139,6 +139,7 @@ impl ImageDevice {
 pub(crate) struct Workload {
     attempted: bool,
     running: Option<RunningApp>,
+    mounted_data: Option<String>,
     invoked: bool,
 }
 
@@ -592,13 +593,22 @@ impl Workload {
         mount_root(machine, device)?;
         if !start.data_mount.is_empty() {
             mount_data(machine, device, true, &start.data_mount, &launch)?;
+            self.mounted_data = Some(format!("{ROOT}{}", start.data_mount));
         }
-        for mount in &start.ephemeral_mounts {
-            mount_ephemeral(machine, mount, &launch)?;
+        let boot = (|| {
+            for mount in &start.ephemeral_mounts {
+                mount_ephemeral(machine, mount, &launch)?;
+            }
+            mount_secrets(machine, &start.secrets, &launch)?;
+            seal_root(machine)?;
+            launch.run(machine, Some(APP), &command)
+        })();
+        if let Err(error) = boot {
+            // The host tears down a failed boot without sending Drain.
+            let _ = machine.run("sync", &[]);
+            let _ = self.unmount_data(machine);
+            return Err(error);
         }
-        mount_secrets(machine, &start.secrets, &launch)?;
-        seal_root(machine)?;
-        launch.run(machine, Some(APP), &command)?;
         self.running = Some(RunningApp {
             health_path: start.health_path.clone(),
             health_port: start.health_port,
@@ -665,6 +675,17 @@ impl Workload {
         self.running.as_ref().ok_or("app has not started")?;
         machine.run("systemctl", &["stop", APP])?;
         self.running = None;
+        machine.run("sync", &[])?;
+        self.unmount_data(machine)
+    }
+
+    fn unmount_data(&mut self, machine: &dyn Machine) -> Result<(), String> {
+        if let Some(target) = self.mounted_data.as_deref() {
+            // A lazy detach could leave writes pending when the host ends the VM.
+            machine.run("umount", &[target])?;
+            self.mounted_data = None;
+            machine.run("sync", &[])?;
+        }
         Ok(())
     }
 
@@ -840,6 +861,78 @@ pub(crate) fn app_fixture() -> AppStart {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::tests::Record;
+
+    const STOP: &str = "run systemctl stop arca-app.service";
+    const SYNC: &str = "run sync";
+    const UNMOUNT: &str = "run umount /run/arca-workload/root/data";
+
+    #[test]
+    fn drain_stops_flushes_unmounts_and_flushes_again() {
+        let machine = Record::default();
+        let mut app = Workload::default();
+        app.start(&machine, ImageDevice::Erofs, &app_fixture())
+            .unwrap();
+        let before = machine.steps().len();
+        app.drain(&machine).unwrap();
+        assert_eq!(machine.steps()[before..], [STOP, SYNC, UNMOUNT, SYNC]);
+        assert!(app.mounted_data.is_none());
+        assert!(app.health_endpoint().is_none());
+    }
+
+    #[test]
+    fn drain_without_a_data_volume_only_stops_and_flushes() {
+        let machine = Record::default();
+        let mut app = Workload::default();
+        let mut start = app_fixture();
+        start.data_mount.clear();
+        start.workdir = "/".into();
+        app.start(&machine, ImageDevice::Erofs, &start).unwrap();
+        let before = machine.steps().len();
+        app.drain(&machine).unwrap();
+        assert_eq!(machine.steps()[before..], [STOP, SYNC]);
+    }
+
+    #[test]
+    fn failed_unmount_leaves_a_stopped_app_with_its_data_still_mounted() {
+        let machine = Record::failing(&["umount"]);
+        let mut app = Workload::default();
+        app.start(&machine, ImageDevice::Erofs, &app_fixture())
+            .unwrap();
+        let before = machine.steps().len();
+        assert_eq!(app.drain(&machine).unwrap_err(), "umount failed");
+        assert_eq!(machine.steps()[before..], [STOP, SYNC, UNMOUNT]);
+        assert!(app.health_endpoint().is_none());
+        assert_eq!(
+            app.mounted_data.as_deref(),
+            Some("/run/arca-workload/root/data")
+        );
+    }
+
+    #[test]
+    fn failed_start_attempts_unmount_without_masking_the_launch_error() {
+        for fail_cleanup in [false, true] {
+            let machine = if fail_cleanup {
+                Record::failing(&["systemd-run", "sync", "umount"])
+            } else {
+                Record::failing(&["systemd-run"])
+            };
+            let mut app = Workload::default();
+            let error = app
+                .start(&machine, ImageDevice::Erofs, &app_fixture())
+                .unwrap_err();
+            assert_eq!(error, "workload command failed");
+            assert!(app.health_endpoint().is_none());
+            assert_eq!(app.mounted_data.is_some(), fail_cleanup);
+            let steps = machine.steps();
+            let cleanup = steps.iter().position(|step| step == SYNC).unwrap();
+            if fail_cleanup {
+                assert_eq!(steps[cleanup..], [SYNC, UNMOUNT]);
+            } else {
+                assert_eq!(steps[cleanup..], [SYNC, UNMOUNT, SYNC]);
+            }
+        }
+    }
 
     #[test]
     fn ephemeral_mounts_are_optional_and_strict_on_the_wire() {
