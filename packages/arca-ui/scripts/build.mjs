@@ -41,7 +41,7 @@ const files = new Map([
 ]);
 
 for (const [bundle, entry, dependencies = ['theme.js', 'json-render.js']] of [
-  ['self-hosted', 'mountOnboarding(document, { installTheme, renderCard });'],
+  ['self-hosted', 'mountOnboarding(document, { installTheme, renderCard });', ['theme.js', 'json-render.js', 'trusted-url.js']],
   ['canvas', 'mountCanvas(document, { installTheme, renderCard });'],
   ['invitee'],
   ['ap', 'mountApproval(document, { installTheme });', ['theme.js', 'trusted-url.js']],

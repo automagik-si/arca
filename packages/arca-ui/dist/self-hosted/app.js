@@ -144,6 +144,19 @@ export function renderCard(document, spec) {
   return renderElement(spec.root, 0);
 }
 
+const AUTOMAGIK_ID_ORIGIN = 'https://id.automagik.si';
+
+function trustedHttpsHref(value, origin) {
+  if (typeof value !== 'string' || !value.startsWith(origin + '/') ||
+      /[\s\\\u0000-\u001f\u007f]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.origin === origin && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export function mountOnboarding(document, { installTheme, renderCard }) {
   const view = document.defaultView;
   const element = (id) => document.getElementById(id);
@@ -152,6 +165,9 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
   const screens = [...stage.querySelectorAll('.screen')];
   const steps = [...stage.querySelectorAll('.wizard-step')];
   const motion = view.matchMedia('(prefers-reduced-motion: reduce)');
+  const startId = element('identity-start');
+  const refreshId = element('refresh-identity');
+  const identityFeedback = element('identity-feedback');
   const acpChoices = [...document.querySelectorAll('[data-provider]')];
   const keyForm = element('provider-key-form');
   const keyInput = element('provider-key');
@@ -253,30 +269,69 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
   }
 
   function updateIdentity(idStatus) {
-    const description = element('identity-description');
-    const connect = element('identity-connect');
+    const ready = idStatus?.mode === 'ready';
+    const connected = ready && idStatus.connected === true;
+    const signedOut = ready && idStatus.connected === false;
+    const start = signedOut && idStatus.startPath === '/api/local/identity/start';
+    const destination = signedOut && idStatus.startPath == null
+      ? trustedHttpsHref(idStatus.providerUrl, AUTOMAGIK_ID_ORIGIN) : null;
     const link = element('identity-link');
-    let destination;
-    if (idStatus?.mode === 'ready' && idStatus.connected !== true) {
-      try {
-        const url = new URL(idStatus.providerUrl);
-        if (url.protocol === 'https:' && !url.username && !url.password) destination = url;
-      } catch {
-        // The account service has not supplied a valid destination.
-      }
-    }
-    connect.hidden = !destination;
-    if (destination) link.href = destination.href;
+    const focus = document.activeElement;
+    startId.hidden = !start;
+    link.hidden = !destination;
+    if (destination) link.href = destination;
     else link.removeAttribute('href');
+    refreshId.hidden = element('identity-connect').hidden = !start && !destination;
+    if (refreshId.hidden || identityFeedback.hasAttribute('data-retrying')) {
+      identityFeedback.textContent = '';
+      identityFeedback.removeAttribute('data-retrying');
+    }
+    element('identity-owner').hidden = !connected;
+    element('identity-local').hidden = connected;
 
-    if (idStatus?.mode === 'ready' && idStatus.connected === true) {
-      description.textContent = idStatus.userName
-        ? 'Automagik ID conectado como ' + idStatus.userName + '.'
-        : 'Seu Automagik ID está conectado.';
-    } else if (idStatus?.mode === 'ready') {
-      description.textContent = 'Rodando direto na sua máquina. Conecte seu Automagik ID para usar a mesma conta em toda a família.';
+    const title = element('identity-title');
+    const description = element('identity-description');
+    const initials = element('owner-initials');
+    const label = element('owner-label');
+    const detail = element('owner-detail');
+    if (connected) {
+      const name = typeof idStatus.userName === 'string' ? idStatus.userName.trim() : '';
+      const parts = name.split(/\s+/u);
+      const first = Array.from(parts[0])[0] || '';
+      const last = parts.length > 1 ? Array.from(parts.at(-1))[0] : '';
+      title.textContent = name ? 'Bem-vindo de volta, ' + parts[0] : 'Bem-vindo de volta';
+      description.textContent = 'Encontramos seu Automagik ID nesta máquina. Agora escolha a IA do Doctor.';
+      initials.textContent = name ? (first + last).toUpperCase() : 'ID';
+      label.textContent = name ? 'Continuar como ' + name : 'Continuar com meu ID';
+      detail.textContent = idStatus.offline === true
+        ? 'Sem internet · Seu ID foi reconhecido neste aparelho.'
+        : 'Mesmo ID do Arca Cloud · Configuração local';
     } else {
-      description.textContent = 'Rodando direto na sua máquina. Seu Automagik ID poderá ser conectado aqui quando estiver disponível.';
+      title.textContent = 'Seu Arca está pronto pra começar';
+      description.textContent = start || destination
+        ? 'Use seu Automagik ID ou configure o Doctor só nesta máquina.'
+        : 'Seu Automagik ID ainda não está conectado. Você pode começar por aqui.';
+      initials.textContent = label.textContent = detail.textContent = '';
+    }
+    if (focus?.closest('[hidden]') && element('identity-step').contains(focus)) focusActive();
+  }
+
+  async function startIdentity() {
+    startId.disabled = refreshId.disabled = true;
+    identityFeedback.textContent = 'Abrindo o Automagik ID…';
+    try {
+      const result = await request('identity/start', {});
+      if (startId.hidden || screen !== 'wizard' || step !== 'identity') {
+        identityFeedback.textContent = '';
+        return;
+      }
+      const href = trustedHttpsHref(result.authorizeUrl, AUTOMAGIK_ID_ORIGIN);
+      if (!href) throw new Error('Invalid sign-in destination');
+      view.location.assign(href);
+    } catch {
+      identityFeedback.textContent = 'Não foi possível abrir o Automagik ID. Tente de novo ou continue neste nó.';
+    } finally {
+      startId.disabled = refreshId.disabled = false;
     }
   }
 
@@ -299,9 +354,10 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
     element('projects-starter').hidden = hasProjects !== true;
   }
 
-  async function loadBootstrap() {
-    if (bootstrapPending) return;
+  async function loadBootstrap(manual = false) {
+    if (bootstrapPending || startId.disabled) return;
     bootstrapPending = true;
+    if (manual) identityFeedback.textContent = 'Verificando seu ID…';
     const retry = element('retry-bootstrap');
     const status = element('bootstrap-status');
     if (!state) {
@@ -315,7 +371,10 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
         throw new Error('Este nó retornou uma configuração incompleta. Tente novamente.');
       }
       if (state) {
-        if (screen === 'wizard' && step === 'identity') updateIdentity(data.idStatus);
+        updateIdentity(data.idStatus);
+        if (manual && !element('identity-connect').hidden) {
+          identityFeedback.textContent = 'Aguardando a confirmação do Automagik ID.';
+        }
         if (screen === 'wizard' && step === 'provider' && !providerPending) {
           state.provider.detectedAcp = data.provider.detectedAcp;
           updateChoices();
@@ -337,7 +396,11 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
         playIntro();
       }
     } catch (error) {
-      if (!state) {
+      if (state && screen === 'wizard') {
+        updateIdentity(null);
+        identityFeedback.setAttribute('data-retrying', '');
+        identityFeedback.textContent = 'Não foi possível consultar o nó. Tentaremos novamente em instantes.';
+      } else if (!state) {
         status.textContent = error.message;
         retry.hidden = false;
         retry.focus();
@@ -494,8 +557,12 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
     }
   }
 
-  element('retry-bootstrap').addEventListener('click', loadBootstrap);
-  element('continue-identity').addEventListener('click', () => transition(() => showStep('provider')));
+  element('retry-bootstrap').addEventListener('click', () => loadBootstrap());
+  startId.addEventListener('click', startIdentity);
+  refreshId.addEventListener('click', () => loadBootstrap(true));
+  for (const id of ['continue-identity', 'continue-owner']) {
+    element(id).addEventListener('click', () => transition(() => showStep('provider')));
+  }
   back.addEventListener('click', () => {
     showKeyForm(false);
     transition(returnedFromChat ? openChat : () => showStep('identity'));
@@ -535,6 +602,9 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
     if (state && screen === 'wizard' && !document.hidden) void loadBootstrap();
   }
   view.addEventListener('focus', refreshWizard);
+  view.addEventListener('pageshow', event => {
+    if (event.persisted) refreshWizard();
+  });
   view.setInterval(refreshWizard, 3000);
 
   void loadBootstrap();
