@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.141.0 (2026-12-15)
+
+- fix(firecracker): flush and unmount app data before teardown (#593)
+
 ## 0.140.0 (2026-12-15)
 
 - feat(firecracker): support bounded ephemeral mounts for apps (#591)
