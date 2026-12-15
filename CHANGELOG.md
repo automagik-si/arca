@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.140.0 (2026-12-15)
+
+- feat(firecracker): support bounded ephemeral mounts for apps (#591)
+
 ## 0.139.0 (2026-12-14)
 
 - feat(templates): ship alex firecracker app template (#589)
