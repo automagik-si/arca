@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.142.0 (2026-12-15)
+
+- chore(templates): update Alex to the sha-1837433 multi-arch image (#595)
+
 ## 0.141.0 (2026-12-15)
 
 - fix(firecracker): flush and unmount app data before teardown (#593)
