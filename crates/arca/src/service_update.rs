@@ -847,11 +847,6 @@ pub(super) fn check_proposal(
         )?
         .bind(&config, payload);
     }
-    if payload.get("workload").is_some() {
-        return Err(CallError::Invalid(
-            "workload: action_propose binds it for a Firecracker app; it is never stated".into(),
-        ));
-    }
     // The service must be one the call reaches: a name the node (or the named tenant) does not hold is refused now, so
     // the owner is never shown a card the run would refuse.
     let name = payload["name"]

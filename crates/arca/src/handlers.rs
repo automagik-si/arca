@@ -1949,6 +1949,25 @@ impl ToolHandler for ActionPropose {
             .get("args")
             .cloned()
             .ok_or_else(|| CallError::Invalid("args is required".to_string()))?;
+        // Only this node can bind a workload or a runtime switch to an approval card.
+        if matches!(
+            action,
+            ActionKind::ServiceUpdate | ActionKind::ServiceReconfigure
+        ) && payload.get("workload").is_some()
+        {
+            return Err(CallError::Invalid(
+                "workload: action_propose binds it for a Firecracker app; it is never stated"
+                    .into(),
+            ));
+        }
+        if action == ActionKind::ServiceReconfigure
+            && payload.get("runtimeTemplateDigest").is_some()
+        {
+            return Err(CallError::Invalid(
+                "runtimeTemplateDigest: action_propose binds it when switching to Firecracker"
+                    .into(),
+            ));
+        }
         if self.node.as_ref().is_some_and(|node| node.incus.is_none()) {
             match action {
                 ActionKind::GithubLink | ActionKind::HostNetworkRestore => {}
@@ -2230,7 +2249,7 @@ impl ToolHandler for ActionPropose {
             match &self.node {
                 Some(node) => {
                     let entries = lock(&self.kernel)?.entries().to_vec();
-                    if (payload.get("runtime").is_none() || payload["runtime"] == "firecracker")
+                    if payload.get("runtime").is_none()
                         && let Some(config) = service_update::firecracker_target(&entries, &payload)
                     {
                         tenants::tenant_arg(node, &payload, &entries)?;

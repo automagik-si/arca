@@ -840,7 +840,7 @@ impl ActionKind {
                 }
                 rows
             }
-            Self::ServiceReconfigure if args.get("runtime").is_some() && args.get("workload").is_none() => {
+            Self::ServiceReconfigure if args.get("runtime").is_some() => {
                 let mut rows = vec![
                     row("Service", text("name")),
                     row("Runtime", text("runtime")),
@@ -1382,9 +1382,7 @@ impl ActionKind {
                 )
             }
             Self::ServiceUpdate => format!("Update the service {} to a new image", text("name")),
-            Self::ServiceReconfigure
-                if args.get("runtime").is_some() && args.get("workload").is_none() =>
-            {
+            Self::ServiceReconfigure if args.get("runtime").is_some() => {
                 format!(
                     "Switch service {} to the {} runtime",
                     text("name"),
@@ -3180,6 +3178,25 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn a_workload_binding_cannot_hide_a_runtime_switch() {
+        let args = json!({
+            "name":"workit", "runtime":"incus",
+            "workload":{"id":"app","image":"workit"},
+        });
+        let action = ActionKind::ServiceReconfigure;
+        assert_eq!(
+            action.summary(&args),
+            "Switch service workit to the incus runtime"
+        );
+        assert!(
+            action
+                .details(&args)
+                .iter()
+                .any(|row| row.label == "Runtime" && row.value == "incus")
+        );
+    }
 
     struct Temp(PathBuf);
 

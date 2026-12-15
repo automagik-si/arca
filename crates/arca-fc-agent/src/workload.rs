@@ -428,11 +428,12 @@ pub fn ephemeral_mounts_ok(mounts: &[EphemeralMount], data_mount: &str) -> bool 
     for (index, mount) in mounts.iter().enumerate() {
         let path = Path::new(&mount.path);
         let overlaps = |other: &str| path.starts_with(other) || Path::new(other).starts_with(path);
-        if !absolute(&mount.path)
+        if mount.path.len() > 255
+            || !absolute(&mount.path)
             || mount
                 .path
                 .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
+                .any(|c| c == ',' || c.is_whitespace() || c.is_control())
             || matches!(mount.path.as_str(), "/" | "/run")
             || ["/dev", "/proc", "/sys", "/etc", "/tmp", SECRETS, RUNTIME]
                 .iter()
@@ -893,12 +894,16 @@ mod tests {
             "/run/../x",
             "/run/x\0",
             "/run/a b",
+            "/run/a,b",
             "/run/a\n",
             "/run/\u{85}",
             "/run/\u{a0}",
         ] {
             assert!(!ephemeral_mounts_ok(&[mount(path)], "/data"), "{path:?}");
         }
+        let limit = format!("/run/{}", "x".repeat(250));
+        assert!(ephemeral_mounts_ok(&[mount(&limit)], ""));
+        assert!(!ephemeral_mounts_ok(&[mount(&format!("{limit}x"))], ""));
         assert!(!ephemeral_mounts_ok(&[mount("/var")], "/var/data"));
         for other in ["/run/a", "/run/a/b"] {
             let mut pair = [mount("/run/a"), mount(other)];
