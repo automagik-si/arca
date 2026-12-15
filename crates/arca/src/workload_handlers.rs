@@ -3546,6 +3546,78 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mount_reconfigure_requires_a_passkey_for_approval_and_grant_consumption() {
+        let rig = update_rig();
+        let app = rig.add_app(false);
+        let path = rig.cfg.state_dir.join("templates/workit.json");
+        let mut template: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        template["ephemeralMounts"][0]["sizeMib"] = json!(64);
+        fs::write(path, template.to_string()).unwrap();
+
+        let action = ActionKind::ServiceReconfigure.as_str();
+        let card = rig
+            .propose_action(action, &json!({"name":"workit"}))
+            .unwrap();
+        let args = &card["args"];
+        assert_eq!(args["workload"]["id"], json!(app.id));
+        assert_eq!(
+            args["changes"]["ephemeralMounts"]["to"],
+            template["ephemeralMounts"]
+        );
+        let id = card["id"].as_str().unwrap();
+        let mut kernel = rig.kernel.lock().unwrap();
+        let proposal = kernel
+            .action_proposals()
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap();
+        assert!(!proposal.for_session());
+        let created = proposal.created_ms;
+        assert!(matches!(
+            kernel.approve_action_in_terminal(id, "admin", created, UPDATE_NOW),
+            Err(crate::kernel::ActionApprovalError::PasskeyOnly)
+        ));
+        for passkey in [false, true] {
+            let grant = kernel.arm_grant_for_test(action, args, passkey);
+            assert_eq!(kernel.consume_action_grant(action, args, &grant), passkey);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_switch_cards_show_only_node_computed_changes() {
+        let rig = dual_rig();
+        let mut app = rig.add_app(false);
+        let args = json!({"name":"workit","runtime":"incus"});
+        let mut forged = args.clone();
+        forged["changes"] = json!({"environment":[
+            {"key":"FORGED","change":"updated","was":"old","value":"new"}
+        ]});
+        // Exercise both replacement and removal when the node has no changes to show.
+        for with_mounts in [true, false] {
+            if !with_mounts {
+                app.ephemeral_mounts.clear();
+                put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+            }
+            let clean = rig.propose_action("service_reconfigure", &args).unwrap();
+            let card = rig.propose_action("service_reconfigure", &forged).unwrap();
+            assert_eq!(card["args"], clean["args"]);
+            assert_eq!(card["details"], clean["details"]);
+            if with_mounts {
+                assert_eq!(
+                    card["args"]["changes"],
+                    json!({
+                        "ephemeralMounts":{"from":app.ephemeral_mounts,"to":[]}
+                    })
+                );
+                assert_eq!(card_row(&card, "Previous ephemeral mounts"), WORKIT_MOUNT);
+                assert_eq!(card_row(&card, "New ephemeral mounts"), "none");
+            } else {
+                assert!(card["args"].get("changes").is_none());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ephemeral_mount_bindings_exclude_runtime_switch_fields() {
         let rig = update_rig();
         let app = rig.add_app(false);

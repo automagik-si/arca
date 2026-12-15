@@ -3809,6 +3809,103 @@ fn generated_secret_with(
 mod tests {
     use super::*;
 
+    fn mount_fixture() -> (Template, ServiceConfig) {
+        let engine = json!({"role":"app","uid":1000,"gid":1000});
+        let mounts = json!([{"path":"/run/cache","sizeMib":128,"mode":"0700"}]);
+        let template = serde_json::from_value(json!({
+            "name":"app","kind":"oci","image":"docker.io/library/app",
+            "digest":format!("sha256:{}", "a".repeat(64)),
+            "runtime":"firecracker","firecracker":engine,"ephemeralMounts":mounts
+        }))
+        .unwrap();
+        let record = serde_json::from_value(json!({
+            "name":"app","template":"app","instance":"app","ipv4":"","ports":[],
+            "created":0,"source":null,"pool":"apps","project":PROJECT,"bridge":"","gateway":"",
+            "runtime":"firecracker","ephemeralMounts":mounts,
+            "workloadApp":{"image":"docker.io/library/app","command":[],"engine":engine,
+                "env":{},"secrets":[],"optionalSecrets":[]}
+        }))
+        .unwrap();
+        (template, record)
+    }
+
+    #[test]
+    fn ephemeral_mount_totals_must_fit_default_and_explicit_guest_memory() {
+        let dir = Path::new("/nonexistent");
+        for memory in [None, Some("128MiB")] {
+            let (mut template, mut record) = mount_fixture();
+            if let Some(memory) = memory {
+                template.limits = Some(Limits {
+                    memory: Some(memory.into()),
+                    ..Limits::default()
+                });
+            } else {
+                template.ephemeral_mounts.push(EphemeralMount {
+                    path: "/run/scratch".into(),
+                    ..template.ephemeral_mounts[0].clone()
+                });
+            }
+            record.limits.clone_from(&template.limits);
+            record
+                .ephemeral_mounts
+                .clone_from(&template.ephemeral_mounts);
+            validate_template(&template, dir).unwrap();
+            record.validate_ephemeral_mounts().unwrap();
+
+            template.ephemeral_mounts[0].size_mib += 1;
+            record.ephemeral_mounts[0].size_mib += 1;
+            let reason = "ephemeralMounts exceed the app memory limit";
+            assert!(
+                validate_template(&template, dir)
+                    .unwrap_err()
+                    .message
+                    .contains(reason)
+            );
+            assert_eq!(record.validate_ephemeral_mounts().unwrap_err(), reason);
+        }
+    }
+
+    #[test]
+    fn ephemeral_mounts_are_refused_for_incus_and_firecracker_functions() {
+        let (mut template, mut record) = mount_fixture();
+        let reason = "ephemeralMounts require a Firecracker app";
+        template.runtime = Runtime::Incus;
+        record.runtime = Runtime::Incus;
+        assert!(
+            validate_template(&template, Path::new("/nonexistent"))
+                .unwrap_err()
+                .message
+                .contains(reason)
+        );
+        assert_eq!(record.validate_ephemeral_mounts().unwrap_err(), reason);
+
+        // Only app engines are representable in service templates.
+        let function_template = json!({
+            "name":"job","kind":"oci","image":template.image,"digest":template.digest,
+            "runtime":"firecracker",
+            "firecracker":{"role":"function","uid":1000,"gid":1000},
+            "ephemeralMounts":template.ephemeral_mounts
+        });
+        assert!(
+            serde_json::from_value::<Template>(function_template)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown variant `function`")
+        );
+        record.runtime = Runtime::Firecracker;
+        record.function = Some(
+            serde_json::from_value(json!({
+                "image":template.image,"digest":template.digest,
+                "everySeconds":60,"seconds":10
+            }))
+            .unwrap(),
+        );
+        // A function cannot opt in even if the record also carries app metadata.
+        assert_eq!(record.validate_ephemeral_mounts().unwrap_err(), reason);
+        record.workload_app = None;
+        assert_eq!(record.validate_ephemeral_mounts().unwrap_err(), reason);
+    }
+
     #[test]
     fn connector_kind_uses_the_record_then_the_template_for_an_older_service() {
         let mut record: ServiceConfig = serde_json::from_value(json!({

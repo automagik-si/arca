@@ -852,7 +852,7 @@ impl Guest for SystemGuest {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Request, Response};
     use std::collections::VecDeque;
@@ -861,12 +861,13 @@ mod tests {
 
     /// A machine that records every action and changes nothing.
     #[derive(Clone, Default)]
-    struct Record {
+    pub(crate) struct Record {
         files: Vec<(&'static str, String)>,
         steps: Arc<Mutex<Vec<String>>>,
         /// Units `systemctl is-active` finds inactive; every other unit is active.
         inactive: Arc<Mutex<Vec<&'static str>>>,
         fail_flush: bool,
+        fail_programs: Vec<&'static str>,
         data_sizes: Arc<Mutex<VecDeque<&'static str>>>,
     }
 
@@ -878,7 +879,14 @@ mod tests {
             }
         }
 
-        fn steps(&self) -> Vec<String> {
+        pub(crate) fn failing(programs: &[&'static str]) -> Self {
+            Self {
+                fail_programs: programs.to_vec(),
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn steps(&self) -> Vec<String> {
             self.steps.lock().expect("lock").clone()
         }
 
@@ -897,7 +905,14 @@ mod tests {
             Ok(())
         }
         fn run(&self, program: &str, args: &[&str]) -> Result<(), String> {
-            self.step(format!("run {program} {}", args.join(" ")));
+            self.step(
+                format!("run {program} {}", args.join(" "))
+                    .trim_end()
+                    .to_owned(),
+            );
+            if self.fail_programs.contains(&program) {
+                return Err(format!("{program} failed"));
+            }
             if self.fail_flush && program == "blockdev" {
                 return Err("flush failed".into());
             }

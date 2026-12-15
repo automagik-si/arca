@@ -947,7 +947,9 @@ impl Workloads {
         tokio::task::spawn_blocking(move || {
             if let Some(app) = state.app.as_ref() {
                 observed.lock().expect("observed app lock").remove(&id);
-                let _ = app.call(&Request::Drain {}, drain_until);
+                if let Err(error) = app.call(&Request::Drain {}, drain_until) {
+                    eprintln!("arca: workloads: app {id} drain failed before teardown: {error}");
+                }
                 pool.release(app).map_err(|error| error.0)?;
                 state.app = None;
             }
@@ -1892,25 +1894,7 @@ mod tests {
             // Keep the upstream open until the router drops its socket.
             assert_eq!(connection.read(&mut request).await.unwrap(), 0);
         });
-        let node: Arc<Workloads> = Arc::new_cyclic(|node| Workloads {
-            kernel: Weak::new(),
-            handle: Handle::current(),
-            app: Some(pool),
-            function: None,
-            state: state.clone(),
-            live: Mutex::default(),
-            stops: Mutex::default(),
-            observed_apps: Arc::default(),
-            registered: Mutex::default(),
-            suppressed: Mutex::default(),
-            ingress_streams: Mutex::default(),
-            listen: address,
-            router: Router::new(Arc::new(StreamingApp {
-                node: node.clone(),
-                address: address.ip(),
-            })),
-            images: registry_images(),
-        });
+        let node = streaming_node(&state, pool, address);
         *node.live("service-workit").lock().await = Live {
             app: Some(instance),
             leases: 1,
@@ -1983,6 +1967,52 @@ mod tests {
                 .contains("workload was drained")
         );
         stream.await.unwrap();
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    fn streaming_node(state: &Path, pool: Arc<Pool>, address: SocketAddr) -> Arc<Workloads> {
+        Arc::new_cyclic(|node| Workloads {
+            kernel: Weak::new(),
+            handle: Handle::current(),
+            app: Some(pool),
+            function: None,
+            state: state.to_owned(),
+            live: Mutex::default(),
+            stops: Mutex::default(),
+            observed_apps: Arc::default(),
+            registered: Mutex::default(),
+            suppressed: Mutex::default(),
+            ingress_streams: Mutex::default(),
+            listen: address,
+            router: Router::new(Arc::new(StreamingApp {
+                node: node.clone(),
+                address: address.ip(),
+            })),
+            images: registry_images(),
+        })
+    }
+
+    #[tokio::test]
+    async fn retire_app_releases_the_jail_even_when_drain_times_out() {
+        let state = std::env::temp_dir().join(format!("arca-drain-{}", std::process::id()));
+        let (pool, helper, instance) = running_app_fixture(&state).await;
+        let node = streaming_node(&state, pool, SocketAddr::new(instance.address().into(), 0));
+        let id = "service-workit";
+        let live = node.live(id);
+        let mut guard = live.clone().lock_owned().await;
+        guard.app = Some(instance);
+
+        // An expired deadline makes the agent call fail before any guest I/O.
+        node.retire_app(id, guard, Instant::now()).await.unwrap();
+
+        let guard = live.lock().await;
+        assert!(guard.app.is_none());
+        assert!(!guard.retiring);
+        assert!(helper.jails().is_empty());
+        assert!(matches!(
+            helper.commands().last(),
+            Some(Command::End { .. })
+        ));
         std::fs::remove_dir_all(state).unwrap();
     }
 
