@@ -1467,14 +1467,7 @@ pub(crate) fn resources(config: &ServiceConfig) -> Resources {
         .and_then(|limits| limits.cpu.as_deref())
         .and_then(|cpu| cpu.parse().ok())
         .unwrap_or(1);
-    let memory = config
-        .limits
-        .as_ref()
-        .and_then(|limits| limits.memory.as_deref())
-        .and_then(service::size_bytes)
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .unwrap_or(256 << 20);
-    Resources::new(cpu, memory.div_ceil(1 << 20))
+    Resources::new(cpu, service::app_memory_mib(config.limits.as_ref()))
 }
 
 pub(crate) fn volume(config: &ServiceConfig) -> Result<Option<u64>, String> {
@@ -1573,6 +1566,7 @@ fn app_settings(
     secrets: BTreeMap<String, String>,
     address: std::net::Ipv4Addr,
 ) -> Result<AppStart, String> {
+    config.validate_ephemeral_mounts()?;
     let spec = config
         .workload_app
         .as_ref()
@@ -1613,6 +1607,7 @@ fn app_settings(
             .and_then(|health| health.http_path.clone())
             .unwrap_or_default(),
         health_port: health.map_or(0, |health| health.port),
+        ephemeral_mounts: config.ephemeral_mounts.clone(),
         data_mount: config
             .data
             .as_ref()
@@ -1650,6 +1645,7 @@ mod tests {
         serde_json::from_value(json!({
             "name":template.name, "template":template.name, "instance":template.name, "ipv4":"",
             "ports":template.ports, "health":template.health, "data":template.data,
+            "ephemeralMounts":template.ephemeral_mounts, "limits":template.limits,
             "created":0, "source":null, "pool":"apps", "project":"arca-services", "bridge":"", "gateway":"",
             "runtime":"firecracker", "workloadApp":content.workload_app(template).unwrap(),
         })).unwrap()
@@ -2311,6 +2307,13 @@ mod tests {
             ["WK_MCP_MASTER_KEY"]
         );
         assert!(content.template.generate.is_empty());
+        assert_eq!(start.env["WK_ARTIFACT_DIR"], "/run/workit-artifacts");
+        assert_eq!(
+            json!(start.ephemeral_mounts),
+            json!([{
+                "path": "/run/workit-artifacts", "sizeMib": 128, "mode": "0700"
+            }])
+        );
         let database = &start.env["WK_MCP_DB_PATH"];
         assert_eq!(database, "/data/mcp_tokens.db");
         assert_eq!(

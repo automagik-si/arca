@@ -151,10 +151,8 @@ pub(super) fn function_allowed(cfg: &NodeConfig, args: &Value) -> Result<(), Cal
 }
 
 /// The `service_update` options that only an Incus container takes.
-const INCUS_UPDATE_ONLY: [&str; 8] = [
+const INCUS_UPDATE_ONLY: [&str; 6] = [
     "eraseData",
-    "withTemplate",
-    "changes",
     "noNewPrivileges",
     "follow",
     "updateNow",
@@ -162,15 +160,114 @@ const INCUS_UPDATE_ONLY: [&str; 8] = [
     "fingerprint",
 ];
 
-/// What a `service_update` of the Firecracker workload `cfg` moves it to: the template's own image at the call's
-/// digest, and the source its record keeps. The proposal and the approved call both work it out here, so the owner's
-/// card binds exactly the image the run starts. A function, an option only an Incus container takes, a timeout out of
-/// bounds, a missing digest, or a digest that is not another build of the template's image is refused.
+/// Resolve the approved settings and the diff from one read of the template. A normal
+/// update keeps the old mounts. Reconfiguration keeps the old image and source.
+pub(super) struct AppUpdate {
+    updated: ServiceConfig,
+    image: String,
+    changes: Option<Value>,
+}
+
+impl AppUpdate {
+    pub(super) fn bind(&self, cfg: &ServiceConfig, args: &Value) -> Result<Value, CallError> {
+        let id = cfg.id.as_ref().ok_or_else(internal)?;
+        let mut bound = args.clone();
+        bound["workload"] = json!({"id":id,"image":self.image});
+        if !cfg.ephemeral_mounts.is_empty() {
+            bound["workload"]["ephemeralMounts"] = json!(cfg.ephemeral_mounts);
+        }
+        if let Some(changes) = &self.changes {
+            bound["changes"] = changes.clone();
+        }
+        Ok(bound)
+    }
+
+    pub(super) fn check_binding(&self, cfg: &ServiceConfig, args: &Value) -> Result<(), String> {
+        bound_to(args, cfg, &self.image)?;
+        if args.get("workload").is_some() && self.bind(cfg, args).ok().as_ref() != Some(args) {
+            return Err(
+                "the app's ephemeral mounts or template settings changed. Propose the action again"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Refresh only environment variables that name a mount, keeping unrelated settings
+/// and secret references out of the diff.
+fn apply_mounts(
+    updated: &mut ServiceConfig,
+    template: &service::Template,
+) -> Result<Value, CallError> {
+    let mut changes = json!({});
+    let app = updated.workload_app.as_mut().ok_or_else(internal)?;
+    let mut environment = Vec::new();
+    for key in app
+        .env
+        .keys()
+        .chain(template.env.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+    {
+        let old = app.env.get(&key);
+        let new = template.env.get(&key);
+        if old == new {
+            continue;
+        }
+        let was_mount = updated
+            .ephemeral_mounts
+            .iter()
+            .any(|m| Some(&m.path) == old);
+        let is_mount = template
+            .ephemeral_mounts
+            .iter()
+            .any(|m| Some(&m.path) == new);
+        if !was_mount && !is_mount {
+            continue;
+        }
+        if let Some(path) = new {
+            if !is_mount {
+                return Err(service_refused(format!(
+                    "the new value of {key} must name an ephemeral mount or be removed"
+                )));
+            }
+            environment.push(json!({"key":key, "change":if old.is_some() {"changed"} else {"added"}, "value":path}));
+            app.env.insert(key, path.clone());
+        } else {
+            environment.push(json!({"key":key, "change":"removed"}));
+            app.env.remove(&key);
+        }
+    }
+    if !environment.is_empty() {
+        changes["environment"] = json!(environment);
+    }
+    if updated.ephemeral_mounts != template.ephemeral_mounts {
+        changes["ephemeralMounts"] =
+            json!({"from":updated.ephemeral_mounts,"to":template.ephemeral_mounts});
+        updated
+            .ephemeral_mounts
+            .clone_from(&template.ephemeral_mounts);
+    }
+    updated
+        .validate_ephemeral_mounts()
+        .map_err(service_refused)?;
+    Ok(changes)
+}
+
 pub(super) fn app_update_target(
-    node: &NodeConfig,
+    state_dir: &std::path::Path,
     cfg: &ServiceConfig,
     args: &Value,
-) -> Result<(String, Value), CallError> {
+    reconfigure: bool,
+) -> Result<AppUpdate, CallError> {
+    for key in ["runtime", "runtimeTemplateDigest"] {
+        if args.get(key).is_some() {
+            return Err(CallError::Invalid(format!(
+                "{key}: a runtime switch cannot be combined with an app update"
+            )));
+        }
+    }
     cfg.ensure_not_removing().map_err(service_refused)?;
     let name = &cfg.name;
     if cfg.function.is_some() {
@@ -188,38 +285,62 @@ pub(super) fn app_update_target(
         .find(|key| args.get(**key).is_some())
     {
         return Err(CallError::Invalid(format!(
-            "{key}: only an Incus container update takes it; a Firecracker app update takes name, digest and timeoutSeconds"
+            "{key}: only an Incus container update takes it; a Firecracker app update takes name, digest, timeoutSeconds and withTemplate"
         )));
     }
+    cfg.validate_ephemeral_mounts().map_err(service_refused)?;
     service_update::health_seconds(args)?;
-    let digest = args.get("digest").ok_or_else(|| {
-        CallError::Invalid(
-            "digest: a Firecracker app update names the sha256: digest of the template's image it moves to".into(),
-        )
-    })?;
-    app_image_at(&node.state_dir.join("templates"), cfg, digest)
-}
-
-/// The image the Firecracker app `cfg` moves to at `digest`, read from its template in `templates` now, with the source
-/// its record keeps. The proposal, the approval and the run each resolve it here.
-pub(super) fn app_image_at(
-    templates: &std::path::Path,
-    cfg: &ServiceConfig,
-    digest: &Value,
-) -> Result<(String, Value), CallError> {
-    let content =
-        service::load_template_content(templates, &cfg.template).map_err(service_template_error)?;
-    let at = service_update::template_at(&content.template, Some(digest))?;
+    let with_template = reconfigure || args["withTemplate"] == true;
+    if !with_template && args.get("changes").is_some() {
+        return Err(CallError::Invalid(
+            "changes: give withTemplate to apply mount changes".into(),
+        ));
+    }
+    let digest = if reconfigure {
+        None
+    } else {
+        Some(args.get("digest").ok_or_else(|| {
+            CallError::Invalid(
+                "digest: a Firecracker app update needs its template image digest".into(),
+            )
+        })?)
+    };
+    let content = service::load_template_content(&state_dir.join("templates"), &cfg.template)
+        .map_err(service_template_error)?;
+    let at = service_update::template_at(&content.template, digest)?;
     content.workload_app(&at).map_err(service_template_error)?;
-    let image = service::template_image(&at);
+    let mut updated = cfg.clone();
+    let app = updated.workload_app.as_mut().ok_or_else(internal)?;
+    if !reconfigure {
+        app.image = service::template_image(&at);
+        updated.source = service::source(&at).map_err(service_template_error)?;
+    }
+    let image = app.image.clone();
     if !service::image_by_digest(&image) {
         return Err(service_refused(format!(
             "update service {}: the template's image is not pinned by digest. Nothing was changed",
             cfg.name
         )));
     }
-    let source = service::source(&at).map_err(service_template_error)?;
-    Ok((image, source))
+    if !reconfigure
+        && with_template
+        && cfg
+            .workload_app
+            .as_ref()
+            .is_some_and(|app| app.image == image)
+    {
+        return Err(service_refused(
+            "withTemplate needs a new digest. Use service_reconfigure to change ephemeral mounts alone",
+        ));
+    }
+    let changes = with_template
+        .then(|| apply_mounts(&mut updated, &at))
+        .transpose()?;
+    Ok(AppUpdate {
+        updated,
+        image,
+        changes,
+    })
 }
 
 #[cfg(test)]
@@ -578,6 +699,7 @@ fn app_record(
     cfg.ports.clone_from(&template.ports);
     cfg.health.clone_from(&template.health);
     cfg.data.clone_from(&template.data);
+    cfg.ephemeral_mounts.clone_from(&template.ephemeral_mounts);
     cfg.limits.clone_from(&template.limits);
     cfg.connector.clone_from(&template.connector);
     cfg.source = service::source(&template).map_err(service_template_error)?;
@@ -587,6 +709,7 @@ fn app_record(
             .workload_app(&template)
             .map_err(service_template_error)?,
     );
+    cfg.validate_ephemeral_mounts().map_err(service_refused)?;
     if let Some(scope) = scope {
         cfg.project = scope.project.clone();
         cfg.instance = service::instance_name(tenant, &name);
@@ -667,20 +790,47 @@ pub(super) fn bind_switch(
     entries: &[arca_kernel::desired::Entry],
     args: &Value,
 ) -> Result<Value, CallError> {
+    if args.get("tenant").is_some() {
+        return Err(CallError::Invalid(
+            "runtime: tenant services cannot switch runtimes".into(),
+        ));
+    }
     let mut bound = args.clone();
+    let name = service_name(args)?;
+    let (_, record) = service_entries(entries)
+        .into_iter()
+        .find(|(_, cfg)| cfg.name == name && cfg.tenant.is_none())
+        .ok_or_else(|| service_not_found("unknown service"))?;
+    let mut next = record.clone();
+    bound
+        .as_object_mut()
+        .ok_or_else(internal)?
+        .remove("changes");
     if args["runtime"] == "firecracker" {
-        let name = service_name(args)?;
-        let (_, record) = service_entries(entries)
-            .into_iter()
-            .find(|(_, cfg)| cfg.name == name && cfg.tenant.is_none())
-            .ok_or_else(|| service_not_found("unknown service"))?;
+        if record.runtime == Runtime::Firecracker {
+            return Err(CallError::Invalid(
+                "runtime: the service already uses Firecracker. Omit runtime to reconfigure its mounts".into(),
+            ));
+        }
         let content =
             service::load_template_content(&cfg.state_dir.join("templates"), &record.template)
                 .map_err(service_template_error)?;
-        content
-            .workload_app(&content.template)
-            .map_err(service_template_error)?;
+        next.runtime = Runtime::Firecracker;
+        next.workload_app = Some(
+            content
+                .workload_app(&content.template)
+                .map_err(service_template_error)?,
+        );
+        next.ephemeral_mounts
+            .clone_from(&content.template.ephemeral_mounts);
+        next.validate_ephemeral_mounts().map_err(service_refused)?;
         bound["runtimeTemplateDigest"] = json!(content.bound().map_err(service_template_error)?);
+    } else {
+        next.ephemeral_mounts.clear();
+    }
+    if next.ephemeral_mounts != record.ephemeral_mounts {
+        bound["changes"] =
+            json!({"ephemeralMounts":{"from":record.ephemeral_mounts,"to":next.ephemeral_mounts}});
     }
     Ok(bound)
 }
@@ -921,7 +1071,8 @@ impl ServiceHandler {
                 | "service_connect"
                 | "service_disconnect"
         );
-        if args.get("tenant").is_some() && !tenant_app_verb {
+        let mount_change = self.verb == "service_reconfigure" && args.get("runtime").is_none();
+        if args.get("tenant").is_some() && !tenant_app_verb && !mount_change {
             return Ok(None);
         }
         let scope = if args.get("tenant").is_some() && (self.cfg.incus.is_none() || node.is_some())
@@ -1019,7 +1170,9 @@ impl ServiceHandler {
         }
         // Serialize record mutations, including route ownership, against the Incus handlers.
         // An update takes the gate itself once its image is ready: a slow fetch never holds up other writes.
+        let reconfigure_app = runtime && mount_change;
         let _write = if self.verb != "service_update"
+            && !reconfigure_app
             && arca_api::verb(self.verb).is_some_and(|verb| verb.writes)
         {
             Some(self.writes.lock().map_err(|_| internal())?)
@@ -1030,6 +1183,9 @@ impl ServiceHandler {
         let scope = tenants::tenant_arg(&self.cfg, args, &latest)?;
         let records = service_entries(&latest);
         let target = workload_target(&records, args);
+        if reconfigure_app && target.is_none() {
+            return Err(service_not_found("unknown workload"));
+        }
         if runtime
             && target.is_none()
             && names(args).is_some_and(|name| {
@@ -1283,6 +1439,9 @@ impl ServiceHandler {
                 }
                 json!({"removed":true})
             }
+            "service_reconfigure" if reconfigure_app => {
+                self.update_workload_app(&node, target, args, now)?
+            }
             "service_reconfigure" => {
                 let target = target.or_else(|| {
                     records.iter().find(|(_, cfg)| {
@@ -1332,8 +1491,8 @@ impl ServiceHandler {
         Ok(cfg)
     }
 
-    /// `service_update` of a Firecracker app: moves it to the call's digest in place. Only the image and the source
-    /// change in its record; its id (and with it the data volume), secrets, routes, limits, ports and health stay.
+    /// Apply an image update or an approved mount change using the same health check and rollback.
+    /// The app keeps its id, data volume, secrets, routes, limits, ports and health.
     ///
     /// One update of a service runs at a time, and everything below, the same-digest answer included, reads the record
     /// the last update settled, never one an update in flight parked. The card binds the app by stable ID and the image
@@ -1361,9 +1520,9 @@ impl ServiceHandler {
     ) -> Result<Value, CallError> {
         let (entry, seen) = target.ok_or_else(|| service_not_found("unknown workload"))?;
         let name = seen.name.clone();
-        app_update_target(&self.cfg, seen, args)?;
+        let reconfigure = self.verb == "service_reconfigure";
+        app_update_target(&self.cfg.state_dir, seen, args, reconfigure)?;
         let seconds = service_update::health_seconds(args)?;
-        let digest = args["digest"].as_str().ok_or_else(internal)?.to_string();
         let said = |why: &str| service_refused(format!("update service {name}: {why}"));
         let _claim = service_update::Claim::take(&service_update::claim_key(&self.cfg, &entry.id))
             .ok_or_else(|| {
@@ -1377,12 +1536,35 @@ impl ServiceHandler {
             .filter(|held| !held.runtime.is_incus())
             .ok_or_else(|| said("the Firecracker app is gone. Nothing was changed"))?;
         let cfg = &settled;
-        let (image, source) = app_update_target(&self.cfg, cfg, args)?;
-        bound_to(args, cfg, &image).map_err(|why| said(&why))?;
+        let plan = app_update_target(&self.cfg.state_dir, cfg, args, reconfigure)?;
+        plan.check_binding(cfg, args).map_err(|why| said(&why))?;
+        let AppUpdate {
+            updated,
+            image,
+            changes,
+        } = plan;
+        let digest = args["digest"]
+            .as_str()
+            .or_else(|| image.split_once('@').map(|(_, d)| d))
+            .ok_or_else(internal)?
+            .to_string();
+        let result = |mut answer: Value| {
+            if reconfigure {
+                return json!({
+                    "service":name, "reconfigured":answer["updated"], "restarted":answer["restarted"] == true,
+                    "changes":changes, "message":answer["message"]
+                });
+            }
+            if let Some(changes) = &changes {
+                answer["changes"] = changes.clone();
+            }
+            answer
+        };
         if cfg
             .workload_app
             .as_ref()
             .is_some_and(|app| app.image == image)
+            && changes.as_ref().is_none_or(|diff| diff == &json!({}))
         {
             if was_suppressed || service_update::journal_unsettled(&self.cfg, &entry.id, &name) {
                 return Err(said(
@@ -1393,10 +1575,14 @@ impl ServiceHandler {
             if let Some(grant) = args["approval"].as_str() {
                 let _ = lock(&self.kernel)?.consume_action_grant(self.verb, args, grant);
             }
-            return Ok(json!({
+            return Ok(result(json!({
                 "updated": false, "service": name, "digest": digest,
-                "message": "the service already runs this digest; nothing was changed",
-            }));
+                "message": if reconfigure {
+                    "the service already matches its template; nothing was changed"
+                } else {
+                    "the service already runs this digest; nothing was changed"
+                },
+            })));
         }
         // Only a card moves the app, and a card always binds it (`workload`): a call that binds nothing is not
         // approved, whatever grant it carries, and spends none.
@@ -1508,9 +1694,6 @@ impl ServiceHandler {
                 "{why}. Nothing was changed: the app was not stopped"
             )));
         }
-        let mut updated = cfg.clone();
-        updated.workload_app.as_mut().ok_or_else(internal)?.image = image;
-        updated.source = source;
         // The record moves first, parked: no request wakes the old version once it is stopped, nor the new one before
         // its own start below. A stopped app stays parked, and that is all its update does.
         let mut parked = updated.clone();
@@ -1560,10 +1743,10 @@ impl ServiceHandler {
                     ));
                 }
                 node.sync();
-                return Ok(json!({
+                return Ok(result(json!({
                     "updated": true, "service": name, "digest": digest, "snapshot": null, "restarted": false,
                     "message": format!("service {name} is stopped and starts {digest} when it is started"),
-                }));
+                })));
             }
             (true, true) => Mode::Pinned(old),
             (true, false) => Mode::Idle,
@@ -1650,10 +1833,10 @@ impl ServiceHandler {
                 "service {name} answered its health check on {digest} within {seconds} seconds and is idle again: its next request wakes {digest}"
             )
         };
-        Ok(json!({
+        Ok(result(json!({
             "updated": true, "service": name, "digest": digest, "snapshot": null, "restarted": restarted,
             "message": message,
-        }))
+        })))
     }
 
     /// The service record the kernel holds under `id` now.
@@ -1964,7 +2147,6 @@ impl ServiceHandler {
                 "stop the retained Incus instance before switching runtimes",
             ));
         }
-        gate(&mut *lock(&self.kernel)?, self.verb, args)?;
         if runtime == Runtime::Firecracker {
             let content = service::load_template_content(
                 &self.cfg.state_dir.join("templates"),
@@ -1989,6 +2171,9 @@ impl ServiceHandler {
                 ));
             }
             updated.workload_app = Some(app);
+            updated
+                .ephemeral_mounts
+                .clone_from(&content.template.ephemeral_mounts);
             updated.workload_pool = Some(
                 node.app_pool_for(cfg)
                     .map_err(service_refused)?
@@ -1996,17 +2181,33 @@ impl ServiceHandler {
                     .into(),
             );
         } else {
-            updated.start = false;
-            put(&mut *lock(&self.kernel)?, &updated, now)?;
-            node.sync();
-            node.stop_app(&entry.id.0).map_err(service_refused)?;
             updated.workload_app = None;
+            updated.ephemeral_mounts.clear();
         }
         updated.start = false;
         updated.runtime = runtime;
+        updated
+            .validate_ephemeral_mounts()
+            .map_err(service_refused)?;
+        let mut result = runtime_result(cfg, runtime, true);
+        if cfg.ephemeral_mounts != updated.ephemeral_mounts {
+            result["changes"]["ephemeralMounts"] =
+                json!({"from":cfg.ephemeral_mounts,"to":updated.ephemeral_mounts});
+        }
+        if args["changes"]["ephemeralMounts"] != result["changes"]["ephemeralMounts"] {
+            return Err(template_not_the_one_stated(&cfg.template));
+        }
+        gate(&mut *lock(&self.kernel)?, self.verb, args)?;
+        if runtime.is_incus() {
+            let mut parked = cfg.clone();
+            parked.start = false;
+            put(&mut *lock(&self.kernel)?, &parked, now)?;
+            node.sync();
+            node.stop_app(&entry.id.0).map_err(service_refused)?;
+        }
         put(&mut *lock(&self.kernel)?, &updated, now)?;
         node.sync();
-        Ok(runtime_result(cfg, runtime, true))
+        Ok(result)
     }
 
     fn workload_routes(
@@ -2414,6 +2615,12 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1.name, "workit");
         assert!(!entries[0].1.start);
+        assert_eq!(
+            json!(entries[0].1.ephemeral_mounts),
+            json!([{
+                "path":"/run/workit-artifacts", "sizeMib":128, "mode":"0700"
+            }])
+        );
     }
 
     const UPDATE_NOW: u64 = 1_793_361_600_000;
@@ -2752,6 +2959,7 @@ mod tests {
             cfg.ports.clone_from(&template.ports);
             cfg.health.clone_from(&template.health);
             cfg.data.clone_from(&template.data);
+            cfg.ephemeral_mounts.clone_from(&template.ephemeral_mounts);
             cfg.limits.clone_from(&template.limits);
             cfg.source = service::source(template).unwrap();
             cfg.workload_app = Some(content.workload_app(template).unwrap());
@@ -2898,7 +3106,8 @@ mod tests {
         /// the image it moves to.
         fn bound(&self, args: &Value, cfg: &ServiceConfig, image: &str) -> Value {
             let mut bound = args.clone();
-            bound["workload"] = json!({"id": cfg.id, "image": image});
+            bound["workload"] =
+                json!({"id": cfg.id, "image": image, "ephemeralMounts":cfg.ephemeral_mounts});
             bound
         }
 
@@ -3124,6 +3333,8 @@ mod tests {
         let (_, started) = starts.last().unwrap();
         assert_eq!(started.secrets["WK_MCP_MASTER_KEY"], SECRET_VALUE);
         assert_eq!(started.data_mount, "/data");
+        assert_eq!(started.ephemeral_mounts, before.ephemeral_mounts);
+        assert_eq!(started.env["WK_ARTIFACT_DIR"], "/run/workit-artifacts");
         assert!(rig.node.app_address(&after.entry_id()).is_some());
         // It was started explicitly, and runs pinned on the new version as it did on the old.
         assert!(rig.pinned(&after));
@@ -3181,6 +3392,317 @@ mod tests {
                 ("end".into(), true),
             ]
         );
+    }
+
+    const WORKIT_MOUNT: &str = "/run/workit-artifacts (128 MiB, mode 0700)";
+
+    fn card_row<'a>(card: &'a Value, label: &str) -> &'a str {
+        card["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["label"] == label)
+            .and_then(|row| row["value"].as_str())
+            .unwrap_or_else(|| panic!("missing {label} in {}", card["details"]))
+    }
+
+    fn assert_mount_card(card: &Value, summary: &str, label: &str, from: &str, to: &str) {
+        assert_eq!(card["summary"], summary);
+        assert_eq!(card_row(card, label), "its ephemeral mounts");
+        assert_eq!(card_row(card, "Previous ephemeral mounts"), from);
+        assert_eq!(card_row(card, "New ephemeral mounts"), to);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ephemeral_mount_cards_show_template_changes_before_approval() {
+        let rig = update_rig();
+        let mut app = rig.add_app(false);
+        let path = rig.cfg.state_dir.join("templates/workit.json");
+        let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let check = |mounts: Value, from: &str, to: &str| {
+            let mut template = original.clone();
+            template["ephemeralMounts"] = mounts;
+            fs::write(&path, template.to_string()).unwrap();
+            let update = rig
+                .propose(&json!({"name":"workit","digest":NEW_DIGEST,"withTemplate":true}))
+                .unwrap();
+            assert_mount_card(
+                &update,
+                "Update the service workit to a new image and make it what its template says now: its ephemeral mounts (one restart)",
+                "Template changes",
+                from,
+                to,
+            );
+            let card = rig
+                .propose_action("service_reconfigure", &json!({"name":"workit"}))
+                .unwrap();
+            assert_mount_card(
+                &card,
+                "Reconfigure the service workit as its template says now: its ephemeral mounts (restarting it once if it runs)",
+                "Changes",
+                from,
+                to,
+            );
+            rig.approve(&update).unwrap();
+            rig.approve(&card).unwrap();
+        };
+        for (field, value, shown) in [
+            (
+                "sizeMib",
+                json!(64),
+                "/run/workit-artifacts (64 MiB, mode 0700)",
+            ),
+            (
+                "mode",
+                json!("0750"),
+                "/run/workit-artifacts (128 MiB, mode 0750)",
+            ),
+            ("path", json!("/run/new"), "/run/new (128 MiB, mode 0700)"),
+        ] {
+            let mut mounts = original["ephemeralMounts"].clone();
+            mounts[0][field] = value;
+            check(mounts, WORKIT_MOUNT, shown);
+        }
+        check(json!([]), WORKIT_MOUNT, "none");
+        app.ephemeral_mounts.clear();
+        put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+        check(original["ephemeralMounts"].clone(), "none", WORKIT_MOUNT);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ephemeral_mount_switch_cards_cannot_be_masked_by_a_caller_binding() {
+        let rig = dual_rig();
+        // Create an Incus service before installing the template's Firecracker variant.
+        let path = rig.cfg.state_dir.join("templates/workit.json");
+        let original = fs::read(&path).unwrap();
+        fs::write(
+            &path,
+            json!({
+                "name":"workit","kind":"oci","image":"ghcr.io/automagik-si/workit",
+                "digest":OLD_DIGEST,"ports":[8080],"env":{},"publishable":false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        rig.call(
+            "service_create",
+            json!({"name":"other","template":"workit"}),
+            &doctor(),
+        )
+        .unwrap();
+        assert_eq!(rig.record("other").runtime, Runtime::Incus);
+        fs::write(&path, original).unwrap();
+        let app = rig.add_app(false);
+        let workload = json!({"id":app.id,"image":app.workload_app.unwrap().image,"ephemeralMounts":app.ephemeral_mounts});
+        for (name, runtime, from, to) in [
+            ("workit", "incus", WORKIT_MOUNT, "none"),
+            ("other", "firecracker", "none", WORKIT_MOUNT),
+        ] {
+            for (action, args) in [
+                (
+                    "service_reconfigure",
+                    json!({"name":name,"runtime":runtime,"workload":workload}),
+                ),
+                (
+                    "service_reconfigure",
+                    json!({"name":name,"workload":workload}),
+                ),
+                (
+                    "service_update",
+                    json!({"name":name,"digest":NEW_DIGEST,"workload":workload}),
+                ),
+            ] {
+                assert!(
+                    matches!(rig.propose_action(action, &args),
+                    Err(CallError::Invalid(message)) if message.starts_with("workload:")),
+                    "{action} {args}"
+                );
+            }
+            let card = rig
+                .propose_action(
+                    "service_reconfigure",
+                    &json!({"name":name,"runtime":runtime}),
+                )
+                .unwrap();
+            assert!(card["args"].get("workload").is_none());
+            assert_mount_card(
+                &card,
+                &format!("Switch service {name} to the {runtime} runtime"),
+                "Template changes",
+                from,
+                to,
+            );
+            assert_eq!(card_row(&card, "Runtime"), runtime);
+            if runtime == "firecracker" {
+                let content =
+                    service::load_template_content(&rig.cfg.state_dir.join("templates"), "workit")
+                        .unwrap();
+                assert_eq!(
+                    card_row(&card, "Template content"),
+                    content.bound().unwrap()
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ephemeral_mount_bindings_exclude_runtime_switch_fields() {
+        let rig = update_rig();
+        let app = rig.add_app(false);
+        let args = json!({"name":"workit"});
+        let card = rig.propose_action("service_reconfigure", &args).unwrap();
+        let entries = rig.kernel.lock().unwrap().entries().to_vec();
+        let stale = |args: &Value| {
+            service_update::stale_binding(
+                ActionKind::ServiceReconfigure,
+                args,
+                &entries,
+                &rig.cfg.state_dir,
+            )
+        };
+        assert!(stale(&card["args"]).is_none());
+        for (key, value) in [
+            ("runtime", json!("incus")),
+            ("runtimeTemplateDigest", json!("a".repeat(64))),
+        ] {
+            let mut mixed = card["args"].clone();
+            mixed[key] = value;
+            assert!(stale(&mixed).is_some());
+            assert!(
+                matches!(app_update_target(&rig.cfg.state_dir, &app, &mixed, true),
+                Err(CallError::Invalid(message)) if message.starts_with(key))
+            );
+        }
+        for args in [
+            json!({"name":"workit","runtime":"firecracker"}),
+            json!({"name":"workit","runtime":"firecracker","runtimeTemplateDigest":"a".repeat(64)}),
+            json!({"name":"workit","runtimeTemplateDigest":"a".repeat(64)}),
+        ] {
+            assert!(
+                matches!(rig.propose_action("service_reconfigure", &args),
+                Err(CallError::Invalid(message)) if message.starts_with("runtime")),
+                "{args}"
+            );
+        }
+        let result = rig.run(&rig.approve(&card).unwrap()).unwrap();
+        assert_eq!(result["reconfigured"], false);
+        assert_eq!(
+            result["message"],
+            "the service already matches its template; nothing was changed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tenant_ephemeral_mount_proposals_refuse_explicit_runtimes() {
+        let rig = zero_rig(zero_policy(), false);
+        rig.create_tenant(TENANT_A).unwrap();
+        rig.result(
+            "service_create",
+            app_args(TENANT_A, "web"),
+            &tenant_caller(TENANT_A),
+        );
+        let mut args = json!({"name":"web","tenant":TENANT_A});
+        let card = rig.propose_action("service_reconfigure", &args).unwrap();
+        assert!(card["args"]["workload"]["id"].is_string());
+        for runtime in ["firecracker", "incus"] {
+            args["runtime"] = json!(runtime);
+            assert!(matches!(rig.propose_action("service_reconfigure", &args),
+                Err(CallError::Invalid(message)) if message.starts_with("runtime:")));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ephemeral_mount_changes_are_bound_applied_and_rolled_back() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let path = rig.cfg.state_dir.join("templates/workit.json");
+        let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let write = |value: &Value| fs::write(&path, value.to_string()).unwrap();
+        let mut template = original.clone();
+        let args = json!({"name":"workit", "digest":NEW_DIGEST, "withTemplate":true});
+        template["ephemeralMounts"][0]["path"] = json!("/data/sub");
+        write(&template);
+        assert!(rig.propose(&args).is_err());
+        assert!(
+            rig.propose_action("service_reconfigure", &json!({"name":"workit"}))
+                .is_err()
+        );
+
+        template = original.clone();
+        template["ephemeralMounts"][0]["sizeMib"] = json!(64);
+        write(&template);
+        let card = rig.propose(&args).unwrap();
+        let changes = &card["args"]["changes"];
+        assert_eq!(
+            changes["ephemeralMounts"]["from"],
+            original["ephemeralMounts"]
+        );
+        assert_eq!(
+            changes["ephemeralMounts"]["to"],
+            template["ephemeralMounts"]
+        );
+        write(&original);
+        assert!(rig.approve(&card).is_err());
+        write(&template);
+        rig.helper.fail_app_starts(1);
+        let error = rig.approved_update(&args).unwrap_err();
+        assert!(
+            matches!(error, CallError::Refused { ref code, .. } if code == "rolled_back"),
+            "{error:?}"
+        );
+        assert_eq!(json!(rig.record("workit")), json!(before));
+        assert_eq!(
+            rig.helper.app_starts().last().unwrap().1.ephemeral_mounts,
+            before.ephemeral_mounts
+        );
+        let answer = rig.approved_update(&args).unwrap();
+        assert_eq!(answer["changes"], *changes);
+        assert_eq!(rig.record("workit").ephemeral_mounts[0].size_mib, 64);
+        assert_eq!(
+            rig.helper.app_starts().last().unwrap().1.ephemeral_mounts[0].size_mib,
+            64
+        );
+
+        // An image-only update keeps the approved settings even if the installed template changes.
+        write(&original);
+        rig.approved_update(&json!({"name":"workit","digest":OLD_DIGEST}))
+            .unwrap();
+        assert_eq!(rig.record("workit").ephemeral_mounts[0].size_mib, 64);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_removes_and_restores_mounts_and_their_environment() {
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let path = rig.cfg.state_dir.join("templates/workit.json");
+        let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut removed = original.clone();
+        removed.as_object_mut().unwrap().remove("ephemeralMounts");
+        removed["env"]
+            .as_object_mut()
+            .unwrap()
+            .remove("WK_ARTIFACT_DIR");
+        for (template, change) in [(&removed, "removed"), (&original, "added")] {
+            fs::write(&path, template.to_string()).unwrap();
+            let card = rig
+                .propose_action("service_reconfigure", &json!({"name":"workit"}))
+                .unwrap();
+            let changes = &card["args"]["changes"];
+            assert_eq!(changes["environment"][0]["change"], change);
+            assert_eq!(changes["environment"][0]["key"], "WK_ARTIFACT_DIR");
+            let answer = rig.run(&rig.approve(&card).unwrap()).unwrap();
+            assert_eq!(answer["changes"], *changes);
+            assert_eq!(answer["reconfigured"], true);
+            assert_eq!(answer["restarted"], false);
+            let after = rig.record("workit");
+            assert_eq!(
+                json!(after.ephemeral_mounts),
+                changes["ephemeralMounts"]["to"]
+            );
+            assert_eq!(json!(after.workload_app.unwrap().env), template["env"]);
+        }
+        assert_eq!(json!(rig.record("workit")), json!(before));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3330,7 +3852,6 @@ mod tests {
         // What only an Incus container update takes is refused by name, at the proposal and at the call.
         for (key, value) in [
             ("eraseData", json!(true)),
-            ("withTemplate", json!(true)),
             ("changes", json!({})),
             ("noNewPrivileges", json!(true)),
             ("updateNow", json!(true)),
@@ -3385,10 +3906,10 @@ mod tests {
         // What the proposal binds is never stated by a caller, for any service.
         let mut stated = args.clone();
         stated["workload"] = json!({"id": "svc-other", "image": new_image()});
-        assert_eq!(
-            rig.propose(&stated).unwrap()["args"],
-            rig.bound(&args, &before, &new_image())
-        );
+        assert!(matches!(
+            rig.propose(&stated),
+            Err(CallError::Invalid(message)) if message.starts_with("workload:")
+        ));
 
         // A Firecracker function is not updated in place.
         let definition = crate::function::definition(

@@ -1298,6 +1298,7 @@ fn source_template(kind: &str, image: &str, digest: Option<&str>) -> service::Te
     service::Template {
         runtime: service::Runtime::Incus,
         firecracker: None,
+        ephemeral_mounts: Vec::new(),
         name: "probe".into(),
         kind: kind.into(),
         image: image.into(),
@@ -2901,6 +2902,55 @@ fn refuses_to_read_or_remove_an_unmarked_instance_before_sending_a_log_or_delete
             .any(|r| r.path.contains("console"))
     );
     assert!(!rig.fake.requests().iter().any(|r| r.method == "DELETE"));
+}
+
+#[test]
+fn templates_install_upgrades_workit_and_refuses_invalid_ephemeral_mounts() {
+    let rig = Rig::new();
+    let dir = rig.dir.join("templates");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("workit.json");
+    let workit = include_str!("../../../templates/workit.json");
+    let previous = workit
+        .replace(r#", "WK_ARTIFACT_DIR": "/run/workit-artifacts""#, "")
+        .lines()
+        .filter(|line| !line.contains("ephemeralMounts"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&path, previous).unwrap();
+    arca::cmd_templates::install_into(&dir, false).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), workit);
+    let template = service::load_template(&dir, "workit").unwrap();
+    assert_eq!(template.env["WK_ARTIFACT_DIR"], "/run/workit-artifacts");
+    assert_eq!(
+        json!(template.ephemeral_mounts),
+        json!([{
+            "path":"/run/workit-artifacts", "sizeMib":128, "mode":"0700"
+        }])
+    );
+    for (key, value) in [
+        ("runtime", json!("incus")),
+        ("limits", json!({"memory":"64MiB"})),
+        (
+            "ephemeralMounts",
+            json!([{"path":"/run/arca-secrets","sizeMib":1,"mode":"0700"}]),
+        ),
+        (
+            "ephemeralMounts",
+            json!([{"path":"/data/x","sizeMib":1,"mode":"0700"}]),
+        ),
+        (
+            "ephemeralMounts",
+            json!([{"path":"/run/x","sizeMib":1,"mode":"0777"}]),
+        ),
+    ] {
+        let mut invalid: Value = serde_json::from_str(workit).unwrap();
+        invalid[key] = value;
+        fs::write(&path, invalid.to_string()).unwrap();
+        let error = service::load_template(&dir, "workit").unwrap_err();
+        assert!(error.message.contains("ephemeralMounts"), "{error:?}");
+    }
 }
 
 #[test]

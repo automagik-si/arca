@@ -1949,6 +1949,25 @@ impl ToolHandler for ActionPropose {
             .get("args")
             .cloned()
             .ok_or_else(|| CallError::Invalid("args is required".to_string()))?;
+        // Only this node can bind a workload or a runtime switch to an approval card.
+        if matches!(
+            action,
+            ActionKind::ServiceUpdate | ActionKind::ServiceReconfigure
+        ) && payload.get("workload").is_some()
+        {
+            return Err(CallError::Invalid(
+                "workload: action_propose binds it for a Firecracker app; it is never stated"
+                    .into(),
+            ));
+        }
+        if action == ActionKind::ServiceReconfigure
+            && payload.get("runtimeTemplateDigest").is_some()
+        {
+            return Err(CallError::Invalid(
+                "runtimeTemplateDigest: action_propose binds it when switching to Firecracker"
+                    .into(),
+            ));
+        }
         if self.node.as_ref().is_some_and(|node| node.incus.is_none()) {
             match action {
                 ActionKind::GithubLink | ActionKind::HostNetworkRestore => {}
@@ -1972,7 +1991,7 @@ impl ToolHandler for ActionPropose {
                         .is_some_and(|node| node.workloads.is_some()) => {}
                 // An update of a Firecracker workload goes on to `check_proposal`, which refuses a function and what
                 // only an Incus container takes; an update of anything else needs Incus.
-                ActionKind::ServiceUpdate
+                ActionKind::ServiceUpdate | ActionKind::ServiceReconfigure
                     if self
                         .node
                         .as_ref()
@@ -2230,7 +2249,18 @@ impl ToolHandler for ActionPropose {
             match &self.node {
                 Some(node) => {
                     let entries = lock(&self.kernel)?.entries().to_vec();
-                    if payload.get("runtime").is_some() {
+                    if payload.get("runtime").is_none()
+                        && let Some(config) = service_update::firecracker_target(&entries, &payload)
+                    {
+                        tenants::tenant_arg(node, &payload, &entries)?;
+                        workload_handlers::app_update_target(
+                            &node.state_dir,
+                            &config,
+                            &payload,
+                            true,
+                        )?
+                        .bind(&config, &payload)?
+                    } else if payload.get("runtime").is_some() {
                         workload_handlers::bind_switch(node, &entries, &payload)?
                     } else {
                         service_reconfigure::check_proposal(node, &entries, &payload)?
@@ -8174,6 +8204,7 @@ pub(crate) fn adopted_config(
     Some(crate::service::ServiceConfig {
         runtime: crate::service::Runtime::Incus,
         workload_app: None,
+        ephemeral_mounts: Vec::new(),
         workload_pool: None,
         workload_routes: BTreeMap::new(),
         id: None,
@@ -8551,6 +8582,7 @@ fn service_config(parts: ServiceParts<'_>) -> Result<crate::service::ServiceConf
     Ok(crate::service::ServiceConfig {
         runtime: crate::service::Runtime::Incus,
         workload_app: None,
+        ephemeral_mounts: Vec::new(),
         workload_pool: None,
         workload_routes: BTreeMap::new(),
         id: Some(crate::service::fresh_id().map_err(|_| internal())?),
@@ -8646,6 +8678,7 @@ fn vm_service_config(
     Ok(crate::service::ServiceConfig {
         runtime: crate::service::Runtime::Incus,
         workload_app: None,
+        ephemeral_mounts: Vec::new(),
         workload_pool: None,
         workload_routes: BTreeMap::new(),
         id: Some(crate::service::fresh_id().map_err(|_| internal())?),

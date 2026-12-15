@@ -5,6 +5,7 @@
 //! The desired-state entry is the record. Its config names the template, address, ports, links and publication; the
 //! live state comes from Incus on every read. Secret values stay in files and enter the Incus config only as references.
 
+use arca_fc_agent::{EphemeralMount, ephemeral_mounts_ok};
 use arca_incus::size::decimal;
 use arca_kernel::{
     journal::EffectClass,
@@ -470,6 +471,12 @@ pub struct ServiceConfig {
     pub autostart: bool,
     #[serde(default)]
     pub data: Option<Data>,
+    #[serde(
+        default,
+        rename = "ephemeralMounts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub ephemeral_mounts: Vec<EphemeralMount>,
     /// The observed custom data volume after a re-bind. Legacy records derive it from pool and name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_volume: Option<DataVolumeLocator>,
@@ -746,7 +753,54 @@ impl DataVolumeLocator {
         }
     }
 }
+
+pub(crate) fn app_memory_mib(limits: Option<&Limits>) -> u64 {
+    limits
+        .and_then(|limits| limits.memory.as_deref())
+        .and_then(size_bytes)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .unwrap_or(256 << 20)
+        .div_ceil(1 << 20)
+}
+
+fn validate_mounts(
+    firecracker_app: bool,
+    mounts: &[EphemeralMount],
+    data: Option<&Data>,
+    limits: Option<&Limits>,
+) -> Result<(), String> {
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    if !firecracker_app {
+        return Err("ephemeralMounts require a Firecracker app".into());
+    }
+    if !ephemeral_mounts_ok(mounts, data.map_or("", |data| &data.path)) {
+        return Err("invalid ephemeralMounts paths, permissions or sizes".into());
+    }
+    if mounts
+        .iter()
+        .map(|mount| u64::from(mount.size_mib))
+        .sum::<u64>()
+        > app_memory_mib(limits)
+    {
+        return Err("ephemeralMounts exceed the app memory limit".into());
+    }
+    Ok(())
+}
+
 impl ServiceConfig {
+    pub(crate) fn validate_ephemeral_mounts(&self) -> Result<(), String> {
+        validate_mounts(
+            self.runtime == Runtime::Firecracker
+                && self.workload_app.is_some()
+                && self.function.is_none(),
+            &self.ephemeral_mounts,
+            self.data.as_ref(),
+            self.limits.as_ref(),
+        )
+    }
+
     pub(crate) fn ensure_not_removing(&self) -> Result<(), &'static str> {
         if self.removing {
             Err("the service is being removed")
@@ -1514,6 +1568,8 @@ impl Plugin for Service {
     }
 
     fn apply(ctx: &mut Ctx<'_>, cfg: &ServiceConfig) -> Result<(), PluginError> {
+        cfg.validate_ephemeral_mounts()
+            .map_err(PluginError::Config)?;
         if cfg.runtime == Runtime::Firecracker {
             return if cfg.backend.is_none()
                 && cfg.project_ok()
@@ -1989,6 +2045,12 @@ pub struct Template {
     pub autostart: bool,
     #[serde(default)]
     pub data: Option<Data>,
+    #[serde(
+        default,
+        rename = "ephemeralMounts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub ephemeral_mounts: Vec<EphemeralMount>,
     #[serde(default)]
     pub lan: Option<Lan>,
     /// A container template with a port that may be offered on one host address of the node's config
@@ -2483,6 +2545,13 @@ pub const IMAGE_RUNNING: &str = " running ";
 
 fn validate_template(template: &Template, dir: &Path) -> Result<(), TemplateError> {
     let name = &template.name;
+    validate_mounts(
+        template.runtime == Runtime::Firecracker && template.firecracker.is_some(),
+        &template.ephemeral_mounts,
+        template.data.as_ref(),
+        template.limits.as_ref(),
+    )
+    .map_err(|why| TemplateError::refused(format!("template {name}: {why}")))?;
     if (template.runtime == Runtime::Firecracker && template.firecracker.is_none())
         || template.firecracker.as_ref().is_some_and(|engine| {
             template.kind != "oci"

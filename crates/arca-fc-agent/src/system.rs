@@ -1074,6 +1074,49 @@ mod tests {
     }
 
     #[test]
+    fn ephemeral_mount_is_owned_before_secrets_and_root_seal() {
+        let machine = Record::default();
+        let mut app = Workload::default();
+        let mut start = workload::app_fixture();
+        start.uid = 10001;
+        start.gid = 10001;
+        start.ephemeral_mounts.push(workload::EphemeralMount {
+            path: "/run/arca-secrets".into(),
+            size_mib: 128,
+            mode: "0700".into(),
+        });
+        assert!(app.start(&machine, ImageDevice::Erofs, &start).is_err());
+        assert!(machine.steps().is_empty());
+        start.ephemeral_mounts[0].path = "/run/workit-artifacts".into();
+        app.start(&machine, ImageDevice::Erofs, &start).unwrap();
+        let steps = machine.steps();
+        let root = "/run/arca-workload/root";
+        let target = format!("{root}/run/workit-artifacts");
+        let i = steps
+            .iter()
+            .position(|s| s == &format!("mount target {target} file=false"))
+            .unwrap();
+        assert_eq!(
+            steps[i - 1],
+            format!("run chown --no-dereference 10001:10001 {root}/data")
+        );
+        assert_eq!(
+            steps[i + 1],
+            format!(
+                "run mount -t tmpfs -o rw,nodev,nosuid,noexec,size=128m,mode=0700 tmpfs {target}"
+            )
+        );
+        assert_eq!(
+            steps[i + 2],
+            format!("run chown --no-dereference 10001:10001 {target}")
+        );
+        assert_eq!(steps[i + 3], "mkdir /run/arca-secrets 700");
+        assert!(
+            steps[i + 4..].contains(&format!("run mount -o remount,bind,ro,nodev,nosuid {root}"))
+        );
+    }
+
+    #[test]
     fn app_start_transcript_seals_root_and_materializes_owned_secrets_before_spawn() {
         let machine = Record::with_file(
             "/etc/arca/workload.json",

@@ -793,23 +793,27 @@ pub(crate) fn stale_binding(
     entries: &[Entry],
     state_dir: &std::path::Path,
 ) -> Option<String> {
-    if action != ActionKind::ServiceUpdate {
+    if !matches!(
+        action,
+        ActionKind::ServiceUpdate | ActionKind::ServiceReconfigure
+    ) {
         return None;
     }
     let bound = args.get("workload")?;
     let name = args["name"].as_str().unwrap_or_default();
     match firecracker_target(entries, args) {
         Some(config) if config.id.is_some() && config.id.as_deref() == bound["id"].as_str() => {
-            let image = super::workload_handlers::app_image_at(
-                &state_dir.join("templates"),
+            match super::workload_handlers::app_update_target(
+                state_dir,
                 &config,
-                &args["digest"],
-            )
-            .ok()
-            .map(|(image, _)| image);
-            (image.as_deref() != bound["image"].as_str()).then(|| format!(
-                "update service {name}: the template names another image than the card bound. Propose the update again"
-            ))
+                args,
+                action == ActionKind::ServiceReconfigure,
+            ) {
+                Ok(plan) => plan.check_binding(&config, args).err(),
+                Err(_) => Some(format!(
+                    "update service {name}: the template or workload is no longer valid. Propose the change again"
+                )),
+            }
         }
         Some(_) => Some(format!(
             "update service {name}: the Firecracker app this card was proposed for was removed, and another app has its name now"
@@ -835,16 +839,13 @@ pub(super) fn check_proposal(
     // The bound app makes the card the owner's passkey's alone.
     if let Some(config) = firecracker_target(entries, payload) {
         tenants::tenant_arg(cfg, payload, entries)?;
-        let (image, _) = super::workload_handlers::app_update_target(cfg, &config, payload)?;
-        let id = config.id.clone().ok_or_else(internal)?;
-        let mut bound = payload.clone();
-        bound["workload"] = json!({ "id": id, "image": image });
-        return Ok(bound);
-    }
-    if payload.get("workload").is_some() {
-        return Err(CallError::Invalid(
-            "workload: action_propose binds it for a Firecracker app; it is never stated".into(),
-        ));
+        return super::workload_handlers::app_update_target(
+            &cfg.state_dir,
+            &config,
+            payload,
+            false,
+        )?
+        .bind(&config, payload);
     }
     // The service must be one the call reaches: a name the node (or the named tenant) does not hold is refused now, so
     // the owner is never shown a card the run would refuse.

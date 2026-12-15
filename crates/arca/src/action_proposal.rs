@@ -350,7 +350,9 @@ impl ActionKind {
     /// app (`workload`, which only `action_propose` fills in). The grant such an approval arms is consumed only as a
     /// passkey's.
     pub fn needs_passkey(self, args: &Value) -> bool {
-        self.passkey_only() || (self == Self::ServiceUpdate && args.get("workload").is_some())
+        self.passkey_only()
+            || (matches!(self, Self::ServiceUpdate | Self::ServiceReconfigure)
+                && args.get("workload").is_some())
     }
 
     /// Whether the card says what the action takes of the node: a create from a template does.
@@ -844,6 +846,9 @@ impl ActionKind {
                     row("Runtime", text("runtime")),
                     row("Effect", "The service stays stopped after switching. Each runtime retains its own data volume."),
                 ];
+                if let Some(changes) = args.get("changes") {
+                    rows.extend(template_rows("Template changes", changes));
+                }
                 if args.get("runtimeTemplateDigest").is_some() {
                     rows.push(row("Template content", text("runtimeTemplateDigest")));
                 }
@@ -1377,11 +1382,13 @@ impl ActionKind {
                 )
             }
             Self::ServiceUpdate => format!("Update the service {} to a new image", text("name")),
-            Self::ServiceReconfigure if args.get("runtime").is_some() => format!(
-                "Switch service {} to the {} runtime",
-                text("name"),
-                text("runtime"),
-            ),
+            Self::ServiceReconfigure if args.get("runtime").is_some() => {
+                format!(
+                    "Switch service {} to the {} runtime",
+                    text("name"),
+                    text("runtime"),
+                )
+            }
             Self::ServiceReconfigure => {
                 let changes = &args["changes"];
                 if is_hot_data_size_only(changes) {
@@ -1936,6 +1943,9 @@ fn reconfigure_count(changes: &Value) -> String {
     if changes.get("entrypoint").is_some() {
         parts.push("its entrypoint".to_string());
     }
+    if changes.get("ephemeralMounts").is_some() {
+        parts.push("its ephemeral mounts".to_string());
+    }
     if changes.get("runTmpfs").is_some() {
         parts.push("its /run".to_string());
     }
@@ -2124,6 +2134,34 @@ fn template_rows(label: &str, changes: &Value) -> Vec<ActionDetail> {
             _ => "added: secret, value set separately",
         };
         rows.push(row(format!("Secret {name}"), words.to_string()));
+    }
+    if let Some(mounts) = changes.get("ephemeralMounts") {
+        for (label, field) in [
+            ("Previous ephemeral mounts", "from"),
+            ("New ephemeral mounts", "to"),
+        ] {
+            let entries = mounts[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|mount| {
+                    format!(
+                        "{} ({} MiB, mode {})",
+                        mount["path"].as_str().unwrap_or_default(),
+                        mount["sizeMib"],
+                        mount["mode"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>();
+            rows.push(row(
+                label.into(),
+                if entries.is_empty() {
+                    "none".into()
+                } else {
+                    entries.join(", ")
+                },
+            ));
+        }
     }
     rows.extend(cap_change_rows(&changes["limits"]));
     if let Some(size) = changes.get("dataSize") {
@@ -3140,6 +3178,25 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn a_workload_binding_cannot_hide_a_runtime_switch() {
+        let args = json!({
+            "name":"workit", "runtime":"incus",
+            "workload":{"id":"app","image":"workit"},
+        });
+        let action = ActionKind::ServiceReconfigure;
+        assert_eq!(
+            action.summary(&args),
+            "Switch service workit to the incus runtime"
+        );
+        assert!(
+            action
+                .details(&args)
+                .iter()
+                .any(|row| row.label == "Runtime" && row.value == "incus")
+        );
+    }
 
     struct Temp(PathBuf);
 
