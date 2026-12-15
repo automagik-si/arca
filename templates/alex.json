@@ -5,7 +5,7 @@
   "runtime": "firecracker",
   "firecracker": { "role": "app", "uid": 1000, "gid": 1000 },
   "image": "ghcr.io/automagik-si/alex",
-  "digest": "sha256:19a3b26e020c8e6edd91fe6ee16d0ad1879ad8c77bcda224e0ed5bdf85677ef5",
+  "digest": "sha256:9a3c016c10666d150544a355924407c71b9f3a971d985938799954b42d2d1a89",
   "entrypoint": [
     "/usr/local/bin/alex-serve",
     "daemon",
