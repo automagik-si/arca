@@ -8,6 +8,7 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
   const motion = view.matchMedia('(prefers-reduced-motion: reduce)');
   const startId = element('identity-start');
   const refreshId = element('refresh-identity');
+  const identityError = element('identity-error');
   const identityFeedback = element('identity-feedback');
   const acpChoices = [...document.querySelectorAll('[data-provider]')];
   const keyForm = element('provider-key-form');
@@ -63,6 +64,7 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
   }
 
   function showStep(name) {
+    if (name === 'identity') identityFeedback.textContent = identityError.textContent = '';
     step = name;
     for (const panel of steps) panel.hidden = panel.id !== name + '-step';
     element('wizard-progress').hidden = name !== 'provider' || returnedFromChat;
@@ -114,8 +116,10 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
     const connected = ready && idStatus.connected === true;
     const signedOut = ready && idStatus.connected === false;
     const start = signedOut && idStatus.startPath === '/api/local/identity/start';
+    const provider = idStatus?.providerUrl;
     const destination = signedOut && idStatus.startPath == null
-      ? trustedHttpsHref(idStatus.providerUrl, AUTOMAGIK_ID_ORIGIN) : null;
+      ? trustedHttpsHref(provider === AUTOMAGIK_ID_ORIGIN ? provider + '/' : provider, AUTOMAGIK_ID_ORIGIN)
+      : null;
     const link = element('identity-link');
     const focus = document.activeElement;
     startId.hidden = !start;
@@ -123,10 +127,7 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
     if (destination) link.href = destination;
     else link.removeAttribute('href');
     refreshId.hidden = element('identity-connect').hidden = !start && !destination;
-    if (refreshId.hidden || identityFeedback.hasAttribute('data-retrying')) {
-      identityFeedback.textContent = '';
-      identityFeedback.removeAttribute('data-retrying');
-    }
+    if (refreshId.hidden) identityFeedback.textContent = identityError.textContent = '';
     element('identity-owner').hidden = !connected;
     element('identity-local').hidden = connected;
 
@@ -157,22 +158,26 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
     if (focus?.closest('[hidden]') && element('identity-step').contains(focus)) focusActive();
   }
 
+  function resetIdentityStart() {
+    startId.disabled = refreshId.disabled = false;
+    identityFeedback.textContent = '';
+  }
+
   async function startIdentity() {
+    if (startId.disabled) return;
     startId.disabled = refreshId.disabled = true;
+    identityError.textContent = '';
     identityFeedback.textContent = 'Abrindo o Automagik ID…';
     try {
       const result = await request('identity/start', {});
-      if (startId.hidden || screen !== 'wizard' || step !== 'identity') {
-        identityFeedback.textContent = '';
-        return;
-      }
+      if (startId.hidden || screen !== 'wizard' || step !== 'identity') return resetIdentityStart();
       const href = trustedHttpsHref(result.authorizeUrl, AUTOMAGIK_ID_ORIGIN);
       if (!href) throw new Error('Invalid sign-in destination');
+      // Keep the action disabled while the browser waits for the new document.
       view.location.assign(href);
     } catch {
-      identityFeedback.textContent = 'Não foi possível abrir o Automagik ID. Tente de novo ou continue neste nó.';
-    } finally {
-      startId.disabled = refreshId.disabled = false;
+      resetIdentityStart();
+      identityError.textContent = 'Não foi possível abrir o Automagik ID. Tente de novo ou continue neste nó.';
     }
   }
 
@@ -198,7 +203,10 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
   async function loadBootstrap(manual = false) {
     if (bootstrapPending || startId.disabled) return;
     bootstrapPending = true;
-    if (manual) identityFeedback.textContent = 'Verificando seu ID…';
+    if (manual) {
+      identityError.textContent = '';
+      identityFeedback.textContent = 'Verificando seu ID…';
+    }
     const retry = element('retry-bootstrap');
     const status = element('bootstrap-status');
     if (!state) {
@@ -207,12 +215,17 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
     }
     try {
       const data = await request('bootstrap');
+      if (startId.disabled) return;
       if (typeof data.nodeName !== 'string' || typeof data.arcaVersion !== 'string' ||
           typeof data.provider?.configured !== 'boolean') {
         throw new Error('Este nó retornou uma configuração incompleta. Tente novamente.');
       }
       if (state) {
         updateIdentity(data.idStatus);
+        if (identityError.hasAttribute('data-retrying')) {
+          identityError.textContent = '';
+          identityError.removeAttribute('data-retrying');
+        }
         if (manual && !element('identity-connect').hidden) {
           identityFeedback.textContent = 'Aguardando a confirmação do Automagik ID.';
         }
@@ -237,10 +250,11 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
         playIntro();
       }
     } catch (error) {
+      if (startId.disabled) return;
       if (state && screen === 'wizard') {
         updateIdentity(null);
-        identityFeedback.setAttribute('data-retrying', '');
-        identityFeedback.textContent = 'Não foi possível consultar o nó. Tentaremos novamente em instantes.';
+        identityError.setAttribute('data-retrying', '');
+        identityError.textContent = 'Não foi possível consultar o nó. Tentaremos novamente em instantes.';
       } else if (!state) {
         status.textContent = error.message;
         retry.hidden = false;
@@ -444,7 +458,10 @@ export function mountOnboarding(document, { installTheme, renderCard }) {
   }
   view.addEventListener('focus', refreshWizard);
   view.addEventListener('pageshow', event => {
-    if (event.persisted) refreshWizard();
+    if (event.persisted) {
+      resetIdentityStart();
+      refreshWizard();
+    }
   });
   view.setInterval(refreshWizard, 3000);
 
