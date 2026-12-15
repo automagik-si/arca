@@ -69,6 +69,11 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
 /// v<previous>:templates/<name> | sha256sum`). A test checks the list against the release tags where the checkout has
 /// them. A hash is of a file exactly as a release shipped it, so an owner's edit never matches one.
 pub const EARLIER: &[(&str, &str)] = &[
+    // 0.139.0, before the Alex image update to sha-1837433.
+    (
+        "alex.json",
+        "1b99efb5af7ff7d28d55f044b09d50152839353b794c487b5cef9cb4606d0b94",
+    ),
     (
         "workit.json",
         "0d57460189a62565d37e0621e93e7ccc2cf288e94829e815ed5c49146bf534b1",

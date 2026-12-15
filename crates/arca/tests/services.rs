@@ -2964,7 +2964,7 @@ fn the_shipped_alex_template_installs_as_a_pinned_firecracker_app() {
     let app = content.workload_app(template).unwrap();
     assert_eq!(
         app.image,
-        "ghcr.io/automagik-si/alex@sha256:19a3b26e020c8e6edd91fe6ee16d0ad1879ad8c77bcda224e0ed5bdf85677ef5"
+        "ghcr.io/automagik-si/alex@sha256:9a3c016c10666d150544a355924407c71b9f3a971d985938799954b42d2d1a89"
     );
     assert_eq!(app.secrets, ["alex_daemon_token", "alex_api_key"]);
     assert_eq!(app.optional_secrets, ["alex_api_key"]);
@@ -2972,6 +2972,37 @@ fn the_shipped_alex_template_installs_as_a_pinned_firecracker_app() {
     assert_eq!(app.env["ALEX_DIR"], "/alex");
     assert_eq!(app.env["ALEX_WEB_DIR"], "/usr/local/share/alex/web");
     assert_eq!(app.env["ALEX_LLM_BASE_URL"], "https://llm.automagik.si/v1");
+}
+
+#[test]
+fn templates_install_upgrades_alex_from_0_139_0_and_keeps_owner_edits() {
+    let rig = Rig::new();
+    let dir = rig.dir.join("templates");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("alex.json");
+    let shipped = include_str!("../../../templates/alex.json");
+    let template: Value = serde_json::from_str(shipped).unwrap();
+    let previous = shipped.replace(
+        template["digest"].as_str().unwrap(),
+        "sha256:19a3b26e020c8e6edd91fe6ee16d0ad1879ad8c77bcda224e0ed5bdf85677ef5",
+    );
+    assert_eq!(
+        Digest::of(previous.as_bytes()).to_hex(),
+        "1b99efb5af7ff7d28d55f044b09d50152839353b794c487b5cef9cb4606d0b94"
+    );
+
+    fs::write(&path, &previous).unwrap();
+    let report = arca::cmd_templates::install_into(&dir, false).unwrap();
+    assert_eq!(report["replaced"], json!(["alex.json"]));
+    assert_eq!(report["kept"], json!([]));
+    assert_eq!(fs::read_to_string(&path).unwrap(), shipped);
+
+    let edited = previous.replace("20GiB", "40GiB");
+    fs::write(&path, &edited).unwrap();
+    let report = arca::cmd_templates::install_into(&dir, false).unwrap();
+    assert_eq!(report["kept"], json!(["alex.json"]));
+    assert_eq!(report["replaced"], json!([]));
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
 }
 
 #[test]
