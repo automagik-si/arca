@@ -1,9 +1,9 @@
 //! Pure transitions for one authenticated migration attempt.
 //!
 //! Callers supply trusted attempt identities and exclusive source ownership.
-//! Stores must make successful writes durable before returning. A failed write
-//! must have no effect. Indeterminate persistence requires external recovery,
-//! never an ordinary failed CAS followed by rollback.
+//! Stores must make successful writes durable before returning. A write with unknown
+//! durability must report Indeterminate and the store must recover durable
+//! state before accepting subsequent operations.
 #![forbid(unsafe_code)]
 
 pub mod cert;
@@ -13,6 +13,9 @@ pub mod target;
 pub use cert::*;
 pub use source::*;
 pub use target::*;
+
+/// Maximum lifetime of an activation issued by either peer, in seconds.
+pub const MAX_ACTIVATE_WINDOW_S: u64 = 300;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthError {
@@ -25,6 +28,8 @@ pub enum AuthError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreError {
     Conflict,
+    /// The write may have taken effect. Never undo VM exclusion on this error.
+    Indeterminate,
     Unavailable,
     /// Unknown or legacy data must never be decoded as an empty store.
     UnrecognizedState,
@@ -46,6 +51,9 @@ pub enum CoreError {
     Busy,
     Fenced,
     Expired,
+    ImplausibleClock,
+    /// Activation is durable, but no Activate certificate was issued.
+    ActivatedUnsigned,
     Uncertain,
     RollbackFailed(VmError),
 }

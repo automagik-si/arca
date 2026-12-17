@@ -1,7 +1,7 @@
 //! Source transitions require exclusive access to one workspace throughout.
 use super::{
-    AttemptTuple, AuthError, CertKind, Certificate, CoreError, ProofAuthority, StoreError,
-    VmControl, VmError, VmState,
+    AttemptTuple, AuthError, CertKind, Certificate, Clock, CoreError, MAX_ACTIVATE_WINDOW_S,
+    ProofAuthority, StoreError, VmControl, VmError, VmState,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,11 +54,27 @@ fn current(store: &impl SourceStore) -> Result<SourceMark, CoreError> {
 }
 
 fn resume_running(vm: &mut impl VmControl) -> Result<(), VmError> {
-    vm.resume()?;
-    if vm.state()? != VmState::Running {
-        return Err(VmError::UnexpectedState);
+    let result = vm.resume();
+    if vm.state()? == VmState::Running {
+        Ok(())
+    } else {
+        result.and(Err(VmError::UnexpectedState))
     }
-    Ok(())
+}
+
+// A pause or resume timeout can still have changed the VM's state.
+fn undo_pause(vm: &mut impl VmControl) -> Result<(), VmError> {
+    match vm.state() {
+        Ok(VmState::Running) => Ok(()),
+        Ok(VmState::Stopped) => Err(VmError::UnexpectedState),
+        Ok(VmState::Paused) | Err(_) => resume_running(vm),
+    }
+}
+
+fn can_issue(clock: &impl Clock, tuple: &AttemptTuple) -> bool {
+    let now = clock.now_unix_s();
+    now < tuple.not_after_unix_s
+        && tuple.not_after_unix_s <= now.saturating_add(MAX_ACTIVATE_WINDOW_S)
 }
 
 // Disarm before entering CAS: unwinding from a store is not proof that
@@ -71,7 +87,7 @@ struct BeforeActivation<'a, V: VmControl> {
 impl<V: VmControl> Drop for BeforeActivation<'_, V> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = resume_running(self.vm);
+            let _ = undo_pause(self.vm);
         }
     }
 }
@@ -82,46 +98,62 @@ pub fn activate_source(
     store: &mut impl SourceStore,
     vm: &mut impl VmControl,
     auth: &impl ProofAuthority,
+    clock: &impl Clock,
     tuple: AttemptTuple,
     ready: &Certificate,
 ) -> Result<Certificate, CoreError> {
-    if store.load()?.is_some() {
+    if tuple.source_key == tuple.target_key || store.load()?.is_some() {
         return Err(CoreError::InvalidTransition);
     }
     ready.verify(auth, &tuple.target_key, CertKind::Ready, &tuple)?;
-    vm.pause()?;
+    if !can_issue(clock, &tuple) {
+        return Err(CoreError::Expired);
+    }
     let mut guard = BeforeActivation { vm, armed: true };
-    let paused = match guard.vm.state() {
+    let paused = guard.vm.pause().and_then(|()| match guard.vm.state() {
         Ok(VmState::Paused) => Ok(()),
         Ok(_) => Err(VmError::UnexpectedState),
         Err(error) => Err(error),
-    };
+    });
     guard.armed = false;
     if let Err(error) = paused {
-        resume_running(guard.vm).map_err(CoreError::RollbackFailed)?;
+        undo_pause(guard.vm).map_err(CoreError::RollbackFailed)?;
         return Err(error.into());
     }
     if let Err(error) = store.cas(None, Some(SourceMark::Activated(tuple))) {
-        resume_running(guard.vm).map_err(CoreError::RollbackFailed)?;
+        if error == StoreError::Unavailable {
+            undo_pause(guard.vm).map_err(CoreError::RollbackFailed)?;
+        }
         return Err(error.into());
     }
-    Ok(Certificate::sign(
-        auth,
-        &tuple.source_key,
-        CertKind::Activate,
-        tuple,
-    )?)
+    if !can_issue(clock, &tuple) {
+        return Err(CoreError::ActivatedUnsigned);
+    }
+    Certificate::sign(auth, &tuple.source_key, CertKind::Activate, tuple)
+        .map_err(|_| CoreError::ActivatedUnsigned)
 }
 
 pub fn build_query_outcome(
     store: &impl SourceStore,
     auth: &impl ProofAuthority,
 ) -> Result<Certificate, CoreError> {
-    let tuple = *current(store)?.tuple();
+    let (SourceMark::Activated(tuple) | SourceMark::Quarantined { tuple, .. }) = current(store)?
+    else {
+        return Err(CoreError::InvalidTransition);
+    };
     Ok(Certificate::sign(
         auth,
         &tuple.source_key,
         CertKind::QueryOutcome,
+        tuple,
+    )?)
+}
+
+fn rollback_ack(auth: &impl ProofAuthority, tuple: AttemptTuple) -> Result<Certificate, CoreError> {
+    Ok(Certificate::sign(
+        auth,
+        &tuple.source_key,
+        CertKind::RollbackAck,
         tuple,
     )?)
 }
@@ -131,13 +163,17 @@ pub fn apply_aborted(
     vm: &mut impl VmControl,
     auth: &impl ProofAuthority,
     aborted: &Certificate,
-) -> Result<(), CoreError> {
+) -> Result<Certificate, CoreError> {
     let mark = current(store)?;
     let tuple = *mark.tuple();
     aborted.verify(auth, &tuple.target_key, CertKind::Aborted, &tuple)?;
     let verified = SourceMark::RollbackVerified(tuple);
     match mark {
-        SourceMark::Activated(_) => store.cas(Some(&mark), Some(verified))?,
+        SourceMark::Activated(_)
+        | SourceMark::Quarantined {
+            reason: QuarantineReason::OutcomeUnknown,
+            ..
+        } => store.cas(Some(&mark), Some(verified))?,
         SourceMark::RollbackVerified(_) => (),
         _ => return Err(CoreError::InvalidTransition),
     }
@@ -148,20 +184,21 @@ pub fn apply_aborted(
         VmState::Running | VmState::Stopped => return Err(VmError::UnexpectedState.into()),
     }
     store.cas(Some(&verified), None)?;
-    Ok(())
+    rollback_ack(auth, tuple)
 }
 
 /// The caller's VM adapter must attest independent proof of death for Stopped.
 pub fn release_dead_rollback_verified(
     store: &mut impl SourceStore,
     vm: &impl VmControl,
-) -> Result<(), CoreError> {
+    auth: &impl ProofAuthority,
+) -> Result<Certificate, CoreError> {
     let mark = current(store)?;
     if !matches!(mark, SourceMark::RollbackVerified(_)) || vm.state()? != VmState::Stopped {
         return Err(CoreError::InvalidTransition);
     }
     store.cas(Some(&mark), None)?;
-    Ok(())
+    rollback_ack(auth, *mark.tuple())
 }
 
 pub fn quarantine(store: &mut impl SourceStore, reason: QuarantineReason) -> Result<(), CoreError> {
@@ -192,11 +229,15 @@ pub fn apply_resumed(
     let tuple = *mark.tuple();
     resumed.verify(auth, &tuple.target_key, CertKind::Resumed, &tuple)?;
     match mark {
-        SourceMark::Activated(_) | SourceMark::Quarantined { .. } => {
+        SourceMark::Activated(_)
+        | SourceMark::Quarantined {
+            reason: QuarantineReason::OutcomeUnknown,
+            ..
+        } => {
             store.cas(Some(&mark), Some(SourceMark::Retired(tuple)))?;
         }
         SourceMark::Retired(_) => (),
-        SourceMark::RollbackVerified(_) => return Err(CoreError::InvalidTransition),
+        _ => return Err(CoreError::InvalidTransition),
     }
     let stop = vm.stop();
     let ack = Certificate::sign(auth, &tuple.source_key, CertKind::RetiredAck, tuple);

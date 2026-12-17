@@ -1,8 +1,8 @@
 //! Target transitions. The workspace lock spans every VM operation and
 //! outcome decision. Ledger writes compare the complete prior entry.
 use super::{
-    AttemptTuple, AuthError, CertKind, Certificate, Clock, CoreError, MigrationId, ProofAuthority,
-    StoreError, VmControl, VmState, WorkspaceId,
+    AttemptTuple, AuthError, CertKind, Certificate, Clock, CoreError, MAX_ACTIVATE_WINDOW_S,
+    MigrationId, ProofAuthority, StoreError, VmControl, VmError, VmState, WorkspaceId,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11,6 +11,7 @@ pub enum LedgerEntry {
     Committed(AttemptTuple),
     Resumed(AttemptTuple),
     Aborted(AttemptTuple),
+    RollbackAcknowledged(AttemptTuple),
     Uncertain(AttemptTuple),
 }
 
@@ -21,7 +22,23 @@ impl LedgerEntry {
             | Self::Committed(tuple)
             | Self::Resumed(tuple)
             | Self::Aborted(tuple)
+            | Self::RollbackAcknowledged(tuple)
             | Self::Uncertain(tuple) => tuple,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DestFence {
+    pub migration_id: MigrationId,
+    pub not_after_unix_s: u64,
+}
+
+impl From<&AttemptTuple> for DestFence {
+    fn from(tuple: &AttemptTuple) -> Self {
+        Self {
+            migration_id: tuple.migration_id,
+            not_after_unix_s: tuple.not_after_unix_s,
         }
     }
 }
@@ -38,18 +55,18 @@ pub trait TargetLedger {
     fn floor(&self) -> Result<u64, StoreError>;
     /// Atomically persist and return max(current, new_floor).
     fn advance_floor(&mut self, new_floor: u64) -> Result<u64, StoreError>;
-    /// Remove only expired Aborted entries covered by the durable floor.
+    /// Remove only RollbackAcknowledged entries covered by the durable floor.
     /// Retain entries with unfinished fenced cleanup. Serialize with writers.
     fn gc_aborted_up_to(&mut self, floor: u64) -> Result<usize, StoreError>;
-    /// Compare and remove only the acknowledged post-commit entry.
+    /// Compare and remove only a Resumed entry covered by the durable floor.
     fn gc_retired(&mut self, id: &MigrationId, expected: &LedgerEntry) -> Result<(), StoreError>;
 
     fn try_lock_workspace(&mut self, ws: &WorkspaceId) -> Result<bool, StoreError>;
     fn unlock_workspace(&mut self, ws: &WorkspaceId);
     /// Set only if absent. Clearing must match the current fence owner.
-    fn set_dest_fence(&mut self, ws: &WorkspaceId, id: &MigrationId) -> Result<(), StoreError>;
-    fn clear_dest_fence(&mut self, ws: &WorkspaceId, id: &MigrationId) -> Result<(), StoreError>;
-    fn dest_fence(&self, ws: &WorkspaceId) -> Result<Option<MigrationId>, StoreError>;
+    fn set_dest_fence(&mut self, ws: &WorkspaceId, fence: DestFence) -> Result<(), StoreError>;
+    fn clear_dest_fence(&mut self, ws: &WorkspaceId, fence: DestFence) -> Result<(), StoreError>;
+    fn dest_fence(&self, ws: &WorkspaceId) -> Result<Option<DestFence>, StoreError>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,10 +103,10 @@ fn locked<L: TargetLedger, T>(
 
 fn check_window(
     ledger: &impl TargetLedger,
-    clock: &impl Clock,
+    now: u64,
     tuple: &AttemptTuple,
 ) -> Result<(), CoreError> {
-    if tuple.not_after_unix_s <= ledger.floor()? || clock.now_unix_s() > tuple.not_after_unix_s {
+    if tuple.not_after_unix_s <= ledger.floor()? || now > tuple.not_after_unix_s {
         return Err(CoreError::Expired);
     }
     Ok(())
@@ -107,7 +124,7 @@ fn matching(
 }
 
 fn require_fence(ledger: &impl TargetLedger, tuple: &AttemptTuple) -> Result<(), CoreError> {
-    if ledger.dest_fence(&tuple.workspace_id)? != Some(tuple.migration_id) {
+    if ledger.dest_fence(&tuple.workspace_id)? != Some(DestFence::from(tuple)) {
         return Err(CoreError::Fenced);
     }
     Ok(())
@@ -121,12 +138,31 @@ fn signed(
     Ok(Certificate::sign(auth, &tuple.target_key, kind, tuple)?)
 }
 
+// An established floor is a persistent clock reference. Require a trusted
+// clock repair on large forward jumps before writing an irreversible value.
+const MAX_FLOOR_CLOCK_JUMP_S: u64 = 30 * 24 * 60 * 60;
+const LAST_UNIX_S: u64 = 253_402_300_799; // End of civil year 9999.
+
+fn advance_clock_floor(
+    ledger: &mut impl TargetLedger,
+    clock: &impl Clock,
+    lookahead: u64,
+) -> Result<u64, CoreError> {
+    let now = clock.now_unix_s();
+    let previous = ledger.floor()?;
+    if now > LAST_UNIX_S - MAX_ACTIVATE_WINDOW_S
+        || (previous != 0 && now.saturating_sub(previous) > MAX_FLOOR_CLOCK_JUMP_S)
+    {
+        return Err(CoreError::ImplausibleClock);
+    }
+    Ok(ledger.advance_floor(now + lookahead)?)
+}
+
 pub fn init_or_restore_floor(
     ledger: &mut impl TargetLedger,
     clock: &impl Clock,
-    max_activate_window: u64,
 ) -> Result<u64, CoreError> {
-    Ok(ledger.advance_floor(clock.now_unix_s().saturating_add(max_activate_window))?)
+    advance_clock_floor(ledger, clock, MAX_ACTIVATE_WINDOW_S)
 }
 
 /// The caller must supply a fresh attempt ID and authenticate both identities.
@@ -137,8 +173,15 @@ pub fn admit(
     clock: &impl Clock,
     tuple: AttemptTuple,
 ) -> Result<Certificate, CoreError> {
+    if tuple.source_key == tuple.target_key {
+        return Err(CoreError::InvalidTransition);
+    }
     locked(ledger, tuple.workspace_id, |ledger| {
-        check_window(ledger, clock, &tuple)?;
+        let now = clock.now_unix_s();
+        check_window(ledger, now, &tuple)?;
+        if tuple.not_after_unix_s > now.saturating_add(MAX_ACTIVATE_WINDOW_S) {
+            return Err(CoreError::Expired);
+        }
         if ledger.dest_fence(&tuple.workspace_id)?.is_some() {
             return Err(CoreError::Fenced);
         }
@@ -147,7 +190,7 @@ pub fn admit(
         }
         // A crash between these writes leaves exclusion in place. A missing
         // ledger entry never authorizes a query to clear that fence.
-        ledger.set_dest_fence(&tuple.workspace_id, &tuple.migration_id)?;
+        ledger.set_dest_fence(&tuple.workspace_id, DestFence::from(&tuple))?;
         ledger.cas(&tuple.migration_id, None, LedgerEntry::Admitted(tuple))?;
         signed(auth, CertKind::Ready, tuple)
     })
@@ -160,9 +203,9 @@ fn finish_aborted(
     tuple: AttemptTuple,
 ) -> Result<Certificate, CoreError> {
     // A later attempt may already own this workspace. Never touch its VM.
-    if ledger.dest_fence(&tuple.workspace_id)? == Some(tuple.migration_id) {
+    if ledger.dest_fence(&tuple.workspace_id)? == Some(DestFence::from(&tuple)) {
         vm.stop()?;
-        ledger.clear_dest_fence(&tuple.workspace_id, &tuple.migration_id)?;
+        ledger.clear_dest_fence(&tuple.workspace_id, DestFence::from(&tuple))?;
     }
     signed(auth, CertKind::Aborted, tuple)
 }
@@ -182,13 +225,63 @@ fn abort_admitted(
     finish_aborted(ledger, vm, auth, tuple)
 }
 
+/// Abort an expired admission, or finish its interrupted cleanup.
+pub fn expire_admitted(
+    ledger: &mut impl TargetLedger,
+    vm: &mut impl VmControl,
+    auth: &impl ProofAuthority,
+    clock: &impl Clock,
+    id: &MigrationId,
+) -> Result<Certificate, CoreError> {
+    let tuple = *ledger.get(id)?.ok_or(CoreError::InvalidTransition)?.tuple();
+    if tuple.migration_id != *id {
+        return Err(CoreError::InvalidTransition);
+    }
+    locked(ledger, tuple.workspace_id, |ledger| {
+        match matching(ledger, &tuple)? {
+            Some(LedgerEntry::Admitted(_)) => {
+                if clock.now_unix_s() <= tuple.not_after_unix_s
+                    && tuple.not_after_unix_s > ledger.floor()?
+                {
+                    return Err(CoreError::Busy);
+                }
+                abort_admitted(ledger, vm, auth, tuple)
+            }
+            Some(LedgerEntry::Aborted(_)) => finish_aborted(ledger, vm, auth, tuple),
+            _ => Err(CoreError::InvalidTransition),
+        }
+    })
+}
+
+/// Release a fence left by an interrupted admission before the ledger CAS.
+pub fn expire_orphan_fence(
+    ledger: &mut impl TargetLedger,
+    ws: WorkspaceId,
+) -> Result<(), CoreError> {
+    locked(ledger, ws, |ledger| {
+        let fence = ledger
+            .dest_fence(&ws)?
+            .ok_or(CoreError::InvalidTransition)?;
+        if ledger
+            .get(&fence.migration_id)?
+            .is_some_and(|entry| entry.tuple().workspace_id == ws)
+        {
+            return Err(CoreError::InvalidTransition);
+        }
+        if fence.not_after_unix_s > ledger.floor()? {
+            return Err(CoreError::Busy);
+        }
+        Ok(ledger.clear_dest_fence(&ws, fence)?)
+    })
+}
+
 fn finish_resumed(
     ledger: &mut impl TargetLedger,
     auth: &impl ProofAuthority,
     tuple: AttemptTuple,
 ) -> Result<Certificate, CoreError> {
-    if ledger.dest_fence(&tuple.workspace_id)? == Some(tuple.migration_id) {
-        ledger.clear_dest_fence(&tuple.workspace_id, &tuple.migration_id)?;
+    if ledger.dest_fence(&tuple.workspace_id)? == Some(DestFence::from(&tuple)) {
+        ledger.clear_dest_fence(&tuple.workspace_id, DestFence::from(&tuple))?;
     }
     signed(auth, CertKind::Resumed, tuple)
 }
@@ -197,19 +290,18 @@ fn resolve_commit(
     ledger: &mut impl TargetLedger,
     auth: &impl ProofAuthority,
     tuple: AttemptTuple,
-    running: bool,
+    vm: &impl VmControl,
 ) -> Result<Certificate, CoreError> {
-    let next = if running {
-        LedgerEntry::Resumed(tuple)
-    } else {
-        LedgerEntry::Uncertain(tuple)
+    let next = match vm.state().map_err(|_| VmError::Unavailable)? {
+        VmState::Running => LedgerEntry::Resumed(tuple),
+        VmState::Paused | VmState::Stopped => LedgerEntry::Uncertain(tuple),
     };
     ledger.cas(
         &tuple.migration_id,
         Some(&LedgerEntry::Committed(tuple)),
         next,
     )?;
-    if !running {
+    if matches!(next, LedgerEntry::Uncertain(_)) {
         return Err(CoreError::Uncertain);
     }
     finish_resumed(ledger, auth, tuple)
@@ -225,7 +317,7 @@ pub fn activate(
     let tuple = activate_cert.tuple;
     activate_cert.verify(auth, &tuple.source_key, CertKind::Activate, &tuple)?;
     locked(ledger, tuple.workspace_id, |ledger| {
-        check_window(ledger, clock, &tuple)?;
+        check_window(ledger, clock.now_unix_s(), &tuple)?;
         if matching(ledger, &tuple)? != Some(LedgerEntry::Admitted(tuple)) {
             return Err(CoreError::InvalidTransition);
         }
@@ -235,15 +327,14 @@ pub fn activate(
         }
         // Loading can outlive the activation window. No VM may run before
         // the irrevocable CAS, including when another writer won the race.
-        check_window(ledger, clock, &tuple)?;
+        check_window(ledger, clock.now_unix_s(), &tuple)?;
         ledger.cas(
             &tuple.migration_id,
             Some(&LedgerEntry::Admitted(tuple)),
             LedgerEntry::Committed(tuple),
         )?;
-        let resumed = vm.resume();
-        let running = vm.state() == Ok(VmState::Running);
-        resolve_commit(ledger, auth, tuple, resumed.is_ok() && running)
+        let _ = vm.resume();
+        resolve_commit(ledger, auth, tuple, vm)
     })
 }
 
@@ -263,7 +354,7 @@ pub fn recover_committed(
             return Err(CoreError::InvalidTransition);
         }
         require_fence(ledger, &tuple)?;
-        resolve_commit(ledger, auth, tuple, vm.state() == Ok(VmState::Running))
+        resolve_commit(ledger, auth, tuple, vm)
     })
 }
 
@@ -280,7 +371,7 @@ pub fn handle_query_outcome(
             Some(LedgerEntry::Resumed(_)) => {
                 QueryReply::Resumed(finish_resumed(ledger, auth, tuple)?)
             }
-            Some(LedgerEntry::Aborted(_)) => {
+            Some(LedgerEntry::Aborted(_) | LedgerEntry::RollbackAcknowledged(_)) => {
                 QueryReply::Aborted(finish_aborted(ledger, vm, auth, tuple)?)
             }
             Some(LedgerEntry::Admitted(_)) => {
@@ -308,7 +399,10 @@ pub fn handle_retired_ack(
             return Err(CoreError::InvalidTransition);
         };
         match entry {
-            LedgerEntry::Committed(_) | LedgerEntry::Resumed(_) | LedgerEntry::Uncertain(_) => {
+            LedgerEntry::Resumed(_) => {
+                if tuple.not_after_unix_s > ledger.floor()? {
+                    return Err(CoreError::Busy);
+                }
                 ledger.gc_retired(&tuple.migration_id, &entry)?;
                 Ok(())
             }
@@ -317,7 +411,27 @@ pub fn handle_retired_ack(
     })
 }
 
+pub fn handle_rollback_ack(
+    ledger: &mut impl TargetLedger,
+    auth: &impl ProofAuthority,
+    ack: &Certificate,
+) -> Result<(), CoreError> {
+    let tuple = ack.tuple;
+    ack.verify(auth, &tuple.source_key, CertKind::RollbackAck, &tuple)?;
+    locked(ledger, tuple.workspace_id, |ledger| {
+        match matching(ledger, &tuple)? {
+            Some(entry @ LedgerEntry::Aborted(_)) => Ok(ledger.cas(
+                &tuple.migration_id,
+                Some(&entry),
+                LedgerEntry::RollbackAcknowledged(tuple),
+            )?),
+            Some(LedgerEntry::RollbackAcknowledged(_)) => Ok(()),
+            _ => Err(CoreError::InvalidTransition),
+        }
+    })
+}
+
 pub fn gc_aborted(ledger: &mut impl TargetLedger, clock: &impl Clock) -> Result<usize, CoreError> {
-    let floor = ledger.advance_floor(clock.now_unix_s())?;
+    let floor = advance_clock_floor(ledger, clock, 0)?;
     Ok(ledger.gc_aborted_up_to(floor)?)
 }

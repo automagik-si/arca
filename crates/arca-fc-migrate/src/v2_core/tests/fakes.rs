@@ -1,11 +1,19 @@
 use super::super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+pub(super) enum Event {
+    Write(LedgerEntry),
+    Collect(MigrationId),
+    Sign(KeyId, Vec<u8>),
+}
 
 #[derive(Default)]
 pub(super) struct FakeAuthority {
     pub fail_sign: bool,
     pub signatures: Cell<usize>,
+    pub events: Rc<RefCell<Vec<Event>>>,
 }
 
 // Deliberately non-cryptographic. A single flipped bit anywhere in the
@@ -24,6 +32,9 @@ impl ProofAuthority for FakeAuthority {
             return Err(AuthError::SigningFailed);
         }
         self.signatures.set(self.signatures.get() + 1);
+        self.events
+            .borrow_mut()
+            .push(Event::Sign(*key, msg.to_vec()));
         Ok(tag(key, msg))
     }
 
@@ -64,6 +75,7 @@ pub(super) struct CrashableSourceStore {
     pub writes: Writes,
     pub mark: Option<SourceMark>,
     pub legacy: bool,
+    pub indeterminate_at: Option<usize>,
 }
 
 impl SourceStore for CrashableSourceStore {
@@ -84,6 +96,9 @@ impl SourceStore for CrashableSourceStore {
         }
         self.writes.record()?;
         self.mark = next;
+        if self.indeterminate_at == Some(self.writes.count) {
+            return Err(StoreError::Indeterminate);
+        }
         Ok(())
     }
 }
@@ -93,10 +108,11 @@ pub(super) struct CrashableTargetLedger {
     pub writes: Writes,
     pub entries: BTreeMap<MigrationId, LedgerEntry>,
     pub history: Vec<LedgerEntry>,
+    pub events: Rc<RefCell<Vec<Event>>>,
     pub locks: BTreeSet<WorkspaceId>,
-    pub fences: BTreeMap<WorkspaceId, MigrationId>,
+    pub fences: BTreeMap<WorkspaceId, DestFence>,
     pub abort_race: bool,
-    floor: u64,
+    pub(super) floor: u64,
 }
 
 impl TargetLedger for CrashableTargetLedger {
@@ -123,6 +139,7 @@ impl TargetLedger for CrashableTargetLedger {
         self.writes.record()?;
         self.entries.insert(*id, next);
         self.history.push(next);
+        self.events.borrow_mut().push(Event::Write(next));
         Ok(())
     }
 
@@ -142,9 +159,14 @@ impl TargetLedger for CrashableTargetLedger {
         }
         self.writes.record()?;
         let before = self.entries.len();
-        self.entries.retain(|id, entry| match entry {
-            LedgerEntry::Aborted(tuple) => {
-                tuple.not_after_unix_s > floor || self.fences.get(&tuple.workspace_id) == Some(id)
+        self.entries.retain(|id, entry| match &*entry {
+            LedgerEntry::RollbackAcknowledged(tuple) => {
+                let keep = tuple.not_after_unix_s > floor
+                    || self.fences.get(&tuple.workspace_id) == Some(&DestFence::from(tuple));
+                if !keep {
+                    self.events.borrow_mut().push(Event::Collect(*id));
+                }
+                keep
             }
             _ => true,
         });
@@ -153,15 +175,13 @@ impl TargetLedger for CrashableTargetLedger {
 
     fn gc_retired(&mut self, id: &MigrationId, expected: &LedgerEntry) -> Result<(), StoreError> {
         if self.entries.get(id) != Some(expected)
-            || !matches!(
-                expected,
-                LedgerEntry::Committed(_) | LedgerEntry::Resumed(_) | LedgerEntry::Uncertain(_)
-            )
+            || !matches!(expected, LedgerEntry::Resumed(tuple) if tuple.not_after_unix_s <= self.floor)
         {
             return Err(StoreError::Conflict);
         }
         self.writes.record()?;
         self.entries.remove(id);
+        self.events.borrow_mut().push(Event::Collect(*id));
         Ok(())
     }
 
@@ -173,17 +193,17 @@ impl TargetLedger for CrashableTargetLedger {
         assert!(self.locks.remove(ws));
     }
 
-    fn set_dest_fence(&mut self, ws: &WorkspaceId, id: &MigrationId) -> Result<(), StoreError> {
+    fn set_dest_fence(&mut self, ws: &WorkspaceId, fence: DestFence) -> Result<(), StoreError> {
         if self.fences.contains_key(ws) {
             return Err(StoreError::Conflict);
         }
         self.writes.record()?;
-        self.fences.insert(*ws, *id);
+        self.fences.insert(*ws, fence);
         Ok(())
     }
 
-    fn clear_dest_fence(&mut self, ws: &WorkspaceId, id: &MigrationId) -> Result<(), StoreError> {
-        if self.fences.get(ws) != Some(id) {
+    fn clear_dest_fence(&mut self, ws: &WorkspaceId, fence: DestFence) -> Result<(), StoreError> {
+        if self.fences.get(ws) != Some(&fence) {
             return Err(StoreError::Conflict);
         }
         self.writes.record()?;
@@ -191,7 +211,7 @@ impl TargetLedger for CrashableTargetLedger {
         Ok(())
     }
 
-    fn dest_fence(&self, ws: &WorkspaceId) -> Result<Option<MigrationId>, StoreError> {
+    fn dest_fence(&self, ws: &WorkspaceId) -> Result<Option<DestFence>, StoreError> {
         Ok(self.fences.get(ws).copied())
     }
 }
@@ -201,6 +221,8 @@ pub(super) struct FakeVm {
     pub fail_state: bool,
     pub fail_paused_state: bool,
     pub fail_load: bool,
+    pub pause_error_after_effect: bool,
+    pub resume_error_after_effect: bool,
     pub fail_resume: bool,
     pub fail_stop: bool,
     pub loads: usize,
@@ -215,6 +237,8 @@ impl FakeVm {
             fail_state: false,
             fail_paused_state: false,
             fail_load: false,
+            pause_error_after_effect: false,
+            resume_error_after_effect: false,
             fail_resume: false,
             fail_stop: false,
             loads: 0,
@@ -235,6 +259,9 @@ impl VmControl for FakeVm {
     fn pause(&mut self) -> Result<(), VmError> {
         assert_eq!(self.state, VmState::Running);
         self.state = VmState::Paused;
+        if self.pause_error_after_effect {
+            return Err(VmError::Unavailable);
+        }
         Ok(())
     }
 
@@ -254,6 +281,9 @@ impl VmControl for FakeVm {
             return Err(VmError::Unavailable);
         }
         self.state = VmState::Running;
+        if self.resume_error_after_effect {
+            return Err(VmError::Unavailable);
+        }
         Ok(())
     }
 

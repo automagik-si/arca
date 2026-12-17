@@ -6,7 +6,7 @@ fn admission_and_activation_enforce_deadline_and_workspace_exclusion() {
     s.clock.0 = s.tuple.not_after_unix_s + 1;
     assert_eq!(s.start(), Err(CoreError::Expired));
     assert_eq!(s.target.writes.count, 0);
-    s.clock.0 -= 1;
+    s.clock.0 -= 2;
     let cert = s.start().unwrap();
     let mut later = s.tuple;
     later.migration_id.0[0] ^= 1;
@@ -14,7 +14,7 @@ fn admission_and_activation_enforce_deadline_and_workspace_exclusion() {
         admit(&mut s.target, &s.auth, &s.clock, later),
         Err(CoreError::Fenced)
     );
-    s.clock.0 += 1;
+    s.clock.0 += 2;
     assert_eq!(
         activate(&mut s.target, &mut s.dest, &s.auth, &s.clock, &cert),
         Err(CoreError::Expired)
@@ -27,7 +27,7 @@ fn admission_and_activation_enforce_deadline_and_workspace_exclusion() {
     assert_eq!(s.dest.stops, 1);
     assert_eq!(
         s.target.dest_fence(&later.workspace_id).unwrap(),
-        Some(later.migration_id)
+        Some(DestFence::from(&later))
     );
     s.invariants();
 }
@@ -180,19 +180,49 @@ fn query_abort_write_failures_preserve_cleanup_order() {
 }
 
 #[test]
-fn failed_resume_or_unreadable_state_is_uncertain_and_never_aborts() {
-    for fail_resume in [true, false] {
+fn observed_state_decides_commit_even_if_resume_times_out() {
+    for running in [false, true] {
         let mut s = Scenario::new();
-        s.dest.fail_resume = fail_resume;
-        s.dest.fail_state = !fail_resume;
-        assert_eq!(s.transfer(), Err(CoreError::Uncertain));
-        assert_eq!(s.entry(), Some(LedgerEntry::Uncertain(s.tuple)));
-        assert_eq!(s.query(), Ok(QueryReply::Uncertain));
+        s.dest.resume_error_after_effect = running;
+        s.dest.fail_resume = !running;
+        if running {
+            assert_eq!(s.transfer().unwrap().kind, CertKind::Resumed);
+            assert_eq!(s.entry(), Some(LedgerEntry::Resumed(s.tuple)));
+            assert!(!s.fenced());
+        } else {
+            assert_eq!(s.transfer(), Err(CoreError::Uncertain));
+            assert_eq!(s.entry(), Some(LedgerEntry::Uncertain(s.tuple)));
+            assert_eq!(s.query(), Ok(QueryReply::Uncertain));
+            assert!(s.fenced());
+        }
         assert_eq!(s.dest.stops, 0);
-        assert!(s.fenced());
-        assert_eq!(s.auth.signatures.get(), 3);
+        assert_eq!(s.dest.resumes, 1);
         s.invariants();
     }
+}
+
+#[test]
+fn transient_observation_failure_preserves_committed_until_recovery() {
+    let mut s = Scenario::new();
+    s.dest.fail_state = true;
+    assert_eq!(s.transfer(), Err(CoreError::Vm(VmError::Unavailable)));
+    let id = s.tuple.migration_id;
+    assert_eq!(
+        recover_committed(&mut s.target, &s.dest, &s.auth, &id),
+        Err(CoreError::Vm(VmError::Unavailable))
+    );
+    assert_eq!(s.entry(), Some(LedgerEntry::Committed(s.tuple)));
+    assert!(s.fenced());
+    assert_eq!(s.auth.signatures.get(), 2);
+    s.dest.fail_state = false;
+    assert_eq!(
+        recover_committed(&mut s.target, &s.dest, &s.auth, &id)
+            .unwrap()
+            .kind,
+        CertKind::Resumed
+    );
+    assert_eq!(s.dest.resumes, 1);
+    s.invariants();
 }
 
 #[test]
@@ -238,7 +268,7 @@ fn failed_uncertain_write_recovers_without_second_resume() {
     s.target.writes.fail_at = Some(5);
     assert!(recover_committed(&mut s.target, &s.dest, &s.auth, &id).is_err());
     assert_eq!(s.entry(), Some(LedgerEntry::Committed(s.tuple)));
-    s.dest.fail_state = true;
+    s.dest.state = VmState::Stopped;
     assert_eq!(
         recover_committed(&mut s.target, &s.dest, &s.auth, &id),
         Err(CoreError::Uncertain)
@@ -250,52 +280,85 @@ fn failed_uncertain_write_recovers_without_second_resume() {
 }
 
 #[test]
-fn aborted_gc_advances_floor_before_deletion_and_resists_clock_rollback() {
-    // Fail the floor write, fail deletion, or leave both GC calls fault-free.
-    for fail_at in [Some(5), Some(6), None] {
+fn aborted_gc_requires_ack_and_durable_floor_even_after_a_partition() {
+    for fail_floor in [true, false] {
         let mut s = Scenario::new();
         s.dest.fail_load = true;
         assert_eq!(s.transfer().unwrap().kind, CertKind::Aborted);
-        s.target.writes.fail_at = fail_at;
+        let query = build_query_outcome(&s.source, &s.auth).unwrap();
         s.clock.0 = s.tuple.not_after_unix_s;
-        let result = gc_aborted(&mut s.target, &s.clock);
-        if let Some(k) = fail_at {
-            assert_eq!(result, Err(CoreError::Store(StoreError::Unavailable)));
-            assert_eq!(s.entry(), Some(LedgerEntry::Aborted(s.tuple)));
-            assert_eq!(s.target.floor().unwrap(), if k == 5 { 0 } else { 100 });
-            assert_eq!(gc_aborted(&mut s.target, &s.clock), Ok(1));
-        } else {
-            assert_eq!(result, Ok(1));
+        if fail_floor {
+            s.target.writes.fail_at = Some(s.target.writes.count + 1);
+            assert_eq!(
+                gc_aborted(&mut s.target, &s.clock),
+                Err(CoreError::Store(StoreError::Unavailable))
+            );
+            assert_eq!(s.target.floor().unwrap(), 0);
         }
-        assert_eq!(s.entry(), None);
-        s.clock.0 = 1;
         assert_eq!(gc_aborted(&mut s.target, &s.clock), Ok(0));
-        assert_eq!(s.target.floor().unwrap(), 100);
-        let old = proof(CertKind::Activate, s.tuple);
+        let QueryReply::Aborted(abort) = s.query().unwrap() else {
+            panic!("missing abort after partition");
+        };
+        let ack = apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort).unwrap();
+        assert_eq!(s.source.mark, None);
         assert_eq!(
-            activate(&mut s.target, &mut s.dest, &s.auth, &s.clock, &old),
-            Err(CoreError::Expired)
+            ack.verify(
+                &s.auth,
+                &s.tuple.source_key,
+                CertKind::RollbackAck,
+                &s.tuple
+            ),
+            Ok(())
+        );
+        handle_rollback_ack(&mut s.target, &s.auth, &ack).unwrap();
+        handle_rollback_ack(&mut s.target, &s.auth, &ack).unwrap();
+        s.target.writes.fail_at = Some(s.target.writes.count + 2);
+        assert_eq!(
+            gc_aborted(&mut s.target, &s.clock),
+            Err(CoreError::Store(StoreError::Unavailable))
+        );
+        assert_eq!(s.entry(), Some(LedgerEntry::RollbackAcknowledged(s.tuple)));
+        assert_eq!(s.target.floor().unwrap(), s.tuple.not_after_unix_s);
+        s.clock.0 = 1;
+        assert_eq!(gc_aborted(&mut s.target, &s.clock), Ok(1));
+        assert_eq!(s.entry(), None);
+        assert_eq!(s.target.floor().unwrap(), s.tuple.not_after_unix_s);
+        assert_eq!(
+            handle_query_outcome(&mut s.target, &mut s.dest, &s.auth, &query),
+            Ok(QueryReply::Unknown)
         );
         assert_eq!(
             admit(&mut s.target, &s.auth, &s.clock, s.tuple),
             Err(CoreError::Expired)
         );
-        assert_eq!(s.query(), Ok(QueryReply::Unknown));
+        assert_eq!(
+            activate(
+                &mut s.target,
+                &mut s.dest,
+                &s.auth,
+                &s.clock,
+                &proof(CertKind::Activate, s.tuple)
+            ),
+            Err(CoreError::Expired)
+        );
         s.invariants();
     }
 }
 
 #[test]
-fn restored_floor_blocks_stale_admission_and_saturates() {
+fn restored_floor_blocks_stale_admission_and_refuses_implausible_clock() {
     for restored in [false, true] {
         let mut s = Scenario::new();
         if restored {
             s.start().unwrap();
         }
         s.target.writes.fail_at = Some(s.target.writes.count + 1);
-        assert!(init_or_restore_floor(&mut s.target, &s.clock, 50).is_err());
+        assert!(init_or_restore_floor(&mut s.target, &s.clock).is_err());
         assert_eq!(s.target.floor().unwrap(), 0);
-        assert_eq!(init_or_restore_floor(&mut s.target, &s.clock, 50), Ok(100));
+        assert_eq!(
+            init_or_restore_floor(&mut s.target, &s.clock),
+            Ok(50 + MAX_ACTIVATE_WINDOW_S)
+        );
         let old = proof(CertKind::Activate, s.tuple);
         assert_eq!(
             activate(&mut s.target, &mut s.dest, &s.auth, &s.clock, &old),
@@ -303,21 +366,33 @@ fn restored_floor_blocks_stale_admission_and_saturates() {
         );
         assert_eq!(s.dest.loads, 0);
         s.clock.0 = 5;
-        assert_eq!(init_or_restore_floor(&mut s.target, &s.clock, 1), Ok(100));
         assert_eq!(
-            init_or_restore_floor(&mut s.target, &s.clock, u64::MAX),
-            Ok(u64::MAX)
+            init_or_restore_floor(&mut s.target, &s.clock),
+            Ok(50 + MAX_ACTIVATE_WINDOW_S)
         );
+        for bad in [u64::MAX, 365 * 24 * 60 * 60] {
+            s.clock.0 = bad;
+            assert_eq!(
+                init_or_restore_floor(&mut s.target, &s.clock),
+                Err(CoreError::ImplausibleClock)
+            );
+            assert_eq!(
+                gc_aborted(&mut s.target, &s.clock),
+                Err(CoreError::ImplausibleClock)
+            );
+            assert_eq!(s.target.floor().unwrap(), 50 + MAX_ACTIVATE_WINDOW_S);
+        }
         s.invariants();
     }
 }
 
 #[test]
-fn retired_gc_requires_exact_source_ack_and_post_commit_entry() {
+fn retired_gc_requires_exact_source_ack_resumed_entry_and_floor() {
     let tuple = attempt();
     for entry in [
         LedgerEntry::Admitted(tuple),
         LedgerEntry::Aborted(tuple),
+        LedgerEntry::RollbackAcknowledged(tuple),
         LedgerEntry::Committed(tuple),
         LedgerEntry::Resumed(tuple),
         LedgerEntry::Uncertain(tuple),
@@ -327,9 +402,7 @@ fn retired_gc_requires_exact_source_ack_and_post_commit_entry() {
         let id = tuple.migration_id;
         ledger.entries.insert(id, entry);
         assert_eq!(gc_aborted(&mut ledger, &FakeClock(99)), Ok(0));
-        if !matches!(entry, LedgerEntry::Aborted(_)) {
-            assert_eq!(gc_aborted(&mut ledger, &FakeClock(101)), Ok(0));
-        }
+
         let wrong =
             Certificate::sign(&auth, &tuple.target_key, CertKind::RetiredAck, tuple).unwrap();
         let mut changed = tuple;
@@ -344,13 +417,261 @@ fn retired_gc_requires_exact_source_ack_and_post_commit_entry() {
         }
         let ack = proof(CertKind::RetiredAck, tuple);
         let result = handle_retired_ack(&mut ledger, &auth, &ack);
-        if matches!(entry, LedgerEntry::Admitted(_) | LedgerEntry::Aborted(_)) {
+        if !matches!(entry, LedgerEntry::Resumed(_)) {
             assert_eq!(result, Err(CoreError::InvalidTransition));
             assert_eq!(ledger.get(&id).unwrap(), Some(entry));
         } else {
-            result.unwrap();
+            assert_eq!(result, Err(CoreError::Busy));
+            assert_eq!(gc_aborted(&mut ledger, &FakeClock(100)), Ok(0));
+            handle_retired_ack(&mut ledger, &auth, &ack).unwrap();
             assert_eq!(ledger.get(&id).unwrap(), None);
         }
         assert!(ledger.locks.is_empty());
+    }
+}
+
+#[test]
+fn retired_attempt_cannot_be_readmitted_or_loaded_twice() {
+    let mut s = Scenario::new();
+    assert_eq!(s.complete(), Err(CoreError::Busy));
+    assert_eq!(s.source.mark, Some(SourceMark::Retired(s.tuple)));
+    assert_eq!(s.entry(), Some(LedgerEntry::Resumed(s.tuple)));
+    let activate_cert = s.issued_activate.unwrap();
+    for now in [s.clock.0, s.tuple.not_after_unix_s] {
+        s.clock.0 = now;
+        assert_eq!(
+            admit(&mut s.target, &s.auth, &s.clock, s.tuple),
+            Err(CoreError::InvalidTransition)
+        );
+        assert_eq!(
+            activate(
+                &mut s.target,
+                &mut s.dest,
+                &s.auth,
+                &s.clock,
+                &activate_cert
+            ),
+            Err(CoreError::InvalidTransition)
+        );
+    }
+    gc_aborted(&mut s.target, &s.clock).unwrap();
+    let ack = proof(CertKind::RetiredAck, s.tuple);
+    s.target.writes.fail_at = Some(s.target.writes.count + 1);
+    assert_eq!(
+        handle_retired_ack(&mut s.target, &s.auth, &ack),
+        Err(CoreError::Store(StoreError::Unavailable))
+    );
+    handle_retired_ack(&mut s.target, &s.auth, &ack).unwrap();
+    s.clock.0 -= 1;
+    assert_eq!(
+        admit(&mut s.target, &s.auth, &s.clock, s.tuple),
+        Err(CoreError::Expired)
+    );
+    assert_eq!(
+        activate(
+            &mut s.target,
+            &mut s.dest,
+            &s.auth,
+            &s.clock,
+            &activate_cert
+        ),
+        Err(CoreError::Expired)
+    );
+    assert_eq!(s.dest.loads, 1);
+    assert_eq!(s.dest.resumes, 1);
+    s.invariants();
+}
+
+#[test]
+fn admission_and_issuance_enforce_shared_window_and_distinct_keys() {
+    for self_migration in [false, true] {
+        let mut s = Scenario::new();
+        s.tuple.not_after_unix_s = s.clock.0 + MAX_ACTIVATE_WINDOW_S;
+        let error = if self_migration {
+            s.tuple.source_key = s.tuple.target_key;
+            CoreError::InvalidTransition
+        } else {
+            s.tuple.not_after_unix_s += 1;
+            CoreError::Expired
+        };
+        assert_eq!(admit(&mut s.target, &s.auth, &s.clock, s.tuple), Err(error));
+        let ready = proof(CertKind::Ready, s.tuple);
+        assert_eq!(
+            activate_source(
+                &mut s.source,
+                &mut s.origin,
+                &s.auth,
+                &s.clock,
+                s.tuple,
+                &ready
+            ),
+            Err(error)
+        );
+        assert_eq!(s.target.writes.count, 0);
+        assert_eq!(s.origin.state, VmState::Running);
+        assert_eq!(s.source.writes.count, 0);
+        assert_eq!(s.auth.signatures.get(), 0);
+    }
+    let mut s = Scenario::new();
+    s.tuple.not_after_unix_s = s.clock.0 + MAX_ACTIVATE_WINDOW_S;
+    let ready = admit(&mut s.target, &s.auth, &s.clock, s.tuple).unwrap();
+    assert_eq!(
+        activate_source(
+            &mut s.source,
+            &mut s.origin,
+            &s.auth,
+            &FakeClock(s.tuple.not_after_unix_s),
+            s.tuple,
+            &ready
+        ),
+        Err(CoreError::Expired)
+    );
+    activate_source(
+        &mut s.source,
+        &mut s.origin,
+        &s.auth,
+        &s.clock,
+        s.tuple,
+        &ready,
+    )
+    .unwrap();
+    init_or_restore_floor(&mut s.target, &s.clock).unwrap();
+    assert_eq!(s.target.floor().unwrap(), s.tuple.not_after_unix_s);
+}
+
+#[test]
+fn expiry_recovers_source_failure_and_preserves_live_admissions() {
+    for use_floor in [false, true] {
+        let mut s = Scenario::new();
+        s.source.writes.fail_at = Some(1);
+        assert_eq!(s.start(), Err(CoreError::Store(StoreError::Unavailable)));
+        let id = s.tuple.migration_id;
+        assert!(s.fenced());
+        assert_eq!(s.entry(), Some(LedgerEntry::Admitted(s.tuple)));
+        s.clock.0 = s.tuple.not_after_unix_s;
+        assert_eq!(
+            expire_admitted(&mut s.target, &mut s.dest, &s.auth, &s.clock, &id),
+            Err(CoreError::Busy)
+        );
+        if use_floor {
+            gc_aborted(&mut s.target, &s.clock).unwrap();
+            s.clock.0 -= 1;
+        } else {
+            s.clock.0 += 1;
+        }
+        assert_eq!(
+            expire_orphan_fence(&mut s.target, s.tuple.workspace_id),
+            Err(CoreError::InvalidTransition)
+        );
+        assert_eq!(
+            expire_admitted(&mut s.target, &mut s.dest, &s.auth, &s.clock, &id)
+                .unwrap()
+                .kind,
+            CertKind::Aborted
+        );
+        assert_eq!(s.entry(), Some(LedgerEntry::Aborted(s.tuple)));
+        assert!(!s.fenced());
+        assert_eq!(s.origin.state, VmState::Running);
+        s.invariants();
+    }
+}
+
+#[test]
+fn orphan_expiry_requires_floor_and_workspace_lock() {
+    let mut s = Scenario::new();
+    s.target.writes.fail_at = Some(2);
+    assert!(s.start().is_err());
+    let ws = s.tuple.workspace_id;
+    assert_eq!(s.entry(), None);
+    assert_eq!(
+        s.target.dest_fence(&ws).unwrap(),
+        Some(DestFence::from(&s.tuple))
+    );
+    s.clock.0 = s.tuple.not_after_unix_s;
+    assert_eq!(expire_orphan_fence(&mut s.target, ws), Err(CoreError::Busy));
+    gc_aborted(&mut s.target, &s.clock).unwrap();
+    assert!(s.target.try_lock_workspace(&ws).unwrap());
+    assert_eq!(expire_orphan_fence(&mut s.target, ws), Err(CoreError::Busy));
+    s.target.unlock_workspace(&ws);
+    expire_orphan_fence(&mut s.target, ws).unwrap();
+    assert!(!s.fenced());
+    assert_eq!(s.auth.signatures.get(), 0);
+    s.invariants();
+}
+
+#[test]
+fn expiry_after_paused_load_retries_interrupted_abort_cleanup() {
+    struct TickingClock(std::cell::Cell<u64>);
+    impl Clock for TickingClock {
+        fn now_unix_s(&self) -> u64 {
+            let now = self.0.get();
+            self.0.set(now + 1);
+            now
+        }
+    }
+    let mut s = Scenario::new();
+    let cert = s.start().unwrap();
+    let clock = TickingClock(std::cell::Cell::new(s.tuple.not_after_unix_s));
+    assert_eq!(
+        activate(&mut s.target, &mut s.dest, &s.auth, &clock, &cert),
+        Err(CoreError::Expired)
+    );
+    assert_eq!(s.entry(), Some(LedgerEntry::Admitted(s.tuple)));
+    assert_eq!(s.dest.state, VmState::Paused);
+    let id = s.tuple.migration_id;
+    // Interrupt the abort CAS, then interrupt fence removal on its retry.
+    for offset in [1, 2] {
+        s.target.writes.fail_at = Some(s.target.writes.count + offset);
+        assert_eq!(
+            expire_admitted(&mut s.target, &mut s.dest, &s.auth, &clock, &id),
+            Err(CoreError::Store(StoreError::Unavailable))
+        );
+        assert!(s.fenced());
+        s.invariants();
+    }
+    let abort = expire_admitted(&mut s.target, &mut s.dest, &s.auth, &clock, &id).unwrap();
+    assert_eq!(abort.kind, CertKind::Aborted);
+    assert_eq!(s.dest.state, VmState::Stopped);
+    assert_eq!(s.dest.resumes, 0);
+    assert!(!s.fenced());
+    s.invariants();
+}
+
+#[test]
+fn interrupted_target_abort_and_source_rollback_recover_together() {
+    for target_write in [1, 2] {
+        for source_write in [1, 2] {
+            let mut s = Scenario::new();
+            s.start().unwrap();
+            s.target.writes.fail_at = Some(s.target.writes.count + target_write);
+            assert_eq!(s.query(), Err(CoreError::Store(StoreError::Unavailable)));
+            s.invariants();
+            let QueryReply::Aborted(abort) = s.query().unwrap() else {
+                panic!("expected durable abort");
+            };
+            s.source.writes.fail_at = Some(s.source.writes.count + source_write);
+            assert_eq!(
+                apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort),
+                Err(CoreError::Store(StoreError::Unavailable))
+            );
+            s.invariants();
+            let ack = apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort).unwrap();
+            let mut other = s.tuple;
+            other.snapshot_digest.0[0] ^= 1;
+            for invalid in [
+                proof(CertKind::RetiredAck, s.tuple),
+                proof(CertKind::RollbackAck, other),
+            ] {
+                assert!(handle_rollback_ack(&mut s.target, &s.auth, &invalid).is_err());
+                assert_eq!(s.entry(), Some(LedgerEntry::Aborted(s.tuple)));
+            }
+            handle_rollback_ack(&mut s.target, &s.auth, &ack).unwrap();
+            assert_eq!(gc_aborted(&mut s.target, &s.clock), Ok(0));
+            s.clock.0 = s.tuple.not_after_unix_s;
+            assert_eq!(gc_aborted(&mut s.target, &s.clock), Ok(1));
+            assert_eq!(s.origin.resumes, 1);
+            assert_eq!(s.dest.resumes, 0);
+            s.invariants();
+        }
     }
 }

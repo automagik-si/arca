@@ -54,6 +54,7 @@ pub enum CertKind {
     Aborted = 4,
     QueryOutcome = 5,
     RetiredAck = 6,
+    RollbackAck = 7,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
