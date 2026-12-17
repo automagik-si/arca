@@ -61,8 +61,14 @@ impl OsUpdateFlight {
         }
     }
 
+    fn clear(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
+        }
+    }
+
     fn clear_if_settled(&self, raw_status: Option<&str>, live: &OsUpdate) {
-        if is_status_in_progress(raw_status) {
+        if !is_status_settled(raw_status) {
             return;
         }
         if let Ok(mut guard) = self.0.lock()
@@ -73,13 +79,13 @@ impl OsUpdateFlight {
         }
     }
 
-    /// Rejects the operation if `incus-osd` reports an active update status or an earlier asynchronous
-    /// `:check` / `:retry` has not yet advanced `lastCheckAt` into a settled state.
+    /// Rejects the operation unless `incus-osd` reports a recognized terminal/idle status AND any earlier
+    /// asynchronous `:check` / `:retry` has advanced `lastCheckAt` into a settled state.
     fn ensure_idle(&self, raw_status: Option<&str>, live: &OsUpdate) -> Result<(), CallError> {
-        if is_status_in_progress(raw_status) {
+        if !is_status_settled(raw_status) {
             return Err(refused(
                 "OsUpdateInProgress",
-                "an OS update check or apply is currently in progress in incus-osd; wait for it to finish before starting another step",
+                "incus-osd is not in a settled OS update state (check may be in progress or status is unrecognized); wait for it to finish before starting another step",
             ));
         }
         let mut guard = self.0.lock().map_err(|_| {
@@ -99,23 +105,44 @@ impl OsUpdateFlight {
     }
 }
 
-/// Whether raw `state.status` from `incus-osd` indicates an active check/download/apply operation.
-fn is_status_in_progress(status: Option<&str>) -> bool {
+/// Explicit allow-list of recognized terminal/idle `state.status` strings emitted by `incus-osd`.
+/// Any missing, blank, active (`Checking for ...`), or unrecognized status returns `false` (fail closed),
+/// preventing premature clearance of an in-flight `:check` / `:retry` when `last_check` advances at check start.
+fn is_status_settled(status: Option<&str>) -> bool {
     let Some(raw) = status else {
         return false;
     };
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.contains("completed") || lower.starts_with("failed") {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    lower.starts_with("checking")
-        || lower.starts_with("downloading")
-        || lower.starts_with("applying")
-        || lower.starts_with("updating")
-        || lower.starts_with("installing")
-        || lower.starts_with("refreshing")
-        || lower.starts_with("reloading")
-        || lower.contains("in progress")
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "idle"
+            | "up to date"
+            | "needs reboot"
+            | "ready"
+            | "failed"
+            | "success"
+            | "automatic updates are off"
+            | "update server key is not trusted by this system"
+    ) || lower.ends_with(" update check completed")
+        || lower.contains(" has been updated to version ")
+        || lower.starts_with("failed ")
+        || lower.starts_with("skipping update check")
+        || (lower.starts_with("version ") && lower.contains(" failed before ("))
+        || (lower.starts_with("version ") && lower.contains(" waits until the health check of "))
+}
+
+/// Whether an [`IncusError`] is a deterministic pre-queue refusal (4xx HTTP status or local refusal) proving
+/// `incus-osd` did not queue the asynchronous check/retry. Uncertain delivery errors (timeout, I/O, decode, 5xx)
+/// return `false` so the in-flight reservation stays armed.
+fn is_deterministic_not_queued(error: &IncusError) -> bool {
+    matches!(
+        error,
+        IncusError::Status { code, .. } if (400..500).contains(code)
+    ) || matches!(error, IncusError::Refused(_))
 }
 
 fn optional_bool_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
@@ -147,6 +174,22 @@ fn optional_u64_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
     }
 }
 
+fn optional_plain_version_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
+    match obj.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty() || plain_version(s).is_some(),
+        Some(_) => false,
+    }
+}
+
+fn optional_rfc3339_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
+    match obj.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => arca_metrics::rfc3339_ms(s).is_some(),
+        Some(_) => false,
+    }
+}
+
 fn valid_failed_versions_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
     match obj.get(key) {
         None | Some(Value::Null) => true,
@@ -161,9 +204,10 @@ fn valid_bake_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
     match obj.get(key) {
         None | Some(Value::Null) => true,
         Some(Value::Object(bake)) => {
-            optional_string_field(bake, "version")
-                && optional_string_field(bake, "previous")
-                && optional_string_field(bake, "started")
+            !bake.is_empty()
+                && optional_plain_version_field(bake, "version")
+                && optional_plain_version_field(bake, "previous")
+                && optional_rfc3339_field(bake, "started")
                 && optional_string_field(bake, "last_failure")
                 && optional_bool_field(bake, "rollback")
                 && optional_u64_field(bake, "boots")
@@ -175,8 +219,8 @@ fn valid_bake_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
 }
 
 /// Strictly validates that `update` is a recognizable incus-osd `/os/1.0/system/update` document and that every
-/// safety-relevant slot/health field has its expected JSON type. Any wrong-typed field (e.g. `needs_reboot: "true"`
-/// or `pending_version: 123`) fails closed rather than silently parsing as absent.
+/// safety-relevant slot/health field has its expected JSON type. Any wrong-typed field (e.g. `needs_reboot: "true"`,
+/// `pending_version: 123`, or empty/malformed `health.bake`) fails closed rather than silently parsing as absent.
 fn validate_update_document(update: &Value) -> bool {
     let Some(root) = update.as_object() else {
         return false;
@@ -198,12 +242,12 @@ fn validate_update_document(update: &Value) -> bool {
         && optional_bool_field(state, "update_available")
         && optional_string_field(state, "status")
         && optional_string_field(state, "last_check")
-        && optional_string_field(state, "available_version")
+        && optional_plain_version_field(state, "available_version")
         && optional_string_field(state, "last_error_kind")
-        && optional_string_field(state, "current_version")
-        && optional_string_field(state, "pending_version")
-        && optional_string_field(state, "previous_version")
-        && optional_string_field(state, "good_version")
+        && optional_plain_version_field(state, "current_version")
+        && optional_plain_version_field(state, "pending_version")
+        && optional_plain_version_field(state, "previous_version")
+        && optional_plain_version_field(state, "good_version")
         && optional_object_field(state, "health")
         && valid_failed_versions_field(state, "failed_versions")
         && valid_bake_field(state, "bake"))
@@ -211,10 +255,10 @@ fn validate_update_document(update: &Value) -> bool {
         return false;
     }
     if let Some(health) = state.get("health").and_then(Value::as_object)
-        && !(optional_string_field(health, "current_version")
-            && optional_string_field(health, "pending_version")
-            && optional_string_field(health, "previous_version")
-            && optional_string_field(health, "good_version")
+        && !(optional_plain_version_field(health, "current_version")
+            && optional_plain_version_field(health, "pending_version")
+            && optional_plain_version_field(health, "previous_version")
+            && optional_plain_version_field(health, "good_version")
             && optional_string_field(health, "last_result")
             && optional_string_field(health, "last_reason")
             && optional_string_field(health, "needs_owner")
@@ -239,16 +283,22 @@ pub fn read_live_with_memory(
     at: u64,
     memory: &mut UpdateMemory,
 ) -> Result<OsUpdate, CallError> {
-    read_live_internal(client, at, memory).map(|(state, _)| state)
+    read_live_internal(client, at, memory).map(|read| read.state)
 }
 
-/// Internal live read that also returns the raw `state.status` string strictly for in-progress detection (never
-/// persisted or returned to callers).
+struct LiveRead {
+    state: OsUpdate,
+    raw_status: Option<String>,
+    raw_bake_present: bool,
+}
+
+/// Internal live read that also returns the raw `state.status` string (for allow-listed settlement checks) and
+/// whether a non-null `bake` object was present in the raw document (never persisted or returned to callers).
 fn read_live_internal(
     client: &dyn IncusOsUpdate,
     at: u64,
     memory: &mut UpdateMemory,
-) -> Result<(OsUpdate, Option<String>), CallError> {
+) -> Result<LiveRead, CallError> {
     let update = match client.get_update() {
         Ok(doc) => doc,
         Err(IncusError::Status { code: 404, .. }) => {
@@ -277,6 +327,10 @@ fn read_live_internal(
         .pointer("/state/status")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let raw_bake_present = update
+        .pointer("/state/health/bake")
+        .is_some_and(|v| !v.is_null())
+        || update.pointer("/state/bake").is_some_and(|v| !v.is_null());
     memory.observe_document(&update);
     let has_health_version = update
         .pointer("/state/health/current_version")
@@ -292,7 +346,17 @@ fn read_live_internal(
             "incus-osd returned an unreadable OS update document",
         ));
     }
-    Ok((state, raw_status))
+    if raw_bake_present && state.bake.is_none() {
+        return Err(refused(
+            "OsUpdateUnavailable",
+            "incus-osd returned an empty or malformed OS bake object",
+        ));
+    }
+    Ok(LiveRead {
+        state,
+        raw_status,
+        raw_bake_present,
+    })
 }
 
 /// Semantic checks for a prepared `os_update_apply` proposal or approved call (after JSON schema validation).
@@ -367,6 +431,7 @@ fn has_staged_update(state: &OsUpdate) -> bool {
 ///    alternate slot rather than stale history superseded after a failed newer boot).
 fn check_rollback_eligible<'a>(
     state: &'a OsUpdate,
+    raw_bake_present: bool,
     current_version: &str,
     code: &str,
 ) -> Result<&'a str, CallError> {
@@ -386,7 +451,7 @@ fn check_rollback_eligible<'a>(
             "cannot roll back: failedVersions is non-empty, so a failed OS image may occupy the inactive slot and oldest boot selection cannot guarantee previousVersion",
         ));
     }
-    if state.bake.is_some() {
+    if raw_bake_present || state.bake.is_some() {
         return Err(refused(
             code,
             "cannot roll back: an OS health bake is currently active or recording a rollback, so the inactive slot cannot be guaranteed to hold previousVersion",
@@ -419,9 +484,7 @@ fn check_rollback_eligible<'a>(
     {
         return Err(refused(
             code,
-            format!(
-                "cannot roll back: goodVersion ({good}) differs from previousVersion ({previous}), so the inactive slot is not conclusively previousVersion"
-            ),
+            "cannot roll back: goodVersion differs from previousVersion, so the inactive slot is not conclusively previousVersion",
         ));
     }
     Ok(previous)
@@ -480,7 +543,11 @@ pub fn enrich_proposal(
     };
 
     let mut memory = UpdateMemory::default();
-    let (state, raw_status) = read_live_internal(client, now, &mut memory)?;
+    let LiveRead {
+        state,
+        raw_status,
+        raw_bake_present,
+    } = read_live_internal(client, now, &mut memory)?;
     in_flight.ensure_idle(raw_status.as_deref(), &state)?;
 
     let Some(current_version) = state.version.as_deref() else {
@@ -532,8 +599,12 @@ pub fn enrich_proposal(
             object.insert("targetVersion".to_string(), json!(pending));
         }
         "rollback" => {
-            let previous =
-                check_rollback_eligible(&state, current_version, "OsUpdatePreconditionFailed")?;
+            let previous = check_rollback_eligible(
+                &state,
+                raw_bake_present,
+                current_version,
+                "OsUpdatePreconditionFailed",
+            )?;
             object.insert("targetVersion".to_string(), json!(previous));
         }
         "retry" => {
@@ -633,7 +704,12 @@ pub fn undo_words_for(args: &Value) -> &'static str {
 }
 
 /// Re-verifies that the live `incus-osd` state has not drifted from the approved proposal arguments.
-fn verify_no_drift(step: &str, approved: &Value, live: &OsUpdate) -> Result<(), CallError> {
+fn verify_no_drift(
+    step: &str,
+    approved: &Value,
+    live: &OsUpdate,
+    raw_bake_present: bool,
+) -> Result<(), CallError> {
     let approved_current = approved["currentVersion"].as_str().unwrap_or_default();
     if live.version.as_deref() != Some(approved_current) {
         return Err(refused(
@@ -671,8 +747,12 @@ fn verify_no_drift(step: &str, approved: &Value, live: &OsUpdate) -> Result<(), 
             Ok(())
         }
         "rollback" => {
-            let eligible_previous =
-                check_rollback_eligible(live, approved_current, "OsUpdateDrifted")?;
+            let eligible_previous = check_rollback_eligible(
+                live,
+                raw_bake_present,
+                approved_current,
+                "OsUpdateDrifted",
+            )?;
             if eligible_previous != approved_target {
                 return Err(refused(
                     "OsUpdateDrifted",
@@ -769,9 +849,13 @@ impl ToolHandler for OsUpdateApply {
             .unwrap_or_default();
         // Re-read live incus-osd state, confirm no async check is in flight, and verify no drift before consuming the
         // one-shot grant.
-        let (live, raw_status) = read_live_internal(client.as_ref(), now, &mut memory)?;
+        let LiveRead {
+            state: live,
+            raw_status,
+            raw_bake_present,
+        } = read_live_internal(client.as_ref(), now, &mut memory)?;
         self.in_flight.ensure_idle(raw_status.as_deref(), &live)?;
-        verify_no_drift(step, &prepared, &live)?;
+        verify_no_drift(step, &prepared, &live, raw_bake_present)?;
 
         {
             let mut kernel = lock(&self.kernel)?;
@@ -786,6 +870,12 @@ impl ToolHandler for OsUpdateApply {
         let current_version = prepared["currentVersion"].as_str().map(str::to_string);
         let approved_target = prepared["targetVersion"].as_str().map(str::to_string);
         let pre_check_at = live.last_check_at;
+        let is_async_check = matches!(step, "stage" | "retry");
+        if is_async_check {
+            // Reserve the in-flight slot BEFORE issuing the POST so ambiguous delivery errors (timeout, I/O, decode,
+            // or 5xx after incus-osd queued the check) still block conflicting actions like rollback.
+            self.in_flight.record(pre_check_at);
+        }
 
         let post_result = match step {
             "stage" => client.check_os_only(),
@@ -795,6 +885,9 @@ impl ToolHandler for OsUpdateApply {
             _ => unreachable!(),
         };
         if let Err(error) = post_result {
+            if is_async_check && is_deterministic_not_queued(&error) {
+                self.in_flight.clear();
+            }
             return Err(refused(
                 "OsUpdateFailed",
                 format!(
@@ -806,19 +899,16 @@ impl ToolHandler for OsUpdateApply {
 
         match step {
             "stage" | "retry" => {
-                // incus-osd queues `:check` and `:retry` asynchronously; record the in-flight operation before
-                // refreshing so subsequent `rollback`/`stage` calls are refused until completion is observed.
-                self.in_flight.record(pre_check_at);
                 let refreshed =
                     read_live_internal(client.as_ref(), (self.clock)(), &mut memory).ok();
-                if let Some((state, refresh_status)) = &refreshed {
+                if let Some(read) = &refreshed {
                     self.in_flight
-                        .clear_if_settled(refresh_status.as_deref(), state);
+                        .clear_if_settled(read.raw_status.as_deref(), &read.state);
                     if let Some(published) = &self.published {
-                        published.publish_live(state.clone());
+                        published.publish_live(read.state.clone());
                     }
                 }
-                let final_state = refreshed.map(|(state, _)| state).unwrap_or(live);
+                let final_state = refreshed.map(|read| read.state).unwrap_or(live);
                 let target_version = if step == "retry" {
                     approved_target
                 } else {
@@ -885,5 +975,190 @@ impl ToolHandler for OsUpdateApply {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockOsUpdate {
+        doc: Mutex<Value>,
+        check_result: Mutex<Result<(), IncusError>>,
+    }
+
+    impl IncusOsUpdate for MockOsUpdate {
+        fn get_os(&self) -> Result<Value, IncusError> {
+            Err(IncusError::Status {
+                code: 404,
+                message: "not found".to_string(),
+            })
+        }
+
+        fn get_update(&self) -> Result<Value, IncusError> {
+            Ok(self.doc.lock().unwrap().clone())
+        }
+
+        fn check_os_only(&self) -> Result<(), IncusError> {
+            self.check_result.lock().unwrap().clone()
+        }
+
+        fn retry_version(&self, _version: &str) -> Result<(), IncusError> {
+            Ok(())
+        }
+
+        fn reboot(&self, _next: NextBootVersion) -> Result<(), IncusError> {
+            Ok(())
+        }
+    }
+
+    fn clean_doc(status: Option<&str>, last_check: &str) -> Value {
+        let mut state = json!({
+            "last_check": last_check,
+            "needs_reboot": false,
+            "health": {
+                "current_version": "202611010000",
+                "previous_version": "202610150000",
+                "good_version": "202610150000",
+                "last_result": "ok",
+            },
+        });
+        if let Some(s) = status {
+            state["status"] = json!(s);
+        }
+        json!({
+            "config": { "channel": "stable" },
+            "state": state,
+        })
+    }
+
+    #[test]
+    fn settled_status_allow_list_fails_closed_on_missing_blank_and_unknown() {
+        let flight = OsUpdateFlight::default();
+        flight.record(Some(1_793_527_200_000));
+
+        // Even when last_check_at strictly advances (which incus-osd does when a check starts!),
+        // missing, blank, active, or unrecognized status MUST NOT clear the in-flight block.
+        let mut advanced = OsUpdate::unknown(1_793_527_500_000);
+        advanced.known = true;
+        advanced.last_check_at = Some(1_793_527_500_000);
+
+        for unsettled in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("Checking for OS updates"),
+            Some("Downloading update"),
+            Some("Some unrecognized status"),
+        ] {
+            flight.clear_if_settled(unsettled, &advanced);
+            assert!(
+                matches!(
+                    flight.ensure_idle(unsettled, &advanced),
+                    Err(CallError::Refused { code, .. }) if code == "OsUpdateInProgress"
+                ),
+                "unsettled status {unsettled:?} must fail closed"
+            );
+        }
+
+        // Recognized terminal/idle status with strictly newer last_check_at clears the flight.
+        for settled in [
+            "OS update check completed",
+            "idle",
+            "up to date",
+            "needs reboot",
+            "ready",
+            "failed",
+            "Failed to check for OS updates",
+            "Arca OS has been updated to version 202611080000",
+        ] {
+            flight.record(Some(1_793_527_200_000));
+            assert!(
+                flight.ensure_idle(Some(settled), &advanced).is_ok(),
+                "recognized terminal status {settled:?} with newer last_check_at should settle"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_post_errors_retain_flight_while_4xx_clears() {
+        for ambiguous in [
+            IncusError::Timeout,
+            IncusError::Io("connection reset".to_string()),
+            IncusError::Decode("truncated".to_string()),
+            IncusError::TooLarge,
+            IncusError::Status {
+                code: 500,
+                message: "internal".to_string(),
+            },
+            IncusError::Status {
+                code: 503,
+                message: "unavailable".to_string(),
+            },
+        ] {
+            assert!(
+                !is_deterministic_not_queued(&ambiguous),
+                "{ambiguous:?} must retain in-flight reservation"
+            );
+        }
+        for deterministic in [
+            IncusError::Status {
+                code: 400,
+                message: "bad request".to_string(),
+            },
+            IncusError::Status {
+                code: 404,
+                message: "not found".to_string(),
+            },
+            IncusError::Refused("local".to_string()),
+        ] {
+            assert!(
+                is_deterministic_not_queued(&deterministic),
+                "{deterministic:?} should clear pre-queue reservation"
+            );
+        }
+    }
+
+    #[test]
+    fn non_null_bake_with_empty_or_invalid_fields_fails_closed() {
+        for bad_bake in [
+            json!({}),
+            json!({ "started": "invalid" }),
+            json!({ "version": "bad version with spaces" }),
+            json!({ "unknown_key": 1 }),
+        ] {
+            let mut doc = clean_doc(Some("OS update check completed"), "2026-11-01T10:00:00Z");
+            doc["state"]["health"]["bake"] = bad_bake.clone();
+            let mock = MockOsUpdate {
+                doc: Mutex::new(doc),
+                check_result: Mutex::new(Ok(())),
+            };
+            let flight = OsUpdateFlight::default();
+            let err = enrich_proposal(
+                &mock,
+                &json!({ "step": "rollback" }),
+                1_793_527_200_000,
+                &flight,
+            )
+            .expect_err("non-null malformed bake must fail closed");
+            assert!(
+                matches!(err, CallError::Refused { ref code, .. } if code == "OsUpdateUnavailable"),
+                "bad bake {bad_bake} must return OsUpdateUnavailable, got {err:?}"
+            );
+        }
+
+        // Defense in depth: even if state.bake is None, raw_bake_present=true refuses rollback.
+        let mut state = OsUpdate::unknown(1_793_527_200_000);
+        state.known = true;
+        state.version = Some("202611010000".to_string());
+        state.previous_version = Some("202610150000".to_string());
+        state.good_version = Some("202610150000".to_string());
+        let err =
+            check_rollback_eligible(&state, true, "202611010000", "OsUpdatePreconditionFailed")
+                .expect_err("raw_bake_present must refuse rollback");
+        assert!(matches!(
+            err,
+            CallError::Refused { code, .. } if code == "OsUpdatePreconditionFailed"
+        ));
     }
 }

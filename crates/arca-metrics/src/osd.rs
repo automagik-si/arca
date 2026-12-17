@@ -301,9 +301,11 @@ pub fn update_state(
         needs_reboot: update
             .pointer("/state/needs_reboot")
             .and_then(Value::as_bool),
-        pending_version: text_at(update, "/state/health/pending_version"),
-        previous_version: text_at(update, "/state/health/previous_version"),
-        good_version: text_at(update, "/state/health/good_version"),
+        pending_version: text_at(update, "/state/health/pending_version")
+            .and_then(|v| plain_version(&v)),
+        previous_version: text_at(update, "/state/health/previous_version")
+            .and_then(|v| plain_version(&v)),
+        good_version: text_at(update, "/state/health/good_version").and_then(|v| plain_version(&v)),
         last_result: text_at(update, "/state/health/last_result")
             .and_then(|s| classify_health_result(&s)),
         last_reason: text_at(update, "/state/health/last_reason")
@@ -344,9 +346,9 @@ fn failed_versions_at(document: &Value, pointer: &str) -> Option<Vec<String>> {
     (!versions.is_empty()).then(|| versions.into_iter().collect())
 }
 
-/// Classifies `state.health.last_result` into a closed privacy-safe token so raw `incus-osd` text (which can embed
-/// host IPs or `project/instance` names via `Needs you: <reason>`) never reaches viewers.
-fn classify_health_result(raw: &str) -> Option<String> {
+/// Classifies `state.health.last_result` into a closed privacy-safe token so raw `incus-osd` or sysupdate text
+/// (which can embed host IPs or `project/instance` names via `Needs you: <reason>`) never reaches viewers.
+pub(crate) fn classify_health_result(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -359,6 +361,8 @@ fn classify_health_result(raw: &str) -> Option<String> {
             "rolled_back"
         }
         _ if trimmed.contains("passed its health check") => "good",
+        _ if trimmed.contains(" has been updated to version ") => "success",
+        _ if trimmed.starts_with("Checking for ") => "checking",
         _ if trimmed.starts_with("Restarting into ") => "restarting",
         _ if trimmed.contains("was not installed") => "rejected",
         _ if trimmed.to_ascii_lowercase().contains("failed") => "failed",
@@ -369,7 +373,7 @@ fn classify_health_result(raw: &str) -> Option<String> {
 
 /// Classifies `state.health.last_reason` into a closed privacy-safe category or fixed phrase so raw diagnostics
 /// (which can embed host IPs or `project/instance` names) never reach viewers.
-fn classify_health_reason(raw: &str) -> Option<String> {
+pub(crate) fn classify_health_reason(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1375,6 +1379,8 @@ mod tests {
         doc["state"]["update_available"] = json!(true);
         doc["state"]["health"]["needs_owner"] =
             json!("after rollback, 3 health checks failed, last: address 192.0.2.55 is missing");
+        doc["state"]["health"]["good_version"] =
+            json!("202611010000 on 192.0.2.55 secret-proj/secret-vm");
         doc["state"]["health"]["last_result"] =
             json!("Needs you: instance secret-proj/secret-vm is not running on 192.0.2.55");
         doc["state"]["health"]["last_reason"] =
@@ -1398,6 +1404,7 @@ mod tests {
         assert_eq!(state.available_version.as_deref(), Some("202611100000"));
         assert_eq!(state.update_available, Some(true));
         assert_eq!(state.needs_owner, Some(true));
+        assert_eq!(state.good_version, None);
         assert_eq!(state.last_result.as_deref(), Some("needs_owner"));
         assert_eq!(state.last_reason.as_deref(), Some("network"));
         assert_eq!(

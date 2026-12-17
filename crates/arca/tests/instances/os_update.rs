@@ -955,17 +955,35 @@ fn os_update_async_check_in_flight_blocks_rollback_and_overlapping_stage_until_s
         "no :reboot POST may run while async :check is in flight"
     );
 
-    // Active `state.status` also blocks even after `last_check` advances.
-    let mut checking = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
-    checking["state"]["last_check"] = json!("2026-11-01T10:05:00Z");
-    checking["state"]["status"] = json!("Checking for OS updates");
-    rig.fake.set_os_update(checking);
-    assert_eq!(
-        refusal_code(rig.propose(json!({ "step": "rollback" }))),
-        "OsUpdateInProgress"
-    );
+    // Active, missing, blank, or unrecognized `state.status` all fail closed even after `last_check` advances
+    // (because `incus-osd` advances `last_check` when a check starts, before it finishes).
+    for unsettled_status in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("Checking for OS updates"),
+        Some("Unrecognized transitional status"),
+    ] {
+        let mut unsettled =
+            os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+        unsettled["state"]["last_check"] = json!("2026-11-01T10:05:00Z");
+        match unsettled_status {
+            Some(s) => {
+                unsettled["state"]["status"] = json!(s);
+            }
+            None => {
+                unsettled["state"].as_object_mut().unwrap().remove("status");
+            }
+        }
+        rig.fake.set_os_update(unsettled);
+        assert_eq!(
+            refusal_code(rig.propose(json!({ "step": "rollback" }))),
+            "OsUpdateInProgress",
+            "unsettled status {unsettled_status:?} must not clear in-flight check"
+        );
+    }
 
-    // Once `last_check` strictly advances and `status` settles with a clean slot, rollback is allowed again.
+    // Once `last_check` strictly advances AND `status` is a recognized terminal/idle status, rollback is allowed.
     let mut settled = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
     settled["state"]["last_check"] = json!("2026-11-01T10:05:00Z");
     settled["state"]["status"] = json!("OS update check completed");
@@ -978,6 +996,72 @@ fn os_update_async_check_in_flight_blocks_rollback_and_overlapping_stage_until_s
         .approve_passkey(&clean_rollback)
         .expect("rollback succeeds once settled");
     assert_eq!(out["nextBootVersion"], json!("oldest"));
+}
+
+#[test]
+fn os_update_ambiguous_post_error_retains_in_flight_block_against_rollback() {
+    // 1) Uncertain delivery (500) on POST :check retains the in-flight reservation so rollback stays refused
+    //    until incus-osd advances last_check into a settled status.
+    let rig = Rig::new();
+    rig.fake.set_os_update(os_update_doc(
+        "202611010000",
+        Some("202610150000"),
+        None,
+        false,
+        json!({}),
+    ));
+    rig.fake
+        .fail_os_update_check(500, "timeout after queueing check on 192.0.2.55");
+
+    let stage_prop = rig.propose(json!({ "step": "stage" })).expect("stage");
+    let rollback_prop = rig
+        .propose(json!({ "step": "rollback" }))
+        .expect("rollback proposed before failed stage");
+
+    assert_eq!(
+        refusal_code(rig.approve_passkey(&stage_prop)),
+        "OsUpdateFailed"
+    );
+    // Subsequent rollback proposal AND retained rollback approval are blocked by the retained flight!
+    assert_eq!(
+        refusal_code(rig.propose(json!({ "step": "rollback" }))),
+        "OsUpdateInProgress"
+    );
+    assert_eq!(
+        refusal_code(rig.approve_passkey(&rollback_prop)),
+        "OsUpdateInProgress"
+    );
+    assert_eq!(
+        rig.fake.os_update_calls().len(),
+        1,
+        "no :reboot POST may run after ambiguous :check failure"
+    );
+
+    // Once incus-osd advances last_check with a settled status, rollback unblocks.
+    let mut settled = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    settled["state"]["last_check"] = json!("2026-11-01T10:05:00Z");
+    rig.fake.set_os_update(settled);
+    assert!(rig.propose(json!({ "step": "rollback" })).is_ok());
+
+    // 2) Deterministic pre-queue refusal (400) clears the flight reservation so the node is not wedged.
+    let rig400 = Rig::new();
+    rig400.fake.set_os_update(os_update_doc(
+        "202611010000",
+        Some("202610150000"),
+        None,
+        false,
+        json!({}),
+    ));
+    rig400.fake.fail_os_update_check(400, "invalid request");
+    let stage400 = rig400.propose(json!({ "step": "stage" })).expect("stage");
+    assert_eq!(
+        refusal_code(rig400.approve_passkey(&stage400)),
+        "OsUpdateFailed"
+    );
+    assert!(
+        rig400.propose(json!({ "step": "rollback" })).is_ok(),
+        "deterministic 4xx should clear flight reservation"
+    );
 }
 
 #[test]
@@ -1014,6 +1098,22 @@ fn os_update_rollback_refuses_ambiguous_or_failed_staged_boot_slots() {
         "OsUpdatePreconditionFailed"
     );
 
+    // 2b) Non-null empty or malformed `health.bake` (`{}` or `{"started": "invalid"}`) must fail closed
+    //     rather than disappearing into `None` and permitting rollback.
+    for bad_bake in [
+        json!({}),
+        json!({ "started": "invalid" }),
+        json!({ "unknown": 1 }),
+    ] {
+        let mut doc = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+        doc["state"]["health"]["bake"] = bad_bake;
+        rig.fake.set_os_update(doc);
+        assert_eq!(
+            refusal_code(rig.propose(json!({ "step": "rollback" }))),
+            "OsUpdateUnavailable"
+        );
+    }
+
     // 3) `goodVersion` present and differs from `previousVersion` (e.g. `goodVersion == current` after B blessed or
     //    after a failed C boot rolled back to B while `previousVersion` still records A) -> refused.
     let mut good_differs =
@@ -1024,6 +1124,23 @@ fn os_update_rollback_refuses_ambiguous_or_failed_staged_boot_slots() {
         refusal_code(rig.propose(json!({ "step": "rollback" }))),
         "OsUpdatePreconditionFailed"
     );
+
+    // 3b) Non-plain / canary `good_version` fails closed without echoing canary text.
+    let mut canary_good =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    canary_good["state"]["health"]["good_version"] =
+        json!("202610150000 on 192.0.2.55 secret-proj/secret-vm");
+    rig.fake.set_os_update(canary_good);
+    match rig.propose(json!({ "step": "rollback" })) {
+        Err(CallError::Refused { code, message }) => {
+            assert_eq!(code, "OsUpdateUnavailable");
+            assert!(
+                !message.contains("192.0.2.55") && !message.contains("secret-proj/secret-vm"),
+                "canary text in good_version must never leak: {message}"
+            );
+        }
+        other => panic!("expected OsUpdateUnavailable refusal, got {other:?}"),
+    }
 
     // 4) `last_result` reports `rolled_back` -> refused even without `good_version`.
     let mut rolled_back =

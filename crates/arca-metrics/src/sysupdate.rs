@@ -237,8 +237,13 @@ pub fn from_documents(
                 .and_then(Value::as_str)
                 .and_then(osd::plain_version)
         },
-        last_result: result.or_else(|| boot_status.map(str::to_string)),
+        last_result: result
+            .as_deref()
+            .and_then(osd::classify_health_result)
+            .or_else(|| boot_status.map(str::to_string)),
         last_reason: osd::text_at(metadata, "/last_reason")
+            .as_deref()
+            .and_then(osd::classify_health_reason)
             .or_else(|| rollback.then(|| "boot marked bad".to_string())),
         last_error_kind: osd::error_kind_at(metadata, "/last_error_kind"),
         trust: (embedded.is_some()
@@ -455,6 +460,31 @@ mod tests {
         assert_eq!(state.last_check_at, Some(AT + 1));
         assert_eq!(state.last_success_at, Some(AT));
         assert_eq!(state.last_error_kind.as_deref(), Some("signature"));
+    }
+
+    #[test]
+    fn sysupdate_redacts_runtime_identifiers_in_health_fields() {
+        let host = Fixture::new(Some("indeterminate"));
+        host.write(
+            "list.json",
+            br#"{"current":"202611020000","all":["202611020000","202611010000"]}"#,
+        );
+        host.write(
+            "state.json",
+            json!({
+                "good_version": "202611010000 on 192.0.2.55",
+                "last_result": "Needs you: instance secret-proj/secret-vm is not running on 192.0.2.55",
+                "last_reason": "3 health checks failed, last: address 192.0.2.55 is missing",
+            })
+            .to_string(),
+        );
+        let (_, state, _) = host.read(AT, &mut UpdateMemory::default(), None);
+        assert_eq!(state.good_version, None);
+        assert_eq!(state.last_result.as_deref(), Some("needs_owner"));
+        assert_eq!(state.last_reason.as_deref(), Some("network"));
+        let serialized = serde_json::to_string(&state).unwrap();
+        assert!(!serialized.contains("192.0.2.55"));
+        assert!(!serialized.contains("secret-proj/secret-vm"));
     }
 
     #[test]
