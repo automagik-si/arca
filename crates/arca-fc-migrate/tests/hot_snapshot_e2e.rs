@@ -33,6 +33,7 @@ enum Case {
     RejectLoad,
     BadDiskHash,
     LostResumed,
+    RetireFailure,
 }
 
 fn vm(root: PathBuf) -> Firecracker {
@@ -46,6 +47,7 @@ fn vm(root: PathBuf) -> Firecracker {
 struct Fence {
     marked: AtomicBool,
     retired: AtomicBool,
+    fail_retire: bool,
 }
 
 impl hot_snapshot::SourceFence for Fence {
@@ -61,6 +63,9 @@ impl hot_snapshot::SourceFence for Fence {
 
     fn retire(&self) -> Result<(), String> {
         assert!(self.marked.load(Ordering::SeqCst));
+        if self.fail_retire {
+            return Err("injected retirement failure".into());
+        }
         self.retired.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -281,7 +286,10 @@ async fn transfer(case: Case) {
         case,
     };
     let source_vm = vm(source);
-    let fence = Fence::default();
+    let fence = Fence {
+        fail_retire: case == Case::RetireFailure,
+        ..Fence::default()
+    };
     let outcome = hot_snapshot::send_snapshot(
         &mut stream,
         hot_snapshot::Source {
@@ -331,6 +339,17 @@ async fn transfer(case: Case) {
             assert_eq!(source_vm.state().unwrap(), "Running");
             assert_eq!(target_vm.state().unwrap(), "Not started");
         }
+        Case::RetireFailure => {
+            target_result.unwrap();
+            let receipt = outcome.unwrap();
+            assert!(receipt.target_resumed && !aborted && fence.marked.load(Ordering::SeqCst));
+            assert_eq!(
+                receipt.source_cleanup_error.as_deref(),
+                Some("injected retirement failure")
+            );
+            assert_eq!(receipt.source_state, SourceState::PausedFenced);
+            assert_eq!(target_vm.state().unwrap(), "Running");
+        }
         Case::LostResumed => {
             target_result.unwrap();
             assert!(
@@ -374,6 +393,13 @@ async fn definitive_load_refusal_clears_the_fence_and_resumes_source() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_resumed_keeps_source_fenced() {
     tokio::time::timeout(support::TIMEOUT, transfer(Case::LostResumed))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirmed_resume_survives_source_cleanup_failure() {
+    tokio::time::timeout(support::TIMEOUT, transfer(Case::RetireFailure))
         .await
         .unwrap();
 }

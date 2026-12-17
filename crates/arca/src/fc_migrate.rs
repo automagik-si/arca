@@ -5,7 +5,8 @@ use arca_fc_migrate::{
 };
 use arca_link::{Error, Handler, State};
 use arca_mvm_engine::helper::{
-    Command, ExecHelper, Helper, WorkspaceCommand, workspace::validate_id,
+    Command, ExecHelper, Helper, WorkspaceCommand,
+    workspace::{Resolution, validate_id},
 };
 use serde_json::{Value, json};
 use std::{
@@ -120,8 +121,32 @@ async fn receive(
 
 pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
     let usage = || {
-        Failure::Usage("fc-migrate expects prepare SOURCE_PEER WORKSPACE_ID --network JSON [--rootfs IMAGE], or send TARGET_PEER WORKSPACE_ID [--no-precopy]".into())
+        Failure::Usage("fc-migrate expects prepare SOURCE_PEER WORKSPACE_ID --network JSON [--rootfs IMAGE], send TARGET_PEER WORKSPACE_ID [--no-precopy], or resolve WORKSPACE_ID (--retire-source | --resume-source)".into())
     };
+    if let [action, id, flags @ ..] = args
+        && action == "resolve"
+    {
+        validate_id(id).map_err(Failure::Usage)?;
+        let flags = crate::parse_flags(flags, &["config"], &["retire-source", "resume-source"])?;
+        let action = match (flags.switch("retire-source"), flags.switch("resume-source")) {
+            (true, false) => Resolution::RetireSource,
+            (false, true) => Resolution::ResumeSource,
+            _ => return Err(usage()),
+        };
+        let (_, cfg) = crate::load_node_config_to(&flags, Does::Acts)?;
+        let _lock = crate::workspace::lock_lifecycle(&cfg.state_dir, id)
+            .map_err(|error| runtime_error(refusal(&error)))?;
+        let command = WorkspaceCommand::HotResolve {
+            id: id.clone(),
+            action,
+        };
+        let reply = ExecHelper::new(helper(&cfg)?.to_vec())
+            .and_then(|helper| helper.run(&Command::Workspace(command)))
+            .map_err(runtime_error)?;
+        return serde_json::from_str(&reply)
+            .map(Some)
+            .map_err(runtime_error);
+    }
     let [action, peer, id, flags @ ..] = args else {
         return Err(usage());
     };

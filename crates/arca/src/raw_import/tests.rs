@@ -315,3 +315,43 @@ async fn fc_migrate_cli_relays_a_verified_refusal_through_paired_link() {
         target_link.shutdown().await;
     }).await.unwrap();
 }
+
+#[test]
+fn fc_migrate_resolve_requires_one_action_and_invokes_local_helper() {
+    let scratch = Scratch::new();
+    let config = scratch.0.join("config.json");
+    let helper = json!([
+        "sh",
+        "-ec",
+        r#"test "$2" = workspace && test "$3" = hot-resolve && test "$4" = "$1" || exit 1
+           printf '{"action":"%s"}' "$5""#,
+        "fixture",
+        ID
+    ]);
+    let mut cfg = exporter_config(&scratch.0, helper);
+    cfg.as_object_mut().unwrap().remove("incus");
+    cfg["kernel"]["projects"] = json!([]);
+    fs::write(&config, cfg.to_string()).unwrap();
+    let resolve = |flags: &[&str]| {
+        let mut args = vec![
+            "fc-migrate".into(),
+            "resolve".into(),
+            ID.into(),
+            "--config".into(),
+            config.to_string_lossy().into_owned(),
+        ];
+        args.extend(flags.iter().map(|s| s.to_string()));
+        crate::run(&args)
+    };
+    assert!(matches!(resolve(&[]), Err(Failure::Usage(_))));
+    assert!(matches!(
+        resolve(&["--retire-source", "--resume-source"]),
+        Err(Failure::Usage(_))
+    ));
+    for action in ["resume-source", "retire-source"] {
+        assert_eq!(
+            resolve(&[&format!("--{action}")]).unwrap().unwrap()["action"],
+            action
+        );
+    }
+}

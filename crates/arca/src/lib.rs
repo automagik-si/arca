@@ -146,6 +146,8 @@ const USAGE: &str = concat!("usage: arca <command>
   import apply --plan <file> [--plugin-dir <dir>] [--rehearsal | --source-fenced] [--dry-run] [--resume] [--peer <name> --token-file <file>] [--tenant <id>] [--config <file>]
   fc-migrate prepare <source-peer> <workspace-id> --network <json> [--rootfs <image>] [--config <file>]
   fc-migrate send <target-peer> <workspace-id> [--no-precopy] [--config <file>]
+  fc-migrate resolve <workspace-id> (--retire-source | --resume-source) [--config <file>]
+    --resume-source attests the target is stopped and cannot activate.
   vm-import push <peer> <local-path> --name <name> [--resume] [--config <file>]
   vm-import pull <peer> <workspace-id> <output-path> [--resume] [--config <file>]
   vm-import list [--config <file>]

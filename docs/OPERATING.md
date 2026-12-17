@@ -9919,6 +9919,27 @@ stopped using the files. Preserve them while ownership or post-copy completion
 is uncertain. Once recovery is settled, remove only those files from the
 source jail root and verify that the paths are clear before retrying.
 
+For local File snapshots, a lost activation reply can leave the source
+`paused_fenced`. Keep it fenced while ownership is uncertain. Check the
+destination independently, including any in-flight activation. On the source
+host choose exactly one action.
+
+- If the destination owns the workspace, run
+  `arca fc-migrate resolve <workspace-id> --retire-source`. A receipt with
+  `target_resumed: true` and `source_cleanup_error` also calls for retirement.
+  Never resume that source. Its stale disk stays fenced against boot and
+  export until normal local workspace removal deletes it. After removal,
+  the ID can receive a return transfer or a cold import.
+- Only after confirming the destination never took ownership, is stopped
+  and cannot activate, run
+  `arca fc-migrate resolve <workspace-id> --resume-source`. This flag records
+  your attestation. The helper verifies local VM state, but cannot check the
+  remote host. It clears the fence only after observing the source running.
+
+The helper records requested actions and their outcomes in the workspace's
+private `.resolutions` audit log. A request without a completion record needs
+independent state verification before retrying.
+
 For a cross-cluster `cluster_move`, use the same framed transfer over a trusted
 storage TCP link or the paired `arca-link` Iroh QUIC protocol
 `arca/fc-migrate/1`. Bind the receiving handler to the expected source peer and

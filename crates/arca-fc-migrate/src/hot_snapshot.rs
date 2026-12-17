@@ -71,6 +71,8 @@ pub struct Receipt {
     pub disk_sha256: String,
     pub disk_verified: bool,
     pub target_resumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_cleanup_error: Option<String>,
     pub uffd_used: bool,
     pub source_state: SourceState,
 }
@@ -324,6 +326,7 @@ async fn transfer(
         disk_sha256: String::new(),
         disk_verified: false,
         target_resumed: false,
+        source_cleanup_error: None,
         uffd_used: false,
         source_state: SourceState::Unknown,
     };
@@ -429,8 +432,18 @@ async fn transfer(
     receipt.switchover_pause_ms = millis(switchover.elapsed());
     receipt.target_resumed = true;
     receipt.disk_sha256 = hex_digest(disk_hash);
-    source.fence.retire()?;
-    receipt.source_state = SourceState::Stopped;
+    // Resumed commits the move. A local cleanup failure cannot undo it.
+    receipt.source_state = match source.fence.retire() {
+        Ok(()) => SourceState::Stopped,
+        Err(error) => {
+            receipt.source_cleanup_error = Some(error.chars().take(512).collect());
+            match vm.state().as_deref() {
+                Ok("Paused") => SourceState::PausedFenced,
+                Ok("Running") => SourceState::Running,
+                _ => SourceState::Unknown,
+            }
+        }
+    };
     receipt.total_ms = millis(started.elapsed());
     Ok(receipt)
 }

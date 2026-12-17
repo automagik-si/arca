@@ -95,39 +95,86 @@ pub(super) fn require_unfenced(owner: &DiskOwnership) -> Result<(), String> {
     Ok(())
 }
 
+// Under the shard, hand exclusion for this ID to a dedicated flock. Every
+// ownership admission probes it without waiting. Never reacquire the shard
+// under a jail or disk lock, even to change a marker or roll back a transfer.
+pub(super) fn check_transfer(marker: &Path) -> Result<(), String> {
+    let path = marker.with_extension("transfer");
+    if !absent(&path)? {
+        let previous = read_file(&path)?;
+        previous
+            .try_lock()
+            .map_err(|_| "workspace migration in progress")?;
+        // Also reaps the lock file left by a crashed helper.
+        fs::remove_file(path).map_err(err)?;
+    }
+    Ok(())
+}
+
+struct Transfer {
+    marker: PathBuf,
+    _lock: File,
+}
+
+impl Transfer {
+    fn begin(owner: DiskOwnership) -> Result<Self, String> {
+        let lock = new_file(&owner.marker.with_extension("transfer"))?;
+        lock.try_lock().map_err(err)?;
+        Ok(Self {
+            marker: owner.marker,
+            _lock: lock,
+        })
+    }
+}
+
+const ACTIVATED: &str = "migration activated";
+const RETIRED: &str = "target resumed";
+const RESUMING: &str = "source resume authorized";
+
+// Only successful, durable removal of a retired disk permits reuse of the ID.
+// Clean alone retains the disk and therefore must retain the interlock too.
+pub(super) fn remove_local(
+    owner: &DiskOwnership,
+    remove: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mark = owner.marker.with_extension("moved");
+    if absent(&mark)? {
+        return remove();
+    }
+    if fs::read_to_string(&mark).map_err(err)? != RETIRED {
+        return Err("resolve the fenced migration before removing its disk".into());
+    }
+    remove()?;
+    remove_mark(&mark)
+}
+
 struct Fence<'a> {
     settings: &'a Settings,
-    owner: &'a DiskOwnership,
+    transfer: &'a Transfer,
     jail_name: &'a str,
 }
 
 impl hot_snapshot::SourceFence for Fence<'_> {
     fn fence(&self) -> Result<(), String> {
-        write_durable_mark(
-            &self.owner.marker.with_extension("moved"),
-            "migration activated",
-        )
-        .map_err(err)
+        write_durable_mark(&self.transfer.marker.with_extension("moved"), ACTIVATED).map_err(err)
     }
 
     fn clear_fence(&self) -> Result<(), String> {
-        remove_mark(&self.owner.marker.with_extension("moved"))
+        remove_mark(&self.transfer.marker.with_extension("moved"))
     }
 
     fn retire(&self) -> Result<(), String> {
+        write_durable_mark(&self.transfer.marker.with_extension("moved"), RETIRED).map_err(err)?;
         stop_jail(self.settings, self.jail_name)
     }
 }
 
 fn stop_jail(settings: &Settings, jail: &str) -> Result<(), String> {
-    end_locked(
-        settings,
-        Path::new(CGROUPS),
-        Path::new(NET_DEVICES),
-        IP,
-        MARK,
-        jail,
-    )
+    stop_in(settings, Path::new(CGROUPS), jail)
+}
+
+fn stop_in(settings: &Settings, cgroups: &Path, jail: &str) -> Result<(), String> {
+    end_locked(settings, cgroups, Path::new(NET_DEVICES), IP, MARK, jail)
 }
 
 fn disk_path(settings: &Settings, id: &str) -> PathBuf {
@@ -144,21 +191,13 @@ fn current_address(jail: &Path) -> Result<Ipv4Addr, String> {
         .map_err(err)
 }
 
-async fn send_running(
+// Both send and recovery must act on the disk actually attached to this jail.
+fn attached_disk(
     settings: &Settings,
     id: &str,
-    precopy: bool,
-    stream: &mut Pipes,
-) -> Result<hot_snapshot::Outcome, String> {
-    let owner = DiskOwnership::lock_with(settings, id, true)?;
-    require_unfenced(&owner)?;
-    if owner.owner()?.is_some() || !local::private_dir(&local::directory(settings))? {
-        return Err("migration requires a local writable workspace disk".into());
-    }
-    let jail_name = name(id);
-    let jail = settings.jail(&jail_name);
-    let _jail_lock = lock_jail(&jail)?.ok_or("workspace jail does not exist")?;
-    check_workspace_jail(&jail)?;
+    jail: &Path,
+) -> Result<(File, Option<File>), String> {
+    check_workspace_jail(jail)?;
     let root = jail.join("root");
     let disk = read_file(&disk_path(settings, id))?;
     disk.try_lock().map_err(err)?;
@@ -170,7 +209,7 @@ async fn send_running(
             attached.ino() == metadata.ino() && attached.dev() == metadata.dev()
         })
     };
-    let rootfs_sha256 = if same_disk(&writable_root) {
+    let rootfs = if same_disk(&writable_root) {
         if !absent(&root.join(DATA_DISK))? {
             return Err("unsupported extra data disk on imported workspace".into());
         }
@@ -181,16 +220,151 @@ async fn send_running(
         {
             return Err("workspace disk does not match its local writable backing file".into());
         }
-        Some(hot_snapshot::sha256(&writable_root).await?)
+        Some(writable_root)
     };
 
+    Ok((disk, rootfs))
+}
+
+fn audit(marker: &Path, action: Resolution, phase: &str) -> Result<(), String> {
+    let mut log = File::options()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(marker.with_extension("resolutions"))
+        .map_err(err)?;
+    let event = json!({
+        "timestamp_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(err)?.as_millis(),
+        "uid": rustix::process::getuid().as_raw(),
+        "sudo_uid": std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse::<u32>().ok()),
+        "action": action.argument(), "phase": phase,
+    });
+    writeln!(log, "{event}")
+        .and_then(|()| log.sync_all())
+        .and_then(|()| File::open(marker.parent().expect("marker directory"))?.sync_all())
+        .map_err(err)
+}
+
+pub(super) fn resolve(
+    settings: &Settings,
+    cgroups: &Path,
+    id: &str,
+    action: Resolution,
+) -> Result<String, String> {
+    let owner = DiskOwnership::lock_with(settings, id, true)?;
+    let mark = owner.marker.with_extension("moved");
+    if absent(&mark)? || owner.owner()?.is_some() {
+        return Err("no fenced local migration to resolve".into());
+    }
+    let status = fs::read_to_string(&mark).map_err(err)?;
+    match (status.as_str(), action) {
+        (ACTIVATED | RESUMING, _) | (RETIRED, Resolution::RetireSource) => (),
+        (RETIRED, _) => return Err("target resumed; source must remain retired".into()),
+        _ => return Err("unknown migration fence".into()),
+    }
+    let transfer = Transfer::begin(owner)?;
+    audit(&transfer.marker, action, "requested")?;
+    let result = (|| {
+        let jail_name = name(id);
+        let jail = settings.jail(&jail_name);
+        let lock = lock_jail_with(&jail, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+        if lock.is_none() {
+            // A prior cleanup may already have stopped and removed this jail.
+            if action != Resolution::RetireSource
+                || !absent(&jail)?
+                || !absent(&cgroup(cgroups, &jail_name))?
+            {
+                return Err("source jail is busy or missing".into());
+            }
+            fs::read(cgroups.join("cgroup.controllers")).map_err(err)?;
+            write_durable_mark(&mark, RETIRED).map_err(err)?;
+            return Ok(SourceState::Stopped);
+        }
+        if !local::private_dir(&local::directory(settings))? {
+            return Err("missing local disk directory".into());
+        }
+        let (_disk, _) = attached_disk(settings, id, &jail)?;
+        let vm = Firecracker {
+            root: jail.join("root"),
+            network_overrides: Vec::new(),
+        };
+        match vm.state()?.as_str() {
+            "Paused" => (),
+            // A prior PATCH may have succeeded before the helper lost the
+            // response or exited. Only finish a previously authorized resume.
+            "Running" if status == RESUMING && action == Resolution::ResumeSource => {
+                remove_mark(&mark)?;
+                return Ok(SourceState::Running);
+            }
+            _ => return Err("fenced source must be Paused".into()),
+        }
+        match action {
+            Resolution::RetireSource => {
+                write_durable_mark(&mark, RETIRED).map_err(err)?;
+                stop_in(settings, cgroups, &jail_name)?;
+                Ok(SourceState::Stopped)
+            }
+            Resolution::ResumeSource => {
+                // Operator attests that the destination is stopped and cannot activate.
+                write_durable_mark(&mark, RESUMING).map_err(err)?;
+                let resumed = arca_fc_api::call(
+                    &vm.root.join(API_SOCKET),
+                    "PATCH",
+                    "/vm",
+                    Some(&json!({"state":"Resumed"})),
+                );
+                if vm.state()? != "Running" {
+                    return Err(resumed
+                        .err()
+                        .map(err)
+                        .unwrap_or_else(|| "source did not resume".into()));
+                }
+                remove_mark(&mark)?;
+                Ok(SourceState::Running)
+            }
+        }
+    })();
+    audit(
+        &transfer.marker,
+        action,
+        if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        },
+    )?;
+    Ok(json!({"action": action.argument(), "source_state": result?}).to_string())
+}
+
+async fn send_running(
+    settings: &Settings,
+    id: &str,
+    precopy: bool,
+    stream: &mut impl MigrationStream,
+) -> Result<hot_snapshot::Outcome, String> {
+    let owner = DiskOwnership::lock_with(settings, id, true)?;
+    require_unfenced(&owner)?;
+    if owner.owner()?.is_some() || !local::private_dir(&local::directory(settings))? {
+        return Err("migration requires a local writable workspace disk".into());
+    }
+    let transfer = Transfer::begin(owner)?;
+    let jail_name = name(id);
+    let jail = settings.jail(&jail_name);
+    let _jail_lock = lock_jail_with(&jail, rustix::fs::FlockOperation::NonBlockingLockExclusive)?
+        .ok_or("workspace jail is busy or missing")?;
+    let (disk, rootfs) = attached_disk(settings, id, &jail)?;
+    let rootfs_sha256 = match rootfs {
+        Some(file) => Some(hot_snapshot::sha256(&file).await?),
+        None => None,
+    };
+    let root = jail.join("root");
     let vm = Firecracker {
         root,
         network_overrides: Vec::new(),
     };
     let fence = Fence {
         settings,
-        owner: &owner,
+        transfer: &transfer,
         jail_name: &jail_name,
     };
     Ok(hot_snapshot::send_snapshot(
@@ -268,7 +442,8 @@ pub(super) fn prepare(
 struct Incoming<'a> {
     settings: &'a Settings,
     id: &'a str,
-    owner: &'a DiskOwnership,
+    transfer: &'a Transfer,
+    cgroups: &'a Path,
     admission: Admission,
     vm: Firecracker,
     disk: &'a File,
@@ -277,19 +452,23 @@ struct Incoming<'a> {
     memory_mib: u64,
 }
 
-impl hot_snapshot::Target for Incoming<'_> {
-    fn prepare(&mut self) -> Result<(), String> {
+impl Incoming<'_> {
+    fn publish(&mut self) -> Result<PathBuf, String> {
         raw_image::validate(self.disk).map_err(err)?;
-        let net = &self.admission.network;
-        let uid = workspace_uid(self.settings.uid_base, net.address);
-        let root = &self.vm.root;
         let disk = disk_path(self.settings, self.id);
         fs::hard_link(self.disk_stage, &disk).map_err(err)?;
         self.published = true;
-        fs::remove_file(self.disk_stage).map_err(err)?;
-        File::open(local::directory(self.settings))
-            .and_then(|dir| dir.sync_all())
-            .map_err(err)?;
+        remove_mark(self.disk_stage)?;
+        Ok(disk)
+    }
+}
+
+impl hot_snapshot::Target for Incoming<'_> {
+    fn prepare(&mut self) -> Result<(), String> {
+        let disk = self.publish()?;
+        let net = &self.admission.network;
+        let uid = workspace_uid(self.settings.uid_base, net.address);
+        let root = &self.vm.root;
         chown(&disk, uid, self.settings.gid)?;
         let drive = if self.admission.rootfs.is_some() {
             DATA_DISK
@@ -310,7 +489,7 @@ impl hot_snapshot::Target for Incoming<'_> {
         )?;
         arca_fc_api::wait_socket(&root.join(API_SOCKET), Duration::from_secs(10)).map_err(err)?;
         // One authorization covers one attempt that reaches the activation boundary.
-        remove_mark(&self.owner.marker.with_extension("incoming"))
+        remove_mark(&self.transfer.marker.with_extension("incoming"))
     }
 
     fn vm(&self) -> &Firecracker {
@@ -318,7 +497,7 @@ impl hot_snapshot::Target for Incoming<'_> {
     }
 
     fn abort(&mut self) -> Result<(), String> {
-        stop_jail(self.settings, &name(self.id))?;
+        stop_in(self.settings, self.cgroups, &name(self.id))?;
         if self.published {
             remove_mark(&disk_path(self.settings, self.id))?;
             self.published = false;
@@ -331,7 +510,7 @@ async fn accept(
     settings: &Settings,
     id: &str,
     peer: &str,
-    stream: &mut Pipes,
+    stream: &mut impl MigrationStream,
 ) -> Result<(), String> {
     let request = tokio::time::timeout(Duration::from_secs(10), stream.recv())
         .await
@@ -356,20 +535,42 @@ async fn accept(
         );
     }
     owner.require_local(id)?;
+    receive_authorized(
+        settings,
+        Path::new(CGROUPS),
+        owner,
+        admission,
+        &request,
+        stream,
+    )
+    .await
+}
+
+async fn receive_authorized(
+    settings: &Settings,
+    cgroups: &Path,
+    owner: DiskOwnership,
+    admission: Admission,
+    request: &Request,
+    stream: &mut impl MigrationStream,
+) -> Result<(), String> {
+    // accept verified the request ID against this ownership lock and admission.
+    let id = &request.workspace;
     local::refuse_existing(settings, id)?;
     let jail_name = name(id);
-    if !absent(&cgroup(Path::new(CGROUPS), &jail_name))? {
+    if !absent(&cgroup(cgroups, &jail_name))? {
         return Err("destination Firecracker cgroup still exists".into());
     }
+    let transfer = Transfer::begin(owner)?;
     local::ensure_directory(settings)?;
     let disk_stage = local::directory(settings).join(format!(".ws-{id}.hot"));
     let staged = new_file(&disk_stage)?;
     let result = receive_into_jail(
         settings,
-        id,
-        &owner,
+        cgroups,
+        &transfer,
         admission,
-        &request,
+        request,
         (&staged, &disk_stage),
         stream,
     )
@@ -384,16 +585,18 @@ async fn accept(
 
 async fn receive_into_jail(
     settings: &Settings,
-    id: &str,
-    owner: &DiskOwnership,
+    cgroups: &Path,
+    transfer: &Transfer,
     admission: Admission,
     request: &Request,
     (disk, disk_stage): (&File, &Path),
-    stream: &mut Pipes,
+    stream: &mut impl MigrationStream,
 ) -> Result<(), String> {
+    let id = &request.workspace;
     let jail_name = name(id);
     let (root, _lock) = new_jail(settings, MARK, &jail_name)?;
     let setup = async {
+        disk.try_lock().map_err(err)?;
         let rootfs = match &admission.rootfs {
             Some(image) => {
                 snapshot::link_read_only(
@@ -416,7 +619,7 @@ async fn receive_into_jail(
     let (memory, state) = match setup {
         Ok(files) => files,
         Err(cause) => {
-            return Err(match stop_jail(settings, &jail_name) {
+            return Err(match stop_in(settings, cgroups, &jail_name) {
                 Ok(()) => cause,
                 Err(error) => format!("{cause}; cleaning destination jail: {error}"),
             });
@@ -430,7 +633,8 @@ async fn receive_into_jail(
     let mut target = Incoming {
         settings,
         id,
-        owner,
+        transfer,
+        cgroups,
         admission,
         vm,
         disk,
@@ -479,4 +683,491 @@ pub(super) fn receive(settings: &Settings, id: &str, peer: &str) -> Result<Strin
         }
         Ok(String::new())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arca_fc_migrate::{
+        hot_snapshot::{SourceFence as _, Target as _},
+        transport::TransportError,
+    };
+    use std::{
+        io::{BufRead as _, BufReader, Read as _},
+        os::unix::{fs::FileExt as _, net::UnixListener},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    const ID: &str = "svc_0123456789abcdef0123456789abcdef";
+    const NEIGHBOUR: &str = "svc_0123456789abcdef0123456789abcdee";
+
+    fn network() -> WorkspaceNetwork {
+        WorkspaceNetwork {
+            address: Ipv4Addr::LOCALHOST,
+            dns: Ipv4Addr::LOCALHOST,
+            standalone: true,
+            routed_tcp_ports: vec![],
+            ingress: vec![],
+            egress: vec![],
+        }
+    }
+
+    fn admission() -> Admission {
+        Admission {
+            peer: "a".repeat(64),
+            network: network(),
+            rootfs: None,
+        }
+    }
+
+    fn request() -> Request {
+        Request {
+            workspace: ID.into(),
+            guest_address: Some(network().address),
+            rootfs_sha256: None,
+            memory_mib: 1,
+            precopy_disk: false,
+            precopy_memory: false,
+        }
+    }
+
+    struct Fixture(Settings);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0.store).unwrap();
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "hot-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            let fixture = Self(Settings {
+                store: dir.clone(),
+                images: dir.clone(),
+                jails: dir,
+                firecracker: "fc".into(),
+                jailer: "jailer".into(),
+                uid_base: 200000,
+                gid: rustix::process::getegid().as_raw(),
+                workspace_storage: WorkspaceStorage::Local,
+                vm_import_max_bytes: None,
+            });
+            fs::write(fixture.0.store.join("cgroup.controllers"), "").unwrap();
+            local::ensure_directory(&fixture.0).unwrap();
+            fixture
+        }
+
+        fn transfer(&self) -> Transfer {
+            Transfer::begin(DiskOwnership::lock(&self.0, ID).unwrap()).unwrap()
+        }
+
+        fn source(&self) -> PathBuf {
+            let (root, _lock) = new_jail(&self.0, MARK, &name(ID)).unwrap();
+            let disk = disk_path(&self.0, ID);
+            image(&new_file(&disk).unwrap());
+            fs::hard_link(disk, root.join(ROOT_DISK)).unwrap();
+            root
+        }
+    }
+
+    fn image(file: &File) {
+        file.set_len(4096).unwrap();
+        file.write_all_at(&[0x53, 0xef], 1080).unwrap();
+    }
+
+    // A scripted local socket exercises the real HTTP adapter without a VM.
+    fn api(root: &Path, replies: &'static [(&str, &str)]) -> std::thread::JoinHandle<()> {
+        let listener = UnixListener::bind(root.join(API_SOCKET)).unwrap();
+        std::thread::spawn(move || {
+            for (method, reply) in replies {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut header = String::new();
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = line.strip_prefix("Content-Length: ") {
+                        len = size.trim().parse().unwrap();
+                    }
+                    header.push_str(&line);
+                }
+                assert!(header.starts_with(method), "{header}");
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                if method.starts_with("PATCH") {
+                    assert_eq!(body, br#"{"state":"Resumed"}"#);
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+        })
+    }
+
+    #[test]
+    fn migration_commands_round_trip() {
+        let peer = admission().peer;
+        for command in [
+            WorkspaceCommand::HotSend {
+                id: ID.into(),
+                precopy: true,
+            },
+            WorkspaceCommand::HotSend {
+                id: ID.into(),
+                precopy: false,
+            },
+            WorkspaceCommand::HotReceive {
+                id: ID.into(),
+                peer: peer.clone(),
+            },
+            WorkspaceCommand::HotPrepare {
+                id: ID.into(),
+                peer: peer.clone(),
+                network: network(),
+                rootfs: None,
+            },
+            WorkspaceCommand::HotPrepare {
+                id: ID.into(),
+                peer,
+                network: network(),
+                rootfs: Some("base.ext4".into()),
+            },
+            WorkspaceCommand::HotResolve {
+                id: ID.into(),
+                action: Resolution::ResumeSource,
+            },
+            WorkspaceCommand::HotResolve {
+                id: ID.into(),
+                action: Resolution::RetireSource,
+            },
+        ] {
+            let command = Command::Workspace(command);
+            assert_eq!(Command::parse(&command.args()).unwrap(), command);
+        }
+        assert!(WorkspaceCommand::parse(&["hot-resolve", ID, "both"]).is_err());
+        assert!(WorkspaceCommand::parse(&["hot-receive", ID, "bad"]).is_err());
+    }
+
+    fn refusal(settings: &Settings, peer: &str, request: Request) -> String {
+        run(async {
+            let mut output = FramedStream::new(tokio::io::join(tokio::io::empty(), Vec::new()));
+            output
+                .send(MigrateFrame::HotStart { request })
+                .await
+                .unwrap();
+            let bytes = output.into_inner().into_inner().1;
+            let mut stream =
+                FramedStream::new(tokio::io::join(bytes.as_slice(), tokio::io::sink()));
+            accept(settings, ID, peer, &mut stream).await
+        })
+        .unwrap_err()
+    }
+
+    #[test]
+    fn admission_checks_each_authorized_field() {
+        let Fixture(ref settings) = Fixture::new();
+        let owner = DiskOwnership::lock(settings, ID).unwrap();
+        let admission = admission();
+        write_durable_mark(
+            &owner.marker.with_extension("incoming"),
+            &serde_json::to_string(&admission).unwrap(),
+        )
+        .unwrap();
+        drop(owner);
+        for (peer, req) in [
+            ("b".repeat(64), request()),
+            (
+                admission.peer.clone(),
+                Request {
+                    workspace: NEIGHBOUR.into(),
+                    ..request()
+                },
+            ),
+            (
+                admission.peer,
+                Request {
+                    guest_address: Some(Ipv4Addr::UNSPECIFIED),
+                    ..request()
+                },
+            ),
+        ] {
+            assert!(refusal(settings, &peer, req).contains("differs from authorized"));
+        }
+        assert!(absent(&settings.jail(&name(ID))).unwrap());
+    }
+
+    fn assert_fenced(settings: &Settings) {
+        let peer = admission().peer;
+        assert!(
+            boot_local(settings, ID, "kernel", None, &network(), None)
+                .unwrap_err()
+                .contains("fenced")
+        );
+        assert!(
+            prepare(settings, ID, &peer, &network(), None)
+                .unwrap_err()
+                .contains("fenced")
+        );
+        assert!(refusal(settings, &peer, request()).contains("fenced"));
+        let mut output = vec![];
+        export_disk(settings, &settings.store, ID, &mut io::empty(), &mut output).unwrap();
+        let reply: serde_json::Value = raw_image::read_frame(&mut output.as_slice()).unwrap();
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().unwrap().contains("fenced"));
+    }
+
+    #[test]
+    fn fence_survives_unlock_and_blocks_stale_disk_until_rollback() {
+        let fixture = Fixture::new();
+        let settings = &fixture.0;
+        image(&new_file(&disk_path(settings, ID)).unwrap());
+        let jail_name = name(ID);
+        Fence {
+            settings,
+            transfer: &fixture.transfer(),
+            jail_name: &jail_name,
+        }
+        .fence()
+        .unwrap();
+        assert_fenced(settings);
+        let owner = DiskOwnership::lock(settings, ID).unwrap();
+        assert!(remove_local(&owner, || panic!("unresolved disk removal")).is_err());
+        drop(owner);
+        Fence {
+            settings,
+            transfer: &fixture.transfer(),
+            jail_name: &jail_name,
+        }
+        .clear_fence()
+        .unwrap();
+        require_unfenced(&DiskOwnership::lock(settings, ID).unwrap()).unwrap();
+    }
+
+    struct Probe<'a> {
+        settings: &'a Settings,
+        checked: bool,
+    }
+
+    impl MigrationStream for Probe<'_> {
+        async fn send(&mut self, frame: MigrateFrame) -> Result<(), TransportError> {
+            let disk = match frame {
+                MigrateFrame::HotStart { .. } => disk_path(self.settings, ID),
+                MigrateFrame::Ready => {
+                    local::directory(self.settings).join(format!(".ws-{ID}.hot"))
+                }
+                MigrateFrame::Failed {
+                    target_stopped: true,
+                    ..
+                } if self.checked => return Ok(()),
+                _ => panic!("unexpected frame {frame:?}"),
+            };
+            assert_eq!(ID[4..6], NEIGHBOUR[4..6]);
+            // Fail immediately on a leaked shard before exercising blocking lock().
+            drop(DiskOwnership::lock_with(self.settings, NEIGHBOUR, true).unwrap());
+            drop(DiskOwnership::lock(self.settings, NEIGHBOUR).unwrap());
+            assert!(DiskOwnership::lock_with(self.settings, ID, true).is_err());
+            assert!(read_file(&disk).unwrap().try_lock().is_err());
+            assert!(
+                lock_jail_with(
+                    &self.settings.jail(&name(ID)),
+                    rustix::fs::FlockOperation::NonBlockingLockExclusive
+                )
+                .unwrap()
+                .is_none()
+            );
+            self.checked = true;
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> Result<MigrateFrame, TransportError> {
+            Ok(MigrateFrame::Failed {
+                message: "fixture refusal".into(),
+                target_stopped: true,
+            })
+        }
+    }
+
+    #[test]
+    fn active_hot_send_releases_shard_but_excludes_same_workspace() {
+        let fixture = Fixture::new();
+        let settings = &fixture.0;
+        let root = fixture.source();
+        fs::write(
+            network_path(root.parent().unwrap()),
+            network().address.to_string(),
+        )
+        .unwrap();
+        let server = api(
+            &root,
+            &[
+                ("GET / ", r#"{"state":"Running"}"#),
+                ("GET /machine-config ", r#"{"mem_size_mib":1}"#),
+                ("GET / ", r#"{"state":"Running"}"#),
+            ],
+        );
+        let mut probe = Probe {
+            settings,
+            checked: false,
+        };
+        let result = run(send_running(settings, ID, false, &mut probe)).unwrap();
+        assert!(probe.checked && result.is_err());
+        server.join().unwrap();
+        drop(DiskOwnership::lock(settings, ID).unwrap());
+    }
+
+    #[test]
+    fn active_hot_receive_releases_shard_and_cleans_up_after_refusal() {
+        let fixture = Fixture::new();
+        let settings = &fixture.0;
+        let mut probe = Probe {
+            settings,
+            checked: false,
+        };
+        run(receive_authorized(
+            settings,
+            &settings.store,
+            DiskOwnership::lock(settings, ID).unwrap(),
+            admission(),
+            &request(),
+            &mut probe,
+        ))
+        .unwrap();
+        assert!(probe.checked);
+        assert!(!settings.jail(&name(ID)).exists());
+        assert_eq!(fs::read_dir(local::directory(settings)).unwrap().count(), 0);
+        drop(DiskOwnership::lock(settings, ID).unwrap());
+    }
+
+    #[test]
+    fn incoming_publication_and_abort_remove_only_owned_files() {
+        let fixture = Fixture::new();
+        let settings = &fixture.0;
+        let transfer = fixture.transfer();
+        let (root, _lock) = new_jail(settings, MARK, &name(ID)).unwrap();
+        let stage = local::directory(settings).join("stage");
+        let disk = new_file(&stage).unwrap();
+        disk.try_lock().unwrap();
+        image(&disk);
+        let mut target = Incoming {
+            settings,
+            id: ID,
+            transfer: &transfer,
+            cgroups: &settings.store,
+            admission: admission(),
+            vm: Firecracker {
+                root,
+                network_overrides: vec![],
+            },
+            disk: &disk,
+            disk_stage: &stage,
+            published: false,
+            memory_mib: 1,
+        };
+        let path = disk_path(settings, ID);
+        fs::write(&path, b"existing").unwrap();
+        assert!(target.publish().is_err());
+        assert!(!target.published);
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(target.publish().unwrap(), path);
+        assert!(!stage.exists() && target.published);
+        assert!(read_file(&path).unwrap().try_lock().is_err());
+        assert!(DiskOwnership::lock_with(settings, NEIGHBOUR, true).is_ok());
+        target.abort().unwrap();
+        assert!(!target.published && !path.exists() && !settings.jail(&name(ID)).exists());
+    }
+
+    #[test]
+    fn interrupted_resume_only_clears_after_authorization_and_running_check() {
+        let fixture = Fixture::new();
+        let settings = &fixture.0;
+        let root = fixture.source();
+        let marker = DiskOwnership::lock(settings, ID).unwrap().marker;
+        let mark = marker.with_extension("moved");
+        write_durable_mark(&mark, ACTIVATED).unwrap();
+        let server = api(
+            &root,
+            &[
+                ("GET / ", r#"{"state":"Running"}"#),
+                ("GET / ", r#"{"state":"Paused"}"#),
+                ("PATCH /vm ", ""),
+                ("GET / ", "{}"),
+                ("GET / ", r#"{"state":"Running"}"#),
+            ],
+        );
+        let resume = || resolve(settings, &settings.store, ID, Resolution::ResumeSource);
+        assert!(resume().is_err());
+        assert_eq!(fs::read_to_string(&mark).unwrap(), ACTIVATED);
+        assert!(resume().is_err());
+        assert_eq!(fs::read_to_string(&mark).unwrap(), RESUMING);
+        assert_fenced(settings);
+        assert!(resume().unwrap().contains("running"));
+        assert!(absent(&mark).unwrap());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_paused_source_audits_resume_and_retirement() {
+        for action in [Resolution::RetireSource, Resolution::ResumeSource] {
+            let fixture = Fixture::new();
+            let settings = &fixture.0;
+            let root = fixture.source();
+            assert!(resolve(settings, &settings.store, ID, action).is_err());
+            let marker = DiskOwnership::lock(settings, ID).unwrap().marker;
+            write_durable_mark(&marker.with_extension("moved"), ACTIVATED).unwrap();
+            let server = api(
+                &root,
+                match action {
+                    Resolution::RetireSource => &[("GET / ", r#"{"state":"Paused"}"#)],
+                    Resolution::ResumeSource => &[
+                        ("GET / ", r#"{"state":"Paused"}"#),
+                        ("PATCH /vm ", ""),
+                        ("GET / ", r#"{"state":"Running"}"#),
+                    ],
+                },
+            );
+            let reply = resolve(settings, &settings.store, ID, action).unwrap();
+            server.join().unwrap();
+            let audit = fs::read_to_string(marker.with_extension("resolutions")).unwrap();
+            assert!(audit.contains("requested") && audit.contains("completed"));
+            assert!(audit.contains(action.argument()));
+            match action {
+                Resolution::ResumeSource => {
+                    assert!(reply.contains("running") && root.exists());
+                    require_unfenced(&DiskOwnership::lock(settings, ID).unwrap()).unwrap();
+                }
+                Resolution::RetireSource => {
+                    assert!(reply.contains("stopped") && !root.exists());
+                    assert_fenced(settings);
+                    assert!(
+                        resolve(settings, &settings.store, ID, Resolution::ResumeSource)
+                            .unwrap_err()
+                            .contains("target resumed")
+                    );
+                    let owner = DiskOwnership::lock(settings, ID).unwrap();
+                    assert!(remove_local(&owner, || Err("removal failed".into())).is_err());
+                    assert!(require_unfenced(&owner).is_err());
+                    remove_local(&owner, || remove_mark(&disk_path(settings, ID))).unwrap();
+                    require_unfenced(&owner).unwrap();
+                    local::refuse_existing(settings, ID).unwrap();
+                    local::create(settings, ID).unwrap();
+                    require_unfenced(&owner).unwrap();
+                }
+            }
+        }
+    }
 }

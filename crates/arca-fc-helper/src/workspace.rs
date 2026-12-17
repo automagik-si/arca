@@ -16,10 +16,29 @@ pub const WORKSPACE_GATEWAY: Ipv4Addr = Ipv4Addr::new(169, 254, 1, 1);
 const POOL: &str = "incus";
 const NAMESPACE: &str = "arca-workspaces";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    RetireSource,
+    ResumeSource,
+}
+
+impl Resolution {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::RetireSource => "retire-source",
+            Self::ResumeSource => "resume-source",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCommand {
     ReceiveImage,
     ExportDisk(String),
+    HotResolve {
+        id: String,
+        action: Resolution,
+    },
     HotSend {
         id: String,
         precopy: bool,
@@ -176,6 +195,14 @@ impl WorkspaceCommand {
         Ok(match words {
             ["receive-image"] => Self::ReceiveImage,
             ["export-disk", name] => Self::ExportDisk(id(name)?),
+            ["hot-resolve", name, action] => Self::HotResolve {
+                id: id(name)?,
+                action: match *action {
+                    "retire-source" => Resolution::RetireSource,
+                    "resume-source" => Resolution::ResumeSource,
+                    _ => return Err("invalid migration resolution".into()),
+                },
+            },
             ["hot-send", name] => Self::HotSend {
                 id: id(name)?,
                 precopy: true,
@@ -304,6 +331,9 @@ impl WorkspaceCommand {
         match self {
             Self::ReceiveImage => vec!["receive-image".into()],
             Self::ExportDisk(id) => args("export-disk", id),
+            Self::HotResolve { id, action } => {
+                vec!["hot-resolve".into(), id.clone(), action.argument().into()]
+            }
             Self::HotSend { id, precopy } => {
                 let mut words = args("hot-send", id);
                 if !precopy {
@@ -959,8 +989,10 @@ impl DiskOwnership {
         } else {
             lock.lock().map_err(|error| error.to_string())?;
         }
+        let marker = dir.join(id);
+        migration::check_transfer(&marker)?;
         Ok(Self {
-            marker: dir.join(id),
+            marker,
             _lock: FileLock(lock),
         })
     }
@@ -1067,8 +1099,8 @@ fn boot_local(
     mib: Option<u64>,
 ) -> Result<String, String> {
     let ownership = DiskOwnership::lock(settings, id)?;
-    ownership.require_local(id)?;
     migration::require_unfenced(&ownership)?;
+    ownership.require_local(id)?;
     let disk = local::Disk::for_boot(settings, id, rootfs.is_none())?
         .ok_or("workspace disk is missing")?;
     let jail_name = name(id);
@@ -1377,6 +1409,7 @@ fn export_disk(
         validate_id(id)?;
         // Boot, Clean and Remove take the same ownership lock before changing the jail or disk.
         let owner = DiskOwnership::lock_with(settings, id, true)?;
+        migration::require_unfenced(&owner)?;
         let name = name(id);
         let group = cgroup(cgroups, &name);
         match fs::symlink_metadata(&group) {
@@ -1443,6 +1476,9 @@ pub fn execute(
         )
         .map(|()| String::new())
         .map_err(|e| e.to_string()),
+        WorkspaceCommand::HotResolve { id, action } => {
+            migration::resolve(settings, cgroups, id, *action)
+        }
         WorkspaceCommand::HotSend { id, precopy } => migration::send(settings, id, *precopy),
         WorkspaceCommand::HotReceive { id, peer } => migration::receive(settings, id, peer),
         WorkspaceCommand::HotPrepare {
@@ -1464,6 +1500,7 @@ pub fn execute(
         WorkspaceCommand::Console(id) => serial::read(settings, id),
         WorkspaceCommand::AdoptImage { id, image, bytes } => {
             let owner = DiskOwnership::lock(settings, id)?;
+            migration::require_unfenced(&owner)?;
             owner.require_local(id)?;
             local::adopt(settings, id, image, *bytes).map_err(|e| e.to_string())?;
             Ok(String::new())
@@ -1478,6 +1515,7 @@ pub fn execute(
         WorkspaceCommand::Create(id, storage) => {
             let ownership = DiskOwnership::lock(settings, id)?;
             if *storage == WorkspaceStorage::Local {
+                migration::require_unfenced(&ownership)?;
                 ownership.require_local(id)?;
                 local::create(settings, id)?;
                 return Ok(String::new());
@@ -1591,7 +1629,7 @@ pub fn execute(
                 ownership.require_local(id)?;
                 clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
                 if matches!(command, WorkspaceCommand::Remove(..)) {
-                    local::remove(settings, id)?;
+                    migration::remove_local(&ownership, || local::remove(settings, id))?;
                     serial::remove(settings, id)?;
                 } else if let Some(disk) = local::Disk::open(settings, id, None)? {
                     disk.restore()?;
