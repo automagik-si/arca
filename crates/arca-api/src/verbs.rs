@@ -177,7 +177,7 @@ macro_rules! on_node {
     }};
 }
 
-static VERBS: [Verb; 132] = [
+static VERBS: [Verb; 133] = [
     Verb {
         name: "arca_status",
         summary: "Node status: the API version, the node id, the mode, the uptime, whether Incus answers and the last applied sequence number.",
@@ -1805,7 +1805,7 @@ static VERBS: [Verb; 132] = [
     },
     Verb {
         name: "os_update",
-        summary: "The node's OS update state: the version, channel, check frequency, automatic updates, the last check and update, and the OS's own error kind and update-key trust. Read every 5 minutes; known is false on a node that is not Arca OS.",
+        summary: "The node's OS update state: the version, channel, check frequency, automatic updates, available/pending/previous/failed versions, health-bake progress, owner-action status, the last check and update, and the OS's own error kind and update-key trust. Read every 5 minutes; known is false on a node that is not Arca OS.",
         class: VerbClass::L,
         min_scope: Scope::Viewer,
         writes: false,
@@ -1816,6 +1816,21 @@ static VERBS: [Verb; 132] = [
         cut: no_cut,
         params: on_node!(os_update_params),
         result: os_update_result,
+        target: Target::Node,
+    },
+    Verb {
+        name: "os_update_apply",
+        summary: "Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as an action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. reboot and rollback require the passkey card.",
+        class: VerbClass::L,
+        min_scope: Scope::Doctor,
+        writes: true,
+        destructive: true,
+        untrusted: true,
+        output_key: None,
+        summary_text: summary_os_update_apply,
+        cut: no_cut,
+        params: os_update_apply_params,
+        result: os_update_apply_result,
         target: Target::Node,
     },
     Verb {
@@ -5009,16 +5024,37 @@ pub fn summary_status(v: &Value) -> String {
     )
 }
 
-/// A short line for a successful `os_update`: the version and channel, or that the node reports no update state.
+/// A short line for a successful `os_update`: the version and channel, plus pending/available/bake/needs-owner hints.
 pub fn summary_os_update(v: &Value) -> String {
     if v["known"].as_bool() != Some(true) {
         return "this node does not report update state".to_string();
     }
-    format!(
+    let mut line = format!(
         "OS {} on channel {}",
         v["version"].as_str().unwrap_or("unknown"),
         v["channel"].as_str().unwrap_or("unknown")
-    )
+    );
+    if v["needsReboot"].as_bool() == Some(true)
+        && let Some(pending) = v["pendingVersion"].as_str()
+    {
+        line.push_str(&format!(", pending {pending} (needs reboot)"));
+    } else if v["updateAvailable"].as_bool() == Some(true)
+        && let Some(available) = v["availableVersion"].as_str()
+    {
+        line.push_str(&format!(", update {available} available"));
+    }
+    if let Some(baking) = v.pointer("/bake/version").and_then(Value::as_str) {
+        line.push_str(&format!(", baking {baking}"));
+    }
+    if let Some(needs_owner) = v["needsOwner"].as_str() {
+        line.push_str(&format!(", needs owner: {needs_owner}"));
+    }
+    line
+}
+
+/// A short line for a successful `os_update_apply`: the handler's own sentence.
+pub fn summary_os_update_apply(v: &Value) -> String {
+    v["message"].as_str().unwrap_or("done").to_string()
 }
 
 /// A short line for a successful `node_metrics`.
@@ -5273,6 +5309,7 @@ fn not_confirmed(name: &str) -> String {
         "deploy_remove" => "nothing was removed",
         "function_remove" => "nothing was removed",
         "github_disconnect" | "github_link" => "nothing was disconnected",
+        "os_update_apply" => "nothing was applied",
         "instance_import_undo" => "nothing was removed",
         "instance_move" => "nothing was moved",
         _ => "nothing was deleted",
@@ -5521,6 +5558,92 @@ fn os_update_result() -> Value {
                 ("escalated", true, nullable(boolean())),
             ])),
         ),
+        ("availableVersion", true, text()),
+        ("updateAvailable", true, nullable(boolean())),
+        ("needsOwner", true, text()),
+        (
+            "failedVersions",
+            true,
+            json!({ "type": ["object", "null"], "additionalProperties": { "type": "string" } }),
+        ),
+        (
+            "bake",
+            true,
+            nullable(result(vec![
+                ("version", true, text()),
+                ("previous", true, text()),
+                ("started", true, text()),
+                ("boots", true, nullable(at_least(0))),
+                ("passes", true, nullable(at_least(0))),
+                ("strikes", true, nullable(at_least(0))),
+                ("rollback", true, nullable(boolean())),
+                ("lastFailure", true, text()),
+            ])),
+        ),
+    ])
+}
+
+fn os_version_schema(description: &str) -> Value {
+    json!({
+        "description": description,
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9._+-]{1,64}$",
+        "type": "string"
+    })
+}
+
+fn os_update_apply_params() -> Value {
+    with_confirm(params(vec![
+        (
+            "step",
+            true,
+            json!({
+                "description": "The OS update operation to run: stage (fetch, verify, and stage an OS-only update into the inactive slot), reboot (reboot into the staged pendingVersion), rollback (reboot into previousVersion), or retry (clear a failed version and re-check).",
+                "enum": ["stage", "reboot", "rollback", "retry"],
+                "type": "string"
+            }),
+        ),
+        (
+            "version",
+            false,
+            os_version_schema(
+                "For retry: the failed OS version to clear and re-check. Omitted for other steps.",
+            ),
+        ),
+        (
+            "currentVersion",
+            false,
+            os_version_schema("The running OS version observed when the proposal was made."),
+        ),
+        (
+            "targetVersion",
+            false,
+            os_version_schema(
+                "The target OS version bound by the proposal (pendingVersion for reboot, previousVersion for rollback, version for retry).",
+            ),
+        ),
+        ("approval", true, approval_schema()),
+    ]))
+}
+
+fn os_update_apply_result() -> Value {
+    result(vec![
+        (
+            "step",
+            true,
+            one_of(&["stage", "reboot", "rollback", "retry"]),
+        ),
+        ("currentVersion", true, nullable(string())),
+        ("targetVersion", true, nullable(string())),
+        (
+            "nextBootVersion",
+            true,
+            nullable_enum(&["newest", "oldest", "current"]),
+        ),
+        ("rebootInitiated", true, boolean()),
+        ("state", true, nullable(os_update_result())),
+        ("message", true, string()),
     ])
 }
 
@@ -5934,7 +6057,7 @@ fn plan_list_result() -> Value {
 }
 
 /// The verbs an action proposal may name. The list is closed here and checked by the handler again.
-pub(crate) const ACTION_NAMES: [&str; 41] = [
+pub(crate) const ACTION_NAMES: [&str; 42] = [
     "reach_connect",
     "reach_disconnect",
     "group_create",
@@ -5976,6 +6099,7 @@ pub(crate) const ACTION_NAMES: [&str; 41] = [
     "instance_import",
     "instance_import_undo",
     "github_link",
+    "os_update_apply",
 ];
 
 /// A plan or action proposal id: a delete plan's 64 hex digits, or an action proposal's `act-` and twelve.
@@ -5999,7 +6123,7 @@ fn action_propose_params() -> Value {
 /// removed or overwritten before the action's own check runs (the GPU verbs from the instance, storage_add from the
 /// disk survey, the snapshot verbs from the source or the snapshot). A branch takes any value for them, as the door did
 /// before it held `args` to a branch, and says so.
-pub const KERNEL_FILLED: [(&str, &[&str]); 11] = [
+pub const KERNEL_FILLED: [(&str, &[&str]); 12] = [
     (
         "tenant_image_import",
         &["project", "tenantIncarnation", "properties", "destination"],
@@ -6043,6 +6167,7 @@ pub const KERNEL_FILLED: [(&str, &[&str]); 11] = [
         ],
     ),
     ("snapshot_delete", &["kind", "pool", "source"]),
+    ("os_update_apply", &["currentVersion", "targetVersion"]),
 ];
 
 /// What a branch says of a field in [`KERNEL_FILLED`].
@@ -6057,7 +6182,7 @@ pub fn kernel_filled(action: &str) -> &'static [&'static str] {
 }
 
 /// One `args` of each action, as an assistant proposes it: the fields it must name, and no field in [`KERNEL_FILLED`].
-const ACTION_EXAMPLES: [(&str, &str); 41] = [
+const ACTION_EXAMPLES: [(&str, &str); 42] = [
     ("reach_connect", r#"{"kind":"tailscale"}"#),
     ("reach_disconnect", r#"{"name":"node-ts"}"#),
     ("service_create", r#"{"name":"nats","template":"nats"}"#),
@@ -6141,6 +6266,7 @@ const ACTION_EXAMPLES: [(&str, &str); 41] = [
         "github_link",
         r#"{"step":"begin","origin":"https://page.example.com","org":"acme","purpose":"runners","labelSets":[["self-hosted","linux"]]}"#,
     ),
+    ("os_update_apply", r#"{"step":"stage"}"#),
 ];
 
 /// The schema keyword that tells the door's check which branch of an `anyOf` a value is held to: the one whose `title`

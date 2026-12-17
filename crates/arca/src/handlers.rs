@@ -1640,6 +1640,35 @@ pub fn plan_handlers_versioned(
     node: Option<Arc<NodeConfig>>,
     versions: Arc<crate::image_version::VersionLookup>,
 ) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
+    plan_handlers_with_os_update(
+        kernel,
+        clock,
+        postgres_image,
+        gpu,
+        storage,
+        lifecycle,
+        actions,
+        node,
+        versions,
+        None,
+    )
+}
+
+/// The plan handlers of [`plan_handlers_versioned`], wired with the node's shared [`OsUpdatePublished`] cache so
+/// approved non-reboot `os_update_apply` steps refresh `os_update` immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_handlers_with_os_update(
+    kernel: Arc<Mutex<Kernel>>,
+    clock: Clock,
+    postgres_image: Option<String>,
+    gpu: Option<Arc<dyn GpuBackend>>,
+    storage: Option<Arc<crate::storage::Storage>>,
+    lifecycle: Option<Arc<crate::lifecycle::InstanceLifecycle>>,
+    actions: ActionSlot,
+    node: Option<Arc<NodeConfig>>,
+    versions: Arc<crate::image_version::VersionLookup>,
+    os_update_published: Option<OsUpdatePublished>,
+) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
     let incus_absent = node.as_ref().is_some_and(|node| node.incus.is_none());
     let rate = Arc::new(ProposalRateLimiter::default());
     let instance_handlers =
@@ -1667,12 +1696,28 @@ pub fn plan_handlers_versioned(
         || std::path::PathBuf::from(arca_hostnet::SOCKET_FILE),
         |node| node.host_network.socket.clone(),
     );
+    let os_update_client: Option<Arc<dyn arca_incus::IncusOsUpdate>> = node
+        .as_ref()
+        .and_then(|node| node.incus.as_ref())
+        .map(|incus| {
+            Arc::new(arca_incus::UnixOsUpdate::new(incus.socket.clone()))
+                as Arc<dyn arca_incus::IncusOsUpdate>
+        });
     vec![
         (
             "host_network_restore",
             Arc::new(crate::host_network::HostNetworkRestore {
                 kernel: Arc::clone(&kernel),
                 socket: host_network_socket,
+            }) as Arc<dyn ToolHandler>,
+        ),
+        (
+            "os_update_apply",
+            Arc::new(crate::os_update::OsUpdateApply {
+                kernel: Arc::clone(&kernel),
+                clock: Arc::clone(&clock),
+                client: os_update_client.clone(),
+                published: os_update_published,
             }) as Arc<dyn ToolHandler>,
         ),
         (
@@ -1694,6 +1739,7 @@ pub fn plan_handlers_versioned(
                 node,
                 lifecycle,
                 versions,
+                os_update: os_update_client,
             }) as Arc<dyn ToolHandler>,
         ),
         ("storage_add", storage_add),
@@ -1925,6 +1971,8 @@ struct ActionPropose {
     lifecycle: Option<Arc<crate::lifecycle::InstanceLifecycle>>,
     /// The version lookup the cards of a create or an update at a digest share ([`crate::image_version`]).
     versions: Arc<crate::image_version::VersionLookup>,
+    /// Live incus-osd OS update client, when this node has an Incus socket.
+    os_update: Option<Arc<dyn arca_incus::IncusOsUpdate>>,
 }
 
 impl ActionPropose {
@@ -2288,6 +2336,11 @@ impl ToolHandler for ActionPropose {
             let entries = lock(&self.kernel)?.entries().to_vec();
             function_handlers::check_function_remove(&entries, &payload)?;
             payload
+        } else if action == ActionKind::OsUpdateApply {
+            let Some(client) = &self.os_update else {
+                return Err(substrate_absent(name));
+            };
+            crate::os_update::enrich_proposal(client.as_ref(), &payload, now)?
         } else {
             payload
         };
@@ -3558,6 +3611,7 @@ impl ActionExecutor {
                 | "instance_move"
                 | "instance_move_finish"
                 | "github_link"
+                | "os_update_apply"
         ) {
             call["approval"] = json!(grant);
         }

@@ -199,6 +199,8 @@ pub enum ArcaAction {
     InstanceImportUndo,
     /// Begins a GitHub App connection on this node, or disconnects one (`github_link`), from its approval host's page.
     GithubLink,
+    /// Stages, retries, reboots into, or rolls back an Arca OS A/B update (`os_update_apply`).
+    OsUpdateApply,
 }
 
 impl ArcaAction {
@@ -276,6 +278,7 @@ impl ArcaAction {
             Self::InstanceImport => "instance_import",
             Self::InstanceImportUndo => "instance_import_undo",
             Self::GithubLink => "github_link",
+            Self::OsUpdateApply => "os_update_apply",
         }
     }
 
@@ -338,6 +341,7 @@ impl ArcaAction {
             "instance_import" => Some(Self::InstanceImport),
             "instance_import_undo" => Some(Self::InstanceImportUndo),
             "github_link" => Some(Self::GithubLink),
+            "os_update_apply" => Some(Self::OsUpdateApply),
             _ => None,
         }
     }

@@ -440,6 +440,11 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 "step": "begin", "origin": "https://page.example.com", "org": "acme",
                 "purpose": "runners", "labelSets": [["self-hosted", "linux"], ["gpu"]],
             }),
+            ActionKind::OsUpdateApply => json!({
+                "step": "reboot",
+                "currentVersion": "202611010000",
+                "targetVersion": "202611080000",
+            }),
         }
     }
 
@@ -1077,6 +1082,23 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             assert_eq!(
                 action.summary(&prepared),
                 "Connect the GitHub organisation acme's Actions runners to this node with Arca's App"
+            );
+            continue;
+        }
+        if action == ActionKind::OsUpdateApply {
+            let shown: Vec<(&str, &str)> = details
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(shown[0], ("Step", "reboot"));
+            assert_eq!(shown[1], ("Current OS version", "202611010000"));
+            assert_eq!(shown[2], ("Staged OS version", "202611080000"));
+            assert_eq!(shown[3].0, "Effect");
+            assert!(action.erases(&prepared));
+            assert!(
+                action
+                    .summary(&prepared)
+                    .contains("Reboot this node into staged Arca OS 202611080000")
             );
             continue;
         }

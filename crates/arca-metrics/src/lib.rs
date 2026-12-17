@@ -38,7 +38,10 @@ pub use mode::{
     HostMode, HostModeChoice, MODE_PROBE_TIMEOUT, ModeRetry, choose_host_mode,
     choose_host_mode_within,
 };
-pub use osd::{OsUpdate, OsdReading, UpdateMemory, UpdateTrust};
+pub use osd::{
+    OS_PATH, OsUpdate, OsdReading, UPDATE_PATH, UpdateBake, UpdateMemory, UpdateTrust,
+    plain_version, update_state,
+};
 pub use power::{
     ChipPower, ChipSensor, CpuPower, GpuCardPower, GpuPower, NO_CPU_COUNTER, NO_GPU_COUNTER,
     NOT_INCLUDED, PackagePower, Power,

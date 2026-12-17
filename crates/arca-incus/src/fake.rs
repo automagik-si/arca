@@ -214,6 +214,25 @@ pub struct FakeIncus {
 #[path = "fake_images.rs"]
 mod images;
 
+/// One POST sent to a fake incus-osd OS update endpoint (`:check`, `:retry`, or `:reboot`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsUpdateCall {
+    pub endpoint: String,
+    pub body: Value,
+}
+
+#[derive(Default)]
+struct OsUpdateFake {
+    os: Option<Value>,
+    update: Option<Value>,
+    after_check: Option<Value>,
+    after_retry: Option<Value>,
+    check_error: Option<(u16, String)>,
+    retry_error: Option<(u16, String)>,
+    reboot_error: Option<(u16, String)>,
+    calls: Vec<OsUpdateCall>,
+}
+
 struct Shared {
     service: Mutex<ServiceFake>,
     store: Mutex<Store>,
@@ -236,6 +255,8 @@ struct Shared {
     host_netmasks: Mutex<BTreeMap<IpAddr, u8>>,
     /// What `/os/1.0/system/network` answers, as incus-osd does on IncusOS; `None` answers 404, as any other host does.
     os_network: Mutex<Option<Value>>,
+    /// Fake incus-osd OS update state (`/os/1.0`, `/os/1.0/system/update`, `:check`, `:retry`, `:reboot`).
+    os_update: Mutex<OsUpdateFake>,
     operations_unreadable: AtomicBool,
     /// Reads the fake answers badly: each a path prefix, how many reads are left, and what happens to them.
     read_faults: Mutex<Vec<(String, u32, ReadFault)>>,
@@ -411,6 +432,16 @@ enum Route {
     HostInterfaceState(String),
     /// incus-osd's `/os/1.0/system/network`.
     OsNetwork,
+    /// incus-osd's `/os/1.0`.
+    OsRoot,
+    /// incus-osd's `/os/1.0/system/update`.
+    OsUpdate,
+    /// incus-osd's `/os/1.0/system/update/:check`.
+    OsUpdateCheck,
+    /// incus-osd's `/os/1.0/system/update/:retry`.
+    OsUpdateRetry,
+    /// incus-osd's `/os/1.0/system/:reboot`.
+    OsSystemReboot,
     PoolResources(String),
     PoolObject(String),
     /// A virtual machine's volume state, by its instance: Incus answers its total from the root device's size, else its own
@@ -455,6 +486,7 @@ impl Route {
             Route::InstanceSnapshots(_) => &["GET", "POST"],
             Route::InstanceBackups(_) => &["GET", "POST"],
             Route::VolumeSnapshots(_) => &["GET", "POST"],
+            Route::OsUpdateCheck | Route::OsUpdateRetry | Route::OsSystemReboot => &["POST"],
             _ => &["GET"],
         }
     }
@@ -542,6 +574,7 @@ impl Shared {
             lxc_split: Mutex::new(LxcSplit::default()),
             host_interfaces: Mutex::new(Vec::new()),
             os_network: Mutex::new(None),
+            os_update: Mutex::new(OsUpdateFake::default()),
             host_netmasks: Mutex::new(BTreeMap::new()),
             operations_unreadable: AtomicBool::new(false),
             read_faults: Mutex::new(Vec::new()),
@@ -856,6 +889,52 @@ impl FakeIncus {
     /// managed bridges, the only networks IncusOS lists there. Without it that path answers 404.
     pub fn set_os_network(&self, body: Value) {
         *lock(&self.shared.os_network) = Some(body);
+    }
+
+    /// Sets what `GET /os/1.0` answers, as incus-osd does on Arca OS. Without it that path answers 404.
+    pub fn set_os_document(&self, body: Value) {
+        lock(&self.shared.os_update).os = Some(body);
+    }
+
+    /// Sets what `GET /os/1.0/system/update` answers, and enables the fake `:check`, `:retry`, and `:reboot` endpoints.
+    /// Without it those paths answer 404, as on a non-Arca-OS Incus host.
+    pub fn set_os_update(&self, body: Value) {
+        lock(&self.shared.os_update).update = Some(body);
+    }
+
+    /// Clears the fake OS update document so `/os/1.0/system/update` and its mutations answer 404 again.
+    pub fn clear_os_update(&self) {
+        lock(&self.shared.os_update).update = None;
+    }
+
+    /// Replaces the `/os/1.0/system/update` document with `body` after a successful `POST /os/1.0/system/update/:check`.
+    pub fn set_os_update_after_check(&self, body: Value) {
+        lock(&self.shared.os_update).after_check = Some(body);
+    }
+
+    /// Replaces the `/os/1.0/system/update` document with `body` after a successful `POST /os/1.0/system/update/:retry`.
+    pub fn set_os_update_after_retry(&self, body: Value) {
+        lock(&self.shared.os_update).after_retry = Some(body);
+    }
+
+    /// Forces `POST /os/1.0/system/update/:check` to answer with an error envelope.
+    pub fn fail_os_update_check(&self, code: u16, message: impl Into<String>) {
+        lock(&self.shared.os_update).check_error = Some((code, message.into()));
+    }
+
+    /// Forces `POST /os/1.0/system/update/:retry` to answer with an error envelope.
+    pub fn fail_os_update_retry(&self, code: u16, message: impl Into<String>) {
+        lock(&self.shared.os_update).retry_error = Some((code, message.into()));
+    }
+
+    /// Forces `POST /os/1.0/system/:reboot` to answer with an error envelope.
+    pub fn fail_os_system_reboot(&self, code: u16, message: impl Into<String>) {
+        lock(&self.shared.os_update).reboot_error = Some((code, message.into()));
+    }
+
+    /// Returns all recorded POST calls to the fake incus-osd update/reboot endpoints, in order.
+    pub fn os_update_calls(&self) -> Vec<OsUpdateCall> {
+        lock(&self.shared.os_update).calls.clone()
     }
 
     /// Gives a host address its prefix length: the fake then answers it as `netmask` in the interface's state, as Incus
@@ -1894,8 +1973,16 @@ fn hold_wait(shared: &Shared, id: &str, target: &str) {
 /// The route for a target, or `None` when no route serves it.
 fn parse(target: &str) -> Option<Route> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    if path == "/os/1.0/system/network" && query.is_empty() {
-        return Some(Route::OsNetwork);
+    if query.is_empty() {
+        match path {
+            "/os/1.0/system/network" => return Some(Route::OsNetwork),
+            "/os/1.0" => return Some(Route::OsRoot),
+            "/os/1.0/system/update" => return Some(Route::OsUpdate),
+            "/os/1.0/system/update/:check" => return Some(Route::OsUpdateCheck),
+            "/os/1.0/system/update/:retry" => return Some(Route::OsUpdateRetry),
+            "/os/1.0/system/:reboot" => return Some(Route::OsSystemReboot),
+            _ => {}
+        }
     }
     let rest = path.strip_prefix("/1.0")?;
     let segments: Vec<&str> = if rest.is_empty() {
@@ -2151,6 +2238,117 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
             Some(body) => sync(body),
             None => (404, String::new(), error_envelope(404, "not found")),
         },
+        ("GET", Route::OsRoot) => match lock(&shared.os_update).os.clone() {
+            Some(body) => sync(body),
+            None => (404, String::new(), error_envelope(404, "not found")),
+        },
+        ("GET", Route::OsUpdate) => match lock(&shared.os_update).update.clone() {
+            Some(body) => sync(body),
+            None => (404, String::new(), error_envelope(404, "not found")),
+        },
+        ("POST", Route::OsUpdateCheck) => {
+            let mut os = lock(&shared.os_update);
+            if os.update.is_none() {
+                return (404, String::new(), error_envelope(404, "not found"));
+            }
+            let body = if request.body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice::<Value>(&request.body) {
+                    Ok(v) if v.is_object() => v,
+                    _ => return (400, String::new(), error_envelope(400, "invalid JSON body")),
+                }
+            };
+            os.calls.push(OsUpdateCall {
+                endpoint: crate::os_update::UPDATE_CHECK_PATH.to_string(),
+                body,
+            });
+            if let Some((code, msg)) = os.check_error.clone() {
+                return (code, String::new(), error_envelope(code, &msg));
+            }
+            if let Some(next) = os.after_check.clone() {
+                os.update = Some(next);
+            }
+            sync(json!({}))
+        }
+        ("POST", Route::OsUpdateRetry) => {
+            let mut os = lock(&shared.os_update);
+            if os.update.is_none() {
+                return (404, String::new(), error_envelope(404, "not found"));
+            }
+            let body = match serde_json::from_slice::<Value>(&request.body) {
+                Ok(v) if v.is_object() => v,
+                _ => return (400, String::new(), error_envelope(400, "invalid JSON body")),
+            };
+            let version = match body.get("version").and_then(Value::as_str) {
+                Some(v) if !v.is_empty() => v.to_string(),
+                _ => {
+                    return (
+                        400,
+                        String::new(),
+                        error_envelope(400, "version is required"),
+                    );
+                }
+            };
+            os.calls.push(OsUpdateCall {
+                endpoint: crate::os_update::UPDATE_RETRY_PATH.to_string(),
+                body,
+            });
+            if let Some((code, msg)) = os.retry_error.clone() {
+                return (code, String::new(), error_envelope(code, &msg));
+            }
+            if let Some(next) = os.after_retry.clone() {
+                os.update = Some(next);
+            } else if let Some(update) = os.update.as_mut() {
+                let removed = update
+                    .pointer_mut("/state/health/failed_versions")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|map| map.remove(&version))
+                    .is_some();
+                if !removed {
+                    return (
+                        400,
+                        String::new(),
+                        error_envelope(400, "version is not marked failed"),
+                    );
+                }
+            }
+            sync(json!({}))
+        }
+        ("POST", Route::OsSystemReboot) => {
+            let mut os = lock(&shared.os_update);
+            if os.update.is_none() {
+                return (404, String::new(), error_envelope(404, "not found"));
+            }
+            let body = if request.body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice::<Value>(&request.body) {
+                    Ok(v) if v.is_object() => v,
+                    _ => return (400, String::new(), error_envelope(400, "invalid JSON body")),
+                }
+            };
+            if let Some(next_boot) = body.get("next_boot_version") {
+                match next_boot.as_str() {
+                    Some("" | "newest" | "oldest" | "current") => {}
+                    _ => {
+                        return (
+                            400,
+                            String::new(),
+                            error_envelope(400, "invalid next_boot_version"),
+                        );
+                    }
+                }
+            }
+            os.calls.push(OsUpdateCall {
+                endpoint: crate::os_update::SYSTEM_REBOOT_PATH.to_string(),
+                body,
+            });
+            if let Some((code, msg)) = os.reboot_error.clone() {
+                return (code, String::new(), error_envelope(code, &msg));
+            }
+            sync(json!({}))
+        }
         ("GET", Route::HostInterfaceState(name)) => {
             let interfaces = lock(&shared.host_interfaces);
             match interfaces.iter().find(|(listed, _)| *listed == name) {

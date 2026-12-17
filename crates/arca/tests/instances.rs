@@ -22,6 +22,8 @@ mod instance_move;
 mod instance_move_live;
 #[path = "instances/instance_move_preflight.rs"]
 mod instance_move_preflight;
+#[path = "instances/os_update.rs"]
+mod os_update;
 #[path = "instances/services_bridged.rs"]
 mod services_bridged;
 #[path = "instances/snapshot_real_incus.rs"]

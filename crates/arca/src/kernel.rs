@@ -858,6 +858,24 @@ impl Kernel {
         })
     }
 
+    /// Returns whether an active one-shot grant matches `action`, `args`, and `token`, without consuming it.
+    pub fn has_action_grant(&self, action: &str, args: &Value, token: &str) -> bool {
+        let mut bare = args.clone();
+        if let Some(object) = bare.as_object_mut() {
+            object.remove("approval");
+        }
+        let Some(digest) = action_args_digest(action, &bare) else {
+            return false;
+        };
+        let passkey = ActionKind::from_name(action).is_some_and(|kind| kind.needs_passkey(&bare));
+        self.action_grants.iter().any(|grant| {
+            grant.token == token
+                && grant.action == action
+                && grant.args_digest == digest
+                && (grant.passkey || !passkey)
+        })
+    }
+
     /// Consumes the one-shot grant that lets an approved action's own handler skip its inline approval. The handler's
     /// arguments may still carry the grant under `approval`; that key is not part of the digest. A call whose arguments
     /// need the owner's passkey ([`ActionKind::needs_passkey`]) consumes only a grant the passkey armed.

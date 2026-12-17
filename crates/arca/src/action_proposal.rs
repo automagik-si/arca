@@ -95,6 +95,7 @@ pub enum ActionKind {
     InstanceImport,
     InstanceImportUndo,
     GithubLink,
+    OsUpdateApply,
 }
 
 /// `text` as one line of a card: control characters become spaces, and past `max` characters it ends in an ellipsis.
@@ -154,7 +155,7 @@ fn setting_words(value: &Value) -> String {
 
 impl ActionKind {
     /// Every allowed action, in the order the table documents them.
-    pub const ALL: [ActionKind; 41] = [
+    pub const ALL: [ActionKind; 42] = [
         Self::ServiceCreate,
         Self::ServiceRemove,
         Self::GroupCreate,
@@ -196,6 +197,7 @@ impl ActionKind {
         Self::InstanceImport,
         Self::InstanceImportUndo,
         Self::GithubLink,
+        Self::OsUpdateApply,
     ];
 
     /// How the owner undoes this action once it has run, in the owner's words: the card says it beside what the action
@@ -287,6 +289,9 @@ impl ActionKind {
             Self::GithubLink => {
                 "Nothing is made until you create the App on GitHub. Once it is, disconnect it on Arca's GitHub page, and delete the App in the organisation's settings on GitHub."
             }
+            Self::OsUpdateApply => {
+                "Staging writes only to the inactive slot and does not reboot the node. Nothing changes until a separate reboot is approved."
+            }
         }
     }
 
@@ -295,6 +300,9 @@ impl ActionKind {
     pub fn undo_words_for(self, args: &Value) -> &'static str {
         if self == Self::GithubLink && args["step"] == "disconnect" {
             return "It cannot be undone: this node deletes the connection's key and forgets its runners. To connect the organisation again, start again from Arca's GitHub page.";
+        }
+        if self == Self::OsUpdateApply {
+            return crate::os_update::undo_words_for(args);
         }
         if self == Self::ServiceUpdate && args.get("settings").is_some() {
             return "Propose another settings update to restore previous values or choose a different supported value for a newly added setting.";
@@ -335,6 +343,7 @@ impl ActionKind {
                 Self::ReachDisconnect | Self::InstanceImportUndo | Self::StorageAdd => true,
                 Self::ServiceUpdate => args.get("eraseData").and_then(Value::as_bool) == Some(true),
                 Self::GithubLink => args["step"] == "disconnect",
+                Self::OsUpdateApply => matches!(args["step"].as_str(), Some("reboot" | "rollback")),
                 _ => false,
             }
     }
@@ -407,6 +416,7 @@ impl ActionKind {
             Self::InstanceImport => "instance_import",
             Self::InstanceImportUndo => "instance_import_undo",
             Self::GithubLink => "github_link",
+            Self::OsUpdateApply => "os_update_apply",
         }
     }
 
@@ -676,6 +686,7 @@ impl ActionKind {
                 }
             }
             Self::GithubLink => args = crate::github_handlers::prepare_link(args)?,
+            Self::OsUpdateApply => args = crate::os_update::prepare_args(args)?,
             _ => {}
         }
         Ok(args)
@@ -1253,6 +1264,10 @@ impl ActionKind {
                 .into_iter()
                 .map(|(label, value)| row(label, &shown(&value, 400)))
                 .collect(),
+            Self::OsUpdateApply => crate::os_update::details(args)
+                .into_iter()
+                .map(|(label, value)| row(&label, &shown(&value, 400)))
+                .collect(),
             Self::InstanceImportUndo => vec![
                 row("Instance", text("name")),
                 row("Project", text("project")),
@@ -1546,6 +1561,7 @@ impl ActionKind {
                 text("project")
             ),
             Self::GithubLink => crate::github_handlers::link_summary(args),
+            Self::OsUpdateApply => crate::os_update::summary(args),
         };
         let says_service_access = self == Self::ServiceCreate
             || (self == Self::PostgresCreate && args.get("template").is_some());

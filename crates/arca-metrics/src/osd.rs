@@ -10,6 +10,8 @@
 //! check frequency, automatic flag, check and update times, the health versions, and the OS's own error kind and trust
 //! fields, passed through as the OS classified them. The raw `last_error` text is never read.
 
+use std::collections::BTreeMap;
+
 use arca_incus::{IncusError, IncusRead};
 use serde::Serialize;
 use serde_json::Value;
@@ -101,6 +103,16 @@ pub struct OsUpdate {
     pub last_error_kind: Option<String>,
     /// The update CA trust fields, `null` when the OS reports none of them.
     pub trust: Option<UpdateTrust>,
+    /// `state.available_version`: the channel's newest OS version from the last valid check.
+    pub available_version: Option<String>,
+    /// `state.update_available`: whether the last check found a newer OS version not yet applied.
+    pub update_available: Option<bool>,
+    /// `state.health.needs_owner`: set when automatic recovery stopped and owner action is needed.
+    pub needs_owner: Option<String>,
+    /// `state.health.failed_versions`: OS versions that failed health checks mapped to why.
+    pub failed_versions: Option<BTreeMap<String, String>>,
+    /// `state.health.bake`: health-bake status of a newly booted OS version, `null` when absent.
+    pub bake: Option<UpdateBake>,
 }
 
 /// The update CA trust fields of the update document, passed through. A fingerprint is kept only in its SHA-256 form (hex
@@ -113,6 +125,20 @@ pub struct UpdateTrust {
     /// Consecutive checks whose update server key was not trusted.
     pub failures: Option<u64>,
     pub escalated: Option<bool>,
+}
+
+/// Health-bake progress for a newly booted OS version (`state.health.bake`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateBake {
+    pub version: Option<String>,
+    pub previous: Option<String>,
+    pub started: Option<String>,
+    pub boots: Option<u64>,
+    pub passes: Option<u64>,
+    pub strikes: Option<u64>,
+    pub rollback: Option<bool>,
+    pub last_failure: Option<String>,
 }
 
 impl OsUpdate {
@@ -137,6 +163,11 @@ impl OsUpdate {
             last_reason: None,
             last_error_kind: None,
             trust: None,
+            available_version: None,
+            update_available: None,
+            needs_owner: None,
+            failed_versions: None,
+            bake: None,
         }
     }
 }
@@ -263,7 +294,59 @@ pub fn update_state(
         last_reason: text_at(update, "/state/health/last_reason"),
         last_error_kind,
         trust,
+        available_version: text_at(update, "/state/available_version"),
+        update_available: update
+            .pointer("/state/update_available")
+            .and_then(Value::as_bool),
+        needs_owner: text_at(update, "/state/health/needs_owner"),
+        failed_versions: failed_versions_at(update, "/state/health/failed_versions"),
+        bake: bake_at(update, "/state/health/bake"),
     }
+}
+
+/// Reads `state.health.failed_versions` as a sorted map of non-empty version tokens to reason strings.
+fn failed_versions_at(document: &Value, pointer: &str) -> Option<BTreeMap<String, String>> {
+    let map = document.pointer(pointer)?.as_object()?;
+    let mut out = BTreeMap::new();
+    for (version, reason) in map {
+        if version.is_empty() {
+            continue;
+        }
+        if let Some(reason) = reason.as_str() {
+            out.insert(version.clone(), reason.to_string());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Reads `state.health.bake` into [`UpdateBake`], returning `None` when absent, non-object, or empty.
+fn bake_at(document: &Value, pointer: &str) -> Option<UpdateBake> {
+    let bake = document.pointer(pointer)?.as_object()?;
+    let text = |key: &str| {
+        bake.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let parsed = UpdateBake {
+        version: text("version"),
+        previous: text("previous"),
+        started: text("started"),
+        boots: bake.get("boots").and_then(Value::as_u64),
+        passes: bake.get("passes").and_then(Value::as_u64),
+        strikes: bake.get("strikes").and_then(Value::as_u64),
+        rollback: bake.get("rollback").and_then(Value::as_bool),
+        last_failure: text("last_failure"),
+    };
+    let any = parsed.version.is_some()
+        || parsed.previous.is_some()
+        || parsed.started.is_some()
+        || parsed.boots.is_some()
+        || parsed.passes.is_some()
+        || parsed.strikes.is_some()
+        || parsed.rollback.is_some()
+        || parsed.last_failure.is_some();
+    any.then_some(parsed)
 }
 
 /// The non-empty string at `pointer`. incus-osd omits or empties a field it has no value for, so both are `None`.
@@ -293,7 +376,7 @@ fn updated_version(status: &str) -> Option<String> {
     plain_version(version)
 }
 
-pub(crate) fn plain_version(version: &str) -> Option<String> {
+pub fn plain_version(version: &str) -> Option<String> {
     let plain = !version.is_empty()
         && version.len() <= 64
         && version
@@ -1148,6 +1231,11 @@ mod tests {
             "lastReason",
             "lastErrorKind",
             "trust",
+            "availableVersion",
+            "updateAvailable",
+            "needsOwner",
+            "failedVersions",
+            "bake",
         ] {
             assert_eq!(
                 value.get(key),
@@ -1155,6 +1243,95 @@ mod tests {
                 "{key} is present and null"
             );
         }
+    }
+
+    #[test]
+    fn enriched_update_fields_parse_bake_failed_versions_needs_owner_and_available() {
+        let mut doc = arca_update("OS update check completed");
+        doc["state"]["available_version"] = json!("202611100000");
+        doc["state"]["update_available"] = json!(true);
+        doc["state"]["health"]["needs_owner"] = json!("automatic rollback stopped after 3 strikes");
+        doc["state"]["health"]["failed_versions"] = json!({
+            "202611050000": "health check failed",
+            "202611060000": "boot timed out",
+        });
+        doc["state"]["health"]["bake"] = json!({
+            "version": "202611010000",
+            "previous": "202610150000",
+            "started": "2026-11-01T09:50:00Z",
+            "boots": 1,
+            "passes": 4,
+            "strikes": 0,
+            "rollback": false,
+            "last_failure": "transient probe miss",
+        });
+        let state = update_state(&doc, None, AT, &UpdateMemory::default());
+        assert_eq!(state.available_version.as_deref(), Some("202611100000"));
+        assert_eq!(state.update_available, Some(true));
+        assert_eq!(
+            state.needs_owner.as_deref(),
+            Some("automatic rollback stopped after 3 strikes")
+        );
+        assert_eq!(
+            state.failed_versions,
+            Some(BTreeMap::from([
+                (
+                    "202611050000".to_string(),
+                    "health check failed".to_string()
+                ),
+                ("202611060000".to_string(), "boot timed out".to_string()),
+            ]))
+        );
+        assert_eq!(
+            state.bake,
+            Some(UpdateBake {
+                version: Some("202611010000".to_string()),
+                previous: Some("202610150000".to_string()),
+                started: Some("2026-11-01T09:50:00Z".to_string()),
+                boots: Some(1),
+                passes: Some(4),
+                strikes: Some(0),
+                rollback: Some(false),
+                last_failure: Some("transient probe miss".to_string()),
+            })
+        );
+        let serialized = serde_json::to_value(&state).expect("serializes");
+        assert_eq!(serialized["availableVersion"], json!("202611100000"));
+        assert_eq!(serialized["updateAvailable"], json!(true));
+        assert_eq!(
+            serialized["needsOwner"],
+            json!("automatic rollback stopped after 3 strikes")
+        );
+        assert_eq!(
+            serialized["failedVersions"]["202611050000"],
+            json!("health check failed")
+        );
+        assert_eq!(
+            serialized["bake"]["lastFailure"],
+            json!("transient probe miss")
+        );
+    }
+
+    #[test]
+    fn malformed_or_empty_enriched_fields_fall_back_to_none() {
+        let mut doc = arca_update("OS update check completed");
+        doc["state"]["available_version"] = json!("");
+        doc["state"]["update_available"] = json!("yes");
+        doc["state"]["health"]["needs_owner"] = json!("");
+        doc["state"]["health"]["failed_versions"] = json!({ "": "ignored", "v1": 42 });
+        doc["state"]["health"]["bake"] = json!({});
+        let state = update_state(&doc, None, AT, &UpdateMemory::default());
+        assert_eq!(state.available_version, None);
+        assert_eq!(state.update_available, None);
+        assert_eq!(state.needs_owner, None);
+        assert_eq!(state.failed_versions, None);
+        assert_eq!(state.bake, None);
+
+        doc["state"]["health"]["failed_versions"] = json!("not-an-object");
+        doc["state"]["health"]["bake"] = json!(123);
+        let state = update_state(&doc, None, AT, &UpdateMemory::default());
+        assert_eq!(state.failed_versions, None);
+        assert_eq!(state.bake, None);
     }
 
     #[test]
