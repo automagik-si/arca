@@ -101,6 +101,7 @@ dependencies = [
  "arca-approval",
  "arca-cx",
  "arca-fc-agent",
+ "arca-fc-migrate",
  "arca-gpu-fabric",
  "arca-hostnet",
  "arca-import",
@@ -221,26 +222,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "arca-fc-api"
+version = "0.142.0"
+dependencies = [
+ "rustix",
+ "serde_json",
+]
+
+[[package]]
 name = "arca-fc-helper"
 version = "0.142.0"
 dependencies = [
+ "arca-fc-api",
+ "arca-fc-migrate",
  "linux-raw-sys",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "tokio",
 ]
 
 [[package]]
 name = "arca-fc-migrate"
 version = "0.142.0"
 dependencies = [
+ "arca-fc-api",
  "arca-link",
- "arca-microvm",
- "arca-mvm-engine",
  "arca-storage",
  "arca-uffd",
  "iroh",
+ "iroh-tickets",
  "libc",
  "quick-xml",
  "rustix",
@@ -402,6 +414,7 @@ name = "arca-mvm-engine"
 version = "0.142.0"
 dependencies = [
  "arca-fc-agent",
+ "arca-fc-api",
  "arca-fc-helper",
  "getrandom 0.4.3",
  "rustix",

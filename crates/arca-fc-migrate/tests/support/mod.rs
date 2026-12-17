@@ -309,3 +309,47 @@ impl Drop for Traffic {
         }
     }
 }
+
+#[cfg(feature = "link")]
+pub async fn migration_pair(
+    temp: &Temp,
+    handler: arca_link::ConnectionHandler,
+) -> (arca_link::Link, arca_link::Link) {
+    use arca_fc_migrate::transport::MIGRATE_ALPN;
+    use arca_link::{Config, Handler, Link, Network, PairLink, State};
+    use iroh::EndpointAddr;
+    use iroh_tickets::endpoint::EndpointTicket;
+
+    let destination = State::new(temp.0.join("dst-link")).unwrap();
+    let target = Link::start_with_protocols(
+        destination.clone(),
+        Config {
+            name: Some("target".into()),
+            ..Config::default()
+        },
+        Network::local(),
+        [(MIGRATE_ALPN, Handler::Connection(handler))],
+    )
+    .await
+    .unwrap();
+    let source = Link::start(
+        State::new(temp.0.join("src-link")).unwrap(),
+        Config {
+            name: Some("source".into()),
+            ..Config::default()
+        },
+        Network::local(),
+    )
+    .await
+    .unwrap();
+    let addr = EndpointAddr::new(target.endpoint().id())
+        .with_ip_addr(target.endpoint().bound_sockets()[0]);
+    let mut invite = destination.pair(10).unwrap().link;
+    invite.truncate(invite.find("&t=").unwrap() + 3);
+    invite.push_str(&EndpointTicket::new(addr).to_string());
+    source
+        .join(&PairLink::parse(&invite).unwrap())
+        .await
+        .unwrap();
+    (source, target)
+}

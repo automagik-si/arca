@@ -44,6 +44,7 @@ pub mod cx;
 pub mod desired_store;
 pub mod external;
 pub mod fabric;
+mod fc_migrate;
 pub mod fleet;
 pub mod function;
 pub mod function_run;
@@ -143,6 +144,8 @@ const USAGE: &str = concat!("usage: arca <command>
   import inspect --plugin <name> --source <ref> [--plugin-dir <dir>]
   import plan --plugin <name> --source <ref> [--rehearsal] [--out <file>] [--plugin-dir <dir>]
   import apply --plan <file> [--plugin-dir <dir>] [--rehearsal | --source-fenced] [--dry-run] [--resume] [--peer <name> --token-file <file>] [--tenant <id>] [--config <file>]
+  fc-migrate prepare <source-peer> <workspace-id> --network <json> [--rootfs <image>] [--config <file>]
+  fc-migrate send <target-peer> <workspace-id> [--no-precopy] [--config <file>]
   vm-import push <peer> <local-path> --name <name> [--resume] [--config <file>]
   vm-import pull <peer> <workspace-id> <output-path> [--resume] [--config <file>]
   vm-import list [--config <file>]
@@ -652,6 +655,7 @@ const COMMANDS: &[&str] = &[
     #[cfg(feature = "provider-reads")]
     "absorb",
     "import",
+    "fc-migrate",
     "vm-import",
     "gpu-fabric",
     "fabric",
@@ -718,6 +722,7 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
             "offline provider reads are disabled in this build".into(),
         )),
         "import" => cmd_import::command(rest),
+        "fc-migrate" => fc_migrate::command(rest),
         "vm-import" => raw_import::command(rest),
         "link" => cmd_link::link(rest),
         "gpu-fabric" => cmd_gpu_fabric::command(rest),

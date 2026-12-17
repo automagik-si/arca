@@ -36,7 +36,7 @@ fn node_config(state: &Path) -> Value {
     })
 }
 
-fn exporter(path: &Path, helper: Value) -> NodeConfig {
+fn exporter_config(path: &Path, helper: Value) -> Value {
     let mut config = node_config(path);
     config["incus"] = json!({"socket": path.join("incus.sock")});
     config["kernel"]["projects"] = json!(["apps"]);
@@ -44,17 +44,22 @@ fn exporter(path: &Path, helper: Value) -> NodeConfig {
     config["workloads"] = json!({
         "listen": SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
         "app": {"name": "apps", "settings": {
-            "subnet": "unused",
-            "uidRange": 1, "dns": [], "egress": [], "kernel": "vmlinux",
+            "subnet": format!("{}/28", Ipv4Addr::from([10, 0, 0, 0])),
+            "uidRange": 1, "dns": [Ipv4Addr::LOCALHOST], "egress": [Ipv4Addr::LOCALHOST],
+            "kernel": "vmlinux",
             "supervisor": "workload.ext4", "scratch": "empty.ext4",
             "helper": helper, "maxInstances": 2
         }}
     });
-    serde_json::from_value(config).unwrap()
+    config
+}
+
+fn exporter(path: &Path, helper: Value) -> NodeConfig {
+    serde_json::from_value(exporter_config(path, helper)).unwrap()
 }
 
 #[test]
-fn hybrid_and_pure_firecracker_nodes_register_both_protocols() {
+fn fc_migrate_registration_on_hybrid_and_pure_firecracker_nodes() {
     let mut config = exporter(Path::new("."), json!(["helper"]));
     let registered = |config: &NodeConfig| {
         protocols(config)
@@ -63,9 +68,15 @@ fn hybrid_and_pure_firecracker_nodes_register_both_protocols() {
             .collect::<Vec<_>>()
     };
     assert!(config.incus.is_some());
-    assert_eq!(registered(&config), [ALPN, EXPORT_ALPN]);
+    assert_eq!(
+        registered(&config),
+        [ALPN, EXPORT_ALPN, arca_fc_migrate::transport::MIGRATE_ALPN]
+    );
     config.incus = None;
-    assert_eq!(registered(&config), [ALPN, EXPORT_ALPN]);
+    assert_eq!(
+        registered(&config),
+        [ALPN, EXPORT_ALPN, arca_fc_migrate::transport::MIGRATE_ALPN]
+    );
     let workloads = config.workloads.take();
     assert!(registered(&config).is_empty());
     config.workloads = workloads;
@@ -235,4 +246,72 @@ async fn cli_forwards_fast_export_refusals() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn fc_migrate_cli_relays_a_verified_refusal_through_paired_link() {
+    use arca_fc_migrate::{
+        hot_snapshot::{Failure as MigrationFailure, Request, SourceState},
+        transport::{FramedStream, MigrateFrame, MigrationStream},
+    };
+
+    async fn encode(frame: MigrateFrame, path: &Path) {
+        let mut stream = FramedStream::new(tokio::io::join(tokio::io::empty(), Vec::new()));
+        stream.send(frame).await.unwrap();
+        fs::write(path, stream.into_inner().into_inner().1).unwrap();
+    }
+
+    timeout(Duration::from_secs(30), async {
+        let scratch = Scratch::new();
+        let source = State::new(scratch.0.join("source")).unwrap();
+        let target = State::new(scratch.0.join("target")).unwrap();
+        let start = scratch.0.join("start");
+        let reply = scratch.0.join("reply");
+        let result = scratch.0.join("result");
+        let paired_id = scratch.0.join("source-id");
+        encode(
+            MigrateFrame::HotStart { request: Request {
+                workspace: ID.into(), guest_address: None, rootfs_sha256: None,
+                memory_mib: 512, precopy_disk: true, precopy_memory: false,
+            }},
+            &start,
+        ).await;
+        let cause = "fixture declined before the source paused";
+        encode(MigrateFrame::Failed { message: cause.into(), target_stopped: true }, &reply).await;
+        encode(MigrateFrame::HotResult { result: Err(MigrationFailure {
+            cause: cause.into(), source_state: SourceState::Running,
+        }) }, &result).await;
+
+        let target_helper = json!([
+            "sh", "-ec",
+            r#"test "$5" = hot-receive && test "$7" = "$(cat "$3")"
+               head -c "$(wc -c < "$2")" | cmp -s - "$2"
+               cat "$1""#,
+            "fixture", reply, start, paired_id
+        ]);
+        let cfg = exporter(target.dir(), target_helper);
+        let (target_link, source_link) = pair(target, source.clone(), &cfg).await;
+        fs::write(&paired_id, source_link.endpoint().id().to_string()).unwrap();
+        let source_helper = json!([
+            "sh", "-ec", r#"cat "$1"; cmp -s - "$2"; cat "$3""#,
+            "fixture", start, reply, result
+        ]);
+        let cfg_path = scratch.0.join("source.json");
+        let mut config = exporter_config(source.dir(), source_helper);
+        config.as_object_mut().unwrap().remove("incus");
+        config["kernel"]["projects"] = json!([]);
+        fs::write(&cfg_path, config.to_string()).unwrap();
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::run(&[
+                "fc-migrate".into(), "send".into(), PEER.into(), ID.into(),
+                "--config".into(), cfg_path.to_string_lossy().into_owned(),
+            ])
+        }).await.unwrap();
+        assert!(matches!(
+            outcome,
+            Err(Failure::Tool(ref reply)) if reply["cause"] == cause && reply["source_state"] == "running"
+        ), "unexpected CLI result: {outcome:?}");
+        source_link.shutdown().await;
+        target_link.shutdown().await;
+    }).await.unwrap();
 }

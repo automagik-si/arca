@@ -22,8 +22,13 @@ pub(crate) fn template_boot_args() -> String {
     format!("{BOOT_ARGS} arca.snapshot=template")
 }
 
-pub(crate) fn boot(root: &Path, id: &str, identity: &Identity) -> Result<(), LaunchError> {
-    boot_with(&UnixFirecracker, root, id, identity)
+pub(crate) fn boot(
+    root: &Path,
+    id: &str,
+    identity: &Identity,
+    storage: helper::WorkspaceStorage,
+) -> Result<(), LaunchError> {
+    boot_with(&UnixFirecracker, root, id, identity, storage)
 }
 
 pub(crate) fn boot_with(
@@ -31,9 +36,18 @@ pub(crate) fn boot_with(
     root: &Path,
     id: &str,
     identity: &Identity,
+    storage: helper::WorkspaceStorage,
 ) -> Result<(), LaunchError> {
     let args = format!("{BOOT_ARGS} systemd.machine_id={}", identity.machine_id);
-    boot_vm(vm, root, VCPU, MEM_MIB, &args, &helper::workspace_tap(id))
+    boot_vm(
+        vm,
+        root,
+        VCPU,
+        MEM_MIB,
+        &args,
+        &helper::workspace_tap(id),
+        storage == helper::WorkspaceStorage::Local,
+    )
 }
 
 pub(crate) fn boot_template(
@@ -43,7 +57,7 @@ pub(crate) fn boot_template(
     mem_mib: u64,
     tap: &str,
 ) -> Result<(), LaunchError> {
-    boot_vm(vm, root, vcpu, mem_mib, &template_boot_args(), tap)
+    boot_vm(vm, root, vcpu, mem_mib, &template_boot_args(), tap, false)
 }
 
 #[cfg(test)]
@@ -110,7 +124,15 @@ mod tests {
     fn cold_boot_passes_bdev_allow_write_mounted_zero() {
         let vm = RecordingFirecracker::default();
         let identity = test_identity();
-        boot_with(&vm, Path::new("/jail/root"), "ws-1", &identity).unwrap();
+        boot_with(
+            &vm,
+            Path::new("/jail/root"),
+            "ws-1",
+            &identity,
+            helper::WorkspaceStorage::Local,
+        )
+        .unwrap();
+        assert_eq!(vm.0.lock().unwrap()[0].2["track_dirty_pages"], true);
 
         let args = vm.boot_args();
         let words: Vec<&str> = args.split_whitespace().collect();

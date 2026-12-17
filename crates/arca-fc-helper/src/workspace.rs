@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 mod import;
 mod local;
+mod migration;
 pub use serial::capture as capture_console;
 pub(crate) mod serial;
 mod snapshot;
@@ -19,6 +20,20 @@ const NAMESPACE: &str = "arca-workspaces";
 pub enum WorkspaceCommand {
     ReceiveImage,
     ExportDisk(String),
+    HotSend {
+        id: String,
+        precopy: bool,
+    },
+    HotReceive {
+        id: String,
+        peer: String,
+    },
+    HotPrepare {
+        id: String,
+        peer: String,
+        network: WorkspaceNetwork,
+        rootfs: Option<String>,
+    },
     ListImages,
     ImageSize(String),
     RemoveImage(String),
@@ -161,6 +176,28 @@ impl WorkspaceCommand {
         Ok(match words {
             ["receive-image"] => Self::ReceiveImage,
             ["export-disk", name] => Self::ExportDisk(id(name)?),
+            ["hot-send", name] => Self::HotSend {
+                id: id(name)?,
+                precopy: true,
+            },
+            ["hot-send", name, "no-precopy"] => Self::HotSend {
+                id: id(name)?,
+                precopy: false,
+            },
+            ["hot-receive", name, peer] if migration::valid_peer(peer) => Self::HotReceive {
+                id: id(name)?,
+                peer: (*peer).into(),
+            },
+            ["hot-prepare", name, peer, net, rootfs]
+                if migration::valid_peer(peer) && (*rootfs == "-" || file_ok(rootfs).is_ok()) =>
+            {
+                Self::HotPrepare {
+                    id: id(name)?,
+                    peer: (*peer).into(),
+                    network: network(net)?,
+                    rootfs: (*rootfs != "-").then(|| (*rootfs).into()),
+                }
+            }
             ["list-images"] => Self::ListImages,
             ["image-size", image] if raw_image::name_ok(image) => Self::ImageSize((*image).into()),
             ["remove-image", image] if raw_image::name_ok(image) => {
@@ -267,6 +304,26 @@ impl WorkspaceCommand {
         match self {
             Self::ReceiveImage => vec!["receive-image".into()],
             Self::ExportDisk(id) => args("export-disk", id),
+            Self::HotSend { id, precopy } => {
+                let mut words = args("hot-send", id);
+                if !precopy {
+                    words.push("no-precopy".into());
+                }
+                words
+            }
+            Self::HotReceive { id, peer } => vec!["hot-receive".into(), id.clone(), peer.clone()],
+            Self::HotPrepare {
+                id,
+                peer,
+                network,
+                rootfs,
+            } => vec![
+                "hot-prepare".into(),
+                id.clone(),
+                peer.clone(),
+                json!(network).to_string(),
+                rootfs.as_deref().unwrap_or("-").into(),
+            ],
             Self::ListImages => vec!["list-images".into()],
             Self::ImageSize(image) => args("image-size", image),
             Self::RemoveImage(image) => args("remove-image", image),
@@ -385,23 +442,7 @@ impl WorkspaceCommand {
 }
 
 /// Accept only the literal spelling of a kernel RBD or DRBD device.
-pub fn validate_block_device_path(path: &Path) -> Result<(), String> {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let digits = bytes
-        .strip_prefix(b"/dev/rbd")
-        .or_else(|| bytes.strip_prefix(b"/dev/drbd"));
-    if bytes.len() <= 32
-        && digits.is_some_and(|digits| {
-            !digits.is_empty()
-                && (digits.len() == 1 || digits[0] != b'0')
-                && digits.iter().all(u8::is_ascii_digit)
-        })
-    {
-        Ok(())
-    } else {
-        Err("expected a canonical /dev/rbd<N> or /dev/drbd<N> block device".into())
-    }
-}
+pub use arca_fc_api::validate_block_device_path;
 
 fn device(text: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(text);
@@ -1027,6 +1068,7 @@ fn boot_local(
 ) -> Result<String, String> {
     let ownership = DiskOwnership::lock(settings, id)?;
     ownership.require_local(id)?;
+    migration::require_unfenced(&ownership)?;
     let disk = local::Disk::for_boot(settings, id, rootfs.is_none())?
         .ok_or("workspace disk is missing")?;
     let jail_name = name(id);
@@ -1401,6 +1443,14 @@ pub fn execute(
         )
         .map(|()| String::new())
         .map_err(|e| e.to_string()),
+        WorkspaceCommand::HotSend { id, precopy } => migration::send(settings, id, *precopy),
+        WorkspaceCommand::HotReceive { id, peer } => migration::receive(settings, id, peer),
+        WorkspaceCommand::HotPrepare {
+            id,
+            peer,
+            network,
+            rootfs,
+        } => migration::prepare(settings, id, peer, network, rootfs.as_deref()),
         WorkspaceCommand::ListImages => raw_image::list(&settings.store)
             .map(|v| v.to_string())
             .map_err(|e| e.to_string()),

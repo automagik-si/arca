@@ -5,7 +5,7 @@ use crate::lz4;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt, future::Future, io};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Join};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MIGRATE_ALPN: &[u8] = b"arca/fc-migrate/1";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -84,6 +84,17 @@ impl Chunk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum MigrateFrame {
+    HotStart {
+        request: crate::hot_snapshot::Request,
+    },
+    MemoryChecksum {
+        bytes: u64,
+        sha256: [u8; DIGEST_BYTES],
+    },
+    // Used between the source helper and operator CLI.
+    HotResult {
+        result: crate::hot_snapshot::Outcome,
+    },
     MemoryHeader {
         bytes: u64,
     },
@@ -249,8 +260,11 @@ fn frame_sizes(header: usize, payload: usize) -> Result<[u8; 8], TransportError>
     Ok(sizes)
 }
 
-pub type QuicStream = FramedStream<Join<iroh::endpoint::RecvStream, iroh::endpoint::SendStream>>;
+#[cfg(feature = "link")]
+pub type QuicStream =
+    FramedStream<tokio::io::Join<iroh::endpoint::RecvStream, iroh::endpoint::SendStream>>;
 
+#[cfg(feature = "link")]
 pub fn quic_stream(
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
@@ -259,6 +273,7 @@ pub fn quic_stream(
 }
 
 /// The connection must stay open for the lifetime of the migration.
+#[cfg(feature = "link")]
 pub async fn connect(
     link: &arca_link::Link,
     peer: &str,
@@ -271,6 +286,7 @@ pub async fn connect(
     Ok((connection, quic_stream(send, recv)))
 }
 
+#[cfg(feature = "link")]
 pub fn protocol(handler: arca_link::StreamHandler) -> (&'static [u8], arca_link::StreamHandler) {
     (MIGRATE_ALPN, handler)
 }

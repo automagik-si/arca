@@ -3,6 +3,7 @@
 
 pub mod cluster_move;
 pub mod delta;
+pub mod hot_snapshot;
 pub mod live;
 pub mod lz4;
 pub mod transport;

@@ -48,13 +48,12 @@ impl Workspace<'_> {
                 mib,
             })?
             .root;
-        let result = arca_mvm_engine::cold_boot(
+        let result = arca_mvm_engine::cold_boot_imported(
             &root,
             vcpu,
             mib,
             &args,
             &arca_mvm_engine::helper::workspace_tap(self.id),
-            None,
         )
         .and_then(|()| {
             if self.inspect()?.running {
@@ -102,7 +101,7 @@ impl Workspace<'_> {
             identity,
             settings,
             |root, identity| {
-                crate::boot::boot(root, self.id, identity)?;
+                crate::boot::boot(root, self.id, identity, self.storage)?;
                 booted()
             },
             guest,

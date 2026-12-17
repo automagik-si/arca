@@ -5,13 +5,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["link"]
+link = ["dep:arca-link", "dep:iroh"]
+
 [dependencies]
-arca-link = { workspace = true, features = ["transport"] }
-arca-microvm.workspace = true
-arca-mvm-engine.workspace = true
+arca-fc-api.workspace = true
+arca-link = { workspace = true, features = ["transport"], optional = true }
 arca-storage.workspace = true
 arca-uffd.workspace = true
-iroh.workspace = true
+iroh = { workspace = true, optional = true }
 libc.workspace = true
 quick-xml.workspace = true
 rustix.workspace = true
@@ -21,4 +24,5 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+iroh-tickets.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread"] }

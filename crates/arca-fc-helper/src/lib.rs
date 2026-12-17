@@ -111,7 +111,7 @@ pub const PARENT_CGROUP: &str = "arca-fc";
 /// The most job machines one pool's subnet may hold: four hex digits in a tap's name.
 pub const MAX_SLOTS: u32 = 0x1_0000;
 /// Inside a jail: Firecracker's API socket, the vsock socket, the root disk, the kernel and the snapshot's files.
-pub const API_SOCKET: &str = "api.sock";
+pub use arca_fc_api::API_SOCKET;
 pub const VSOCK_SOCKET: &str = "v.sock";
 pub const ROOT_DISK: &str = "rootfs.ext4";
 pub const KERNEL: &str = "vmlinux";
@@ -120,7 +120,7 @@ pub const SNAPSHOT_MEMORY: &str = "snap.mem";
 
 /// Inside a jail: Firecracker's log, a FIFO whose pipe holds at most 64 KiB and drops what does not fit (Firecracker
 /// writes it without blocking), so a guest that makes Firecracker log without end fills nothing.
-pub const FIRECRACKER_LOG: &str = "fc.log";
+pub use arca_fc_api::FIRECRACKER_LOG;
 /// The most of the jailer's own errors a failure message quotes.
 pub const JAILER_ERRORS_MAX: usize = 64 * 1024;
 /// The guest's card's MAC: every restore keeps the snapshot's. Each machine is alone on its tap, so none collide, and a
