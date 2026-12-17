@@ -148,69 +148,147 @@ fn parse_uint_prefix(s: &str) -> Option<(u64, &str)> {
     Some((val, &s[digits..]))
 }
 
-fn parse_optional_frac(s: &str) -> Option<&str> {
-    match s.strip_prefix('.') {
-        Some(after_dot) => {
-            let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-            (digits > 0).then_some(&after_dot[digits..])
-        }
-        None => Some(s),
+/// Parses an optional decimal fraction of up to `max_digits` ASCII digits, returning the scaled value
+/// in units of `10^(-max_digits)` (e.g. for `max_digits = 9`, `.5` -> `500_000_000` nanoseconds).
+fn parse_scaled_fraction(s: &str, max_digits: usize) -> Option<(u64, &str)> {
+    let Some(after_dot) = s.strip_prefix('.') else {
+        return Some((0, s));
+    };
+    let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > max_digits {
+        return None;
     }
+    let raw = after_dot[..digits].parse::<u64>().ok()?;
+    let scale = 10u64.pow((max_digits - digits) as u32);
+    Some((raw.checked_mul(scale)?, &after_dot[digits..]))
 }
 
-/// Whether `s` strictly matches Go stdlib's `time.Duration.String()` grammar for non-negative durations:
-/// - Sub-second (single segment only): `<digits>ns` or `<digits>(.<digits>)?(us|µs|ms)`
-/// - Seconds and above (strictly descending `h` -> `m` -> `s`, no duplicates, `m`/`s` < 60 when preceded):
-///   `<digits>(.<digits>)?s`, `<digits>m<0-59>(.<digits>)?s`, or `<digits>h<0-59>m<0-59>(.<digits>)?s`.
-fn is_go_duration(s: &str) -> bool {
+/// Parses a non-negative Go duration string into nanoseconds (`<= i64::MAX as u64`), accepting only the
+/// units and fractional precisions Go's `time.Duration.String()` emits (UTF-8 `µs` U+00B5, never ASCII `us`).
+fn parse_go_duration_ns(s: &str) -> Option<u64> {
+    const MAX_NS: u128 = i64::MAX as u128;
+    const US_NS: u128 = 1_000;
+    const MS_NS: u128 = 1_000_000;
+    const S_NS: u128 = 1_000_000_000;
+    const M_NS: u128 = 60 * S_NS;
+    const H_NS: u128 = 60 * M_NS;
+
     if s.is_empty() || s.len() > 64 {
-        return false;
+        return None;
     }
-    let Some((_, rest)) = parse_uint_prefix(s) else {
-        return false;
-    };
-    // Case 1: `<digits>h<0-59>m<0-59>(.<digits>)?s` (integer hours & minutes only).
-    if let Some(after_h) = rest.strip_prefix('h') {
-        let Some((mins, after_m_digits)) = parse_uint_prefix(after_h) else {
-            return false;
-        };
-        let Some(after_m) = after_m_digits.strip_prefix('m') else {
-            return false;
-        };
-        let Some((secs, after_s_digits)) = parse_uint_prefix(after_m) else {
-            return false;
-        };
-        let Some(after_frac) = parse_optional_frac(after_s_digits) else {
-            return false;
-        };
-        return mins < 60 && secs < 60 && after_frac == "s";
-    }
-    // Case 2: `<digits>m<0-59>(.<digits>)?s` (integer minutes only; `ms` falls through below).
-    if let Some(after_m) = rest.strip_prefix('m')
+    let (first, rest) = parse_uint_prefix(s)?;
+    let total: u128 = if let Some(after_h) = rest.strip_prefix('h') {
+        let (mins, after_m_digits) = parse_uint_prefix(after_h)?;
+        let after_m = after_m_digits.strip_prefix('m')?;
+        let (secs, after_s_digits) = parse_uint_prefix(after_m)?;
+        let (frac_ns, unit) = parse_scaled_fraction(after_s_digits, 9)?;
+        if mins >= 60 || secs >= 60 || unit != "s" {
+            return None;
+        }
+        (first as u128)
+            .checked_mul(H_NS)?
+            .checked_add((mins as u128).checked_mul(M_NS)?)?
+            .checked_add((secs as u128).checked_mul(S_NS)?)?
+            .checked_add(frac_ns as u128)?
+    } else if let Some(after_m) = rest.strip_prefix('m')
         && !after_m.starts_with('s')
     {
-        let Some((secs, after_s_digits)) = parse_uint_prefix(after_m) else {
-            return false;
+        let (secs, after_s_digits) = parse_uint_prefix(after_m)?;
+        let (frac_ns, unit) = parse_scaled_fraction(after_s_digits, 9)?;
+        if secs >= 60 || unit != "s" {
+            return None;
+        }
+        (first as u128)
+            .checked_mul(M_NS)?
+            .checked_add((secs as u128).checked_mul(S_NS)?)?
+            .checked_add(frac_ns as u128)?
+    } else if rest == "ns" {
+        first as u128
+    } else {
+        let after_dot = rest.strip_prefix('.');
+        let frac_len = after_dot
+            .map(|d| d.bytes().take_while(u8::is_ascii_digit).count())
+            .unwrap_or(0);
+        let unit = match after_dot {
+            Some(d) if frac_len > 0 => &d[frac_len..],
+            Some(_) => return None,
+            None => rest,
         };
-        let Some(after_frac) = parse_optional_frac(after_s_digits) else {
-            return false;
+        let (unit_ns, max_frac_digits) = match unit {
+            "µs" => (US_NS, 3),
+            "ms" => (MS_NS, 6),
+            "s" => (S_NS, 9),
+            _ => return None,
         };
-        return secs < 60 && after_frac == "s";
-    }
-    // Case 3: `<digits>ns` (integer nanoseconds only).
-    if rest == "ns" {
-        return true;
-    }
-    // Case 4: `<digits>(.<digits>)?(us|µs|ms|s)` (single segment only).
-    let Some(unit) = parse_optional_frac(rest) else {
-        return false;
+        let (frac_ns, trailing) = parse_scaled_fraction(rest, max_frac_digits)?;
+        if trailing != unit {
+            return None;
+        }
+        (first as u128)
+            .checked_mul(unit_ns)?
+            .checked_add(frac_ns as u128)?
     };
-    matches!(unit, "us" | "µs" | "ms" | "s")
+    if total > MAX_NS {
+        return None;
+    }
+    Some(total as u64)
 }
 
-/// Explicit allow-list of exact complete OS-terminal/idle `state.status` formats emitted by `incus-osd`.
-/// Intermediate `fullCheck` statuses (Secure Boot / Application check completed or per-app loop failures before
-/// `CheckOS` runs), missing, blank, active, trailing-progress, or unrecognized statuses return `false` (fail closed).
+/// Formats `int_part` and `frac` (of fixed width `prec` digits) with trailing fractional zeros trimmed,
+/// matching Go's `fmtFrac` in `time.Duration.String()`.
+fn format_go_decimal(int_part: u64, frac: u64, prec: usize) -> String {
+    if frac == 0 {
+        return int_part.to_string();
+    }
+    let frac_str = format!("{frac:0prec$}");
+    let trimmed = frac_str.trim_end_matches('0');
+    format!("{int_part}.{trimmed}")
+}
+
+/// Formats a non-negative nanosecond duration identically to Go stdlib's `time.Duration.String()`.
+fn format_go_duration(ns: u64) -> String {
+    const US: u64 = 1_000;
+    const MS: u64 = 1_000_000;
+    const S: u64 = 1_000_000_000;
+    const M: u64 = 60 * S;
+    const H: u64 = 60 * M;
+
+    if ns == 0 {
+        "0s".to_string()
+    } else if ns < US {
+        format!("{ns}ns")
+    } else if ns < MS {
+        format!("{}µs", format_go_decimal(ns / US, ns % US, 3))
+    } else if ns < S {
+        format!("{}ms", format_go_decimal(ns / MS, ns % MS, 6))
+    } else if ns < M {
+        format!("{}s", format_go_decimal(ns / S, ns % S, 9))
+    } else if ns < H {
+        let mins = ns / M;
+        let rem = ns % M;
+        format!("{mins}m{}s", format_go_decimal(rem / S, rem % S, 9))
+    } else {
+        let hours = ns / H;
+        let rem_h = ns % H;
+        let mins = rem_h / M;
+        let rem_m = rem_h % M;
+        format!(
+            "{hours}h{mins}m{}s",
+            format_go_decimal(rem_m / S, rem_m % S, 9)
+        )
+    }
+}
+
+/// Whether `s` is strictly identical to Go stdlib's canonical `time.Duration.String()` output for a
+/// non-negative duration (`<= i64::MAX` ns).
+fn is_go_duration(s: &str) -> bool {
+    parse_go_duration_ns(s).is_some_and(|ns| format_go_duration(ns) == s)
+}
+
+/// Explicit allow-list of the 8 strictly unambiguous OS-terminal or `fullCheck`-aborting `state.status`
+/// formats emitted by `incus-osd`. Any intermediate `fullCheck` status (Secure Boot / Application check
+/// completed, trust status, or application load/reload/start failures emitted before `CheckOS` completes),
+/// missing, blank, active, trailing-progress, or unrecognized status returns `false` (fail closed).
 fn is_status_settled(status: Option<&str>) -> bool {
     let Some(raw) = status else {
         return false;
@@ -236,56 +314,26 @@ fn is_status_settled(status: Option<&str>) -> bool {
     {
         return false;
     }
-    // 1) Exact fixed OS-terminal/idle or fullCheck-aborting statuses from incus-osd and normalized tokens.
-    //    Intermediate fullCheck statuses ("Secure Boot update check completed", "Application update check
-    //    completed", and per-app loop failures) are intentionally excluded because CheckOS runs after them.
+    // Fixed unambiguous OS-terminal / fullCheck-aborting statuses:
     if matches!(
         lower.as_str(),
-        "idle"
-            | "up to date"
-            | "needs reboot"
-            | "ready"
-            | "failed"
-            | "success"
-            | "automatic updates are off"
-            | "update server key is not trusted by this system"
-            | "os update check completed"
+        "os update check completed"
             | "failed to check for os updates"
-            | "failed to contact update server"
             | "failed to check for secure boot key updates"
             | "failed to refresh system extensions"
-            | "failed to load application"
-            | "failed to reload application"
-            | "failed to start application"
             | "failed to clear provider cache"
+            | "automatic updates are off"
     ) {
         return true;
     }
-    // 2) Exact `<product> has been updated to version <plain_version>` with strict product and nothing trailing.
+    // `<product> has been updated to version <plain_version>` with strict product and nothing trailing.
     if let Some((product, ver)) = trimmed.split_once(" has been updated to version ") {
         return is_valid_os_product(product) && plain_version(ver).is_some();
     }
-    // 3) Exact `Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in <go_duration>`.
+    // `Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in <canonical_go_duration>`.
     if let Some(dur) = trimmed.strip_prefix(
         "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in ",
     ) && is_go_duration(dur)
-    {
-        return true;
-    }
-    // 4) Exact `Version <plain_version> failed before (<reason>); waiting for a newer version`.
-    if let Some(rest) = trimmed.strip_prefix("Version ")
-        && let Some((ver, tail)) = rest.split_once(" failed before (")
-        && plain_version(ver).is_some()
-        && tail.ends_with("); waiting for a newer version")
-    {
-        return true;
-    }
-    // 5) Exact `Version <plain_version> waits until the health check of <plain_version> ends`.
-    if let Some(rest) = trimmed.strip_prefix("Version ")
-        && let Some((ver, tail)) = rest.split_once(" waits until the health check of ")
-        && plain_version(ver).is_some()
-        && let Some(baking_ver) = tail.strip_suffix(" ends")
-        && plain_version(baking_ver).is_some()
     {
         return true;
     }
@@ -1238,11 +1286,15 @@ mod tests {
             Some("Installing update: OS has been updated to version 202612170001"),
             Some("Installing update OS has been updated to version 202612170001"),
             Some("Custom prose: OS has been updated to version 202612170001"),
-            // Intermediate fullCheck statuses emitted BEFORE CheckOS runs must NOT clear flight.
+            // Intermediate fullCheck statuses emitted BEFORE CheckOS completes must NOT clear flight.
             Some("Secure Boot update check completed"),
             Some("Application update check completed"),
+            Some("Update server key is not trusted by this system"),
             Some("Failed to check for update for application 'incus'"),
             Some("Failed to reload application 'incus'"),
+            Some("Failed to load application"),
+            Some("Failed to reload application"),
+            Some("Failed to start application"),
             Some(
                 "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s; installing update",
             ),
@@ -1270,6 +1322,18 @@ mod tests {
             Some(
                 "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 1.5m0s",
             ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 60s",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 1000ms",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 0.5s",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 12.5us",
+            ),
         ] {
             flight.clear_if_settled(unsettled, &advanced);
             assert!(
@@ -1281,25 +1345,38 @@ mod tests {
             );
         }
 
-        // Verify is_go_duration positive & negative cases directly.
+        // Verify canonical Go time.Duration.String() round-trip positive & negative cases directly.
         for valid_dur in [
             "0s",
             "500ns",
             "12.5µs",
-            "12.5us",
             "500ms",
             "12.5s",
             "45m0s",
             "3h0m0s",
             "24h15m30.5s",
+            "2562047h47m16.854775807s",
         ] {
             assert!(
                 is_go_duration(valid_dur),
-                "valid Go duration {valid_dur:?} must be accepted"
+                "canonical Go duration {valid_dur:?} must be accepted"
             );
         }
         for bad_dur in [
             "",
+            "0ns",
+            "00s",
+            "01m0s",
+            "0h0m0s",
+            "60s",
+            "60m0s",
+            "1000ns",
+            "1000µs",
+            "1000ms",
+            "0.5s",
+            "1.50s",
+            "1.0000000001s",
+            "12.5us",
             "3h0m0s1h",
             "1s2s",
             "1.5h2m",
@@ -1310,23 +1387,23 @@ mod tests {
             "1.5ns",
             "3h",
             "45m",
+            "2562047h47m16.854775808s",
             "3h0m0s; installing update",
         ] {
             assert!(
                 !is_go_duration(bad_dur),
-                "invalid Go duration {bad_dur:?} must be rejected"
+                "non-canonical/invalid Go duration {bad_dur:?} must be rejected"
             );
         }
 
-        // Exact recognized OS-terminal/idle statuses with strictly newer last_check_at clear the flight.
+        // Only the 8 unambiguous OS-terminal / fullCheck-aborting statuses clear the flight.
         for settled in [
             "OS update check completed",
-            "idle",
-            "up to date",
-            "needs reboot",
-            "ready",
-            "failed",
             "Failed to check for OS updates",
+            "Failed to check for Secure Boot key updates",
+            "Failed to refresh system extensions",
+            "Failed to clear provider cache",
+            "Automatic updates are off",
             "Arca OS has been updated to version 202611080000",
             "IncusOS has been updated to version 202611080000",
             "OS has been updated to version 202612170001",
@@ -1338,6 +1415,7 @@ mod tests {
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 12.5µs",
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 500ms",
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 24h15m30.5s",
+            "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 2562047h47m16.854775807s",
         ] {
             flight.record(Some(1_793_527_200_000), 1_793_527_200_000);
             assert!(

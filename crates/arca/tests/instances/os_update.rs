@@ -1446,13 +1446,16 @@ fn os_update_existing_baseline_enforces_post_time_clock_and_rejects_intermediate
         "unrelated check at 10:00:05Z (< POST-time 10:00:10Z) must NOT clear flight"
     );
 
-    // 2) Intermediate fullCheck statuses ("Secure Boot update check completed", "Application update check
-    //    completed") at >= T1 (10:00:11Z) MUST NOT clear the flight before CheckOS completes.
+    // 2) Intermediate fullCheck statuses emitted BEFORE CheckOS completes MUST NOT clear the flight.
     for intermediate in [
         "Secure Boot update check completed",
         "Application update check completed",
+        "Update server key is not trusted by this system",
         "Failed to check for update for application 'incus'",
         "Failed to reload application 'incus'",
+        "Failed to load application",
+        "Failed to reload application",
+        "Failed to start application",
     ] {
         let mut mid_check =
             os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
