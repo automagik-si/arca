@@ -1446,8 +1446,9 @@ fn os_update_existing_baseline_enforces_post_time_clock_and_rejects_intermediate
         "unrelated check at 10:00:05Z (< POST-time 10:00:10Z) must NOT clear flight"
     );
 
-    // 2) Intermediate fullCheck statuses emitted BEFORE CheckOS completes MUST NOT clear the flight.
-    for intermediate in [
+    // 2) Intermediate fullCheck statuses AND scheduler-only idle statuses (which the periodic scheduler can
+    //    write concurrently while a manual download is running) MUST NOT clear the active flight.
+    for non_completing in [
         "Secure Boot update check completed",
         "Application update check completed",
         "Update server key is not trusted by this system",
@@ -1456,11 +1457,13 @@ fn os_update_existing_baseline_enforces_post_time_clock_and_rejects_intermediate
         "Failed to load application",
         "Failed to reload application",
         "Failed to start application",
+        "Automatic updates are off",
+        "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s",
     ] {
         let mut mid_check =
             os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
         mid_check["state"]["last_check"] = json!("2026-11-01T10:00:11Z");
-        mid_check["state"]["status"] = json!(intermediate);
+        mid_check["state"]["status"] = json!(non_completing);
         *client.doc.lock().unwrap() = mid_check;
         assert_eq!(
             refusal_code(enrich_proposal(
@@ -1470,7 +1473,7 @@ fn os_update_existing_baseline_enforces_post_time_clock_and_rejects_intermediate
                 &flight
             )),
             "OsUpdateInProgress",
-            "intermediate fullCheck status {intermediate:?} must NOT clear flight"
+            "status {non_completing:?} must NOT clear active manual flight"
         );
     }
 
@@ -1486,4 +1489,25 @@ fn os_update_existing_baseline_enforces_post_time_clock_and_rejects_intermediate
         &flight,
     )
     .expect("OS-terminal completion at >= POST-time clears flight");
+
+    // 4) Once no flight is active, scheduler-only idle statuses admit initiating a new manual `stage`.
+    for idle_status in [
+        "Automatic updates are off",
+        "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s",
+    ] {
+        let mut idle_doc =
+            os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+        idle_doc["state"]["last_check"] = json!("2026-11-01T10:00:11Z");
+        idle_doc["state"]["status"] = json!(idle_status);
+        *client.doc.lock().unwrap() = idle_doc;
+        enrich_proposal(
+            client.as_ref(),
+            &json!({ "step": "stage" }),
+            NOW + 20_000,
+            &flight,
+        )
+        .unwrap_or_else(|e| {
+            panic!("idle status {idle_status:?} must admit stage when no flight is active: {e:?}")
+        });
+    }
 }

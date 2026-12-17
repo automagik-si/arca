@@ -88,7 +88,7 @@ impl OsUpdateFlight {
     }
 
     fn clear_if_settled(&self, raw_status: Option<&str>, live: &OsUpdate) {
-        if !is_status_settled(raw_status) {
+        if !is_flight_completed_status(raw_status) {
             return;
         }
         if let Ok(mut guard) = self.0.lock()
@@ -99,27 +99,31 @@ impl OsUpdateFlight {
         }
     }
 
-    /// Rejects the operation unless `incus-osd` reports an exact recognized terminal/idle status AND any earlier
-    /// asynchronous `:check` / `:retry` has advanced `lastCheckAt` into a settled state.
+    /// Rejects the operation unless:
+    /// - When a manual `:check`/`:retry` flight is active: `incus-osd` reports one of the 6 manual-check
+    ///   terminal/aborting statuses (`is_flight_completed_status`) AND `lastCheckAt` has advanced past the
+    ///   flight's baseline & POST-time floor. Scheduler-only idle statuses (`Automatic updates are off`,
+    ///   maintenance-window skip) NEVER clear an active manual flight.
+    /// - When no flight is active: `incus-osd` reports an idle-admissible status (`is_status_idle_admissible`).
     fn ensure_idle(&self, raw_status: Option<&str>, live: &OsUpdate) -> Result<(), CallError> {
-        if !is_status_settled(raw_status) {
-            return Err(refused(
-                "OsUpdateInProgress",
-                "incus-osd is not in a settled OS update state (check may be in progress or status is unrecognized); wait for it to finish before starting another step",
-            ));
-        }
         let mut guard = self.0.lock().map_err(|_| {
             CallError::Internal("the OS update flight tracker could not be locked".to_string())
         })?;
         if let Some(flight) = guard.as_ref() {
-            if flight.is_advanced(live.last_check_at) {
+            if is_flight_completed_status(raw_status) && flight.is_advanced(live.last_check_at) {
                 *guard = None;
-            } else {
-                return Err(refused(
-                    "OsUpdateInProgress",
-                    "a previously triggered OS update check or retry is still in flight in incus-osd; wait for lastCheckAt to advance before starting another step",
-                ));
+                return Ok(());
             }
+            return Err(refused(
+                "OsUpdateInProgress",
+                "a previously triggered OS update check or retry is still in flight in incus-osd; wait for it to finish before starting another step",
+            ));
+        }
+        if !is_status_idle_admissible(raw_status) {
+            return Err(refused(
+                "OsUpdateInProgress",
+                "incus-osd is not in a settled OS update state (check may be in progress or status is unrecognized); wait for it to finish before starting another step",
+            ));
         }
         Ok(())
     }
@@ -285,21 +289,8 @@ fn is_go_duration(s: &str) -> bool {
     parse_go_duration_ns(s).is_some_and(|ns| format_go_duration(ns) == s)
 }
 
-/// Explicit allow-list of the 8 strictly unambiguous OS-terminal or `fullCheck`-aborting `state.status`
-/// formats emitted by `incus-osd`. Any intermediate `fullCheck` status (Secure Boot / Application check
-/// completed, trust status, or application load/reload/start failures emitted before `CheckOS` completes),
-/// missing, blank, active, trailing-progress, or unrecognized status returns `false` (fail closed).
-fn is_status_settled(status: Option<&str>) -> bool {
-    let Some(raw) = status else {
-        return false;
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    // Reject any active / progress / retry wording anywhere in the status text.
-    if [
+fn has_active_status_wording(lower: &str) -> bool {
+    [
         "in progress",
         "checking",
         "downloading",
@@ -311,10 +302,24 @@ fn is_status_settled(status: Option<&str>) -> bool {
     ]
     .iter()
     .any(|word| lower.contains(word))
-    {
+}
+
+/// Explicit allow-list of the 6 strictly unambiguous manual-check terminal or `fullCheck`-aborting
+/// `state.status` formats emitted by `incus-osd` when `POST :check` / `POST :retry` finishes.
+/// Scheduler-only idle statuses (`Automatic updates are off`, maintenance-window skip) are intentionally
+/// excluded here because the periodic scheduler can write them concurrently while a manual download runs.
+fn is_flight_completed_status(status: Option<&str>) -> bool {
+    let Some(raw) = status else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    // Fixed unambiguous OS-terminal / fullCheck-aborting statuses:
+    let lower = trimmed.to_ascii_lowercase();
+    if has_active_status_wording(&lower) {
+        return false;
+    }
     if matches!(
         lower.as_str(),
         "os update check completed"
@@ -322,15 +327,36 @@ fn is_status_settled(status: Option<&str>) -> bool {
             | "failed to check for secure boot key updates"
             | "failed to refresh system extensions"
             | "failed to clear provider cache"
-            | "automatic updates are off"
     ) {
         return true;
     }
-    // `<product> has been updated to version <plain_version>` with strict product and nothing trailing.
     if let Some((product, ver)) = trimmed.split_once(" has been updated to version ") {
         return is_valid_os_product(product) && plain_version(ver).is_some();
     }
-    // `Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in <canonical_go_duration>`.
+    false
+}
+
+/// Explicit allow-list of statuses that admit a new OTA action when NO manual flight is active:
+/// the 6 manual-check terminal/aborting statuses PLUS the 2 scheduler-only idle statuses
+/// (`Automatic updates are off`, maintenance-window skip with canonical Go duration).
+fn is_status_idle_admissible(status: Option<&str>) -> bool {
+    if is_flight_completed_status(status) {
+        return true;
+    }
+    let Some(raw) = status else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if has_active_status_wording(&lower) {
+        return false;
+    }
+    if lower == "automatic updates are off" {
+        return true;
+    }
     if let Some(dur) = trimmed.strip_prefix(
         "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in ",
     ) && is_go_duration(dur)
@@ -1396,17 +1422,11 @@ mod tests {
             );
         }
 
-        // Only the 8 unambiguous OS-terminal / fullCheck-aborting statuses clear the flight.
-        for settled in [
-            "OS update check completed",
-            "Failed to check for OS updates",
-            "Failed to check for Secure Boot key updates",
-            "Failed to refresh system extensions",
-            "Failed to clear provider cache",
+        // Scheduler-only idle statuses admit new proposals when NO flight is active,
+        // but NEVER clear an active manual flight even after last_check_at advances.
+        let idle_flight = OsUpdateFlight::default();
+        for scheduler_idle in [
             "Automatic updates are off",
-            "Arca OS has been updated to version 202611080000",
-            "IncusOS has been updated to version 202611080000",
-            "OS has been updated to version 202612170001",
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s",
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 45m0s",
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 12.5s",
@@ -1417,10 +1437,38 @@ mod tests {
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 24h15m30.5s",
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 2562047h47m16.854775807s",
         ] {
+            assert!(
+                idle_flight
+                    .ensure_idle(Some(scheduler_idle), &advanced)
+                    .is_ok(),
+                "scheduler idle status {scheduler_idle:?} should admit when no flight is active"
+            );
+            flight.record(Some(1_793_527_200_000), 1_793_527_200_000);
+            flight.clear_if_settled(Some(scheduler_idle), &advanced);
+            assert!(
+                matches!(
+                    flight.ensure_idle(Some(scheduler_idle), &advanced),
+                    Err(CallError::Refused { code, .. }) if code == "OsUpdateInProgress"
+                ),
+                "scheduler idle status {scheduler_idle:?} must NOT clear an active manual flight"
+            );
+        }
+
+        // Only the 6 unambiguous manual-check terminal / fullCheck-aborting statuses clear an active flight.
+        for completed in [
+            "OS update check completed",
+            "Failed to check for OS updates",
+            "Failed to check for Secure Boot key updates",
+            "Failed to refresh system extensions",
+            "Failed to clear provider cache",
+            "Arca OS has been updated to version 202611080000",
+            "IncusOS has been updated to version 202611080000",
+            "OS has been updated to version 202612170001",
+        ] {
             flight.record(Some(1_793_527_200_000), 1_793_527_200_000);
             assert!(
-                flight.ensure_idle(Some(settled), &advanced).is_ok(),
-                "recognized terminal status {settled:?} with newer last_check_at should settle"
+                flight.ensure_idle(Some(completed), &advanced).is_ok(),
+                "manual-check terminal status {completed:?} with newer last_check_at should clear flight"
             );
         }
 
