@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.144.0 (2026-12-17)
+
+- feat(os-update): wire incus-osd OTA state and approval-gated apply (#601)
+
 ## 0.143.0 (2026-12-17)
 
 - feat(vm-import): add authenticated cold pull export (#600)
