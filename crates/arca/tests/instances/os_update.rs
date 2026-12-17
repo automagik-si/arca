@@ -1344,3 +1344,143 @@ fn os_update_records_post_time_clock_and_allows_never_checked_zero_time_sentinel
     )
     .expect("check at >= POST-time requested_at_ms clears flight");
 }
+
+#[test]
+fn os_update_existing_baseline_enforces_post_time_clock_and_rejects_intermediate_fullcheck_statuses()
+ {
+    use arca::os_update::{OsUpdateApply, OsUpdateFlight, enrich_proposal};
+    use arca_incus::{IncusError, IncusOsUpdate, NextBootVersion};
+
+    struct AdvancingClockClient {
+        doc: Mutex<Value>,
+        clock: Arc<AtomicU64>,
+        advance_on_first_get_ms: AtomicU64,
+    }
+
+    impl IncusOsUpdate for AdvancingClockClient {
+        fn get_os(&self) -> Result<Value, IncusError> {
+            Err(IncusError::Status {
+                code: 404,
+                message: "not found".to_string(),
+            })
+        }
+
+        fn get_update(&self) -> Result<Value, IncusError> {
+            let delta = self.advance_on_first_get_ms.swap(0, Ordering::SeqCst);
+            if delta > 0 {
+                self.clock.fetch_add(delta, Ordering::SeqCst);
+            }
+            Ok(self.doc.lock().unwrap().clone())
+        }
+
+        fn check_os_only(&self) -> Result<(), IncusError> {
+            Ok(())
+        }
+
+        fn retry_version(&self, _version: &str) -> Result<(), IncusError> {
+            Ok(())
+        }
+
+        fn reboot(&self, _next: NextBootVersion) -> Result<(), IncusError> {
+            Ok(())
+        }
+    }
+
+    let rig = Rig::new();
+    // Existing baseline `pre_check_at = Some(2026-11-01T09:59:00Z)` (NOW - 60s).
+    let mut existing = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    existing["state"]["last_check"] = json!("2026-11-01T09:59:00Z");
+    rig.fake.set_os_update(existing.clone());
+
+    let prop = rig
+        .propose(json!({ "step": "stage" }))
+        .expect("stage proposed with existing baseline");
+
+    // Pre-POST GET begins at T0 = 10:00:00Z (NOW); clock advances +10s to T1 = 10:00:10Z before POST record().
+    let clock_ms = Arc::new(AtomicU64::new(NOW));
+    let clock_ref = Arc::clone(&clock_ms);
+    let clock: Clock = Arc::new(move || clock_ref.load(Ordering::SeqCst));
+    let flight = OsUpdateFlight::default();
+    let client = Arc::new(AdvancingClockClient {
+        doc: Mutex::new(existing),
+        clock: Arc::clone(&clock_ms),
+        advance_on_first_get_ms: AtomicU64::new(10_000),
+    });
+    let apply_handler: Arc<dyn ToolHandler> = Arc::new(OsUpdateApply {
+        kernel: Arc::clone(&rig.kernel),
+        clock,
+        client: Some(client.clone()),
+        published: Some(rig.published.clone()),
+        apply_lock: Arc::new(Mutex::new(())),
+        in_flight: flight.clone(),
+        watch_only: false,
+    });
+    let executor = ActionExecutor::new([("os_update_apply", apply_handler)]);
+
+    let (id, statement) = rig.statement_for(&prop);
+    let proof = rig
+        .passkey
+        .assert(&Assert::over(NAMESPACE, statement.as_bytes()));
+    let approval = passkey_approval(&statement, &proof);
+    arca::handlers::run_approved_action(
+        &rig.kernel,
+        &executor,
+        &json!({ "plan": id, "approval": approval }),
+        NOW,
+    )
+    .expect("approved stage runs");
+
+    // 1) An unrelated check completing at 10:00:05Z (> 09:59:00Z baseline, but < T1 = 10:00:10Z POST time)
+    //    MUST NOT clear the flight even though `pre_check_at` was `Some`.
+    let mut unrelated = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    unrelated["state"]["last_check"] = json!("2026-11-01T10:00:05Z");
+    *client.doc.lock().unwrap() = unrelated;
+    assert_eq!(
+        refusal_code(enrich_proposal(
+            client.as_ref(),
+            &json!({ "step": "rollback" }),
+            NOW + 12_000,
+            &flight
+        )),
+        "OsUpdateInProgress",
+        "unrelated check at 10:00:05Z (< POST-time 10:00:10Z) must NOT clear flight"
+    );
+
+    // 2) Intermediate fullCheck statuses ("Secure Boot update check completed", "Application update check
+    //    completed") at >= T1 (10:00:11Z) MUST NOT clear the flight before CheckOS completes.
+    for intermediate in [
+        "Secure Boot update check completed",
+        "Application update check completed",
+        "Failed to check for update for application 'incus'",
+        "Failed to reload application 'incus'",
+    ] {
+        let mut mid_check =
+            os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+        mid_check["state"]["last_check"] = json!("2026-11-01T10:00:11Z");
+        mid_check["state"]["status"] = json!(intermediate);
+        *client.doc.lock().unwrap() = mid_check;
+        assert_eq!(
+            refusal_code(enrich_proposal(
+                client.as_ref(),
+                &json!({ "step": "rollback" }),
+                NOW + 12_000,
+                &flight
+            )),
+            "OsUpdateInProgress",
+            "intermediate fullCheck status {intermediate:?} must NOT clear flight"
+        );
+    }
+
+    // 3) Once CheckOS completes at >= T1 (10:00:11Z) with "OS update check completed", the flight clears.
+    let mut done = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    done["state"]["last_check"] = json!("2026-11-01T10:00:11Z");
+    done["state"]["status"] = json!("OS update check completed");
+    *client.doc.lock().unwrap() = done;
+    enrich_proposal(
+        client.as_ref(),
+        &json!({ "step": "rollback" }),
+        NOW + 15_000,
+        &flight,
+    )
+    .expect("OS-terminal completion at >= POST-time clears flight");
+}

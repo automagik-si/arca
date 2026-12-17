@@ -55,16 +55,19 @@ impl InFlightCheck {
         let Some(observed) = observed_check_at else {
             return false;
         };
+        if observed < self.requested_at_ms {
+            return false;
+        }
         match self.pre_check_at {
             Some(prev) => observed > prev,
-            None => observed >= self.requested_at_ms,
+            None => true,
         }
     }
 }
 
 /// Tracks asynchronous `:check` / `:retry` operations queued in `incus-osd` until completion is confirmed
-/// (`lastCheckAt` strictly advances past the baseline, or `>= requested_at_ms` when baseline was absent, AND
-/// `state.status` matches an exact terminal/idle format).
+/// (`lastCheckAt >= requested_at_ms` AND strictly `> pre_check_at` when a baseline existed, AND
+/// `state.status` matches an exact OS-terminal/idle format).
 #[derive(Clone, Default)]
 pub struct OsUpdateFlight(Arc<Mutex<Option<InFlightCheck>>>);
 
@@ -136,42 +139,78 @@ fn is_valid_os_product(product: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Whether `s` is strictly a non-empty Go `time.Duration.String()` value (e.g. `0s`, `3h0m0s`, `45m0s`,
-/// `12.5s`, `500ms`, `250µs`) with no whitespace, punctuation, or trailing text.
+fn parse_uint_prefix(s: &str) -> Option<(u64, &str)> {
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let val = s[..digits].parse::<u64>().ok()?;
+    Some((val, &s[digits..]))
+}
+
+fn parse_optional_frac(s: &str) -> Option<&str> {
+    match s.strip_prefix('.') {
+        Some(after_dot) => {
+            let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+            (digits > 0).then_some(&after_dot[digits..])
+        }
+        None => Some(s),
+    }
+}
+
+/// Whether `s` strictly matches Go stdlib's `time.Duration.String()` grammar for non-negative durations:
+/// - Sub-second (single segment only): `<digits>ns` or `<digits>(.<digits>)?(us|µs|ms)`
+/// - Seconds and above (strictly descending `h` -> `m` -> `s`, no duplicates, `m`/`s` < 60 when preceded):
+///   `<digits>(.<digits>)?s`, `<digits>m<0-59>(.<digits>)?s`, or `<digits>h<0-59>m<0-59>(.<digits>)?s`.
 fn is_go_duration(s: &str) -> bool {
     if s.is_empty() || s.len() > 64 {
         return false;
     }
-    let mut rest = s;
-    let mut segments = 0usize;
-    while !rest.is_empty() {
-        let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digit_len == 0 {
-            return false;
-        }
-        rest = &rest[digit_len..];
-        if let Some(after_dot) = rest.strip_prefix('.') {
-            let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-            if frac_len == 0 {
-                return false;
-            }
-            rest = &after_dot[frac_len..];
-        }
-        let after_unit = ["ns", "us", "µs", "ms", "s", "m", "h"]
-            .iter()
-            .find_map(|unit| rest.strip_prefix(unit));
-        let Some(next) = after_unit else {
+    let Some((_, rest)) = parse_uint_prefix(s) else {
+        return false;
+    };
+    // Case 1: `<digits>h<0-59>m<0-59>(.<digits>)?s` (integer hours & minutes only).
+    if let Some(after_h) = rest.strip_prefix('h') {
+        let Some((mins, after_m_digits)) = parse_uint_prefix(after_h) else {
             return false;
         };
-        rest = next;
-        segments += 1;
+        let Some(after_m) = after_m_digits.strip_prefix('m') else {
+            return false;
+        };
+        let Some((secs, after_s_digits)) = parse_uint_prefix(after_m) else {
+            return false;
+        };
+        let Some(after_frac) = parse_optional_frac(after_s_digits) else {
+            return false;
+        };
+        return mins < 60 && secs < 60 && after_frac == "s";
     }
-    segments > 0
+    // Case 2: `<digits>m<0-59>(.<digits>)?s` (integer minutes only; `ms` falls through below).
+    if let Some(after_m) = rest.strip_prefix('m')
+        && !after_m.starts_with('s')
+    {
+        let Some((secs, after_s_digits)) = parse_uint_prefix(after_m) else {
+            return false;
+        };
+        let Some(after_frac) = parse_optional_frac(after_s_digits) else {
+            return false;
+        };
+        return secs < 60 && after_frac == "s";
+    }
+    // Case 3: `<digits>ns` (integer nanoseconds only).
+    if rest == "ns" {
+        return true;
+    }
+    // Case 4: `<digits>(.<digits>)?(us|µs|ms|s)` (single segment only).
+    let Some(unit) = parse_optional_frac(rest) else {
+        return false;
+    };
+    matches!(unit, "us" | "µs" | "ms" | "s")
 }
 
-/// Explicit allow-list of exact complete terminal/idle `state.status` formats emitted by `incus-osd`.
-/// Any missing, blank, active, partial, trailing-progress, or unrecognized status returns `false` (fail closed),
-/// preventing premature clearance of an in-flight `:check` / `:retry` when `last_check` advances at check start.
+/// Explicit allow-list of exact complete OS-terminal/idle `state.status` formats emitted by `incus-osd`.
+/// Intermediate `fullCheck` statuses (Secure Boot / Application check completed or per-app loop failures before
+/// `CheckOS` runs), missing, blank, active, trailing-progress, or unrecognized statuses return `false` (fail closed).
 fn is_status_settled(status: Option<&str>) -> bool {
     let Some(raw) = status else {
         return false;
@@ -197,7 +236,9 @@ fn is_status_settled(status: Option<&str>) -> bool {
     {
         return false;
     }
-    // 1) Exact fixed terminal/idle statuses from incus-osd and normalized tokens.
+    // 1) Exact fixed OS-terminal/idle or fullCheck-aborting statuses from incus-osd and normalized tokens.
+    //    Intermediate fullCheck statuses ("Secure Boot update check completed", "Application update check
+    //    completed", and per-app loop failures) are intentionally excluded because CheckOS runs after them.
     if matches!(
         lower.as_str(),
         "idle"
@@ -209,8 +250,6 @@ fn is_status_settled(status: Option<&str>) -> bool {
             | "automatic updates are off"
             | "update server key is not trusted by this system"
             | "os update check completed"
-            | "application update check completed"
-            | "secure boot update check completed"
             | "failed to check for os updates"
             | "failed to contact update server"
             | "failed to check for secure boot key updates"
@@ -226,36 +265,14 @@ fn is_status_settled(status: Option<&str>) -> bool {
     if let Some((product, ver)) = trimmed.split_once(" has been updated to version ") {
         return is_valid_os_product(product) && plain_version(ver).is_some();
     }
-    // 3) Exact `Failed to check for update for application '<name>'` with nothing trailing.
-    if let Some(rest) = trimmed.strip_prefix("Failed to check for update for application '")
-        && let Some(app) = rest.strip_suffix('\'')
-        && !app.is_empty()
-        && app.len() <= 64
-        && app
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return true;
-    }
-    // 4) Exact `Failed to reload application '<name>'` with nothing trailing.
-    if let Some(rest) = trimmed.strip_prefix("Failed to reload application '")
-        && let Some(app) = rest.strip_suffix('\'')
-        && !app.is_empty()
-        && app.len() <= 64
-        && app
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return true;
-    }
-    // 5) Exact `Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in <go_duration>`.
+    // 3) Exact `Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in <go_duration>`.
     if let Some(dur) = trimmed.strip_prefix(
         "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in ",
     ) && is_go_duration(dur)
     {
         return true;
     }
-    // 6) Exact `Version <plain_version> failed before (<reason>); waiting for a newer version`.
+    // 4) Exact `Version <plain_version> failed before (<reason>); waiting for a newer version`.
     if let Some(rest) = trimmed.strip_prefix("Version ")
         && let Some((ver, tail)) = rest.split_once(" failed before (")
         && plain_version(ver).is_some()
@@ -263,7 +280,7 @@ fn is_status_settled(status: Option<&str>) -> bool {
     {
         return true;
     }
-    // 7) Exact `Version <plain_version> waits until the health check of <plain_version> ends`.
+    // 5) Exact `Version <plain_version> waits until the health check of <plain_version> ends`.
     if let Some(rest) = trimmed.strip_prefix("Version ")
         && let Some((ver, tail)) = rest.split_once(" waits until the health check of ")
         && plain_version(ver).is_some()
@@ -1221,6 +1238,11 @@ mod tests {
             Some("Installing update: OS has been updated to version 202612170001"),
             Some("Installing update OS has been updated to version 202612170001"),
             Some("Custom prose: OS has been updated to version 202612170001"),
+            // Intermediate fullCheck statuses emitted BEFORE CheckOS runs must NOT clear flight.
+            Some("Secure Boot update check completed"),
+            Some("Application update check completed"),
+            Some("Failed to check for update for application 'incus'"),
+            Some("Failed to reload application 'incus'"),
             Some(
                 "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s; installing update",
             ),
@@ -1229,6 +1251,24 @@ mod tests {
             ),
             Some(
                 "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s, installing",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s1h",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 1s2s",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 1.5h2m",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 1ms2ns",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h60m0s",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 1.5m0s",
             ),
         ] {
             flight.clear_if_settled(unsettled, &advanced);
@@ -1241,7 +1281,44 @@ mod tests {
             );
         }
 
-        // Exact recognized terminal/idle statuses with strictly newer last_check_at clear the flight.
+        // Verify is_go_duration positive & negative cases directly.
+        for valid_dur in [
+            "0s",
+            "500ns",
+            "12.5µs",
+            "12.5us",
+            "500ms",
+            "12.5s",
+            "45m0s",
+            "3h0m0s",
+            "24h15m30.5s",
+        ] {
+            assert!(
+                is_go_duration(valid_dur),
+                "valid Go duration {valid_dur:?} must be accepted"
+            );
+        }
+        for bad_dur in [
+            "",
+            "3h0m0s1h",
+            "1s2s",
+            "1.5h2m",
+            "1ms2ns",
+            "3h60m0s",
+            "3h0m60s",
+            "1.5m0s",
+            "1.5ns",
+            "3h",
+            "45m",
+            "3h0m0s; installing update",
+        ] {
+            assert!(
+                !is_go_duration(bad_dur),
+                "invalid Go duration {bad_dur:?} must be rejected"
+            );
+        }
+
+        // Exact recognized OS-terminal/idle statuses with strictly newer last_check_at clear the flight.
         for settled in [
             "OS update check completed",
             "idle",
@@ -1257,6 +1334,10 @@ mod tests {
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 45m0s",
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 12.5s",
             "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 0s",
+            "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 500ns",
+            "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 12.5µs",
+            "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 500ms",
+            "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 24h15m30.5s",
         ] {
             flight.record(Some(1_793_527_200_000), 1_793_527_200_000);
             assert!(
@@ -1264,6 +1345,27 @@ mod tests {
                 "recognized terminal status {settled:?} with newer last_check_at should settle"
             );
         }
+
+        // Even when `pre_check_at` is `Some(prev)`, `observed` MUST ALSO be `>= requested_at_ms`.
+        flight.record(Some(1_793_527_140_000), 1_793_527_210_000);
+        let mut mid = OsUpdate::unknown(1_793_527_212_000);
+        mid.known = true;
+        mid.last_check_at = Some(1_793_527_205_000); // > prev (09:59:00Z), but < requested_at_ms (10:00:10Z)
+        flight.clear_if_settled(Some("OS update check completed"), &mid);
+        assert!(
+            matches!(
+                flight.ensure_idle(Some("OS update check completed"), &mid),
+                Err(CallError::Refused { code, .. }) if code == "OsUpdateInProgress"
+            ),
+            "check between Some(prev) and requested_at_ms must NOT clear flight"
+        );
+        mid.last_check_at = Some(1_793_527_210_000);
+        assert!(
+            flight
+                .ensure_idle(Some("OS update check completed"), &mid)
+                .is_ok(),
+            "check at >= requested_at_ms and > Some(prev) should clear flight"
+        );
     }
 
     #[test]
