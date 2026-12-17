@@ -106,9 +106,9 @@ pub struct OsUpdate {
     pub pending_version: Option<String>,
     pub previous_version: Option<String>,
     pub good_version: Option<String>,
-    /// `state.health.last_result`, verbatim.
+    /// `state.health.last_result`, classified into a closed privacy-safe status token.
     pub last_result: Option<String>,
-    /// `state.health.last_reason`, verbatim.
+    /// `state.health.last_reason`, classified into a closed privacy-safe category or fixed phrase.
     pub last_reason: Option<String>,
     /// `state.last_error_kind` as the OS classified it: one of network, parse, signature, trust or other. `null` when absent,
     /// empty or any other text; the kernel never classifies an error itself.
@@ -304,8 +304,10 @@ pub fn update_state(
         pending_version: text_at(update, "/state/health/pending_version"),
         previous_version: text_at(update, "/state/health/previous_version"),
         good_version: text_at(update, "/state/health/good_version"),
-        last_result: text_at(update, "/state/health/last_result"),
-        last_reason: text_at(update, "/state/health/last_reason"),
+        last_result: text_at(update, "/state/health/last_result")
+            .and_then(|s| classify_health_result(&s)),
+        last_reason: text_at(update, "/state/health/last_reason")
+            .and_then(|s| classify_health_reason(&s)),
         last_error_kind,
         trust,
         available_version: text_at(update, "/state/available_version")
@@ -340,6 +342,44 @@ fn failed_versions_at(document: &Value, pointer: &str) -> Option<Vec<String>> {
         }
     }
     (!versions.is_empty()).then(|| versions.into_iter().collect())
+}
+
+/// Classifies `state.health.last_result` into a closed privacy-safe token so raw `incus-osd` text (which can embed
+/// host IPs or `project/instance` names via `Needs you: <reason>`) never reaches viewers.
+fn classify_health_result(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let kind = match trimmed {
+        "ok" | "baking" | "good" | "bad" | "clean" | "dirty" | "indeterminate" | "success"
+        | "failed" | "restarting" | "rolled_back" | "rejected" | "needs_owner" => trimmed,
+        _ if trimmed.starts_with("Needs you:") => "needs_owner",
+        _ if trimmed.starts_with("Rolled back to ") || trimmed.contains("going back to ") => {
+            "rolled_back"
+        }
+        _ if trimmed.contains("passed its health check") => "good",
+        _ if trimmed.starts_with("Restarting into ") => "restarting",
+        _ if trimmed.contains("was not installed") => "rejected",
+        _ if trimmed.to_ascii_lowercase().contains("failed") => "failed",
+        _ => "other",
+    };
+    Some(kind.to_string())
+}
+
+/// Classifies `state.health.last_reason` into a closed privacy-safe category or fixed phrase so raw diagnostics
+/// (which can embed host IPs or `project/instance` names) never reach viewers.
+fn classify_health_reason(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "waiting for the bake time" | "boot marked bad" | "update installed" => {
+            Some(trimmed.to_string())
+        }
+        _ => classify_bake_failure(trimmed),
+    }
 }
 
 /// Classifies `state.health.bake.last_failure` into a closed privacy-safe category from [`BAKE_FAILURE_KINDS`].
@@ -1335,6 +1375,10 @@ mod tests {
         doc["state"]["update_available"] = json!(true);
         doc["state"]["health"]["needs_owner"] =
             json!("after rollback, 3 health checks failed, last: address 192.0.2.55 is missing");
+        doc["state"]["health"]["last_result"] =
+            json!("Needs you: instance secret-proj/secret-vm is not running on 192.0.2.55");
+        doc["state"]["health"]["last_reason"] =
+            json!("3 health checks failed, last: address 192.0.2.55 is missing");
         doc["state"]["health"]["failed_versions"] = json!({
             "202611060000": "instance secret-proj/secret-vm is not running",
             "202611050000": "address 192.0.2.55 is missing",
@@ -1354,6 +1398,8 @@ mod tests {
         assert_eq!(state.available_version.as_deref(), Some("202611100000"));
         assert_eq!(state.update_available, Some(true));
         assert_eq!(state.needs_owner, Some(true));
+        assert_eq!(state.last_result.as_deref(), Some("needs_owner"));
+        assert_eq!(state.last_reason.as_deref(), Some("network"));
         assert_eq!(
             state.failed_versions,
             Some(vec!["202611050000".to_string(), "202611060000".to_string()])

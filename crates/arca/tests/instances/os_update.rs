@@ -51,6 +51,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
+        Self::with_projects(vec!["arcak-svc"])
+    }
+
+    fn with_projects(projects: Vec<&str>) -> Rig {
         let dir = std::env::temp_dir().join(format!(
             "arca-osupdate-rig-{}-{}",
             std::process::id(),
@@ -69,15 +73,7 @@ impl Rig {
             },
         )
         .expect("fake");
-        let cfg: NodeConfig = serde_json::from_value(json!({
-            "stateDir": dir,
-            "incus": {"socket": fake.socket()},
-            "listen": {"unix": dir.join("arca.sock")},
-            "tokens": {"hashDir": dir.join("tokens")},
-            "kernel": {"projects": ["arcak-svc"], "droiddProjects": ["other"]},
-        }))
-        .expect("config");
-        let cfg = Arc::new(cfg);
+        let cfg = Self::node_config(&dir, fake.socket(), &projects);
         let scratch = Scratch::new("osupdate-owner");
         let ssh_key = SkKey::from_seed(11);
         let passkey = SoftPasskey::from_seed(17);
@@ -85,6 +81,7 @@ impl Rig {
         let plugins = PluginSet::new();
         let provider_socket = fake.socket().to_path_buf();
         let secrets = dir.join("secrets");
+        let provider_projects: Vec<String> = projects.iter().map(|p| (*p).to_string()).collect();
         let kernel = Arc::new(Mutex::new(
             Kernel::open(
                 &dir,
@@ -98,7 +95,7 @@ impl Rig {
                         IncusProvider::new(
                             provider_socket,
                             Family {
-                                projects: vec!["arcak-svc".into()],
+                                projects: provider_projects,
                                 scratch: false,
                                 droidd_projects: vec!["other".into()],
                                 reserved_cidrs: vec![],
@@ -118,26 +115,11 @@ impl Rig {
             published: published.clone(),
         };
         let now_ms = Arc::new(AtomicU64::new(NOW));
-        let clock_ref = Arc::clone(&now_ms);
-        let clock: Clock = Arc::new(move || clock_ref.load(Ordering::SeqCst));
-        let handlers: HashMap<&'static str, Arc<dyn ToolHandler>> = plan_handlers_with_os_update(
+        let (handlers, executor) = Self::build_handlers(
             Arc::clone(&kernel),
-            clock,
-            None,
-            None,
-            None,
-            None,
-            ActionSlot::default(),
-            Some(cfg),
-            Arc::new(arca::image_version::VersionLookup::ghcr()),
-            Some(published.clone()),
-        )
-        .into_iter()
-        .collect();
-        let executor = ActionExecutor::new(
-            handlers
-                .iter()
-                .map(|(verb, handler)| (*verb, Arc::clone(handler))),
+            Arc::clone(&now_ms),
+            cfg,
+            published.clone(),
         );
         Rig {
             dir,
@@ -153,6 +135,65 @@ impl Rig {
             now_ms,
             nonce: AtomicU64::new(0),
         }
+    }
+
+    fn node_config(
+        dir: &std::path::Path,
+        socket: &std::path::Path,
+        projects: &[&str],
+    ) -> Arc<NodeConfig> {
+        let cfg: NodeConfig = serde_json::from_value(json!({
+            "stateDir": dir,
+            "incus": {"socket": socket},
+            "listen": {"unix": dir.join("arca.sock")},
+            "tokens": {"hashDir": dir.join("tokens")},
+            "kernel": {"projects": projects, "droiddProjects": ["other"]},
+        }))
+        .expect("config");
+        Arc::new(cfg)
+    }
+
+    fn build_handlers(
+        kernel: Arc<Mutex<Kernel>>,
+        now_ms: Arc<AtomicU64>,
+        cfg: Arc<NodeConfig>,
+        published: OsUpdatePublished,
+    ) -> (HashMap<&'static str, Arc<dyn ToolHandler>>, ActionExecutor) {
+        let clock: Clock = Arc::new(move || now_ms.load(Ordering::SeqCst));
+        let handlers: HashMap<&'static str, Arc<dyn ToolHandler>> = plan_handlers_with_os_update(
+            kernel,
+            clock,
+            None,
+            None,
+            None,
+            None,
+            ActionSlot::default(),
+            Some(cfg),
+            Arc::new(arca::image_version::VersionLookup::ghcr()),
+            Some(published),
+        )
+        .into_iter()
+        .collect();
+        let executor = ActionExecutor::new(
+            handlers
+                .iter()
+                .map(|(verb, handler)| (*verb, Arc::clone(handler))),
+        );
+        (handlers, executor)
+    }
+
+    /// Rebuilds the node's tool handlers in watch-only mode (`kernel.projects = []`), keeping the same `Kernel`
+    /// (including any retained proposals) and the same `FakeIncus` socket.
+    fn switch_to_watch_only(&mut self) {
+        let cfg = Self::node_config(&self.dir, self.fake.socket(), &[]);
+        let (handlers, executor) = Self::build_handlers(
+            Arc::clone(&self.kernel),
+            Arc::clone(&self.now_ms),
+            cfg,
+            self.published.clone(),
+        );
+        self.handlers = handlers;
+        self.executor = executor;
     }
 
     fn now(&self) -> u64 {
@@ -269,7 +310,7 @@ fn os_update_doc(
 ) -> Value {
     let mut health = json!({
         "current_version": current,
-        "good_version": current,
+        "good_version": previous.unwrap_or(current),
         "last_result": "ok",
     });
     if let Some(prev) = previous {
@@ -312,16 +353,52 @@ fn os_update_proposal_validation_boot_target_safety_and_malformed_fail_closed() 
         );
     }
 
-    // 2) Malformed / empty update document `{}` or `{"state":{}}` fails closed even with `/os/1.0` present.
+    // 2) Malformed / empty update document `{}` or wrong-typed slot fields fail closed even with `/os/1.0` present.
     rig.fake.set_os_document(json!({
         "environment": { "os_name": "Arca OS", "os_version": "202611010000" }
     }));
-    for malformed in [json!({}), json!({ "state": {} }), json!({ "config": {} })] {
+    let mut bad_needs_reboot =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    bad_needs_reboot["state"]["needs_reboot"] = json!("true");
+    let mut bad_pending =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    bad_pending["state"]["health"]["pending_version"] = json!(123);
+    let mut bad_previous =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    bad_previous["state"]["health"]["previous_version"] = json!(456);
+    let mut bad_failed_arr =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    bad_failed_arr["state"]["health"]["failed_versions"] = json!(["202611050000"]);
+    let mut bad_failed_key =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    bad_failed_key["state"]["health"]["failed_versions"] = json!({ "bad version": "err" });
+    let mut bad_bake = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    bad_bake["state"]["health"]["bake"] = json!(true);
+    let mut bad_health =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    bad_health["state"]["health"] = json!("ok");
+    for malformed in [
+        json!({}),
+        json!({ "state": {} }),
+        json!({ "config": {} }),
+        bad_needs_reboot,
+        bad_pending,
+        bad_previous,
+        bad_failed_arr,
+        bad_failed_key,
+        bad_bake,
+        bad_health,
+    ] {
         rig.fake.set_os_update(malformed);
         assert_eq!(
             refusal_code(rig.propose(json!({ "step": "stage" }))),
             "OsUpdateUnavailable",
-            "empty/malformed update doc must fail closed"
+            "empty/malformed/wrong-typed update doc must fail closed"
+        );
+        assert_eq!(
+            refusal_code(rig.propose(json!({ "step": "rollback" }))),
+            "OsUpdateUnavailable",
+            "empty/malformed/wrong-typed update doc must fail closed for rollback"
         );
     }
 
@@ -460,7 +537,14 @@ fn os_update_ssh_only_approval_is_rejected_for_all_steps_and_passkey_succeeds() 
         "SSH-only approval must be rejected for retry"
     );
 
-    // Rollback: SSH rejected.
+    // Rollback: SSH rejected (requires clean slot with no failedVersions).
+    rig.fake.set_os_update(os_update_doc(
+        "202611010000",
+        Some("202610150000"),
+        None,
+        false,
+        json!({}),
+    ));
     let rollback_prop = rig
         .propose(json!({ "step": "rollback" }))
         .expect("rollback");
@@ -518,20 +602,34 @@ fn os_update_approved_stage_and_retry_preserve_cache_history_and_prevent_stale_r
     earlier.last_updated_at = Some(NOW - 3_600_000);
     rig.published.publish(earlier.clone());
 
-    rig.fake.set_os_update(os_update_doc(
+    let mut before_stage = os_update_doc(
         "202611010000",
         Some("202610150000"),
         None,
         false,
         json!({ "202611050000": "address 192.0.2.55 is missing" }),
-    ));
-    rig.fake.set_os_update_after_check(os_update_doc(
+    );
+    before_stage["state"]["last_check"] = json!("2026-11-01T09:59:00Z");
+    before_stage["state"]["health"]["last_result"] =
+        json!("Needs you: instance secret-proj/secret-vm is not running on 192.0.2.55");
+    before_stage["state"]["health"]["last_reason"] =
+        json!("3 health checks failed, last: address 192.0.2.55 is missing");
+    rig.fake.set_os_update(before_stage);
+
+    let mut after_stage = os_update_doc(
         "202611010000",
         Some("202610150000"),
         Some("202611080000"),
         true,
         json!({ "202611050000": "address 192.0.2.55 is missing" }),
-    ));
+    );
+    // Advance last_check to 10:00:00Z (= NOW) so the asynchronous check is confirmed settled.
+    after_stage["state"]["last_check"] = json!("2026-11-01T10:00:00Z");
+    after_stage["state"]["health"]["last_result"] =
+        json!("Needs you: instance secret-proj/secret-vm is not running on 192.0.2.55");
+    after_stage["state"]["health"]["last_reason"] =
+        json!("3 health checks failed, last: address 192.0.2.55 is missing");
+    rig.fake.set_os_update_after_check(after_stage);
 
     // 1) Approved stage -> POST :check {"os_only": true}, cache refreshed & history preserved.
     let stage_prop = rig
@@ -549,11 +647,12 @@ fn os_update_approved_stage_and_retry_preserve_cache_history_and_prevent_stale_r
         stage_out["state"]["failedVersions"],
         json!(["202611050000"])
     );
+    assert_eq!(stage_out["state"]["lastResult"], json!("needs_owner"));
+    assert_eq!(stage_out["state"]["lastReason"], json!("network"));
+    let stage_text = serde_json::to_string(&stage_out).unwrap();
     assert!(
-        !serde_json::to_string(&stage_out)
-            .unwrap()
-            .contains("192.0.2.55"),
-        "raw IP must never leak in os_update_apply result"
+        !stage_text.contains("192.0.2.55") && !stage_text.contains("secret-proj/secret-vm"),
+        "raw IP or instance name must never leak in os_update_apply result: {stage_text}"
     );
 
     // Historical timestamps survived the live refresh.
@@ -562,13 +661,21 @@ fn os_update_approved_stage_and_retry_preserve_cache_history_and_prevent_stale_r
     assert_eq!(cached["lastUpdatedVersion"], json!("202611010000"));
     assert_eq!(cached["lastUpdatedAt"], json!(NOW - 3_600_000));
     assert_eq!(cached["lastSuccessAt"], json!(NOW));
+    let cached_text = serde_json::to_string(&cached).unwrap();
+    assert!(
+        !cached_text.contains("192.0.2.55") && !cached_text.contains("secret-proj/secret-vm"),
+        "raw IP or instance name must never leak in cached os_update: {cached_text}"
+    );
 
-    // A stale 5s sampler tick (older OR equal as_of) must NOT overwrite the fresher live reading.
+    // Stale sampler ticks (known OR unknown, older OR equal as_of) must NOT overwrite the fresher live reading.
     rig.published.publish(earlier.clone());
     let mut same_ts_stale = earlier.clone();
     same_ts_stale.as_of = NOW;
     rig.published.publish(same_ts_stale);
+    rig.published.publish(OsUpdate::unknown(NOW - 1));
+    rig.published.publish(OsUpdate::unknown(NOW));
     let still_fresh = rig.read_cached_os_update();
+    assert_eq!(still_fresh["known"], json!(true));
     assert_eq!(still_fresh["pendingVersion"], json!("202611080000"));
     assert_eq!(still_fresh["needsReboot"], json!(true));
 
@@ -652,7 +759,20 @@ fn os_update_approved_rollback_sends_oldest_when_slot_is_clean() {
 #[test]
 fn os_update_drift_between_propose_and_approve_refuses_without_issuing_post() {
     let rig = Rig::new();
-    // Clean slot: propose stage, rollback, and retry.
+    // Clean slot: propose stage and rollback.
+    rig.fake.set_os_update(os_update_doc(
+        "202611010000",
+        Some("202610150000"),
+        None,
+        false,
+        json!({}),
+    ));
+    let stage_prop = rig.propose(json!({ "step": "stage" })).expect("stage");
+    let rollback_prop = rig
+        .propose(json!({ "step": "rollback" }))
+        .expect("rollback");
+
+    // Failed version present: propose retry.
     rig.fake.set_os_update(os_update_doc(
         "202611010000",
         Some("202610150000"),
@@ -660,10 +780,6 @@ fn os_update_drift_between_propose_and_approve_refuses_without_issuing_post() {
         false,
         json!({ "202611050000": "health check failed" }),
     ));
-    let stage_prop = rig.propose(json!({ "step": "stage" })).expect("stage");
-    let rollback_prop = rig
-        .propose(json!({ "step": "rollback" }))
-        .expect("rollback");
     let retry_prop = rig
         .propose(json!({ "step": "retry", "version": "202611050000" }))
         .expect("retry");
@@ -712,7 +828,7 @@ fn os_update_drift_between_propose_and_approve_refuses_without_issuing_post() {
 }
 
 #[test]
-fn os_update_post_failure_reports_os_update_failed() {
+fn os_update_post_failure_reports_os_update_failed_and_redacts_daemon_body() {
     let rig = Rig::new();
     rig.fake.set_os_update(os_update_doc(
         "202611010000",
@@ -721,9 +837,271 @@ fn os_update_post_failure_reports_os_update_failed() {
         true,
         json!({}),
     ));
-    rig.fake.fail_os_system_reboot(500, "boot entry locked");
+    rig.fake.fail_os_system_reboot(
+        500,
+        "boot entry locked on 192.0.2.55 for instance secret-proj/secret-vm",
+    );
 
     let prop = rig.propose(json!({ "step": "reboot" })).expect("reboot");
-    assert_eq!(refusal_code(rig.approve_passkey(&prop)), "OsUpdateFailed");
+    let err = rig.approve_passkey(&prop).expect_err("reboot must fail");
+    match err {
+        CallError::Refused { code, message } => {
+            assert_eq!(code, "OsUpdateFailed");
+            assert!(
+                message.contains("HTTP 500"),
+                "expected safe HTTP status in message: {message}"
+            );
+            assert!(
+                !message.contains("192.0.2.55")
+                    && !message.contains("secret-proj/secret-vm")
+                    && !message.contains("boot entry locked"),
+                "raw daemon error text must never leak: {message}"
+            );
+        }
+        other => panic!("expected OsUpdateFailed refusal, got {other:?}"),
+    }
     assert_eq!(rig.fake.os_update_calls().len(), 1);
+}
+
+#[test]
+fn os_update_watch_only_mode_refuses_proposals_and_retained_approvals_with_zero_posts() {
+    let mut rig = Rig::new();
+    rig.fake.set_os_update(os_update_doc(
+        "202611010000",
+        Some("202610150000"),
+        None,
+        false,
+        json!({}),
+    ));
+
+    // Propose while changes are enabled, retaining the proposal in the kernel.
+    let retained_stage = rig.propose(json!({ "step": "stage" })).expect("stage");
+    let retained_rollback = rig
+        .propose(json!({ "step": "rollback" }))
+        .expect("rollback");
+
+    // Switch the node into watch-only mode (`kernel.projects = []`).
+    rig.switch_to_watch_only();
+
+    // New proposals are refused with ONLY_LOOKS_NOTE.
+    for args in [json!({ "step": "stage" }), json!({ "step": "rollback" })] {
+        match rig.propose(args) {
+            Err(CallError::Refused { message, .. }) => {
+                assert!(
+                    message.contains(arca_mcp::jsonrpc::ONLY_LOOKS_NOTE),
+                    "expected watch-only refusal, got: {message}"
+                );
+            }
+            other => panic!("expected watch-only refusal, got {other:?}"),
+        }
+    }
+
+    // Approving & executing the retained proposals with a real passkey is ALSO refused with zero POSTs.
+    for retained in [&retained_stage, &retained_rollback] {
+        match rig.approve_passkey(retained) {
+            Err(CallError::Refused { message, .. }) => {
+                assert!(
+                    message.contains(arca_mcp::jsonrpc::ONLY_LOOKS_NOTE),
+                    "expected watch-only refusal for retained proposal, got: {message}"
+                );
+            }
+            other => panic!("expected watch-only refusal for retained proposal, got {other:?}"),
+        }
+    }
+    assert!(
+        rig.fake.os_update_calls().is_empty(),
+        "watch-only mode must issue zero OTA POSTs"
+    );
+}
+
+#[test]
+fn os_update_async_check_in_flight_blocks_rollback_and_overlapping_stage_until_settled() {
+    let rig = Rig::new();
+    // Do NOT configure `after_check`: fake `:check` returns HTTP 200 immediately without advancing `last_check`,
+    // modeling real asynchronous `incus-osd` check queueing.
+    rig.fake.set_os_update(os_update_doc(
+        "202611010000",
+        Some("202610150000"),
+        None,
+        false,
+        json!({}),
+    ));
+
+    let stage_prop = rig.propose(json!({ "step": "stage" })).expect("stage");
+    let pre_rollback_prop = rig
+        .propose(json!({ "step": "rollback" }))
+        .expect("rollback proposed before stage");
+
+    // Approve stage: POST :check returns 200 immediately, last_check has NOT advanced yet.
+    rig.approve_passkey(&stage_prop).expect("stage accepted");
+    assert_eq!(rig.fake.os_update_calls().len(), 1);
+
+    // Follow-up rollback proposal, overlapping stage proposal, AND pre-approved rollback execution are ALL refused!
+    assert_eq!(
+        refusal_code(rig.propose(json!({ "step": "rollback" }))),
+        "OsUpdateInProgress"
+    );
+    assert_eq!(
+        refusal_code(rig.propose(json!({ "step": "stage" }))),
+        "OsUpdateInProgress"
+    );
+    assert_eq!(
+        refusal_code(rig.approve_passkey(&pre_rollback_prop)),
+        "OsUpdateInProgress"
+    );
+    assert_eq!(
+        rig.fake.os_update_calls().len(),
+        1,
+        "no :reboot POST may run while async :check is in flight"
+    );
+
+    // Active `state.status` also blocks even after `last_check` advances.
+    let mut checking = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    checking["state"]["last_check"] = json!("2026-11-01T10:05:00Z");
+    checking["state"]["status"] = json!("Checking for OS updates");
+    rig.fake.set_os_update(checking);
+    assert_eq!(
+        refusal_code(rig.propose(json!({ "step": "rollback" }))),
+        "OsUpdateInProgress"
+    );
+
+    // Once `last_check` strictly advances and `status` settles with a clean slot, rollback is allowed again.
+    let mut settled = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    settled["state"]["last_check"] = json!("2026-11-01T10:05:00Z");
+    settled["state"]["status"] = json!("OS update check completed");
+    rig.fake.set_os_update(settled);
+
+    let clean_rollback = rig
+        .propose(json!({ "step": "rollback" }))
+        .expect("rollback after settlement");
+    let out = rig
+        .approve_passkey(&clean_rollback)
+        .expect("rollback succeeds once settled");
+    assert_eq!(out["nextBootVersion"], json!("oldest"));
+}
+
+#[test]
+fn os_update_rollback_refuses_ambiguous_or_failed_staged_boot_slots() {
+    let rig = Rig::new();
+
+    // 1) Failed-staged-boot scenario: `previousVersion` is still populated, but `failedVersions` is non-empty
+    //    (failed version C may occupy the inactive slot, causing `oldest` to skip C and boot running version B).
+    rig.fake.set_os_update(os_update_doc(
+        "202611010000",
+        Some("202610150000"),
+        None,
+        false,
+        json!({ "202611080000": "health check failed" }),
+    ));
+    assert_eq!(
+        refusal_code(rig.propose(json!({ "step": "rollback" }))),
+        "OsUpdatePreconditionFailed"
+    );
+
+    // 2) Active or post-rollback `bake` present -> refused.
+    let mut baking = os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    baking["state"]["health"]["bake"] = json!({
+        "version": "202611010000",
+        "previous": "202610150000",
+        "rollback": true,
+        "boots": 1,
+        "passes": 1,
+        "strikes": 0,
+    });
+    rig.fake.set_os_update(baking);
+    assert_eq!(
+        refusal_code(rig.propose(json!({ "step": "rollback" }))),
+        "OsUpdatePreconditionFailed"
+    );
+
+    // 3) `goodVersion` present and differs from `previousVersion` (e.g. `goodVersion == current` after B blessed or
+    //    after a failed C boot rolled back to B while `previousVersion` still records A) -> refused.
+    let mut good_differs =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    good_differs["state"]["health"]["good_version"] = json!("202611010000");
+    rig.fake.set_os_update(good_differs);
+    assert_eq!(
+        refusal_code(rig.propose(json!({ "step": "rollback" }))),
+        "OsUpdatePreconditionFailed"
+    );
+
+    // 4) `last_result` reports `rolled_back` -> refused even without `good_version`.
+    let mut rolled_back =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    rolled_back["state"]["health"]
+        .as_object_mut()
+        .unwrap()
+        .remove("good_version");
+    rolled_back["state"]["health"]["last_result"] =
+        json!("Rolled back to 202611010000; it is healthy");
+    rig.fake.set_os_update(rolled_back);
+    assert_eq!(
+        refusal_code(rig.propose(json!({ "step": "rollback" }))),
+        "OsUpdatePreconditionFailed"
+    );
+
+    // 5) Drift to failedVersions between propose and approve also refuses without POSTing.
+    rig.fake.set_os_update(os_update_doc(
+        "202611010000",
+        Some("202610150000"),
+        None,
+        false,
+        json!({}),
+    ));
+    let prop = rig
+        .propose(json!({ "step": "rollback" }))
+        .expect("clean rollback proposed");
+    rig.fake.set_os_update(os_update_doc(
+        "202611010000",
+        Some("202610150000"),
+        None,
+        false,
+        json!({ "202611080000": "boot marked bad" }),
+    ));
+    assert_eq!(refusal_code(rig.approve_passkey(&prop)), "OsUpdateDrifted");
+    assert!(rig.fake.os_update_calls().is_empty());
+}
+
+#[test]
+fn os_update_reboot_disclosure_copy_covers_immediate_and_restart_window_reboots() {
+    let stage_args = json!({ "step": "stage", "currentVersion": "202611010000" });
+    let retry_args = json!({
+        "step": "retry",
+        "version": "202611050000",
+        "currentVersion": "202611010000",
+        "targetVersion": "202611050000",
+    });
+
+    for (label, args) in [("stage", &stage_args), ("retry", &retry_args)] {
+        let details = ActionKind::OsUpdateApply.details(args);
+        let effect = details
+            .iter()
+            .find(|d| d.label == "Effect")
+            .map(|d| d.value.as_str())
+            .expect("Effect row");
+        assert!(
+            effect.contains("restart window")
+                && effect.contains("without a separate reboot approval"),
+            "{label} Effect must disclose restart-window and automatic reboots: {effect}"
+        );
+        assert!(
+            !effect.contains("waits for a separate reboot approval"),
+            "{label} Effect must never promise waiting for a separate reboot approval: {effect}"
+        );
+        let undo = arca::os_update::undo_words_for(args);
+        assert!(
+            undo.contains("restart window"),
+            "{label} undo_words_for must disclose restart-window reboots: {undo}"
+        );
+        assert!(
+            !undo.contains("nothing changes until a separate reboot is approved"),
+            "{label} undo_words_for must never promise no reboot without separate approval: {undo}"
+        );
+    }
+
+    let generic_undo = ActionKind::OsUpdateApply.undo_words();
+    assert!(
+        generic_undo.contains("restart window"),
+        "generic ActionKind::OsUpdateApply.undo_words must disclose restart-window reboots: {generic_undo}"
+    );
 }

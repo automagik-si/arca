@@ -485,13 +485,10 @@ pub struct OsUpdatePublished(Arc<RwLock<OsUpdateSlot>>);
 
 impl OsUpdatePublished {
     /// Publishes a periodic sampler reading. Ignores snapshots older than what is already published (and never
-    /// overwrites a fresher live post-apply reading with a same-or-older sampler snapshot).
+    /// overwrites a fresher live post-apply reading with a same-or-older sampler snapshot), regardless of `known`.
     pub fn publish(&self, mut state: OsUpdate) {
         let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(prev) = &slot.state
-            && prev.known
-            && state.known
-        {
+        if let Some(prev) = &slot.state {
             if state.as_of < prev.as_of || (slot.from_live && state.as_of <= prev.as_of) {
                 return;
             }
@@ -506,7 +503,7 @@ impl OsUpdatePublished {
     pub fn publish_live(&self, mut state: OsUpdate) {
         let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(prev) = &slot.state {
-            if prev.known && state.known && state.as_of < prev.as_of {
+            if state.as_of < prev.as_of {
                 return;
             }
             merge_update_history(prev, &mut state);
@@ -1752,13 +1749,18 @@ pub fn plan_handlers_with_os_update(
         || std::path::PathBuf::from(arca_hostnet::SOCKET_FILE),
         |node| node.host_network.socket.clone(),
     );
-    let os_update_client: Option<Arc<dyn arca_incus::IncusOsUpdate>> = node
-        .as_ref()
-        .and_then(|node| node.incus.as_ref())
-        .map(|incus| {
-            Arc::new(arca_incus::UnixOsUpdate::new(incus.socket.clone()))
-                as Arc<dyn arca_incus::IncusOsUpdate>
-        });
+    let os_update_watch_only = node.as_deref().is_some_and(node_only_looks);
+    let os_update_client: Option<Arc<dyn arca_incus::IncusOsUpdate>> = (!os_update_watch_only)
+        .then(|| {
+            node.as_ref()
+                .and_then(|node| node.incus.as_ref())
+                .map(|incus| {
+                    Arc::new(arca_incus::UnixOsUpdate::new(incus.socket.clone()))
+                        as Arc<dyn arca_incus::IncusOsUpdate>
+                })
+        })
+        .flatten();
+    let os_update_flight = crate::os_update::OsUpdateFlight::default();
     vec![
         (
             "host_network_restore",
@@ -1775,6 +1777,8 @@ pub fn plan_handlers_with_os_update(
                 client: os_update_client.clone(),
                 published: os_update_published,
                 apply_lock: Arc::new(Mutex::new(())),
+                in_flight: os_update_flight.clone(),
+                watch_only: os_update_watch_only,
             }) as Arc<dyn ToolHandler>,
         ),
         (
@@ -1797,6 +1801,7 @@ pub fn plan_handlers_with_os_update(
                 lifecycle,
                 versions,
                 os_update: os_update_client,
+                os_update_flight,
             }) as Arc<dyn ToolHandler>,
         ),
         ("storage_add", storage_add),
@@ -2028,8 +2033,10 @@ struct ActionPropose {
     lifecycle: Option<Arc<crate::lifecycle::InstanceLifecycle>>,
     /// The version lookup the cards of a create or an update at a digest share ([`crate::image_version`]).
     versions: Arc<crate::image_version::VersionLookup>,
-    /// Live incus-osd OS update client, when this node has an Incus socket.
+    /// Live incus-osd OS update client, when this node has an Incus socket and changes are enabled.
     os_update: Option<Arc<dyn arca_incus::IncusOsUpdate>>,
+    /// Shared tracker for asynchronous `:check` / `:retry` operations queued in incus-osd.
+    os_update_flight: crate::os_update::OsUpdateFlight,
 }
 
 impl ActionPropose {
@@ -2394,10 +2401,18 @@ impl ToolHandler for ActionPropose {
             function_handlers::check_function_remove(&entries, &payload)?;
             payload
         } else if action == ActionKind::OsUpdateApply {
+            if self.node.as_deref().is_some_and(node_only_looks) {
+                return Err(only_looks());
+            }
             let Some(client) = &self.os_update else {
                 return Err(substrate_absent(name));
             };
-            crate::os_update::enrich_proposal(client.as_ref(), &payload, now)?
+            crate::os_update::enrich_proposal(
+                client.as_ref(),
+                &payload,
+                now,
+                &self.os_update_flight,
+            )?
         } else {
             payload
         };
