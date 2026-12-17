@@ -1,9 +1,11 @@
 //! Arca OS A/B OTA update orchestration (`os_update_apply`) over incus-osd's Unix socket (`/os/1.0/...`).
 //!
-//! Proposals read live incus-osd state (never the 5-minute sampler cache), fail closed on non-Arca-OS hosts or unmet
-//! preconditions, and bind the observed `currentVersion` and `targetVersion` into the approval statement digest.
-//! Execution requires an active one-shot `ActionGrant`, re-verifies that live incus-osd state has not drifted since
-//! proposal time, executes `:check`, `:retry`, or `:reboot`, and refreshes [`OsUpdatePublished`] on non-reboot steps.
+//! Proposals read live incus-osd state (never the 5-minute sampler cache), fail closed on non-Arca-OS hosts,
+//! malformed responses, or unmet preconditions, and bind the observed `currentVersion` and `targetVersion` into the
+//! approval statement digest. Every step requires the owner's passkey (`ArcaAction::OsUpdateApply` is passkey-only).
+//! Execution serializes behind an in-process lock, requires an active one-shot passkey-armed `ActionGrant`,
+//! re-verifies that live incus-osd state has not drifted since proposal time, executes `:check`, `:retry`, or
+//! `:reboot`, and refreshes [`OsUpdatePublished`] on non-reboot steps without losing historical timestamps.
 
 use std::sync::{Arc, Mutex};
 
@@ -24,9 +26,30 @@ fn refused(code: &str, message: impl Into<String>) -> CallError {
     }
 }
 
+/// Whether `update` is a recognizable incus-osd `/os/1.0/system/update` document (not an empty `{}` or empty `state`).
+fn recognizable_update_document(update: &Value) -> bool {
+    let Some(state) = update.get("state").and_then(Value::as_object) else {
+        return false;
+    };
+    state.get("status").is_some_and(Value::is_string)
+        || state.get("last_check").is_some_and(Value::is_string)
+        || state.get("needs_reboot").is_some_and(Value::is_boolean)
+        || state.get("health").is_some_and(Value::is_object)
+}
+
 /// Reads live Arca OS update state directly from incus-osd (`/os/1.0/system/update`, falling back to `/os/1.0` when
-/// `state.health.current_version` is absent). Fails closed on 404, transport errors, or unreadable documents.
+/// `state.health.current_version` is absent). Fails closed on 404, transport errors, or empty/malformed documents.
 pub fn read_live(client: &dyn IncusOsUpdate, at: u64) -> Result<OsUpdate, CallError> {
+    let mut memory = UpdateMemory::default();
+    read_live_with_memory(client, at, &mut memory)
+}
+
+/// Like [`read_live`], preserving and advancing `memory` from the live document's `state.status` and `state.last_check`.
+pub fn read_live_with_memory(
+    client: &dyn IncusOsUpdate,
+    at: u64,
+    memory: &mut UpdateMemory,
+) -> Result<OsUpdate, CallError> {
     let update = match client.get_update() {
         Ok(doc) => doc,
         Err(IncusError::Status { code: 404, .. }) => {
@@ -42,6 +65,13 @@ pub fn read_live(client: &dyn IncusOsUpdate, at: u64) -> Result<OsUpdate, CallEr
             ));
         }
     };
+    if !recognizable_update_document(&update) {
+        return Err(refused(
+            "OsUpdateUnavailable",
+            "incus-osd returned an empty or malformed OS update document",
+        ));
+    }
+    memory.observe_document(&update);
     let has_health_version = update
         .pointer("/state/health/current_version")
         .and_then(Value::as_str)
@@ -49,7 +79,7 @@ pub fn read_live(client: &dyn IncusOsUpdate, at: u64) -> Result<OsUpdate, CallEr
     let os = (!has_health_version)
         .then(|| client.get_os().ok())
         .flatten();
-    let state = update_state(&update, os.as_ref(), at, &UpdateMemory::default());
+    let state = update_state(&update, os.as_ref(), at, memory);
     if !state.known {
         return Err(refused(
             "OsUpdateUnavailable",
@@ -62,11 +92,11 @@ pub fn read_live(client: &dyn IncusOsUpdate, at: u64) -> Result<OsUpdate, CallEr
 /// Semantic checks for a prepared `os_update_apply` proposal or approved call (after JSON schema validation).
 pub fn prepare_args(args: Value) -> Result<Value, String> {
     let step = args["step"].as_str().unwrap_or_default();
-    if args.get("currentVersion").is_none() {
+    let Some(current) = args.get("currentVersion").and_then(Value::as_str) else {
         return Err(
             "args/currentVersion: the kernel resolves it when the proposal is made".to_string(),
         );
-    }
+    };
     match step {
         "stage" => {
             if args.get("version").is_some() {
@@ -80,9 +110,15 @@ pub fn prepare_args(args: Value) -> Result<Value, String> {
             if args.get("version").is_some() {
                 return Err("args/version: only retry takes a version".to_string());
             }
-            if args.get("targetVersion").is_none() {
+            let Some(target) = args.get("targetVersion").and_then(Value::as_str) else {
                 return Err(
                     "args/targetVersion: the kernel resolves it when the proposal is made"
+                        .to_string(),
+                );
+            };
+            if target == current {
+                return Err(
+                    "args/targetVersion: must differ from currentVersion for reboot or rollback"
                         .to_string(),
                 );
             }
@@ -104,6 +140,11 @@ pub fn prepare_args(args: Value) -> Result<Value, String> {
         _ => return Err("args/step: expected stage, reboot, rollback or retry".to_string()),
     }
     Ok(args)
+}
+
+/// Whether the inactive slot already holds a staged update waiting for reboot.
+fn has_staged_update(state: &OsUpdate) -> bool {
+    state.needs_reboot == Some(true) || state.pending_version.is_some()
 }
 
 /// Validates preconditions against live incus-osd state and binds `currentVersion` (and `targetVersion` for
@@ -173,7 +214,14 @@ pub fn enrich_proposal(
     object.insert("currentVersion".to_string(), json!(current_version));
 
     match step.as_str() {
-        "stage" => {}
+        "stage" => {
+            if has_staged_update(&state) {
+                return Err(refused(
+                    "OsUpdatePreconditionFailed",
+                    "cannot propose stage: an OS update is already staged and waiting for reboot",
+                ));
+            }
+        }
         "reboot" => {
             if state.needs_reboot != Some(true) {
                 return Err(refused(
@@ -191,9 +239,21 @@ pub fn enrich_proposal(
                     "cannot propose reboot: pendingVersion is missing",
                 ));
             };
+            if pending == current_version {
+                return Err(refused(
+                    "OsUpdatePreconditionFailed",
+                    "cannot propose reboot: pendingVersion matches the currently running OS version",
+                ));
+            }
             object.insert("targetVersion".to_string(), json!(pending));
         }
         "rollback" => {
+            if has_staged_update(&state) {
+                return Err(refused(
+                    "OsUpdatePreconditionFailed",
+                    "cannot propose rollback: an OS update is currently staged in the inactive slot, so rollback cannot guarantee previousVersion",
+                ));
+            }
             let Some(previous) = state
                 .previous_version
                 .as_deref()
@@ -204,6 +264,12 @@ pub fn enrich_proposal(
                     "cannot propose rollback: this node has no previous OS version to roll back to",
                 ));
             };
+            if previous == current_version {
+                return Err(refused(
+                    "OsUpdatePreconditionFailed",
+                    "cannot propose rollback: previousVersion matches the currently running OS version",
+                ));
+            }
             object.insert("targetVersion".to_string(), json!(previous));
         }
         "retry" => {
@@ -211,7 +277,7 @@ pub fn enrich_proposal(
             let listed = state
                 .failed_versions
                 .as_ref()
-                .is_some_and(|failed| failed.contains_key(version));
+                .is_some_and(|failed| failed.iter().any(|v| v == version));
             if !listed {
                 return Err(refused(
                     "OsUpdatePreconditionFailed",
@@ -267,7 +333,7 @@ pub fn details(args: &Value) -> Vec<(String, String)> {
     }
     let effect = match step {
         "stage" => {
-            "Asks incus-osd to check for an OS-only update, verify its signature, and stage it into the inactive A/B slot. Does not reboot the node."
+            "Asks incus-osd to check for an OS-only update, verify its signature, and stage it into the inactive A/B slot. If automatic updates are off and auto_reboot is enabled in incus-osd, incus-osd will reboot immediately after staging; otherwise the node waits for a separate reboot approval."
         }
         "reboot" => {
             "Reboots this node immediately into the staged OS version (next_boot_version: newest). Running instances will stop during the reboot; incus-osd health-bakes the new slot and rolls back automatically if it fails."
@@ -276,7 +342,7 @@ pub fn details(args: &Value) -> Vec<(String, String)> {
             "Reboots this node immediately into the previous OS version (next_boot_version: oldest). Running instances will stop during the reboot."
         }
         "retry" => {
-            "Clears the failed marker for this OS version in incus-osd and triggers a fresh update check. Does not reboot the node."
+            "Clears the failed marker for this OS version in incus-osd and triggers an update check. If automatic updates are off and auto_reboot is enabled in incus-osd, incus-osd may reboot immediately if an update is installed."
         }
         _ => "Runs an Arca OS update operation through incus-osd.",
     };
@@ -294,10 +360,10 @@ pub fn undo_words_for(args: &Value) -> &'static str {
             "To return to the newer version after rolling back, ask your assistant to propose an OS update stage and reboot once the host is back."
         }
         Some("retry") => {
-            "Clearing the failed marker only lets incus-osd check that version again; it does not reboot the node."
+            "Clearing the failed marker lets incus-osd check that version again. If incus-osd reboots into a newly installed version and it fails its health bake, incus-osd rolls back automatically."
         }
         _ => {
-            "Staging writes only to the inactive slot and does not reboot the node. Nothing changes until a separate reboot is approved."
+            "Staging writes into the inactive slot. If incus-osd is configured with auto_updates_off and auto_reboot, it may reboot immediately and health-bake with automatic rollback; otherwise nothing changes until a separate reboot is approved."
         }
     }
 }
@@ -316,10 +382,19 @@ fn verify_no_drift(step: &str, approved: &Value, live: &OsUpdate) -> Result<(), 
     }
     let approved_target = approved["targetVersion"].as_str().unwrap_or_default();
     match step {
-        "stage" => Ok(()),
+        "stage" => {
+            if has_staged_update(live) {
+                return Err(refused(
+                    "OsUpdateDrifted",
+                    "an OS update is already staged and waiting for reboot; propose reboot instead",
+                ));
+            }
+            Ok(())
+        }
         "reboot" => {
             if live.needs_reboot != Some(true)
                 || live.pending_version.as_deref() != Some(approved_target)
+                || approved_target == approved_current
             {
                 return Err(refused(
                     "OsUpdateDrifted",
@@ -332,7 +407,15 @@ fn verify_no_drift(step: &str, approved: &Value, live: &OsUpdate) -> Result<(), 
             Ok(())
         }
         "rollback" => {
-            if live.previous_version.as_deref() != Some(approved_target) {
+            if has_staged_update(live) {
+                return Err(refused(
+                    "OsUpdateDrifted",
+                    "an OS update was staged into the inactive slot since this rollback was proposed; rollback can no longer guarantee previousVersion",
+                ));
+            }
+            if live.previous_version.as_deref() != Some(approved_target)
+                || approved_target == approved_current
+            {
                 return Err(refused(
                     "OsUpdateDrifted",
                     format!(
@@ -347,7 +430,7 @@ fn verify_no_drift(step: &str, approved: &Value, live: &OsUpdate) -> Result<(), 
             let still_failed = live
                 .failed_versions
                 .as_ref()
-                .is_some_and(|failed| failed.contains_key(approved_target));
+                .is_some_and(|failed| failed.iter().any(|v| v == approved_target));
             if !still_failed {
                 return Err(refused(
                     "OsUpdateDrifted",
@@ -364,12 +447,14 @@ fn verify_no_drift(step: &str, approved: &Value, live: &OsUpdate) -> Result<(), 
     }
 }
 
-/// `os_update_apply`: executes an approved Arca OS A/B update step (`stage`, `reboot`, `rollback`, `retry`).
+/// `os_update_apply`: executes a passkey-approved Arca OS A/B update step (`stage`, `reboot`, `rollback`, `retry`).
 pub struct OsUpdateApply {
     pub kernel: Arc<Mutex<Kernel>>,
     pub clock: Clock,
     pub client: Option<Arc<dyn IncusOsUpdate>>,
     pub published: Option<OsUpdatePublished>,
+    /// Serializes live drift verification, grant consumption, and POST so concurrent OTA actions cannot race.
+    pub apply_lock: Arc<Mutex<()>>,
 }
 
 impl ToolHandler for OsUpdateApply {
@@ -393,21 +478,32 @@ impl ToolHandler for OsUpdateApply {
             .prepare(&bare, None)
             .map_err(CallError::Invalid)?;
 
-        // Check that an active grant matches before touching incus-osd, so unapproved direct calls fail fast.
+        // Serialize concurrent OTA applications so drift check + grant spend + POST cannot interleave.
+        let _apply_guard = self.apply_lock.lock().map_err(|_| {
+            CallError::Internal("the OS update lock could not be acquired".to_string())
+        })?;
+
+        // Check that an active passkey-armed grant matches before touching incus-osd.
         {
             let kernel = lock(&self.kernel)?;
             if !kernel.has_action_grant(verb, &prepared, &grant) {
                 return Err(refused(
                     "NotApproved",
-                    "this action runs only from an approved proposal: propose it with action_propose, and it runs once the owner approves it",
+                    "this action runs only from an approved proposal: propose it with action_propose, and it runs once the owner approves it with a passkey",
                 ));
             }
         }
 
         let step = prepared["step"].as_str().unwrap_or_default();
         let now = (self.clock)();
+        let mut memory = self
+            .published
+            .as_ref()
+            .and_then(OsUpdatePublished::current)
+            .map(|prev| UpdateMemory::from_state(&prev))
+            .unwrap_or_default();
         // Re-read live incus-osd state and verify no drift before consuming the one-shot grant.
-        let live = read_live(client.as_ref(), now)?;
+        let live = read_live_with_memory(client.as_ref(), now, &mut memory)?;
         verify_no_drift(step, &prepared, &live)?;
 
         {
@@ -415,7 +511,7 @@ impl ToolHandler for OsUpdateApply {
             if !kernel.consume_action_grant(verb, &prepared, &grant) {
                 return Err(refused(
                     "NotApproved",
-                    "this action runs only from an approved proposal: propose it with action_propose, and it runs once the owner approves it",
+                    "this action runs only from an approved proposal: propose it with action_propose, and it runs once the owner approves it with a passkey",
                 ));
             }
         }
@@ -441,9 +537,10 @@ impl ToolHandler for OsUpdateApply {
 
         match step {
             "stage" | "retry" => {
-                let refreshed = read_live(client.as_ref(), (self.clock)()).ok();
+                let refreshed =
+                    read_live_with_memory(client.as_ref(), (self.clock)(), &mut memory).ok();
                 if let (Some(published), Some(state)) = (&self.published, &refreshed) {
-                    published.publish(state.clone());
+                    published.publish_live(state.clone());
                 }
                 let final_state = refreshed.unwrap_or(live);
                 let target_version = if step == "retry" {

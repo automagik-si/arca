@@ -5197,7 +5197,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of os_update_apply: Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as an action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. reboot and rollback require the passkey card. Example: {\"step\":\"stage\"}",
+                "description": "The args of os_update_apply: Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. Every step requires the owner's passkey. Example: {\"step\":\"stage\"}",
                 "examples": [
                   {
                     "step": "stage"
@@ -20908,9 +20908,22 @@
                   ]
                 },
                 "lastFailure": {
-                  "type": [
-                    "string",
-                    "null"
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "network",
+                        "incus",
+                        "nvidia",
+                        "application",
+                        "not_ready",
+                        "boot",
+                        "other"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "passes": {
@@ -20980,11 +20993,11 @@
               ]
             },
             "failedVersions": {
-              "additionalProperties": {
+              "items": {
                 "type": "string"
               },
               "type": [
-                "object",
+                "array",
                 "null"
               ]
             },
@@ -21052,7 +21065,7 @@
             },
             "needsOwner": {
               "type": [
-                "string",
+                "boolean",
                 "null"
               ]
             },
@@ -21288,9 +21301,22 @@
                       ]
                     },
                     "lastFailure": {
-                      "type": [
-                        "string",
-                        "null"
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "network",
+                            "incus",
+                            "nvidia",
+                            "application",
+                            "not_ready",
+                            "boot",
+                            "other"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
                       ]
                     },
                     "passes": {
@@ -21360,11 +21386,11 @@
                   ]
                 },
                 "failedVersions": {
-                  "additionalProperties": {
+                  "items": {
                     "type": "string"
                   },
                   "type": [
-                    "object",
+                    "array",
                     "null"
                   ]
                 },
@@ -21432,7 +21458,7 @@
                 },
                 "needsOwner": {
                   "type": [
-                    "string",
+                    "boolean",
                     "null"
                   ]
                 },
@@ -21564,7 +21590,7 @@
           "type": "object"
         }
       },
-      "summary": "Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as an action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. reboot and rollback require the passkey card.",
+      "summary": "Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. Every step requires the owner's passkey.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,

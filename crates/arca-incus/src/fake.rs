@@ -2260,7 +2260,7 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
                 }
             };
             os.calls.push(OsUpdateCall {
-                endpoint: crate::os_update::UPDATE_CHECK_PATH.to_string(),
+                endpoint: "/os/1.0/system/update/:check".to_string(),
                 body,
             });
             if let Some((code, msg)) = os.check_error.clone() {
@@ -2291,7 +2291,7 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
                 }
             };
             os.calls.push(OsUpdateCall {
-                endpoint: crate::os_update::UPDATE_RETRY_PATH.to_string(),
+                endpoint: "/os/1.0/system/update/:retry".to_string(),
                 body,
             });
             if let Some((code, msg)) = os.retry_error.clone() {
@@ -2341,7 +2341,7 @@ fn dispatch(shared: &Shared, request: &Request, route: Route) -> (u16, String, V
                 }
             }
             os.calls.push(OsUpdateCall {
-                endpoint: crate::os_update::SYSTEM_REBOOT_PATH.to_string(),
+                endpoint: "/os/1.0/system/:reboot".to_string(),
                 body,
             });
             if let Some((code, msg)) = os.reboot_error.clone() {

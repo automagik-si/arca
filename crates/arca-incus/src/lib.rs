@@ -35,6 +35,7 @@ pub mod lifecycle;
 #[cfg(feature = "write")]
 pub mod migrate;
 /// Narrow incus-osd OS update client over the Incus Unix socket (`/os/1.0/...`).
+#[cfg(feature = "write")]
 pub mod os_update;
 pub mod read;
 /// A container service's `/run` in memory: the image's `/run` emptied on the root disk, and the mount read back.
@@ -77,6 +78,7 @@ pub use lifecycle::{
 };
 #[cfg(feature = "write")]
 pub use migrate::{MOVE_SNAPSHOT_PREFIX, MoveWriter, OpState, PushTarget, Receive, Snapshot};
+#[cfg(feature = "write")]
 pub use os_update::{IncusOsUpdate, NextBootVersion, UnixOsUpdate};
 pub use read::{IncusError, IncusRead, Target, Unconfirmed, UnixIncus};
 pub use read::{

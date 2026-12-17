@@ -1047,25 +1047,37 @@ fn provider_cards_bind_one_passkey_spend_to_one_action_and_target() {
 }
 
 #[test]
-fn os_update_apply_binds_passkey_statement_and_rejects_wrong_action_or_replay() {
+fn os_update_apply_binds_passkey_statement_and_rejects_ssh_wrong_action_or_replay() {
     let action = ArcaAction::OsUpdateApply;
     assert_eq!(action.as_str(), "os_update_apply");
     assert_eq!(ArcaAction::from_name("os_update_apply"), Some(action));
-    assert!(!action.passkey_only());
+    assert!(action.passkey_only());
 
     let key = SoftPasskey::from_seed(7);
     let (_scratch, mut v) = verifier_of("os_update_apply", &key);
-    let signed = genuine(&key, &statement_with(json!({"action": "os_update_apply"})));
+    let statement = statement_with(json!({"action": "os_update_apply"}));
+    let signed = genuine(&key, &statement);
     assert_eq!(
-        v.check(ArcaAction::Delete, &target(), &args(), &signed, NOW),
+        v.check_passkey(ArcaAction::Delete, &target(), &args(), &signed, NOW),
         Err(ApprovalRefusal::WrongAction)
     );
+    let ssh_fake = format!(
+        "{}.{}",
+        STANDARD.encode(statement.as_bytes()),
+        STANDARD.encode(b"-----BEGIN SSH SIGNATURE-----\nQUJD\n-----END SSH SIGNATURE-----\n")
+    );
+    assert_eq!(
+        v.check_passkey(action, &target(), &args(), &ssh_fake, NOW),
+        Err(Malformed(
+            "this action requires the owner's passkey proof".into()
+        ))
+    );
     let spent = v
-        .check(action, &target(), &args(), &signed, NOW)
-        .expect("os_update_apply statement verifies");
+        .check_passkey(action, &target(), &args(), &signed, NOW)
+        .expect("os_update_apply passkey statement verifies");
     assert!(v.nonce_spent(&spent.nonce));
     assert_eq!(
-        v.check(action, &target(), &args(), &signed, NOW),
+        v.check_passkey(action, &target(), &args(), &signed, NOW),
         Err(Replayed)
     );
 }

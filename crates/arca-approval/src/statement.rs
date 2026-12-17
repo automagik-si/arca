@@ -216,6 +216,7 @@ impl ArcaAction {
                 | Self::ProviderRelease
                 | Self::AbsorbSwitch
                 | Self::AbsorbRetire
+                | Self::OsUpdateApply
         )
     }
 

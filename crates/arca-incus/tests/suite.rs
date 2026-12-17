@@ -6,8 +6,6 @@ mod boundary;
 mod get_only;
 #[path = "suite/operations.rs"]
 mod operations;
-#[path = "suite/os_update.rs"]
-mod os_update;
 
 #[cfg(feature = "write")]
 #[path = "suite/adopt.rs"]
@@ -15,6 +13,9 @@ mod adopt;
 #[cfg(feature = "write")]
 #[path = "suite/function_run.rs"]
 mod function_run;
+#[cfg(feature = "write")]
+#[path = "suite/os_update.rs"]
+mod os_update;
 #[cfg(feature = "write")]
 #[path = "suite/runner_vm.rs"]
 mod runner_vm;

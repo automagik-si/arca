@@ -101,7 +101,14 @@ impl UnixOsUpdate {
         request.extend_from_slice(head.as_bytes());
         request.extend_from_slice(&bytes);
         let framed = exchange(&self.socket, self.timeout, &request)?;
-        checked_envelope(&framed.into_raw())?;
+        let envelope = checked_envelope(&framed.into_raw())?;
+        let sync_ok = envelope.get("type").and_then(Value::as_str) == Some("sync")
+            && envelope.get("status_code").and_then(Value::as_u64) == Some(200);
+        if !sync_ok {
+            return Err(IncusError::Decode(
+                "incus-osd did not return a sync 200 envelope".to_string(),
+            ));
+        }
         Ok(())
     }
 }

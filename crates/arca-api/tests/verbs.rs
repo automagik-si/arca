@@ -3140,8 +3140,8 @@ fn os_update_enriched_result_and_os_update_apply_proposal_schema() {
         "trust": null,
         "availableVersion": "202611080000",
         "updateAvailable": true,
-        "needsOwner": null,
-        "failedVersions": { "202611050000": "health check failed" },
+        "needsOwner": false,
+        "failedVersions": ["202611050000"],
         "bake": {
             "version": "202611010000",
             "previous": "202610150000",
@@ -3150,7 +3150,7 @@ fn os_update_enriched_result_and_os_update_apply_proposal_schema() {
             "passes": 3,
             "strikes": 0,
             "rollback": false,
-            "lastFailure": null
+            "lastFailure": "incus"
         }
     });
     conforms(&(read.result)(), &enriched).expect("enriched os_update conforms");

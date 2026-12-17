@@ -211,3 +211,55 @@ fn post_errors_propagate_and_invalid_retry_version_is_refused_locally() {
         }
     );
 }
+
+#[test]
+fn post_with_empty_or_non_sync_200_envelope_fails_closed() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    for raw_body in [
+        "{}",
+        r#"{"type":"sync"}"#,
+        r#"{"type":"sync","status_code":202,"metadata":{}}"#,
+        r#"{"type":"async","status_code":100,"metadata":{}}"#,
+    ] {
+        let scratch = Scratch::new("bad-env");
+        let sock = scratch.dir().join("raw.sock");
+        let listener = UnixListener::bind(&sock).expect("bind raw socket");
+        let body = raw_body.to_string();
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let client = UnixOsUpdate::new(sock);
+        assert!(
+            matches!(client.check_os_only(), Err(IncusError::Decode(_))),
+            "{raw_body}: :check must fail closed"
+        );
+        assert!(
+            matches!(
+                client.retry_version("202611050000"),
+                Err(IncusError::Decode(_))
+            ),
+            "{raw_body}: :retry must fail closed"
+        );
+        assert!(
+            matches!(
+                client.reboot(NextBootVersion::Newest),
+                Err(IncusError::Decode(_))
+            ),
+            "{raw_body}: :reboot must fail closed"
+        );
+        server.join().expect("server thread");
+    }
+}

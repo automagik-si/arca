@@ -39,8 +39,8 @@ pub use mode::{
     choose_host_mode_within,
 };
 pub use osd::{
-    OS_PATH, OsUpdate, OsdReading, UPDATE_PATH, UpdateBake, UpdateMemory, UpdateTrust,
-    plain_version, update_state,
+    BAKE_FAILURE_KINDS, OS_PATH, OsUpdate, OsdReading, UPDATE_PATH, UpdateBake, UpdateMemory,
+    UpdateTrust, plain_version, update_state,
 };
 pub use power::{
     ChipPower, ChipSensor, CpuPower, GpuCardPower, GpuPower, NO_CPU_COUNTER, NO_GPU_COUNTER,

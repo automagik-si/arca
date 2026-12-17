@@ -1820,7 +1820,7 @@ static VERBS: [Verb; 133] = [
     },
     Verb {
         name: "os_update_apply",
-        summary: "Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as an action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. reboot and rollback require the passkey card.",
+        summary: "Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. Every step requires the owner's passkey.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -5046,8 +5046,8 @@ pub fn summary_os_update(v: &Value) -> String {
     if let Some(baking) = v.pointer("/bake/version").and_then(Value::as_str) {
         line.push_str(&format!(", baking {baking}"));
     }
-    if let Some(needs_owner) = v["needsOwner"].as_str() {
-        line.push_str(&format!(", needs owner: {needs_owner}"));
+    if v["needsOwner"].as_bool() == Some(true) {
+        line.push_str(", needs owner attention");
     }
     line
 }
@@ -5560,11 +5560,11 @@ fn os_update_result() -> Value {
         ),
         ("availableVersion", true, text()),
         ("updateAvailable", true, nullable(boolean())),
-        ("needsOwner", true, text()),
+        ("needsOwner", true, nullable(boolean())),
         (
             "failedVersions",
             true,
-            json!({ "type": ["object", "null"], "additionalProperties": { "type": "string" } }),
+            json!({ "type": ["array", "null"], "items": { "type": "string" } }),
         ),
         (
             "bake",
@@ -5577,7 +5577,19 @@ fn os_update_result() -> Value {
                 ("passes", true, nullable(at_least(0))),
                 ("strikes", true, nullable(at_least(0))),
                 ("rollback", true, nullable(boolean())),
-                ("lastFailure", true, text()),
+                (
+                    "lastFailure",
+                    true,
+                    nullable_enum(&[
+                        "network",
+                        "incus",
+                        "nvidia",
+                        "application",
+                        "not_ready",
+                        "boot",
+                        "other",
+                    ]),
+                ),
             ])),
         ),
     ])

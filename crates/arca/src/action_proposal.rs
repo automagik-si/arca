@@ -343,7 +343,7 @@ impl ActionKind {
                 Self::ReachDisconnect | Self::InstanceImportUndo | Self::StorageAdd => true,
                 Self::ServiceUpdate => args.get("eraseData").and_then(Value::as_bool) == Some(true),
                 Self::GithubLink => args["step"] == "disconnect",
-                Self::OsUpdateApply => matches!(args["step"].as_str(), Some("reboot" | "rollback")),
+                Self::OsUpdateApply => true,
                 _ => false,
             }
     }

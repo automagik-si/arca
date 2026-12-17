@@ -449,21 +449,77 @@ impl Published {
     }
 }
 
+#[derive(Default)]
+struct OsUpdateSlot {
+    state: Option<Arc<OsUpdate>>,
+    from_live: bool,
+}
+
+/// Preserves historical check/update timestamps from `prev` when `next` lacks a newer record.
+fn merge_update_history(prev: &OsUpdate, next: &mut OsUpdate) {
+    if !prev.known || !next.known {
+        return;
+    }
+    next.last_success_at = match (next.last_success_at, prev.last_success_at) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let keep_prev_updated = match (&next.last_updated_version, &prev.last_updated_version) {
+        (None, Some(_)) => true,
+        (Some(_), Some(_)) => prev.last_updated_at > next.last_updated_at,
+        _ => false,
+    };
+    if keep_prev_updated {
+        next.last_updated_version = prev.last_updated_version.clone();
+        next.last_updated_at = prev.last_updated_at;
+    }
+}
+
 /// The update state the sampler's newest OS read gave, swapped in by each tick as [`Published`] swaps its samples, so
 /// `os_update` answers from the ~5 min reading and never sends a GET of its own. `None` before the first read.
+///
+/// Monotonicity guards against a 5-second sampler tick overwriting a fresher live post-apply reading with an older
+/// cached sampler snapshot, while preserving `last_success_at` and `last_updated_*` history across refreshes.
 #[derive(Clone, Default)]
-pub struct OsUpdatePublished(Arc<RwLock<Option<Arc<OsUpdate>>>>);
+pub struct OsUpdatePublished(Arc<RwLock<OsUpdateSlot>>);
 
 impl OsUpdatePublished {
-    pub fn publish(&self, state: OsUpdate) {
-        let next = Some(Arc::new(state));
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;
+    /// Publishes a periodic sampler reading. Ignores snapshots older than what is already published (and never
+    /// overwrites a fresher live post-apply reading with a same-or-older sampler snapshot).
+    pub fn publish(&self, mut state: OsUpdate) {
+        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prev) = &slot.state
+            && prev.known
+            && state.known
+        {
+            if state.as_of < prev.as_of || (slot.from_live && state.as_of <= prev.as_of) {
+                return;
+            }
+            merge_update_history(prev, &mut state);
+        }
+        slot.state = Some(Arc::new(state));
+        slot.from_live = false;
+    }
+
+    /// Publishes a live post-apply reading from `os_update_apply`, carrying forward historical timestamps from the
+    /// previous reading and marking the slot live so older cached sampler ticks cannot regress it.
+    pub fn publish_live(&self, mut state: OsUpdate) {
+        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prev) = &slot.state {
+            if prev.known && state.known && state.as_of < prev.as_of {
+                return;
+            }
+            merge_update_history(prev, &mut state);
+        }
+        slot.state = Some(Arc::new(state));
+        slot.from_live = true;
     }
 
     pub fn current(&self) -> Option<Arc<OsUpdate>> {
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .state
             .clone()
     }
 }
@@ -1718,6 +1774,7 @@ pub fn plan_handlers_with_os_update(
                 clock: Arc::clone(&clock),
                 client: os_update_client.clone(),
                 published: os_update_published,
+                apply_lock: Arc::new(Mutex::new(())),
             }) as Arc<dyn ToolHandler>,
         ),
         (
