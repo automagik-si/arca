@@ -485,6 +485,21 @@ mod tests {
         let serialized = serde_json::to_string(&state).unwrap();
         assert!(!serialized.contains("192.0.2.55"));
         assert!(!serialized.contains("secret-proj/secret-vm"));
+
+        // Canary booted version is also rejected by plain_version().
+        let canary_state = from_documents(
+            &host.installed_versions().unwrap(),
+            Some("192.0.2.55 secret-proj/secret-vm"),
+            Some("indeterminate"),
+            None,
+            AT,
+            &mut UpdateMemory::default(),
+        )
+        .unwrap();
+        assert_eq!(canary_state.version, None);
+        let canary_json = serde_json::to_string(&canary_state).unwrap();
+        assert!(!canary_json.contains("192.0.2.55"));
+        assert!(!canary_json.contains("secret-proj/secret-vm"));
     }
 
     #[test]

@@ -256,7 +256,11 @@ pub fn update_state(
         return OsUpdate::unknown(at);
     }
     let version = text_at(update, "/state/health/current_version")
-        .or_else(|| os.and_then(|os| text_at(os, "/environment/os_version")));
+        .and_then(|v| plain_version(&v))
+        .or_else(|| {
+            os.and_then(|os| text_at(os, "/environment/os_version"))
+                .and_then(|v| plain_version(&v))
+        });
     let automatic = update
         .pointer("/config")
         .filter(|config| config.is_object())
@@ -1370,6 +1374,30 @@ mod tests {
                 "{key} is present and null"
             );
         }
+    }
+
+    #[test]
+    fn running_version_redacts_non_plain_text_from_both_health_and_os_fallback() {
+        let canary = "192.0.2.55 secret-proj/secret-vm";
+        let mut doc = arca_update("OS update check completed");
+        doc["state"]["health"]["current_version"] = json!(canary);
+        let state = update_state(&doc, None, AT, &UpdateMemory::default());
+        assert_eq!(state.version, None);
+        let serialized = serde_json::to_string(&state).unwrap();
+        assert!(!serialized.contains("192.0.2.55"));
+        assert!(!serialized.contains("secret-proj/secret-vm"));
+
+        // Fallback `/environment/os_version` is also validated with plain_version().
+        doc["state"]["health"]
+            .as_object_mut()
+            .unwrap()
+            .remove("current_version");
+        let os_doc = json!({ "environment": { "os_version": canary } });
+        let fallback_state = update_state(&doc, Some(&os_doc), AT, &UpdateMemory::default());
+        assert_eq!(fallback_state.version, None);
+        let fallback_serialized = serde_json::to_string(&fallback_state).unwrap();
+        assert!(!fallback_serialized.contains("192.0.2.55"));
+        assert!(!fallback_serialized.contains("secret-proj/secret-vm"));
     }
 
     #[test]

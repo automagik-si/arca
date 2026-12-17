@@ -47,17 +47,34 @@ fn safe_incus_error(error: &IncusError) -> String {
 #[derive(Debug, Clone)]
 struct InFlightCheck {
     pre_check_at: Option<u64>,
+    requested_at_ms: u64,
+}
+
+impl InFlightCheck {
+    fn is_advanced(&self, observed_check_at: Option<u64>) -> bool {
+        let Some(observed) = observed_check_at else {
+            return false;
+        };
+        match self.pre_check_at {
+            Some(prev) => observed > prev,
+            None => observed >= self.requested_at_ms,
+        }
+    }
 }
 
 /// Tracks asynchronous `:check` / `:retry` operations queued in `incus-osd` until completion is confirmed
-/// (`lastCheckAt` strictly advances and `state.status` is no longer active/in-progress).
+/// (`lastCheckAt` strictly advances past the baseline, or `>= requested_at_ms` when baseline was absent, AND
+/// `state.status` matches an exact terminal/idle format).
 #[derive(Clone, Default)]
 pub struct OsUpdateFlight(Arc<Mutex<Option<InFlightCheck>>>);
 
 impl OsUpdateFlight {
-    fn record(&self, pre_check_at: Option<u64>) {
+    fn record(&self, pre_check_at: Option<u64>, requested_at_ms: u64) {
         if let Ok(mut guard) = self.0.lock() {
-            *guard = Some(InFlightCheck { pre_check_at });
+            *guard = Some(InFlightCheck {
+                pre_check_at,
+                requested_at_ms,
+            });
         }
     }
 
@@ -73,13 +90,13 @@ impl OsUpdateFlight {
         }
         if let Ok(mut guard) = self.0.lock()
             && let Some(flight) = guard.as_ref()
-            && live.last_check_at > flight.pre_check_at
+            && flight.is_advanced(live.last_check_at)
         {
             *guard = None;
         }
     }
 
-    /// Rejects the operation unless `incus-osd` reports a recognized terminal/idle status AND any earlier
+    /// Rejects the operation unless `incus-osd` reports an exact recognized terminal/idle status AND any earlier
     /// asynchronous `:check` / `:retry` has advanced `lastCheckAt` into a settled state.
     fn ensure_idle(&self, raw_status: Option<&str>, live: &OsUpdate) -> Result<(), CallError> {
         if !is_status_settled(raw_status) {
@@ -92,7 +109,7 @@ impl OsUpdateFlight {
             CallError::Internal("the OS update flight tracker could not be locked".to_string())
         })?;
         if let Some(flight) = guard.as_ref() {
-            if live.last_check_at > flight.pre_check_at {
+            if flight.is_advanced(live.last_check_at) {
                 *guard = None;
             } else {
                 return Err(refused(
@@ -105,8 +122,8 @@ impl OsUpdateFlight {
     }
 }
 
-/// Explicit allow-list of recognized terminal/idle `state.status` strings emitted by `incus-osd`.
-/// Any missing, blank, active (`Checking for ...`), or unrecognized status returns `false` (fail closed),
+/// Explicit allow-list of exact complete terminal/idle `state.status` formats emitted by `incus-osd`.
+/// Any missing, blank, active, partial, trailing-progress, or unrecognized status returns `false` (fail closed),
 /// preventing premature clearance of an in-flight `:check` / `:retry` when `last_check` advances at check start.
 fn is_status_settled(status: Option<&str>) -> bool {
     let Some(raw) = status else {
@@ -117,7 +134,23 @@ fn is_status_settled(status: Option<&str>) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    matches!(
+    // Reject any active / progress / retry wording anywhere in the status text.
+    if [
+        "in progress",
+        "checking",
+        "downloading",
+        "applying",
+        "retrying",
+        "pending",
+        "retry",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+    {
+        return false;
+    }
+    // 1) Exact fixed terminal/idle statuses from incus-osd and normalized tokens.
+    if matches!(
         lower.as_str(),
         "idle"
             | "up to date"
@@ -127,12 +160,67 @@ fn is_status_settled(status: Option<&str>) -> bool {
             | "success"
             | "automatic updates are off"
             | "update server key is not trusted by this system"
-    ) || lower.ends_with(" update check completed")
-        || lower.contains(" has been updated to version ")
-        || lower.starts_with("failed ")
-        || lower.starts_with("skipping update check")
-        || (lower.starts_with("version ") && lower.contains(" failed before ("))
-        || (lower.starts_with("version ") && lower.contains(" waits until the health check of "))
+            | "os update check completed"
+            | "application update check completed"
+            | "secure boot update check completed"
+            | "failed to check for os updates"
+            | "failed to contact update server"
+            | "failed to check for secure boot key updates"
+            | "failed to refresh system extensions"
+            | "failed to load application"
+            | "failed to reload application"
+            | "failed to start application"
+            | "failed to clear provider cache"
+    ) {
+        return true;
+    }
+    // 2) Exact `<product> has been updated to version <plain_version>` with nothing trailing.
+    if let Some((product, ver)) = trimmed.split_once(" has been updated to version ") {
+        let product = product.trim();
+        return !product.is_empty() && product.len() <= 64 && plain_version(ver).is_some();
+    }
+    // 3) Exact `Failed to check for update for application '<name>'` with nothing trailing.
+    if let Some(rest) = trimmed.strip_prefix("Failed to check for update for application '")
+        && let Some(app) = rest.strip_suffix('\'')
+        && !app.is_empty()
+        && !app.contains('\'')
+    {
+        return true;
+    }
+    // 4) Exact `Failed to reload application '<name>'` with nothing trailing.
+    if let Some(rest) = trimmed.strip_prefix("Failed to reload application '")
+        && let Some(app) = rest.strip_suffix('\'')
+        && !app.is_empty()
+        && !app.contains('\'')
+    {
+        return true;
+    }
+    // 5) Exact `Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in <dur>`.
+    if let Some(dur) = trimmed.strip_prefix(
+        "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in ",
+    ) && !dur.is_empty()
+        && !dur.contains(',')
+    {
+        return true;
+    }
+    // 6) Exact `Version <plain_version> failed before (<reason>); waiting for a newer version`.
+    if let Some(rest) = trimmed.strip_prefix("Version ")
+        && let Some((ver, tail)) = rest.split_once(" failed before (")
+        && plain_version(ver).is_some()
+        && tail.ends_with("); waiting for a newer version")
+    {
+        return true;
+    }
+    // 7) Exact `Version <plain_version> waits until the health check of <plain_version> ends`.
+    if let Some(rest) = trimmed.strip_prefix("Version ")
+        && let Some((ver, tail)) = rest.split_once(" waits until the health check of ")
+        && plain_version(ver).is_some()
+        && let Some(baking_ver) = tail.strip_suffix(" ends")
+        && plain_version(baking_ver).is_some()
+    {
+        return true;
+    }
+    false
 }
 
 /// Whether an [`IncusError`] is a deterministic pre-queue refusal (4xx HTTP status or local refusal) proving
@@ -241,7 +329,7 @@ fn validate_update_document(update: &Value) -> bool {
     if !(optional_bool_field(state, "needs_reboot")
         && optional_bool_field(state, "update_available")
         && optional_string_field(state, "status")
-        && optional_string_field(state, "last_check")
+        && optional_rfc3339_field(state, "last_check")
         && optional_plain_version_field(state, "available_version")
         && optional_string_field(state, "last_error_kind")
         && optional_plain_version_field(state, "current_version")
@@ -874,7 +962,7 @@ impl ToolHandler for OsUpdateApply {
         if is_async_check {
             // Reserve the in-flight slot BEFORE issuing the POST so ambiguous delivery errors (timeout, I/O, decode,
             // or 5xx after incus-osd queued the check) still block conflicting actions like rollback.
-            self.in_flight.record(pre_check_at);
+            self.in_flight.record(pre_check_at, now);
         }
 
         let post_result = match step {
@@ -1035,10 +1123,10 @@ mod tests {
     #[test]
     fn settled_status_allow_list_fails_closed_on_missing_blank_and_unknown() {
         let flight = OsUpdateFlight::default();
-        flight.record(Some(1_793_527_200_000));
+        flight.record(Some(1_793_527_200_000), 1_793_527_200_000);
 
         // Even when last_check_at strictly advances (which incus-osd does when a check starts!),
-        // missing, blank, active, or unrecognized status MUST NOT clear the in-flight block.
+        // missing, blank, active, nonterminal-trailing, or unrecognized status MUST NOT clear flight.
         let mut advanced = OsUpdate::unknown(1_793_527_500_000);
         advanced.known = true;
         advanced.last_check_at = Some(1_793_527_500_000);
@@ -1050,6 +1138,10 @@ mod tests {
             Some("Checking for OS updates"),
             Some("Downloading update"),
             Some("Some unrecognized status"),
+            Some("Failed to check for OS updates, retry in progress"),
+            Some("OS has been updated to version 202612170001, retry in progress"),
+            Some("OS has been updated to version 202612170001, applying apps in progress"),
+            Some("Failed to check for OS updates, waiting"),
         ] {
             flight.clear_if_settled(unsettled, &advanced);
             assert!(
@@ -1061,7 +1153,7 @@ mod tests {
             );
         }
 
-        // Recognized terminal/idle status with strictly newer last_check_at clears the flight.
+        // Exact recognized terminal/idle statuses with strictly newer last_check_at clear the flight.
         for settled in [
             "OS update check completed",
             "idle",
@@ -1071,13 +1163,69 @@ mod tests {
             "failed",
             "Failed to check for OS updates",
             "Arca OS has been updated to version 202611080000",
+            "OS has been updated to version 202612170001",
         ] {
-            flight.record(Some(1_793_527_200_000));
+            flight.record(Some(1_793_527_200_000), 1_793_527_200_000);
             assert!(
                 flight.ensure_idle(Some(settled), &advanced).is_ok(),
                 "recognized terminal status {settled:?} with newer last_check_at should settle"
             );
         }
+    }
+
+    #[test]
+    fn missing_or_malformed_last_check_cannot_settle_prematurely() {
+        // 1) Malformed non-null `state.last_check` fails closed in `validate_update_document`.
+        for bad_ts in [
+            "",
+            "not-a-timestamp",
+            "0001-01-01T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+        ] {
+            let doc = clean_doc(Some("OS update check completed"), bad_ts);
+            assert!(
+                !validate_update_document(&doc),
+                "malformed last_check {bad_ts:?} must fail closed"
+            );
+        }
+        let mut absent_ts = clean_doc(Some("OS update check completed"), "2026-11-01T10:00:00Z");
+        absent_ts["state"]
+            .as_object_mut()
+            .unwrap()
+            .remove("last_check");
+        assert!(
+            validate_update_document(&absent_ts),
+            "absent last_check with valid status/health is structurally valid"
+        );
+
+        // 2) With `pre_check_at: None` (absent baseline), a stale settled snapshot whose `last_check_at`
+        //    is older than `requested_at_ms` MUST NOT clear the flight.
+        let requested_at = 1_793_527_200_000;
+        let flight = OsUpdateFlight::default();
+        flight.record(None, requested_at);
+
+        let mut stale = OsUpdate::unknown(requested_at);
+        stale.known = true;
+        stale.last_check_at = Some(requested_at - 60_000);
+        flight.clear_if_settled(Some("OS update check completed"), &stale);
+        assert!(
+            matches!(
+                flight.ensure_idle(Some("OS update check completed"), &stale),
+                Err(CallError::Refused { code, .. }) if code == "OsUpdateInProgress"
+            ),
+            "stale last_check < requested_at_ms must NOT clear flight when baseline was None"
+        );
+
+        // A settled snapshot with `last_check_at >= requested_at_ms` DOES clear the flight.
+        let mut fresh = OsUpdate::unknown(requested_at);
+        fresh.known = true;
+        fresh.last_check_at = Some(requested_at);
+        assert!(
+            flight
+                .ensure_idle(Some("OS update check completed"), &fresh)
+                .is_ok(),
+            "last_check >= requested_at_ms with settled status should clear flight"
+        );
     }
 
     #[test]
