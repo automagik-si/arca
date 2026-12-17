@@ -131,6 +131,17 @@ pub(super) struct Disk {
     path: PathBuf,
 }
 
+pub(super) fn open_for_export(settings: &Settings, id: &str) -> Result<FileLock, String> {
+    let dir = open_volume_dir(&directory(settings))?;
+    let meta = dir.metadata().map_err(|error| error.to_string())?;
+    if meta.mode() & 0o7777 != 0o700 || meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err("workspace data directory must be owned by the helper with mode 0700".into());
+    }
+    let (disk, _) = lock_volume(&dir, &format!("ws-{id}.img"), Some(0o600))?
+        .ok_or("workspace disk is missing")?;
+    Ok(disk)
+}
+
 impl Disk {
     pub(super) fn open(
         settings: &Settings,
@@ -210,6 +221,213 @@ pub(super) fn remove(settings: &Settings, id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use rustix::fs::{FlockOperation, flock};
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Read as _};
+
+    struct CheckOnFirstFlush<F>(Vec<u8>, Option<F>);
+
+    impl<F: FnOnce()> std::io::Write for CheckOnFirstFlush<F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if let Some(check) = self.1.take() {
+                check();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cold_export_resumes_and_preserves_the_source() {
+        let dir = std::env::temp_dir().join(format!("arca-ws-export-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let settings = Settings {
+            store: dir.clone(),
+            images: dir.clone(),
+            jails: dir.clone(),
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            uid_base: 200000,
+            gid: 200000,
+            workspace_storage: WorkspaceStorage::Local,
+            vm_import_max_bytes: None,
+        };
+        let id = "svc_0123456789abcdef0123456789abcdef";
+        let command = Command::Workspace(WorkspaceCommand::ExportDisk(id.into()));
+        assert_eq!(Command::parse(&command.args()).unwrap(), command);
+        assert!(WorkspaceCommand::parse(&["export-disk", "../disk"]).is_err());
+
+        let data = directory(&settings);
+        fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+        let path = data.join(format!("ws-{id}.img"));
+        let mut contents = vec![42; raw_image::CHUNK * 2 + 9];
+        contents[1080..1082].copy_from_slice(&[0x53, 0xef]);
+        fs::File::create(&path)
+            .unwrap()
+            .write_all(&contents)
+            .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let original = fs::metadata(&path).unwrap();
+        let staging = data.join(format!(".ws-{id}.staging"));
+        fs::write(&staging, b"staging").unwrap();
+
+        let cgroups = dir.join("cgroups");
+        fs::create_dir(&cgroups).unwrap();
+        fs::write(cgroups.join("cgroup.controllers"), "").unwrap();
+        let run = |offset, prefix_sha256| {
+            let mut input = Vec::new();
+            raw_image::write_frame(
+                &mut input,
+                &raw_image::ExportRequest {
+                    id: id.into(),
+                    offset,
+                    prefix_sha256,
+                },
+            )
+            .unwrap();
+            let mut output = Vec::new();
+            export_disk(&settings, &cgroups, id, &mut input.as_slice(), &mut output).unwrap();
+            Cursor::new(output)
+        };
+        let refuse = |reason: &str| {
+            let mut output = run(0, None);
+            let reply: serde_json::Value = raw_image::read_frame(&mut output).unwrap();
+            assert_eq!(reply["ok"], false);
+            assert!(reply["error"].as_str().unwrap().contains(reason), "{reply}");
+            assert_eq!(output.position() as usize, output.get_ref().len());
+        };
+
+        for offset in [0, raw_image::CHUNK + 7, contents.len()] {
+            let mut output = run(
+                offset as u64,
+                (offset > 0).then(|| raw_image::hex(&Sha256::digest(&contents[..offset]))),
+            );
+            let admission: serde_json::Value = raw_image::read_frame(&mut output).unwrap();
+            assert_eq!(
+                admission,
+                json!({"ok":true,"id":id,"bytes":contents.len(),"offset":offset})
+            );
+            let mut body = vec![0; contents.len() - offset];
+            output.read_exact(&mut body).unwrap();
+            assert_eq!(body, contents[offset..]);
+            let receipt: serde_json::Value = raw_image::read_frame(&mut output).unwrap();
+            assert_eq!(
+                receipt,
+                json!({"ok":true,"id":id,"bytes":contents.len(),"sha256":raw_image::hex(&Sha256::digest(&contents))})
+            );
+            assert_eq!(output.position() as usize, output.get_ref().len());
+        }
+        let wrong: serde_json::Value =
+            raw_image::read_frame(&mut run(10, Some("0".repeat(64)))).unwrap();
+        assert_eq!(wrong["ok"], false);
+        assert!(
+            wrong["error"]
+                .as_str()
+                .unwrap()
+                .contains("prefix checksum mismatch")
+        );
+        let past_end: serde_json::Value =
+            raw_image::read_frame(&mut run(contents.len() as u64 + 1, None)).unwrap();
+        assert_eq!(past_end["ok"], false);
+
+        let other_id = "svc_01fedcba9876543201fedcba98765432";
+        assert_ne!(id, other_id);
+        assert_eq!(&id[4..6], &other_id[4..6]);
+        let mut request = Vec::new();
+        raw_image::write_frame(
+            &mut request,
+            &raw_image::ExportRequest {
+                id: id.into(),
+                offset: 0,
+                prefix_sha256: None,
+            },
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let settings = &settings;
+            let mut output = CheckOnFirstFlush(
+                Vec::new(),
+                Some(|| {
+                    // Pause at the admission frame, before any disk bytes stream.
+                    let (done, pending) = std::sync::mpsc::channel();
+                    scope.spawn(move || {
+                        let shard = DiskOwnership::lock(settings, other_id).map(drop);
+                        let disk = open_for_export(settings, id).err();
+                        let _ = done.send((shard, disk));
+                    });
+                    let (shard, disk) = pending
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .expect("lock checks blocked during export");
+                    shard.unwrap();
+                    assert!(disk.unwrap().contains("exclusively"));
+                }),
+            );
+            export_disk(settings, &cgroups, id, &mut request.as_slice(), &mut output).unwrap();
+            let admission: serde_json::Value =
+                raw_image::read_frame(&mut output.0.as_slice()).unwrap();
+            assert_eq!(admission["ok"], true);
+        });
+
+        let owner = DiskOwnership::lock(&settings, id).unwrap();
+        refuse("workspace disk lock");
+        drop(owner);
+        let disk = open_for_export(&settings, id).unwrap();
+        refuse("exclusively");
+        drop(disk);
+        let jail = settings.jail(&name(id));
+        fs::create_dir_all(&jail).unwrap();
+        refuse("jail still exists");
+        let mut truncated = [0, 0, 0, 1].as_slice();
+        let mut reply = Vec::new();
+        export_disk(&settings, &cgroups, id, &mut truncated, &mut reply).unwrap();
+        assert!(truncated.is_empty());
+        assert_eq!(
+            raw_image::read_frame::<serde_json::Value>(&mut reply.as_slice()).unwrap(),
+            json!({"ok":false,"error":"workspace jail still exists"})
+        );
+        fs::remove_dir(&jail).unwrap();
+        std::os::unix::fs::symlink(data.join("missing"), &jail).unwrap();
+        refuse("jail still exists");
+        fs::remove_file(&jail).unwrap();
+
+        let group = cgroup(&cgroups, &name(id));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.procs"), "").unwrap();
+        fs::write(group.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        refuse("cgroup is populated");
+        fs::remove_file(group.join("cgroup.events")).unwrap();
+        refuse("cannot read workspace cgroup state");
+        fs::write(group.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        let mut output = run(0, None);
+        assert_eq!(
+            raw_image::read_frame::<serde_json::Value>(&mut output).unwrap()["ok"],
+            true
+        );
+
+        let link = data.join("extra-link");
+        fs::hard_link(&path, &link).unwrap();
+        refuse("unsafe or still attached");
+        fs::remove_file(&link).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+        refuse("mode 0700");
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::read(&staging).unwrap(), b"staging");
+        assert_eq!(fs::read(&path).unwrap(), contents);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.modified().unwrap(), original.modified().unwrap());
+        assert_eq!(after.mode(), original.mode());
+        assert_eq!(after.uid(), original.uid());
+        assert_eq!(after.gid(), original.gid());
+    }
 
     #[test]
     fn local_workspace_disk_lifecycle_and_loop_guards() {

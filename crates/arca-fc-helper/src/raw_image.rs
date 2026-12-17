@@ -1,4 +1,4 @@
-//! Framing and private staging for raw ext4 imports. All store operations run as the helper.
+//! Framing and streaming for raw ext4 transfers. All store operations run as the helper.
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use std::path::{Component, Path};
 
 pub const MAX_BYTES: u64 = 512 << 30;
 pub const MAX_FRAME: usize = 4096;
-const CHUNK: usize = 128 << 10;
+pub const CHUNK: usize = 128 << 10;
 const PRIVATE: Mode = Mode::from_raw_mode(0o600);
 const DIRECTORY: OFlags = OFlags::DIRECTORY
     .union(OFlags::NOFOLLOW)
@@ -19,11 +19,11 @@ fn invalid(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hash_prefix(reader: &mut impl Read, hash: &mut Sha256) -> io::Result<u64> {
+pub fn hash_prefix(reader: &mut impl Read, hash: &mut Sha256) -> io::Result<u64> {
     let mut count = 0;
     let mut buffer = vec![0; CHUNK];
     loop {
@@ -75,7 +75,7 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> 
     reader.read_exact(&mut length)?;
     let len = u32::from_be_bytes(length) as usize;
     if len > MAX_FRAME {
-        return Err(invalid("import header too large"));
+        return Err(invalid("image frame too large"));
     }
     let mut body = vec![0; len];
     reader.read_exact(&mut body)?;
@@ -85,7 +85,7 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> 
 pub fn write_frame(writer: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > MAX_FRAME {
-        return Err(invalid("import header too large"));
+        return Err(invalid("image frame too large"));
     }
     writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
     writer.write_all(&bytes)?;
@@ -99,6 +99,63 @@ pub struct Header {
     pub bytes: u64,
     pub sha256: String,
     pub resume: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportRequest {
+    pub id: String,
+    pub offset: u64,
+    pub prefix_sha256: Option<String>,
+}
+
+pub fn export(
+    mut file: &File,
+    id: &str,
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    let mut hash = Sha256::new();
+    let admit = (|| {
+        let request: ExportRequest = read_frame(reader)?;
+        let bytes = validate(file)?;
+        if request.id != id || request.offset > bytes {
+            return Err(invalid("invalid workspace export request"));
+        }
+        file.rewind()?;
+        let offset = request.offset;
+        if offset > 0
+            && (hash_prefix(&mut file.take(offset), &mut hash)? != offset
+                || request.prefix_sha256.as_deref() != Some(&hex(&hash.clone().finalize())))
+        {
+            return Err(invalid("workspace export prefix checksum mismatch"));
+        }
+        Ok((bytes, offset))
+    })();
+    let (bytes, offset) = match admit {
+        Ok(admission) => admission,
+        Err(error) => return write_frame(writer, &json!({"ok":false,"error":error.to_string()})),
+    };
+    write_frame(
+        writer,
+        &json!({"ok":true,"id":id,"bytes":bytes,"offset":offset}),
+    )?;
+    let mut remaining = bytes - offset;
+    let mut buffer = vec![0; CHUNK];
+    while remaining > 0 {
+        let chunk = &mut buffer[..remaining.min(CHUNK as u64) as usize];
+        file.read_exact(chunk)?;
+        hash.update(&*chunk);
+        writer.write_all(chunk)?;
+        remaining -= chunk.len() as u64;
+    }
+    if file.read(&mut [0])? != 0 || file.metadata()?.len() != bytes {
+        return Err(invalid("workspace disk size changed during export"));
+    }
+    write_frame(
+        writer,
+        &json!({"ok":true,"id":id,"bytes":bytes,"sha256":hex(&hash.finalize())}),
+    )
 }
 
 pub(crate) fn directory(store: &Path, leaf: &str) -> io::Result<File> {
