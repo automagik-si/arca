@@ -1364,10 +1364,18 @@ fn export_disk(
         }
         Ok((owner, local::open_for_export(settings, id)?))
     };
-    match cold_disk() {
-        Ok((_owner, disk)) => raw_image::export(disk.file(), id, reader, writer),
-        Err(error) => raw_image::write_frame(writer, &json!({"ok":false,"error":error})),
-    }
+    let (owner, disk) = match cold_disk() {
+        Ok(locks) => locks,
+        Err(error) => {
+            // Consume the bounded request so the caller can finish writing it.
+            // Preserve the admission refusal even if the frame is incomplete.
+            let _ = raw_image::read_frame::<raw_image::ExportRequest>(reader);
+            return raw_image::write_frame(writer, &json!({"ok":false,"error":error}));
+        }
+    };
+    // The disk lock protects this workspace during the stream.
+    drop(owner);
+    raw_image::export(disk.file(), id, reader, writer)
 }
 
 pub fn execute(

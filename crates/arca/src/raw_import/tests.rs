@@ -101,6 +101,33 @@ fn receipt(bytes: &[u8]) -> Value {
     json!({"ok":true,"id":ID,"bytes":bytes.len(),"sha256":hex::encode(Sha256::digest(bytes))})
 }
 
+async fn pair(sender: State, receiver: State, config: &NodeConfig) -> (Link, Link) {
+    let source = Link::start_with_protocols(
+        sender.clone(),
+        arca_link::Config {
+            name: Some(PEER.into()),
+            ..Default::default()
+        },
+        Network::local(),
+        protocols(config),
+    )
+    .await
+    .unwrap();
+    let destination = Link::start(receiver, Default::default(), Network::local())
+        .await
+        .unwrap();
+    let mut invite = sender.pair(10).unwrap().link;
+    invite.truncate(invite.find("&t=").unwrap() + 3);
+    let addr = EndpointAddr::new(source.endpoint().id())
+        .with_ip_addr(source.endpoint().bound_sockets()[0]);
+    invite.push_str(&EndpointTicket::new(addr).to_string());
+    destination
+        .join(&PairLink::parse(&invite).unwrap())
+        .await
+        .unwrap();
+    (source, destination)
+}
+
 #[tokio::test]
 async fn cli_pulls_through_paired_link_from_a_hybrid_node() {
     timeout(Duration::from_secs(90), async {
@@ -139,29 +166,7 @@ async fn cli_pulls_through_paired_link_from_a_hybrid_node() {
             sender.dir(),
             json!(["sh", "-ec", script, "export-fixture", scratch.0,]),
         );
-        let source = Link::start_with_protocols(
-            sender.clone(),
-            arca_link::Config {
-                name: Some(PEER.into()),
-                ..Default::default()
-            },
-            Network::local(),
-            protocols(&config),
-        )
-        .await
-        .unwrap();
-        let destination = Link::start(receiver, Default::default(), Network::local())
-            .await
-            .unwrap();
-        let mut invite = sender.pair(10).unwrap().link;
-        invite.truncate(invite.find("&t=").unwrap() + 3);
-        let addr = EndpointAddr::new(source.endpoint().id())
-            .with_ip_addr(source.endpoint().bound_sockets()[0]);
-        invite.push_str(&EndpointTicket::new(addr).to_string());
-        destination
-            .join(&PairLink::parse(&invite).unwrap())
-            .await
-            .unwrap();
+        let (source, destination) = pair(sender, receiver, &config).await;
 
         let output = scratch.0.join("disk.ext4");
         let path = output.clone();
@@ -176,6 +181,55 @@ async fn cli_pulls_through_paired_link_from_a_hybrid_node() {
             0o600
         );
         assert!(!output.with_extension("ext4.part").exists());
+        source.shutdown().await;
+        destination.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cli_forwards_fast_export_refusals() {
+    timeout(Duration::from_secs(90), async {
+        let scratch = Scratch::new();
+        let receiver = State::new(scratch.0.join("r")).unwrap();
+        let sender = State::new(scratch.0.join("s")).unwrap();
+        let config_path = scratch.0.join("node.json");
+        fs::write(&config_path, node_config(receiver.dir()).to_string()).unwrap();
+        let mut reply = Vec::new();
+        raw_image::write_frame(
+            &mut reply,
+            &json!({"ok":false,"error":"workspace jail still exists"}),
+        )
+        .unwrap();
+        let frame = scratch.0.join("refusal");
+        fs::write(&frame, reply).unwrap();
+        let config = exporter(
+            sender.dir(),
+            json!([
+                "sh",
+                "-ec",
+                r#"exec 0<&-; exec cat "$1""#,
+                "export-fixture",
+                frame
+            ]),
+        );
+        let (source, destination) = pair(sender, receiver, &config).await;
+        let output = scratch.0.join("disk.ext4");
+
+        tokio::task::spawn_blocking(move || {
+            for attempt in 1..=32 {
+                assert_eq!(
+                    cli(&config_path, &output, false).unwrap_err(),
+                    r#"Runtime("workspace jail still exists")"#,
+                    "pull {attempt}"
+                );
+                assert!(!output.exists());
+                assert!(!output.with_extension("ext4.part").exists());
+            }
+        })
+        .await
+        .unwrap();
         source.shutdown().await;
         destination.shutdown().await;
     })

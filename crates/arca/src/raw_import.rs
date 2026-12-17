@@ -131,7 +131,11 @@ async fn serve_export(
         .spawn()?;
     let mut input = child.stdin.take().expect("piped stdin");
     let mut output = child.stdout.take().expect("piped stdout");
-    input.write_all(&bytes).await?;
+    if let Err(error) = input.write_all(&bytes).await
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(error);
+    }
     drop(input);
 
     let mut buffer = vec![0; raw_image::CHUNK];

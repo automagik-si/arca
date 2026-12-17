@@ -224,6 +224,21 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::io::{Cursor, Read as _};
 
+    struct CheckOnFirstFlush<F>(Vec<u8>, Option<F>);
+
+    impl<F: FnOnce()> std::io::Write for CheckOnFirstFlush<F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if let Some(check) = self.1.take() {
+                check();
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn cold_export_resumes_and_preserves_the_source() {
         let dir = std::env::temp_dir().join(format!("arca-ws-export-{}", std::process::id()));
@@ -324,6 +339,44 @@ mod tests {
             raw_image::read_frame(&mut run(contents.len() as u64 + 1, None)).unwrap();
         assert_eq!(past_end["ok"], false);
 
+        let other_id = "svc_01fedcba9876543201fedcba98765432";
+        assert_ne!(id, other_id);
+        assert_eq!(&id[4..6], &other_id[4..6]);
+        let mut request = Vec::new();
+        raw_image::write_frame(
+            &mut request,
+            &raw_image::ExportRequest {
+                id: id.into(),
+                offset: 0,
+                prefix_sha256: None,
+            },
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let settings = &settings;
+            let mut output = CheckOnFirstFlush(
+                Vec::new(),
+                Some(|| {
+                    // Pause at the admission frame, before any disk bytes stream.
+                    let (done, pending) = std::sync::mpsc::channel();
+                    scope.spawn(move || {
+                        let shard = DiskOwnership::lock(settings, other_id).map(drop);
+                        let disk = open_for_export(settings, id).err();
+                        let _ = done.send((shard, disk));
+                    });
+                    let (shard, disk) = pending
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .expect("lock checks blocked during export");
+                    shard.unwrap();
+                    assert!(disk.unwrap().contains("exclusively"));
+                }),
+            );
+            export_disk(settings, &cgroups, id, &mut request.as_slice(), &mut output).unwrap();
+            let admission: serde_json::Value =
+                raw_image::read_frame(&mut output.0.as_slice()).unwrap();
+            assert_eq!(admission["ok"], true);
+        });
+
         let owner = DiskOwnership::lock(&settings, id).unwrap();
         refuse("workspace disk lock");
         drop(owner);
@@ -333,6 +386,14 @@ mod tests {
         let jail = settings.jail(&name(id));
         fs::create_dir_all(&jail).unwrap();
         refuse("jail still exists");
+        let mut truncated = [0, 0, 0, 1].as_slice();
+        let mut reply = Vec::new();
+        export_disk(&settings, &cgroups, id, &mut truncated, &mut reply).unwrap();
+        assert!(truncated.is_empty());
+        assert_eq!(
+            raw_image::read_frame::<serde_json::Value>(&mut reply.as_slice()).unwrap(),
+            json!({"ok":false,"error":"workspace jail still exists"})
+        );
         fs::remove_dir(&jail).unwrap();
         std::os::unix::fs::symlink(data.join("missing"), &jail).unwrap();
         refuse("jail still exists");
