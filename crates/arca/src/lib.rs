@@ -144,6 +144,7 @@ const USAGE: &str = concat!("usage: arca <command>
   import plan --plugin <name> --source <ref> [--rehearsal] [--out <file>] [--plugin-dir <dir>]
   import apply --plan <file> [--plugin-dir <dir>] [--rehearsal | --source-fenced] [--dry-run] [--resume] [--peer <name> --token-file <file>] [--tenant <id>] [--config <file>]
   vm-import push <peer> <local-path> --name <name> [--resume] [--config <file>]
+  vm-import pull <peer> <workspace-id> <output-path> [--resume] [--config <file>]
   vm-import list [--config <file>]
   vm-import remove <name> [--config <file>]
   link serve [--config <file>] (forwards arca/mcp/1 to listen.unix by default)

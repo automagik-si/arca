@@ -48,7 +48,7 @@ pub(crate) struct LocalOnboard {
     provider_home: Option<PathBuf>,
     deepseek: DeepSeek,
     link_config: arca_link::Config,
-    import: Option<crate::raw_import::Protocol>,
+    transfers: Vec<crate::raw_import::Protocol>,
     managed_link: Mutex<Option<(Link, Option<crate::fleet::Running>)>>,
     fleet: Option<Arc<crate::fleet::Fleet>>,
 }
@@ -79,7 +79,7 @@ impl LocalOnboard {
             provider_home: env::var_os("HOME").map(PathBuf::from),
             deepseek: DeepSeek::new("https://api.deepseek.com"),
             link_config,
-            import: crate::raw_import::protocol(cfg),
+            transfers: crate::raw_import::protocols(cfg),
             managed_link: Mutex::new(None),
             fleet: None,
         }
@@ -173,7 +173,7 @@ impl LocalOnboard {
                     self.link_config.clone(),
                     network,
                     &self.state_dir,
-                    self.import.clone(),
+                    self.transfers.clone(),
                 )
                 .await
                 .map(|(link, running)| (link, Some(running))),
@@ -181,7 +181,7 @@ impl LocalOnboard {
                 state.clone(),
                 self.link_config.clone(),
                 network,
-                self.import.clone(),
+                self.transfers.clone(),
             )
             .await
             .map(|link| (link, None)),

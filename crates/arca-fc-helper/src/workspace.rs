@@ -18,6 +18,7 @@ const NAMESPACE: &str = "arca-workspaces";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCommand {
     ReceiveImage,
+    ExportDisk(String),
     ListImages,
     ImageSize(String),
     RemoveImage(String),
@@ -154,16 +155,12 @@ fn network(text: &str) -> Result<WorkspaceNetwork, String> {
 impl WorkspaceCommand {
     pub(super) fn parse(words: &[&str]) -> Result<Self, String> {
         let id = |text: &str| {
-            key_ok(
-                text.strip_prefix("svc_")
-                    .and_then(|s| s.get(..16))
-                    .unwrap_or(""),
-            )?;
-            key_ok(text.get(20..).unwrap_or(""))?;
+            validate_id(text)?;
             Ok::<_, String>(text.to_owned())
         };
         Ok(match words {
             ["receive-image"] => Self::ReceiveImage,
+            ["export-disk", name] => Self::ExportDisk(id(name)?),
             ["list-images"] => Self::ListImages,
             ["image-size", image] if raw_image::name_ok(image) => Self::ImageSize((*image).into()),
             ["remove-image", image] if raw_image::name_ok(image) => {
@@ -269,6 +266,7 @@ impl WorkspaceCommand {
         };
         match self {
             Self::ReceiveImage => vec!["receive-image".into()],
+            Self::ExportDisk(id) => args("export-disk", id),
             Self::ListImages => vec!["list-images".into()],
             Self::ImageSize(image) => args("image-size", image),
             Self::RemoveImage(image) => args("remove-image", image),
@@ -426,6 +424,20 @@ fn workspace_uid(uid_base: u32, address: Ipv4Addr) -> u32 {
 
 fn name(id: &str) -> String {
     format!("ws-{}", id.trim_start_matches("svc_"))
+}
+
+pub fn validate_id(id: &str) -> Result<(), String> {
+    let Some(suffix) = id.strip_prefix("svc_") else {
+        return Err("invalid workspace ID".into());
+    };
+    if suffix.len() != 32
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("invalid workspace ID".into());
+    }
+    Ok(())
 }
 
 fn rbd_args<'a>(op: &'a str, target: &'a str) -> [&'a str; 8] {
@@ -887,6 +899,10 @@ struct DiskOwnership {
 
 impl DiskOwnership {
     fn lock(settings: &Settings, id: &str) -> Result<Self, String> {
+        Self::lock_with(settings, id, false)
+    }
+
+    fn lock_with(settings: &Settings, id: &str, nonblocking: bool) -> Result<Self, String> {
         let dir = settings.jails.join("arca-workspace-disks");
         folder(&dir, 0o700)?;
         let shard = id.get(4..6).ok_or("missing workspace ID prefix")?;
@@ -896,7 +912,12 @@ impl DiskOwnership {
             .truncate(false)
             .open(dir.join(format!("{shard}.lock")))
             .map_err(|error| error.to_string())?;
-        lock.lock().map_err(|error| error.to_string())?;
+        if nonblocking {
+            lock.try_lock()
+                .map_err(|error| format!("workspace disk lock: {error}"))?;
+        } else {
+            lock.lock().map_err(|error| error.to_string())?;
+        }
         Ok(Self {
             marker: dir.join(id),
             _lock: FileLock(lock),
@@ -1303,6 +1324,52 @@ fn clean_jail(
     Ok(())
 }
 
+fn export_disk(
+    settings: &Settings,
+    cgroups: &Path,
+    id: &str,
+    reader: &mut impl std::io::Read,
+    writer: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    let cold_disk = || -> Result<_, String> {
+        validate_id(id)?;
+        // Boot, Clean and Remove take the same ownership lock before changing the jail or disk.
+        let owner = DiskOwnership::lock_with(settings, id, true)?;
+        let name = name(id);
+        let group = cgroup(cgroups, &name);
+        match fs::symlink_metadata(&group) {
+            Ok(meta) if meta.is_dir() => {
+                // `populated` includes live processes in descendant cgroups.
+                let events = fs::read_to_string(group.join("cgroup.events"))
+                    .map_err(|_| "cannot read workspace cgroup state")?;
+                if events
+                    .lines()
+                    .find_map(|line| line.strip_prefix("populated "))
+                    != Some("0")
+                {
+                    return Err("workspace cgroup is populated or its state is unknown".into());
+                }
+            }
+            Ok(_) => return Err("invalid workspace cgroup".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::read(cgroups.join("cgroup.controllers"))
+                    .map_err(|_| "cannot verify workspace cgroup hierarchy")?;
+            }
+            Err(_) => return Err("cannot inspect workspace cgroup".into()),
+        }
+        match fs::symlink_metadata(settings.jail(&name)) {
+            Ok(_) => return Err("workspace jail still exists".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("cannot inspect workspace jail".into()),
+        }
+        Ok((owner, local::open_for_export(settings, id)?))
+    };
+    match cold_disk() {
+        Ok((_owner, disk)) => raw_image::export(disk.file(), id, reader, writer),
+        Err(error) => raw_image::write_frame(writer, &json!({"ok":false,"error":error})),
+    }
+}
+
 pub fn execute(
     settings: &Settings,
     command: &WorkspaceCommand,
@@ -1314,6 +1381,15 @@ pub fn execute(
             &mut std::io::stdin().lock(),
             &mut std::io::stdout().lock(),
             settings.vm_import_max_bytes.unwrap_or(raw_image::MAX_BYTES),
+        )
+        .map(|()| String::new())
+        .map_err(|e| e.to_string()),
+        WorkspaceCommand::ExportDisk(id) => export_disk(
+            settings,
+            cgroups,
+            id,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
         )
         .map(|()| String::new())
         .map_err(|e| e.to_string()),

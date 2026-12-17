@@ -3701,3 +3701,130 @@ fn external_import_plugin_can_normalize_and_compile_without_provider_registratio
 
 #[path = "cli/provider_reads.rs"]
 mod provider_reads;
+
+#[test]
+fn raw_import_pull_resumes_and_cleans_up_checksum_failures() {
+    use arca_mvm_engine::helper::raw_image;
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead as _, BufReader, ErrorKind};
+    use std::os::unix::net::UnixListener;
+
+    const ID: &str = "svc_0123456789abcdef0123456789abcdef";
+    const PEER: &str = "exporter";
+    let scratch = Scratch::new("pull");
+    let state = scratch.at("state");
+    fs::create_dir(&state).unwrap();
+    let config = write_config(
+        &scratch,
+        "node.json",
+        &config(&scratch, &scratch.at("incus.sock")),
+    );
+    let output = scratch.at("disk.ext4");
+    let pull = || {
+        let run = arca()
+            .args(["vm-import", "pull", PEER, ID])
+            .arg(&output)
+            .args(["--resume", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        if run.status.success() {
+            Ok(serde_json::from_slice::<Value>(&run.stdout).unwrap())
+        } else {
+            Err(String::from_utf8_lossy(&run.stderr).into_owned())
+        }
+    };
+    let part = output.with_extension("ext4.part");
+    let listener = UnixListener::bind(state.join(".link-control.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut bytes = vec![42; raw_image::CHUNK * 2 + 9];
+    bytes[1080..1082].copy_from_slice(&[0x53, 0xef]);
+    let n = raw_image::CHUNK + 7;
+    let expected = json!({
+        "ok":true,"id":ID,"bytes":bytes.len(),"sha256":hex::encode(Sha256::digest(&bytes))
+    });
+    let run = |offset, sent: &[u8], response: Option<&Value>, race_output| {
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "pull never dialed Link"
+                            );
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut read = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                read.read_line(&mut line).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap(),
+                    json!({"dial":PEER,"alpn":"arca/vm-export/1"})
+                );
+                writeln!(socket, "{{\"ok\":true}}").unwrap();
+                let request: raw_image::ExportRequest = raw_image::read_frame(&mut read).unwrap();
+                assert_eq!(request.id, ID);
+                assert_eq!(request.offset, offset as u64);
+                assert_eq!(
+                    request.prefix_sha256,
+                    (offset > 0).then(|| hex::encode(Sha256::digest(&bytes[..offset])))
+                );
+                assert_eq!(read.read(&mut [0]).unwrap(), 0);
+                raw_image::write_frame(
+                    &mut socket,
+                    &json!({"ok":true,"id":ID,"bytes":bytes.len(),"offset":offset}),
+                )
+                .unwrap();
+                socket.write_all(sent).unwrap();
+                assert!(part.exists());
+                assert!(!output.exists(), "the image appeared before the receipt");
+                if race_output {
+                    fs::write(&output, b"other writer").unwrap();
+                }
+                if let Some(response) = response {
+                    raw_image::write_frame(&mut socket, response).unwrap();
+                }
+            });
+            let result = pull();
+            server.join().unwrap();
+            result
+        })
+    };
+    assert!(
+        run(0, &bytes[..n], None, false)
+            .unwrap_err()
+            .contains("incomplete export")
+    );
+    assert_eq!(fs::read(&part).unwrap(), bytes[..n]);
+    assert!(!output.exists());
+    assert_eq!(
+        run(n, &bytes[n..], Some(&expected), false).unwrap(),
+        expected
+    );
+    assert_eq!(fs::read(&output).unwrap(), bytes);
+    assert!(!part.exists());
+    assert!(pull().unwrap_err().contains("output already exists"));
+    assert_eq!(fs::read(&output).unwrap(), bytes);
+    fs::remove_file(&output).unwrap();
+    let mut invalid = expected.clone();
+    invalid["sha256"] = json!("0".repeat(64));
+    assert!(
+        run(0, &bytes, Some(&invalid), false)
+            .unwrap_err()
+            .contains("checksum mismatch")
+    );
+    assert!(!output.exists());
+    assert!(!part.exists());
+    assert!(run(0, &bytes, Some(&expected), true).is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"other writer");
+    assert!(!part.exists());
+}
