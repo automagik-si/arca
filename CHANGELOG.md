@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.143.0 (2026-12-17)
+
+- feat(vm-import): add authenticated cold pull export (#600)
+
 ## 0.142.0 (2026-12-15)
 
 - chore(templates): update Alex to the sha-1837433 multi-arch image (#595)
