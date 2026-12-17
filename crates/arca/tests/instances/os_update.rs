@@ -1222,3 +1222,125 @@ fn os_update_reboot_disclosure_copy_covers_immediate_and_restart_window_reboots(
         "generic ActionKind::OsUpdateApply.undo_words must disclose restart-window reboots: {generic_undo}"
     );
 }
+
+#[test]
+fn os_update_records_post_time_clock_and_allows_never_checked_zero_time_sentinel() {
+    use arca::os_update::{OsUpdateApply, OsUpdateFlight, enrich_proposal};
+    use arca_incus::{IncusError, IncusOsUpdate, NextBootVersion};
+
+    struct AdvancingClockClient {
+        doc: Mutex<Value>,
+        clock: Arc<AtomicU64>,
+        advance_on_first_get_ms: AtomicU64,
+    }
+
+    impl IncusOsUpdate for AdvancingClockClient {
+        fn get_os(&self) -> Result<Value, IncusError> {
+            Err(IncusError::Status {
+                code: 404,
+                message: "not found".to_string(),
+            })
+        }
+
+        fn get_update(&self) -> Result<Value, IncusError> {
+            let delta = self.advance_on_first_get_ms.swap(0, Ordering::SeqCst);
+            if delta > 0 {
+                // Advance clock AFTER `OsUpdateApply::call`'s initial `now = (self.clock)()` and during the
+                // pre-POST live GET, BEFORE `self.in_flight.record(pre_check_at, (self.clock)())`.
+                self.clock.fetch_add(delta, Ordering::SeqCst);
+            }
+            Ok(self.doc.lock().unwrap().clone())
+        }
+
+        fn check_os_only(&self) -> Result<(), IncusError> {
+            Ok(())
+        }
+
+        fn retry_version(&self, _version: &str) -> Result<(), IncusError> {
+            Ok(())
+        }
+
+        fn reboot(&self, _next: NextBootVersion) -> Result<(), IncusError> {
+            Ok(())
+        }
+    }
+
+    let rig = Rig::new();
+    // Never-checked node emitting Go's exact zero-time sentinel `0001-01-01T00:00:00Z`.
+    let mut never_checked =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    never_checked["state"]["last_check"] = json!("0001-01-01T00:00:00Z");
+    never_checked["state"]["status"] = json!("Automatic updates are off");
+    rig.fake.set_os_update(never_checked.clone());
+
+    // Propose initial manual `stage` through the real `action_propose` handler on the zero-time sentinel.
+    let prop = rig
+        .propose(json!({ "step": "stage" }))
+        .expect("never-checked node may propose stage");
+    assert_eq!(prop["args"]["currentVersion"], json!("202611010000"));
+
+    // Now execute `OsUpdateApply` against `AdvancingClockClient` where the clock starts at T0 = 10:00:00Z (NOW)
+    // and advances by +10s to T1 = 10:00:10Z between the pre-POST live GET and the POST `record()` call.
+    let clock_ms = Arc::new(AtomicU64::new(NOW));
+    let clock_ref = Arc::clone(&clock_ms);
+    let clock: Clock = Arc::new(move || clock_ref.load(Ordering::SeqCst));
+    let flight = OsUpdateFlight::default();
+    let client = Arc::new(AdvancingClockClient {
+        doc: Mutex::new(never_checked),
+        clock: Arc::clone(&clock_ms),
+        advance_on_first_get_ms: AtomicU64::new(10_000),
+    });
+    let apply_handler: Arc<dyn ToolHandler> = Arc::new(OsUpdateApply {
+        kernel: Arc::clone(&rig.kernel),
+        clock,
+        client: Some(client.clone()),
+        published: Some(rig.published.clone()),
+        apply_lock: Arc::new(Mutex::new(())),
+        in_flight: flight.clone(),
+        watch_only: false,
+    });
+    let executor = ActionExecutor::new([("os_update_apply", apply_handler)]);
+
+    let (id, statement) = rig.statement_for(&prop);
+    let proof = rig
+        .passkey
+        .assert(&Assert::over(NAMESPACE, statement.as_bytes()));
+    let approval = passkey_approval(&statement, &proof);
+    arca::handlers::run_approved_action(
+        &rig.kernel,
+        &executor,
+        &json!({ "plan": id, "approval": approval }),
+        NOW,
+    )
+    .expect("approved stage runs with advancing clock");
+
+    // An unrelated check completing at T0 + 5s (10:00:05Z — AFTER the pre-POST GET start T0, but BEFORE
+    // POST-time `requested_at_ms` T1 = 10:00:10Z) MUST NOT clear the newly recorded flight.
+    let mut mid_interval =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    mid_interval["state"]["last_check"] = json!("2026-11-01T10:00:05Z");
+    *client.doc.lock().unwrap() = mid_interval;
+    assert_eq!(
+        refusal_code(enrich_proposal(
+            client.as_ref(),
+            &json!({ "step": "rollback" }),
+            NOW + 12_000,
+            &flight
+        )),
+        "OsUpdateInProgress",
+        "check completing between pre-POST GET (T0) and POST record() (T1) must NOT clear flight"
+    );
+
+    // Once incus-osd reports a settled check at T1 (10:00:10Z >= requested_at_ms), the flight clears.
+    let mut at_post_time =
+        os_update_doc("202611010000", Some("202610150000"), None, false, json!({}));
+    at_post_time["state"]["last_check"] = json!("2026-11-01T10:00:10Z");
+    *client.doc.lock().unwrap() = at_post_time;
+    enrich_proposal(
+        client.as_ref(),
+        &json!({ "step": "rollback" }),
+        NOW + 15_000,
+        &flight,
+    )
+    .expect("check at >= POST-time requested_at_ms clears flight");
+}

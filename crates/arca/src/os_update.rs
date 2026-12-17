@@ -122,6 +122,53 @@ impl OsUpdateFlight {
     }
 }
 
+/// Whether `product` is a valid OS/product name for `<product> has been updated to version <ver>`:
+/// either an explicit two-word OS name (`"Arca OS"`, `"Incus OS"`) or a single plain identifier token
+/// (`[A-Za-z0-9._-]+`, up to 64 bytes), never arbitrary multi-word prose or punctuation.
+fn is_valid_os_product(product: &str) -> bool {
+    if matches!(product, "Arca OS" | "Incus OS") {
+        return true;
+    }
+    !product.is_empty()
+        && product.len() <= 64
+        && product
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Whether `s` is strictly a non-empty Go `time.Duration.String()` value (e.g. `0s`, `3h0m0s`, `45m0s`,
+/// `12.5s`, `500ms`, `250µs`) with no whitespace, punctuation, or trailing text.
+fn is_go_duration(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let mut rest = s;
+    let mut segments = 0usize;
+    while !rest.is_empty() {
+        let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 {
+            return false;
+        }
+        rest = &rest[digit_len..];
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+            if frac_len == 0 {
+                return false;
+            }
+            rest = &after_dot[frac_len..];
+        }
+        let after_unit = ["ns", "us", "µs", "ms", "s", "m", "h"]
+            .iter()
+            .find_map(|unit| rest.strip_prefix(unit));
+        let Some(next) = after_unit else {
+            return false;
+        };
+        rest = next;
+        segments += 1;
+    }
+    segments > 0
+}
+
 /// Explicit allow-list of exact complete terminal/idle `state.status` formats emitted by `incus-osd`.
 /// Any missing, blank, active, partial, trailing-progress, or unrecognized status returns `false` (fail closed),
 /// preventing premature clearance of an in-flight `:check` / `:retry` when `last_check` advances at check start.
@@ -140,6 +187,7 @@ fn is_status_settled(status: Option<&str>) -> bool {
         "checking",
         "downloading",
         "applying",
+        "installing",
         "retrying",
         "pending",
         "retry",
@@ -174,16 +222,18 @@ fn is_status_settled(status: Option<&str>) -> bool {
     ) {
         return true;
     }
-    // 2) Exact `<product> has been updated to version <plain_version>` with nothing trailing.
+    // 2) Exact `<product> has been updated to version <plain_version>` with strict product and nothing trailing.
     if let Some((product, ver)) = trimmed.split_once(" has been updated to version ") {
-        let product = product.trim();
-        return !product.is_empty() && product.len() <= 64 && plain_version(ver).is_some();
+        return is_valid_os_product(product) && plain_version(ver).is_some();
     }
     // 3) Exact `Failed to check for update for application '<name>'` with nothing trailing.
     if let Some(rest) = trimmed.strip_prefix("Failed to check for update for application '")
         && let Some(app) = rest.strip_suffix('\'')
         && !app.is_empty()
-        && !app.contains('\'')
+        && app.len() <= 64
+        && app
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return true;
     }
@@ -191,15 +241,17 @@ fn is_status_settled(status: Option<&str>) -> bool {
     if let Some(rest) = trimmed.strip_prefix("Failed to reload application '")
         && let Some(app) = rest.strip_suffix('\'')
         && !app.is_empty()
-        && !app.contains('\'')
+        && app.len() <= 64
+        && app
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return true;
     }
-    // 5) Exact `Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in <dur>`.
+    // 5) Exact `Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in <go_duration>`.
     if let Some(dur) = trimmed.strip_prefix(
         "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in ",
-    ) && !dur.is_empty()
-        && !dur.contains(',')
+    ) && is_go_duration(dur)
     {
         return true;
     }
@@ -278,6 +330,29 @@ fn optional_rfc3339_field(obj: &serde_json::Map<String, Value>, key: &str) -> bo
     }
 }
 
+/// Whether `s` is Go's zero `time.Time` RFC 3339 sentinel emitted by `incus-osd` before its first update check.
+fn is_go_zero_time_sentinel(s: &str) -> bool {
+    matches!(
+        s,
+        "0001-01-01T00:00:00Z"
+            | "0001-01-01t00:00:00z"
+            | "0001-01-01T00:00:00+00:00"
+            | "0001-01-01T00:00:00-00:00"
+    )
+}
+
+/// Validates `state.last_check`: accepts absent/null, Go's exact zero-time never-checked sentinel (normalized
+/// to `last_check_at: None` by `arca_metrics::osd`), or a valid RFC 3339 timestamp >= 1970.
+fn optional_last_check_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
+    match obj.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => {
+            is_go_zero_time_sentinel(s) || arca_metrics::rfc3339_ms(s).is_some()
+        }
+        Some(_) => false,
+    }
+}
+
 fn valid_failed_versions_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
     match obj.get(key) {
         None | Some(Value::Null) => true,
@@ -329,7 +404,7 @@ fn validate_update_document(update: &Value) -> bool {
     if !(optional_bool_field(state, "needs_reboot")
         && optional_bool_field(state, "update_available")
         && optional_string_field(state, "status")
-        && optional_rfc3339_field(state, "last_check")
+        && optional_last_check_field(state, "last_check")
         && optional_plain_version_field(state, "available_version")
         && optional_string_field(state, "last_error_kind")
         && optional_plain_version_field(state, "current_version")
@@ -960,9 +1035,10 @@ impl ToolHandler for OsUpdateApply {
         let pre_check_at = live.last_check_at;
         let is_async_check = matches!(step, "stage" | "retry");
         if is_async_check {
-            // Reserve the in-flight slot BEFORE issuing the POST so ambiguous delivery errors (timeout, I/O, decode,
-            // or 5xx after incus-osd queued the check) still block conflicting actions like rollback.
-            self.in_flight.record(pre_check_at, now);
+            // Reserve the in-flight slot using the clock reading immediately BEFORE issuing the POST
+            // (after the live GET and grant consumption) so an unrelated check completing in that interval
+            // cannot clear the newly recorded flight.
+            self.in_flight.record(pre_check_at, (self.clock)());
         }
 
         let post_result = match step {
@@ -1142,6 +1218,18 @@ mod tests {
             Some("OS has been updated to version 202612170001, retry in progress"),
             Some("OS has been updated to version 202612170001, applying apps in progress"),
             Some("Failed to check for OS updates, waiting"),
+            Some("Installing update: OS has been updated to version 202612170001"),
+            Some("Installing update OS has been updated to version 202612170001"),
+            Some("Custom prose: OS has been updated to version 202612170001"),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s; installing update",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s installing",
+            ),
+            Some(
+                "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s, installing",
+            ),
         ] {
             flight.clear_if_settled(unsettled, &advanced);
             assert!(
@@ -1163,7 +1251,12 @@ mod tests {
             "failed",
             "Failed to check for OS updates",
             "Arca OS has been updated to version 202611080000",
+            "IncusOS has been updated to version 202611080000",
             "OS has been updated to version 202612170001",
+            "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 3h0m0s",
+            "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 45m0s",
+            "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 12.5s",
+            "Skipping update check outside of maintenance window(s), will check at the beginning of the next maintenance window in 0s",
         ] {
             flight.record(Some(1_793_527_200_000), 1_793_527_200_000);
             assert!(
@@ -1176,18 +1269,39 @@ mod tests {
     #[test]
     fn missing_or_malformed_last_check_cannot_settle_prematurely() {
         // 1) Malformed non-null `state.last_check` fails closed in `validate_update_document`.
-        for bad_ts in [
-            "",
-            "not-a-timestamp",
-            "0001-01-01T00:00:00Z",
-            "2026-13-01T00:00:00Z",
-        ] {
+        for bad_ts in ["", "not-a-timestamp", "2026-99-99", "2026-13-01T00:00:00Z"] {
             let doc = clean_doc(Some("OS update check completed"), bad_ts);
             assert!(
                 !validate_update_document(&doc),
                 "malformed last_check {bad_ts:?} must fail closed"
             );
         }
+
+        // 1b) Go's exact zero-time never-checked sentinel (`0001-01-01T00:00:00Z`) passes validation
+        //     and normalizes to `last_check_at: None`, allowing initial manual `stage`.
+        for sentinel in ["0001-01-01T00:00:00Z", "0001-01-01T00:00:00+00:00"] {
+            let doc = clean_doc(Some("Automatic updates are off"), sentinel);
+            assert!(
+                validate_update_document(&doc),
+                "Go zero-time sentinel {sentinel} must be accepted for never-checked nodes"
+            );
+            let mock = MockOsUpdate {
+                doc: Mutex::new(doc),
+                check_result: Mutex::new(Ok(())),
+            };
+            let flight = OsUpdateFlight::default();
+            let live = read_live(&mock, 1_793_527_200_000).expect("sentinel reads live");
+            assert_eq!(live.last_check_at, None);
+            let enriched = enrich_proposal(
+                &mock,
+                &json!({ "step": "stage" }),
+                1_793_527_200_000,
+                &flight,
+            )
+            .expect("never-checked node may propose initial manual stage");
+            assert_eq!(enriched["currentVersion"], json!("202611010000"));
+        }
+
         let mut absent_ts = clean_doc(Some("OS update check completed"), "2026-11-01T10:00:00Z");
         absent_ts["state"]
             .as_object_mut()
@@ -1198,8 +1312,8 @@ mod tests {
             "absent last_check with valid status/health is structurally valid"
         );
 
-        // 2) With `pre_check_at: None` (absent baseline), a stale settled snapshot whose `last_check_at`
-        //    is older than `requested_at_ms` MUST NOT clear the flight.
+        // 2) With `pre_check_at: None` (absent baseline / zero-time sentinel), a stale settled snapshot whose
+        //    `last_check_at` is older than `requested_at_ms` MUST NOT clear the flight.
         let requested_at = 1_793_527_200_000;
         let flight = OsUpdateFlight::default();
         flight.record(None, requested_at);
