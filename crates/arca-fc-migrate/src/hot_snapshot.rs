@@ -94,6 +94,28 @@ pub trait SourceFence: Sync {
     fn retire(&self) -> Result<(), String>;
 }
 
+impl Receipt {
+    /// Resumed commits the move. A local cleanup failure cannot undo it.
+    pub fn record_resumed(
+        &mut self,
+        fence: &dyn SourceFence,
+        state: impl FnOnce() -> Result<String, String>,
+    ) {
+        self.target_resumed = true;
+        self.source_state = match fence.retire() {
+            Ok(()) => SourceState::Stopped,
+            Err(error) => {
+                self.source_cleanup_error = Some(error.chars().take(512).collect());
+                match state().as_deref() {
+                    Ok("Paused") => SourceState::PausedFenced,
+                    Ok("Running") => SourceState::Running,
+                    _ => SourceState::Unknown,
+                }
+            }
+        };
+    }
+}
+
 pub struct Source<'a> {
     pub vm: &'a Firecracker,
     pub disk: &'a File,
@@ -430,20 +452,8 @@ async fn transfer(
         _ => return Err("invalid activation result; source remains fenced".into()),
     }
     receipt.switchover_pause_ms = millis(switchover.elapsed());
-    receipt.target_resumed = true;
     receipt.disk_sha256 = hex_digest(disk_hash);
-    // Resumed commits the move. A local cleanup failure cannot undo it.
-    receipt.source_state = match source.fence.retire() {
-        Ok(()) => SourceState::Stopped,
-        Err(error) => {
-            receipt.source_cleanup_error = Some(error.chars().take(512).collect());
-            match vm.state().as_deref() {
-                Ok("Paused") => SourceState::PausedFenced,
-                Ok("Running") => SourceState::Running,
-                _ => SourceState::Unknown,
-            }
-        }
-    };
+    receipt.record_resumed(source.fence, || vm.state());
     receipt.total_ms = millis(started.elapsed());
     Ok(receipt)
 }

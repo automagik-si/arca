@@ -9936,6 +9936,22 @@ host choose exactly one action.
   your attestation. The helper verifies local VM state, but cannot check the
   remote host. It clears the fence only after observing the source running.
 
+After the target reports `Resumed`, the source helper tries both to persist
+`RETIRED` in `<id>.moved` and to stop the source jail. A crash before either
+takes effect can leave the source paused with the earlier `ACTIVATED` mark.
+The same risk remains if both operations fail. In that state, `paused_fenced`
+blocks ordinary boot and export but still allows an operator-attested
+`--resume-source`. Resuming could create two owners. If the destination took
+ownership, correct the reported failures and retry `--retire-source` only.
+A recorded retirement rejects resume even if stopping failed. If the jail
+was removed first, retirement can finish recording it after verifying that
+the jail and its cgroup are absent.
+
+The next migration mark write for that workspace removes an orphaned
+`<id>.tmp` under the workspace lock before staging a fresh `.moved` or
+`.incoming` mark. The temporary file is never evidence of ownership.
+A directory at that path blocks the write and is left intact.
+
 The helper records requested actions and their outcomes in the workspace's
 private `.resolutions` audit log. A request without a completion record needs
 independent state verification before retrying.

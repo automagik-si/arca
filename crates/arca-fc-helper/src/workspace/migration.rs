@@ -1,5 +1,6 @@
 //! Privileged host operations for File snapshot transfer over the helper's pipes.
 use super::*;
+use arca_fc_migrate::hot_snapshot::SourceFence as _;
 use arca_fc_migrate::{
     hot_snapshot::{self, Firecracker, MEMORY_FILE, Request, STATE_FILE, SourceState},
     transport::{FramedStream, MigrateFrame, MigrationStream},
@@ -67,6 +68,24 @@ fn new_file(path: &Path) -> Result<File, String> {
         .mode(0o600)
         .open(path)
         .map_err(err)
+}
+
+// Both .incoming and .moved stage through <id>.tmp. Only the ownership
+// guard or its successor Transfer may reap this ID's unpublished file.
+fn write_migration_mark(path: &Path, contents: &str) -> Result<(), String> {
+    let temp = path.with_extension("tmp");
+    match fs::remove_file(&temp) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(err(error)),
+    }
+    write_durable_mark(path, contents).map_err(|error| {
+        // Never unlink a competing exclusive create or the published mark.
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(temp);
+        }
+        err(error)
+    })
 }
 
 fn remove_mark(path: &Path) -> Result<(), String> {
@@ -148,7 +167,18 @@ pub(super) fn remove_local(
     remove_mark(&mark)
 }
 
+// Evaluate both operations before combining their results, including when
+// the same storage failure affects retirement and the final audit record.
+fn combine<T>(first: Result<T, String>, second: Result<(), String>) -> Result<T, String> {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(format!("{first}; {second}")),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+    }
+}
+
 struct Fence<'a> {
+    cgroups: &'a Path,
     settings: &'a Settings,
     transfer: &'a Transfer,
     jail_name: &'a str,
@@ -156,7 +186,7 @@ struct Fence<'a> {
 
 impl hot_snapshot::SourceFence for Fence<'_> {
     fn fence(&self) -> Result<(), String> {
-        write_durable_mark(&self.transfer.marker.with_extension("moved"), ACTIVATED).map_err(err)
+        write_migration_mark(&self.transfer.marker.with_extension("moved"), ACTIVATED)
     }
 
     fn clear_fence(&self) -> Result<(), String> {
@@ -164,13 +194,12 @@ impl hot_snapshot::SourceFence for Fence<'_> {
     }
 
     fn retire(&self) -> Result<(), String> {
-        write_durable_mark(&self.transfer.marker.with_extension("moved"), RETIRED).map_err(err)?;
-        stop_jail(self.settings, self.jail_name)
+        let record = write_migration_mark(&self.transfer.marker.with_extension("moved"), RETIRED)
+            .map_err(|error| format!("recording retirement: {error}"));
+        let stop = stop_in(self.settings, self.cgroups, self.jail_name)
+            .map_err(|error| format!("stopping source: {error}"));
+        combine(record, stop)
     }
-}
-
-fn stop_jail(settings: &Settings, jail: &str) -> Result<(), String> {
-    stop_in(settings, Path::new(CGROUPS), jail)
 }
 
 fn stop_in(settings: &Settings, cgroups: &Path, jail: &str) -> Result<(), String> {
@@ -251,6 +280,16 @@ pub(super) fn resolve(
     id: &str,
     action: Resolution,
 ) -> Result<String, String> {
+    resolve_with_state(settings, cgroups, id, action, Firecracker::state)
+}
+
+fn resolve_with_state(
+    settings: &Settings,
+    cgroups: &Path,
+    id: &str,
+    action: Resolution,
+    state: impl FnOnce(&Firecracker) -> Result<String, String>,
+) -> Result<String, String> {
     let owner = DiskOwnership::lock_with(settings, id, true)?;
     let mark = owner.marker.with_extension("moved");
     if absent(&mark)? || owner.owner()?.is_some() {
@@ -277,7 +316,7 @@ pub(super) fn resolve(
                 return Err("source jail is busy or missing".into());
             }
             fs::read(cgroups.join("cgroup.controllers")).map_err(err)?;
-            write_durable_mark(&mark, RETIRED).map_err(err)?;
+            write_migration_mark(&mark, RETIRED)?;
             return Ok(SourceState::Stopped);
         }
         if !local::private_dir(&local::directory(settings))? {
@@ -288,7 +327,7 @@ pub(super) fn resolve(
             root: jail.join("root"),
             network_overrides: Vec::new(),
         };
-        match vm.state()?.as_str() {
+        match state(&vm)?.as_str() {
             "Paused" => (),
             // A prior PATCH may have succeeded before the helper lost the
             // response or exited. Only finish a previously authorized resume.
@@ -300,13 +339,18 @@ pub(super) fn resolve(
         }
         match action {
             Resolution::RetireSource => {
-                write_durable_mark(&mark, RETIRED).map_err(err)?;
-                stop_in(settings, cgroups, &jail_name)?;
+                Fence {
+                    settings,
+                    cgroups,
+                    transfer: &transfer,
+                    jail_name: &jail_name,
+                }
+                .retire()?;
                 Ok(SourceState::Stopped)
             }
             Resolution::ResumeSource => {
                 // Operator attests that the destination is stopped and cannot activate.
-                write_durable_mark(&mark, RESUMING).map_err(err)?;
+                write_migration_mark(&mark, RESUMING)?;
                 let resumed = arca_fc_api::call(
                     &vm.root.join(API_SOCKET),
                     "PATCH",
@@ -324,7 +368,7 @@ pub(super) fn resolve(
             }
         }
     })();
-    audit(
+    let outcome = audit(
         &transfer.marker,
         action,
         if result.is_ok() {
@@ -332,8 +376,9 @@ pub(super) fn resolve(
         } else {
             "failed"
         },
-    )?;
-    Ok(json!({"action": action.argument(), "source_state": result?}).to_string())
+    );
+    let source_state = combine(result, outcome)?;
+    Ok(json!({"action": action.argument(), "source_state": source_state}).to_string())
 }
 
 async fn send_running(
@@ -364,6 +409,7 @@ async fn send_running(
     };
     let fence = Fence {
         settings,
+        cgroups: Path::new(CGROUPS),
         transfer: &transfer,
         jail_name: &jail_name,
     };
@@ -431,11 +477,10 @@ pub(super) fn prepare(
         network: net.clone(),
         rootfs: rootfs.map(str::to_owned),
     };
-    write_durable_mark(
+    write_migration_mark(
         &owner.marker.with_extension("incoming"),
         &serde_json::to_string(&admission).map_err(err)?,
-    )
-    .map_err(err)?;
+    )?;
     Ok(String::new())
 }
 
@@ -688,10 +733,7 @@ pub(super) fn receive(settings: &Settings, id: &str, peer: &str) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arca_fc_migrate::{
-        hot_snapshot::{SourceFence as _, Target as _},
-        transport::TransportError,
-    };
+    use arca_fc_migrate::{hot_snapshot::Target as _, transport::TransportError};
     use std::{
         io::{BufRead as _, BufReader, Read as _},
         os::unix::{fs::FileExt as _, net::UnixListener},
@@ -775,11 +817,151 @@ mod tests {
             fs::hard_link(disk, root.join(ROOT_DISK)).unwrap();
             root
         }
+
+        fn source_fence<'a>(&'a self, transfer: &'a Transfer, jail_name: &'a str) -> Fence<'a> {
+            Fence {
+                settings: &self.0,
+                cgroups: &self.0.store,
+                transfer,
+                jail_name,
+            }
+        }
+
+        fn retire_paused(&self) -> Result<String, String> {
+            resolve_with_state(&self.0, &self.0.store, ID, Resolution::RetireSource, |_| {
+                Ok("Paused".into())
+            })
+        }
     }
 
     fn image(file: &File) {
         file.set_len(4096).unwrap();
         file.write_all_at(&[0x53, 0xef], 1080).unwrap();
+    }
+
+    #[test]
+    fn retirement_record_failure_still_removes_jail() {
+        for via_resolve in [false, true] {
+            let fixture = Fixture::new();
+            let settings = &fixture.0;
+            fixture.source();
+            let transfer = fixture.transfer();
+            let jail_name = name(ID);
+            let jail = settings.jail(&jail_name);
+            let mark = transfer.marker.with_extension("moved");
+            let tmp = transfer.marker.with_extension("tmp");
+            let fence = fixture.source_fence(&transfer, &jail_name);
+            fence.fence().unwrap();
+            // A directory is never reaped as an orphaned temporary file.
+            fs::create_dir(&tmp).unwrap();
+            let error = if via_resolve {
+                drop(transfer);
+                fixture.retire_paused().unwrap_err()
+            } else {
+                let _lock = lock_jail(&jail).unwrap().unwrap();
+                let error = fence.retire().unwrap_err();
+                drop(transfer);
+                error
+            };
+            assert!(error.contains("recording retirement"));
+            assert!(absent(&jail).unwrap());
+            assert_eq!(fs::read_to_string(&mark).unwrap(), ACTIVATED);
+            assert_eq!(
+                resolve(settings, &settings.store, ID, Resolution::ResumeSource).unwrap_err(),
+                "source jail is busy or missing"
+            );
+            fs::remove_dir(tmp).unwrap();
+            resolve(settings, &settings.store, ID, Resolution::RetireSource).unwrap();
+            assert_eq!(fs::read_to_string(mark).unwrap(), RETIRED);
+        }
+    }
+
+    #[test]
+    fn retirement_stop_failure_keeps_retired_mark() {
+        let fixture = Fixture::new();
+        let settings = &fixture.0;
+        let root = fixture.source();
+        let transfer = fixture.transfer();
+        let mark = transfer.marker.with_extension("moved");
+        fixture.source_fence(&transfer, &name(ID)).fence().unwrap();
+        drop(transfer);
+        let controllers = settings.store.join("cgroup.controllers");
+        fs::remove_file(&controllers).unwrap();
+        let error = fixture.retire_paused().unwrap_err();
+        assert!(error.contains("stopping source") && error.contains("cgroup.controllers"));
+        assert_eq!(fs::read_to_string(&mark).unwrap(), RETIRED);
+        assert!(root.is_dir());
+        assert_eq!(
+            resolve(settings, &settings.store, ID, Resolution::ResumeSource).unwrap_err(),
+            "target resumed; source must remain retired"
+        );
+        fs::write(controllers, "").unwrap();
+        fixture.retire_paused().unwrap();
+        assert!(!root.exists());
+        assert_eq!(fs::read_to_string(mark).unwrap(), RETIRED);
+    }
+
+    #[test]
+    fn dual_retirement_failure_preserves_resumed_receipt() {
+        let fixture = Fixture::new();
+        let settings = &fixture.0;
+        let root = fixture.source();
+        let transfer = fixture.transfer();
+        let jail_name = name(ID);
+        let _lock = lock_jail(&settings.jail(&jail_name)).unwrap().unwrap();
+        let fence = fixture.source_fence(&transfer, &jail_name);
+        fence.fence().unwrap();
+        fs::create_dir(transfer.marker.with_extension("tmp")).unwrap();
+        fs::remove_file(settings.store.join("cgroup.controllers")).unwrap();
+        let mut receipt = hot_snapshot::Receipt {
+            mode: "snapshot-pause".into(),
+            precopy_ms: 0,
+            initial_snapshot_pause_ms: 0,
+            switchover_pause_ms: 0,
+            total_ms: 0,
+            memory_bytes: 0,
+            disk_bytes: 0,
+            disk_sha256: String::new(),
+            disk_verified: true,
+            target_resumed: false,
+            source_cleanup_error: None,
+            uffd_used: false,
+            source_state: SourceState::Unknown,
+        };
+        receipt.record_resumed(&fence, || Ok("Paused".into()));
+        assert!(receipt.target_resumed);
+        let error = receipt.source_cleanup_error.unwrap();
+        let mark_error = io::Error::from(rustix::io::Errno::ISDIR);
+        assert!(error.contains(&format!("recording retirement: {mark_error}")));
+        assert!(error.contains("stopping source") && error.contains("cgroup.controllers"));
+        // PausedFenced still allows an operator-attested resume with ACTIVATED.
+        assert_eq!(receipt.source_state, SourceState::PausedFenced);
+        assert!(root.is_dir());
+        assert_eq!(
+            fs::read_to_string(transfer.marker.with_extension("moved")).unwrap(),
+            ACTIVATED
+        );
+    }
+
+    #[test]
+    fn orphaned_mark_temp_is_reaped_only_for_locked_id() {
+        let fixture = Fixture::new();
+        let transfer = fixture.transfer();
+        let neighbor =
+            Transfer::begin(DiskOwnership::lock(&fixture.0, NEIGHBOUR).unwrap()).unwrap();
+        let adjacent = neighbor.marker.with_extension("tmp");
+        fs::write(&adjacent, "in progress").unwrap();
+        let temp = transfer.marker.with_extension("tmp");
+        let mark = transfer.marker.with_extension("moved");
+        fs::write(&temp, "partial").unwrap();
+        assert!(DiskOwnership::lock_with(&fixture.0, ID, true).is_err());
+        assert_eq!(fs::read_to_string(&temp).unwrap(), "partial");
+        let jail_name = name(ID);
+        let fence = fixture.source_fence(&transfer, &jail_name);
+        fence.fence().unwrap();
+        assert!(absent(&temp).unwrap());
+        assert_eq!(fs::read_to_string(&mark).unwrap(), ACTIVATED);
+        assert_eq!(fs::read_to_string(adjacent).unwrap(), "in progress");
     }
 
     // A scripted local socket exercises the real HTTP adapter without a VM.
@@ -936,24 +1118,18 @@ mod tests {
         let settings = &fixture.0;
         image(&new_file(&disk_path(settings, ID)).unwrap());
         let jail_name = name(ID);
-        Fence {
-            settings,
-            transfer: &fixture.transfer(),
-            jail_name: &jail_name,
-        }
-        .fence()
-        .unwrap();
+        fixture
+            .source_fence(&fixture.transfer(), &jail_name)
+            .fence()
+            .unwrap();
         assert_fenced(settings);
         let owner = DiskOwnership::lock(settings, ID).unwrap();
         assert!(remove_local(&owner, || panic!("unresolved disk removal")).is_err());
         drop(owner);
-        Fence {
-            settings,
-            transfer: &fixture.transfer(),
-            jail_name: &jail_name,
-        }
-        .clear_fence()
-        .unwrap();
+        fixture
+            .source_fence(&fixture.transfer(), &jail_name)
+            .clear_fence()
+            .unwrap();
         require_unfenced(&DiskOwnership::lock(settings, ID).unwrap()).unwrap();
     }
 
