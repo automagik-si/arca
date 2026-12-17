@@ -1,0 +1,408 @@
+use super::*;
+use fakes::*;
+
+mod fakes;
+mod outcomes;
+
+const KINDS: [CertKind; 6] = [
+    CertKind::Ready,
+    CertKind::Activate,
+    CertKind::Resumed,
+    CertKind::Aborted,
+    CertKind::QueryOutcome,
+    CertKind::RetiredAck,
+];
+
+fn attempt() -> AttemptTuple {
+    AttemptTuple {
+        workspace_id: WorkspaceId::try_from("svc_0123456789abcdef0123456789abcdef").unwrap(),
+        migration_id: MigrationId([1; 16]),
+        source_key: KeyId([2; 32]),
+        target_key: KeyId([3; 32]),
+        snapshot_digest: Digest32([4; 32]),
+        not_after_unix_s: 100,
+    }
+}
+
+fn proof(kind: CertKind, tuple: AttemptTuple) -> Certificate {
+    let signer = match kind {
+        CertKind::Ready | CertKind::Resumed | CertKind::Aborted => tuple.target_key,
+        CertKind::Activate | CertKind::QueryOutcome | CertKind::RetiredAck => tuple.source_key,
+    };
+    Certificate::sign(&FakeAuthority::default(), &signer, kind, tuple).unwrap()
+}
+
+#[test]
+fn workspace_id_rejects_noncanonical_bytes() {
+    let valid = *attempt().workspace_id.as_bytes();
+    assert!(WorkspaceId::new(&valid[..35]).is_err());
+    assert!(WorkspaceId::new(&[b'a'; 37]).is_err());
+    let invalid_bytes = [
+        (0, b'S'),
+        (3, b'-'),
+        (4, b'A'),
+        (35, b'g'),
+        (7, 0),
+        (9, 0xff),
+    ];
+    for (index, byte) in invalid_bytes {
+        let mut invalid = valid;
+        invalid[index] = byte;
+        assert!(WorkspaceId::new(&invalid).is_err());
+    }
+}
+
+#[test]
+fn canonical_layout_and_every_bit_are_bound_for_all_kinds() {
+    let auth = FakeAuthority::default();
+    let mut tuple = attempt();
+    tuple.not_after_unix_s = 0x0102_0304_0506_0708;
+    for (index, kind) in KINDS.into_iter().enumerate() {
+        let cert = proof(kind, tuple);
+        let bytes = canonical_signing_bytes(kind, &tuple);
+        assert_eq!(bytes, canonical_signing_bytes(kind, &tuple));
+        assert_eq!(bytes.len(), 176);
+        assert_eq!(&bytes[..19], b"arca-fc-migrate-v2:");
+        assert_eq!(bytes[19], index as u8 + 1);
+        assert_eq!(&bytes[20..56], tuple.workspace_id.as_bytes());
+        assert_eq!(&bytes[56..72], &[1; 16]);
+        assert_eq!(&bytes[72..104], &[2; 32]);
+        assert_eq!(&bytes[104..136], &[3; 32]);
+        assert_eq!(&bytes[136..168], &[4; 32]);
+        assert_eq!(&bytes[168..], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let (signer, other) = match kind {
+            CertKind::Ready | CertKind::Resumed | CertKind::Aborted => {
+                (tuple.target_key, tuple.source_key)
+            }
+            _ => (tuple.source_key, tuple.target_key),
+        };
+        cert.verify(&auth, &signer, kind, &tuple).unwrap();
+        assert_eq!(
+            cert.verify(&auth, &other, kind, &tuple),
+            Err(AuthError::InvalidSignature)
+        );
+        for expected in KINDS {
+            if expected != kind {
+                assert_eq!(
+                    cert.verify(&auth, &signer, expected, &tuple),
+                    Err(AuthError::WrongKind)
+                );
+            }
+        }
+        for bit in 0..CANONICAL_LEN * 8 {
+            let mut changed = bytes;
+            changed[bit / 8] ^= 1 << (bit % 8);
+            assert!(auth.verify(&signer, &changed, &cert.signature).is_err());
+        }
+        for bit in 0..256 {
+            let mut wrong_key = signer;
+            wrong_key.0[bit / 8] ^= 1 << (bit % 8);
+            assert!(cert.verify(&auth, &wrong_key, kind, &tuple).is_err());
+        }
+        for bit in 0..512 {
+            let mut forged = cert;
+            forged.signature.0[bit / 8] ^= 1 << (bit % 8);
+            assert!(forged.verify(&auth, &signer, kind, &tuple).is_err());
+        }
+        let mut different = tuple;
+        different.snapshot_digest.0[0] ^= 1;
+        assert_eq!(
+            cert.verify(&auth, &signer, kind, &different),
+            Err(AuthError::WrongTuple)
+        );
+    }
+}
+
+struct Scenario {
+    tuple: AttemptTuple,
+    auth: FakeAuthority,
+    clock: FakeClock,
+    source: CrashableSourceStore,
+    target: CrashableTargetLedger,
+    origin: FakeVm,
+    dest: FakeVm,
+}
+
+impl Scenario {
+    fn new() -> Self {
+        Self {
+            tuple: attempt(),
+            auth: FakeAuthority::default(),
+            clock: FakeClock(50),
+            source: CrashableSourceStore::default(),
+            target: CrashableTargetLedger::default(),
+            origin: FakeVm::new(VmState::Running),
+            dest: FakeVm::new(VmState::Stopped),
+        }
+    }
+
+    fn start(&mut self) -> Result<Certificate, CoreError> {
+        let ready = admit(&mut self.target, &self.auth, &self.clock, self.tuple)?;
+        activate_source(
+            &mut self.source,
+            &mut self.origin,
+            &self.auth,
+            self.tuple,
+            &ready,
+        )
+    }
+
+    fn transfer(&mut self) -> Result<Certificate, CoreError> {
+        let cert = self.start()?;
+        activate(
+            &mut self.target,
+            &mut self.dest,
+            &self.auth,
+            &self.clock,
+            &cert,
+        )
+    }
+
+    fn complete(&mut self) -> Result<(), CoreError> {
+        let cert = self.transfer()?;
+        match cert.kind {
+            CertKind::Resumed => {
+                let retired = apply_resumed(&mut self.source, &mut self.origin, &self.auth, &cert)?;
+                retired.stop?;
+                let ack = retired.ack?;
+                handle_retired_ack(&mut self.target, &self.auth, &ack)
+            }
+            CertKind::Aborted => {
+                apply_aborted(&mut self.source, &mut self.origin, &self.auth, &cert)
+            }
+            _ => panic!("unexpected outcome"),
+        }
+    }
+
+    fn entry(&self) -> Option<LedgerEntry> {
+        self.target.get(&self.tuple.migration_id).unwrap()
+    }
+
+    fn fenced(&self) -> bool {
+        self.target.dest_fence(&self.tuple.workspace_id).unwrap() == Some(self.tuple.migration_id)
+    }
+
+    fn query(&mut self) -> Result<QueryReply, CoreError> {
+        let query = build_query_outcome(&self.source, &self.auth)?;
+        handle_query_outcome(&mut self.target, &mut self.dest, &self.auth, &query)
+    }
+
+    fn invariants(&self) {
+        assert!(self.target.locks.is_empty());
+        let mut committed = false;
+        let mut resumed = false;
+        for entry in &self.target.history {
+            match entry {
+                LedgerEntry::Committed(_) => committed = true,
+                LedgerEntry::Resumed(_) => {
+                    assert!(committed);
+                    resumed = true;
+                }
+                LedgerEntry::Uncertain(_) => assert!(committed),
+                LedgerEntry::Aborted(_) | LedgerEntry::Admitted(_) => assert!(!committed),
+            }
+        }
+        let source_eligible = self.origin.state == VmState::Running
+            || is_boot_allowed(&self.source.mark)
+            || matches!(self.source.mark, Some(SourceMark::RollbackVerified(_)));
+        assert!(!(source_eligible && (committed || self.dest.state == VmState::Running)));
+        if committed {
+            assert_eq!(self.origin.resumes, 0);
+        }
+        if self.dest.resumes > 0 {
+            assert!(committed);
+        }
+        if let Some(mark) = self.source.mark {
+            assert_eq!(
+                is_disk_deletable(&mark),
+                matches!(mark, SourceMark::Retired(_))
+            );
+            if is_disk_deletable(&mark) {
+                assert!(resumed);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_durable_write_in_success_and_abort_paths_can_fail() {
+    // Include an uninterrupted control after the last possible write.
+    for fail_load in [false, true] {
+        let source_writes = if fail_load { 3 } else { 2 };
+        let target_writes = if fail_load { 4 } else { 6 };
+        for fail_source in [false, true] {
+            let writes = if fail_source {
+                source_writes
+            } else {
+                target_writes
+            };
+            for k in 1..=writes + 1 {
+                let mut s = Scenario::new();
+                s.dest.fail_load = fail_load;
+                if fail_source {
+                    s.source.writes.fail_at = Some(k);
+                } else {
+                    s.target.writes.fail_at = Some(k);
+                }
+                let result = s.complete();
+                s.invariants();
+                if k <= writes {
+                    assert_eq!(result, Err(CoreError::Store(StoreError::Unavailable)));
+                    if fail_source {
+                        assert_eq!(s.source.writes.count, k);
+                    } else {
+                        assert_eq!(s.target.writes.count, k);
+                    }
+                } else {
+                    result.unwrap();
+                    assert_eq!(s.target.writes.count, target_writes);
+                    assert_eq!(s.source.writes.count, source_writes);
+                    assert!(!s.fenced());
+                    if fail_load {
+                        assert_eq!(s.source.mark, None);
+                        assert_eq!(s.origin.state, VmState::Running);
+                        assert_eq!(s.entry(), Some(LedgerEntry::Aborted(s.tuple)));
+                    } else {
+                        assert_eq!(s.source.mark, Some(SourceMark::Retired(s.tuple)));
+                        assert_eq!(s.entry(), None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_ready_never_pauses_and_failed_pause_observation_rolls_back() {
+    let mut s = Scenario::new();
+    let mut changed = s.tuple;
+    changed.migration_id.0[0] ^= 1;
+    let ready = proof(CertKind::Ready, changed);
+    assert_eq!(
+        activate_source(&mut s.source, &mut s.origin, &s.auth, s.tuple, &ready),
+        Err(CoreError::Auth(AuthError::WrongTuple))
+    );
+    assert_eq!(s.origin.state, VmState::Running);
+    assert_eq!(s.origin.resumes, 0);
+    s.origin.fail_paused_state = true;
+    assert_eq!(s.start(), Err(CoreError::Vm(VmError::Unavailable)));
+    assert_eq!(s.origin.resumes, 1);
+    assert_eq!(s.origin.state, VmState::Running);
+    assert_eq!(s.source.writes.count, 0);
+    assert_eq!(s.source.mark, None);
+    s.invariants();
+}
+
+#[test]
+fn before_activation_errors_resume_but_signing_failure_keeps_activation() {
+    for fail_store in [true, false] {
+        let mut s = Scenario::new();
+        let ready = admit(&mut s.target, &s.auth, &s.clock, s.tuple).unwrap();
+        s.source.writes.fail_at = fail_store.then_some(1);
+        s.auth.fail_sign = !fail_store;
+        let result = activate_source(&mut s.source, &mut s.origin, &s.auth, s.tuple, &ready);
+        if fail_store {
+            assert_eq!(result, Err(CoreError::Store(StoreError::Unavailable)));
+            assert_eq!(s.source.mark, None);
+            assert_eq!(s.origin.resumes, 1);
+            assert_eq!(s.origin.state, VmState::Running);
+        } else {
+            assert_eq!(result, Err(CoreError::Auth(AuthError::SigningFailed)));
+            assert_eq!(s.source.mark, Some(SourceMark::Activated(s.tuple)));
+            assert_eq!(s.origin.resumes, 0);
+            assert_eq!(s.origin.state, VmState::Paused);
+        }
+        s.invariants();
+    }
+}
+
+#[test]
+fn rollback_requires_durable_verified_mark_before_resume_and_retries_clear() {
+    for k in [2, 3] {
+        let mut s = Scenario::new();
+        s.start().unwrap();
+        let QueryReply::Aborted(abort) = s.query().unwrap() else {
+            panic!("admission should abort");
+        };
+        s.source.writes.fail_at = Some(k);
+        assert!(apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort).is_err());
+        if k == 2 {
+            assert_eq!(s.source.mark, Some(SourceMark::Activated(s.tuple)));
+            assert_eq!(s.origin.resumes, 0);
+            assert_eq!(s.origin.state, VmState::Paused);
+        } else {
+            assert_eq!(s.source.mark, Some(SourceMark::RollbackVerified(s.tuple)));
+            assert_eq!(s.origin.resumes, 1);
+            assert_eq!(s.origin.state, VmState::Running);
+        }
+        apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort).unwrap();
+        assert_eq!(s.origin.resumes, 1);
+        assert_eq!(s.source.mark, None);
+        s.invariants();
+    }
+}
+
+#[test]
+fn only_verified_rollback_with_proven_death_allows_cold_release() {
+    let mut s = Scenario::new();
+    s.dest.fail_load = true;
+    let abort = s.transfer().unwrap();
+    assert!(release_dead_rollback_verified(&mut s.source, &s.origin).is_err());
+    s.origin.fail_resume = true;
+    assert!(apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort).is_err());
+    assert_eq!(s.source.mark, Some(SourceMark::RollbackVerified(s.tuple)));
+    assert!(!is_boot_allowed(&s.source.mark));
+    assert!(release_dead_rollback_verified(&mut s.source, &s.origin).is_err());
+    s.origin.fail_state = true;
+    assert!(release_dead_rollback_verified(&mut s.source, &s.origin).is_err());
+    s.origin.fail_state = false;
+    s.origin.state = VmState::Stopped;
+    s.source.writes.fail_at = Some(3);
+    assert!(release_dead_rollback_verified(&mut s.source, &s.origin).is_err());
+    assert_eq!(s.source.mark, Some(SourceMark::RollbackVerified(s.tuple)));
+    release_dead_rollback_verified(&mut s.source, &s.origin).unwrap();
+    assert_eq!(s.source.mark, None);
+    assert!(is_boot_allowed(&s.source.mark));
+    s.invariants();
+}
+
+#[test]
+fn quarantine_blocks_reuse_and_retirement_preserves_both_failures() {
+    let mut s = Scenario::new();
+    let resumed = s.transfer().unwrap();
+    let reason = QuarantineReason::OutcomeUnknown;
+    s.source.writes.fail_at = Some(2);
+    assert!(quarantine(&mut s.source, reason).is_err());
+    assert_eq!(s.source.mark, Some(SourceMark::Activated(s.tuple)));
+    quarantine(&mut s.source, reason).unwrap();
+    assert!(!is_disk_deletable(&s.source.mark.unwrap()));
+    assert!(!is_boot_allowed(&s.source.mark));
+    let abort = proof(CertKind::Aborted, s.tuple);
+    assert!(apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort).is_err());
+    s.source.writes.fail_at = Some(4);
+    assert!(apply_resumed(&mut s.source, &mut s.origin, &s.auth, &resumed).is_err());
+    assert_eq!(s.origin.stops, 0);
+    assert!(matches!(
+        s.source.mark,
+        Some(SourceMark::Quarantined { .. })
+    ));
+    s.origin.fail_stop = true;
+    s.auth.fail_sign = true;
+    let result = apply_resumed(&mut s.source, &mut s.origin, &s.auth, &resumed).unwrap();
+    assert_eq!(result.stop, Err(VmError::Unavailable));
+    assert_eq!(result.ack, Err(AuthError::SigningFailed));
+    assert_eq!(s.source.mark, Some(SourceMark::Retired(s.tuple)));
+    s.auth.fail_sign = false;
+    let stopped_late = apply_resumed(&mut s.source, &mut s.origin, &s.auth, &resumed).unwrap();
+    assert_eq!(stopped_late.stop, Err(VmError::Unavailable));
+    assert_eq!(stopped_late.ack.unwrap().kind, CertKind::RetiredAck);
+    s.origin.fail_stop = false;
+    let retry = apply_resumed(&mut s.source, &mut s.origin, &s.auth, &resumed).unwrap();
+    retry.stop.unwrap();
+    retry
+        .ack
+        .unwrap()
+        .verify(&s.auth, &s.tuple.source_key, CertKind::RetiredAck, &s.tuple)
+        .unwrap();
+    s.invariants();
+}
