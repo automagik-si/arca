@@ -3495,12 +3495,14 @@ and has its own contract.
 | `lastCheckAt` | `state.last_check`, when it is a usable RFC 3339 time. |
 | `lastSuccessAt` | The check time of the newest check this kernel saw complete (the same memory the update alert uses). |
 | `lastUpdatedVersion`, `lastUpdatedAt` | The version a completed `… has been updated to version V` status named, kept only when it is a plain version token, and the check time read with it. |
-| `needsReboot`, `pendingVersion`, `previousVersion`, `goodVersion`, `lastResult`, `lastReason` | `state.needs_reboot` and `state.health.*`, verbatim. |
+| `needsReboot`, `pendingVersion`, `previousVersion`, `goodVersion` | `state.needs_reboot` and plain version tokens from `state.health.*`. |
+| `lastResult`, `lastReason` | `state.health.last_result` and `state.health.last_reason`, classified into closed privacy-safe tokens or fixed phrases so raw diagnostics (host IPs or instance names) never reach viewers. |
 | `lastErrorKind` | `state.last_error_kind` as the OS classified it: `network`, `parse`, `signature`, `trust` or `other`; `null` when absent or empty. The kernel never classifies an error. |
 | `trust` | `embeddedCaFingerprint`, `presentedCaFingerprint` (SHA-256, hex pairs joined by colons), `failures` and `escalated` from `state.embedded_ca_fingerprint`, `state.presented_ca_fingerprint`, `state.trust_failures` and `state.trust_escalated`; `null` when the OS reports none of them. |
 
-Every field is present, and `null` when unknown. The raw `state.last_error` text is never read, and the status text is not
-kept beyond the version token. `lastResult` and `lastReason` are the OS's own words, so the verb is marked `untrusted`.
+Every field is present, and `null` when unknown. The raw `state.last_error` text is never read, the status text is not
+kept beyond the version token, and `lastResult` and `lastReason` are classified into closed privacy-safe tokens rather
+than echoed verbatim; the verb remains marked `untrusted` because its inputs originate from the OS update document.
 The canvas's Fleet view reads this verb on every configured host. The update server's newest version for a channel is not
 in the update document, so the view compares a node with the newest version reported on the fleet's own nodes.
 

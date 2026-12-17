@@ -75,6 +75,7 @@ pub mod move_preflight;
 pub mod nats_ha;
 pub mod oci_image;
 pub mod omni;
+pub mod os_update;
 pub mod page_gate;
 mod passkey_change;
 pub mod peer_sync;

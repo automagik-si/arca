@@ -2781,7 +2781,8 @@
                           "ingress_setup",
                           "instance_import",
                           "instance_import_undo",
-                          "github_link"
+                          "github_link",
+                          "os_update_apply"
                         ],
                         "type": "string"
                       },
@@ -2931,7 +2932,8 @@
               "ingress_setup",
               "instance_import",
               "instance_import_undo",
-              "github_link"
+              "github_link",
+              "os_update_apply"
             ],
             "type": "string"
           }
@@ -5192,6 +5194,49 @@
                 ],
                 "title": "github_link",
                 "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The args of os_update_apply: Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. Every step requires the owner's passkey. Example: {\"step\":\"stage\"}",
+                "examples": [
+                  {
+                    "step": "stage"
+                  }
+                ],
+                "properties": {
+                  "confirm": {
+                    "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
+                    "type": "boolean"
+                  },
+                  "currentVersion": {
+                    "description": "The running OS version observed when the proposal was made. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                  },
+                  "step": {
+                    "description": "The OS update operation to run: stage (fetch, verify, and stage an OS-only update into the inactive slot), reboot (reboot into the staged pendingVersion), rollback (reboot into previousVersion), or retry (clear a failed version and re-check).",
+                    "enum": [
+                      "stage",
+                      "reboot",
+                      "rollback",
+                      "retry"
+                    ],
+                    "type": "string"
+                  },
+                  "targetVersion": {
+                    "description": "The target OS version bound by the proposal (pendingVersion for reboot, previousVersion for rollback, version for retry). The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                  },
+                  "version": {
+                    "description": "For retry: the failed OS version to clear and re-check. Omitted for other steps.",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "pattern": "^[A-Za-z0-9._+-]{1,64}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "step"
+                ],
+                "title": "os_update_apply",
+                "type": "object"
               }
             ],
             "description": "The action's own arguments: those of the anyOf branch whose title is the action.",
@@ -5257,7 +5302,8 @@
                 "ingress_setup",
                 "instance_import",
                 "instance_import_undo",
-                "github_link"
+                "github_link",
+                "os_update_apply"
               ],
               "type": "string"
             },
@@ -5772,7 +5818,8 @@
                 "ingress_setup",
                 "instance_import",
                 "instance_import_undo",
-                "github_link"
+                "github_link",
+                "os_update_apply"
               ],
               "type": "string"
             },
@@ -20845,6 +20892,94 @@
                 "null"
               ]
             },
+            "availableVersion": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bake": {
+              "properties": {
+                "boots": {
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "lastFailure": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "network",
+                        "incus",
+                        "nvidia",
+                        "application",
+                        "not_ready",
+                        "boot",
+                        "other"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "passes": {
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "previous": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "rollback": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "started": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "strikes": {
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "version",
+                "previous",
+                "started",
+                "boots",
+                "passes",
+                "strikes",
+                "rollback",
+                "lastFailure"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
             "channel": {
               "type": [
                 "string",
@@ -20854,6 +20989,15 @@
             "checkFrequency": {
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "failedVersions": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
                 "null"
               ]
             },
@@ -20919,6 +21063,12 @@
                 "null"
               ]
             },
+            "needsOwner": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "needsReboot": {
               "type": [
                 "boolean",
@@ -20976,6 +21126,12 @@
                 "null"
               ]
             },
+            "updateAvailable": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "version": {
               "type": [
                 "string",
@@ -21001,17 +21157,445 @@
             "lastResult",
             "lastReason",
             "lastErrorKind",
-            "trust"
+            "trust",
+            "availableVersion",
+            "updateAvailable",
+            "needsOwner",
+            "failedVersions",
+            "bake"
           ],
           "type": "object"
         }
       },
-      "summary": "The node's OS update state: the version, channel, check frequency, automatic updates, the last check and update, and the OS's own error kind and update-key trust. Read every 5 minutes; known is false on a node that is not Arca OS.",
+      "summary": "The node's OS update state: the version, channel, check frequency, automatic updates, available/pending/previous/failed versions, health-bake progress, owner-action status, the last check and update, and the OS's own error kind and update-key trust. Read every 5 minutes; known is false on a node that is not Arca OS.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": true,
       "x-arca-scope": "viewer",
       "x-arca-writes": false
+    },
+    {
+      "name": "os_update_apply",
+      "params": [
+        {
+          "name": "approval",
+          "required": true,
+          "schema": {
+            "description": "The one-shot execution grant an approved action proposal arms. A direct call carries none that works.",
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        {
+          "name": "step",
+          "required": true,
+          "schema": {
+            "description": "The OS update operation to run: stage (fetch, verify, and stage an OS-only update into the inactive slot), reboot (reboot into the staged pendingVersion), rollback (reboot into previousVersion), or retry (clear a failed version and re-check).",
+            "enum": [
+              "stage",
+              "reboot",
+              "rollback",
+              "retry"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "confirm",
+          "required": false,
+          "schema": {
+            "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "currentVersion",
+          "required": false,
+          "schema": {
+            "description": "The running OS version observed when the proposal was made.",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._+-]{1,64}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "targetVersion",
+          "required": false,
+          "schema": {
+            "description": "The target OS version bound by the proposal (pendingVersion for reboot, previousVersion for rollback, version for retry).",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._+-]{1,64}$",
+            "type": "string"
+          }
+        },
+        {
+          "name": "version",
+          "required": false,
+          "schema": {
+            "description": "For retry: the failed OS version to clear and re-check. Omitted for other steps.",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._+-]{1,64}$",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "properties": {
+            "currentVersion": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "nextBootVersion": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "newest",
+                    "oldest",
+                    "current"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "rebootInitiated": {
+              "type": "boolean"
+            },
+            "state": {
+              "properties": {
+                "asOf": {
+                  "type": "integer"
+                },
+                "automatic": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "availableVersion": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "bake": {
+                  "properties": {
+                    "boots": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "lastFailure": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "network",
+                            "incus",
+                            "nvidia",
+                            "application",
+                            "not_ready",
+                            "boot",
+                            "other"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "passes": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "previous": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "rollback": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "started": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "strikes": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "version": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "previous",
+                    "started",
+                    "boots",
+                    "passes",
+                    "strikes",
+                    "rollback",
+                    "lastFailure"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "channel": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "checkFrequency": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "failedVersions": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "goodVersion": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "known": {
+                  "type": "boolean"
+                },
+                "lastCheckAt": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "lastErrorKind": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "network",
+                        "parse",
+                        "signature",
+                        "trust",
+                        "other"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "lastReason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "lastResult": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "lastSuccessAt": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "lastUpdatedAt": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "lastUpdatedVersion": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "needsOwner": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "needsReboot": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "pendingVersion": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "previousVersion": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "trust": {
+                  "properties": {
+                    "embeddedCaFingerprint": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "escalated": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "failures": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "presentedCaFingerprint": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "embeddedCaFingerprint",
+                    "presentedCaFingerprint",
+                    "failures",
+                    "escalated"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "updateAvailable": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "known",
+                "asOf",
+                "version",
+                "channel",
+                "checkFrequency",
+                "automatic",
+                "lastCheckAt",
+                "lastSuccessAt",
+                "lastUpdatedVersion",
+                "lastUpdatedAt",
+                "needsReboot",
+                "pendingVersion",
+                "previousVersion",
+                "goodVersion",
+                "lastResult",
+                "lastReason",
+                "lastErrorKind",
+                "trust",
+                "availableVersion",
+                "updateAvailable",
+                "needsOwner",
+                "failedVersions",
+                "bake"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "step": {
+              "enum": [
+                "stage",
+                "reboot",
+                "rollback",
+                "retry"
+              ],
+              "type": "string"
+            },
+            "targetVersion": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "step",
+            "currentVersion",
+            "targetVersion",
+            "nextBootVersion",
+            "rebootInitiated",
+            "state",
+            "message"
+          ],
+          "type": "object"
+        }
+      },
+      "summary": "Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. Every step requires the owner's passkey.",
+      "x-arca-additional-properties": true,
+      "x-arca-class": "L",
+      "x-arca-read-only-hint": false,
+      "x-arca-scope": "doctor",
+      "x-arca-writes": true
     },
     {
       "name": "reach_connect",

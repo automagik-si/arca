@@ -348,6 +348,7 @@ fn the_table_holds_the_initial_plan_alerts_postgres_and_ontology_verbs_in_order(
             "github_disconnect",
             "github_link",
             "os_update",
+            "os_update_apply",
             "reach_connect",
             "reach_disconnect",
             "reach_list",
@@ -612,6 +613,7 @@ fn each_verb_has_its_table_row_for_class_scope_and_writes() {
             true,
         ),
         ("github_link", VerbClass::L, Scope::Doctor, true, true),
+        ("os_update_apply", VerbClass::L, Scope::Doctor, true, true),
         (
             "edge_tailnet_configure",
             VerbClass::L,
@@ -818,6 +820,7 @@ fn plan_verb_schemas_equal_their_table_rows() {
         "instance_import",
         "instance_import_undo",
         "github_link",
+        "os_update_apply",
     ];
     let action_proposal = open(
         json!({
@@ -2233,6 +2236,7 @@ fn every_destructive_verb_takes_an_optional_boolean_confirm_and_no_other_verb_do
             "instance_move_finish",
             "github_disconnect",
             "github_link",
+            "os_update_apply",
             "reach_disconnect",
             "instance_import_undo",
         ]
@@ -2447,7 +2451,7 @@ fn action_propose_describes_the_args_of_every_action_with_an_example_it_takes() 
         .iter()
         .map(|action| action.as_str().expect("a name"))
         .collect();
-    assert_eq!(actions.len(), 41);
+    assert_eq!(actions.len(), 42);
     let args = &params["properties"]["args"];
     assert_eq!(args["type"], json!("object"));
     assert_eq!(args["x-arca-by"], json!("action"));
@@ -3108,5 +3112,75 @@ fn offline_reads_cannot_relay_propose_or_reach_beyond_a_service_limit() {
         ] {
             assert!(conforms(&(read.params)(), &invalid).is_err());
         }
+    }
+}
+
+#[test]
+fn os_update_enriched_result_and_os_update_apply_proposal_schema() {
+    let read = verb("os_update").expect("os_update");
+    assert!(read.takes_node());
+    let enriched = json!({
+        "known": true,
+        "asOf": 1_793_527_200_000u64,
+        "version": "202611010000",
+        "channel": "stable",
+        "checkFrequency": "6h",
+        "automatic": true,
+        "lastCheckAt": 1_793_527_200_000u64,
+        "lastSuccessAt": 1_793_527_200_000u64,
+        "lastUpdatedVersion": null,
+        "lastUpdatedAt": null,
+        "needsReboot": true,
+        "pendingVersion": "202611080000",
+        "previousVersion": "202610150000",
+        "goodVersion": "202610150000",
+        "lastResult": "baking",
+        "lastReason": "waiting for the bake time",
+        "lastErrorKind": null,
+        "trust": null,
+        "availableVersion": "202611080000",
+        "updateAvailable": true,
+        "needsOwner": false,
+        "failedVersions": ["202611050000"],
+        "bake": {
+            "version": "202611010000",
+            "previous": "202610150000",
+            "started": "2026-11-01T09:50:00Z",
+            "boots": 1,
+            "passes": 3,
+            "strikes": 0,
+            "rollback": false,
+            "lastFailure": "incus"
+        }
+    });
+    conforms(&(read.result)(), &enriched).expect("enriched os_update conforms");
+    let summary = (read.summary_text)(&enriched);
+    assert!(summary.contains("202611010000"));
+    assert!(summary.contains("pending 202611080000"));
+    assert!(summary.contains("baking 202611010000"));
+
+    let apply = verb("os_update_apply").expect("os_update_apply");
+    assert!(apply.writes && apply.destructive && !apply.takes_node());
+    assert_eq!(apply.min_scope, Scope::Doctor);
+    assert_eq!(
+        kernel_filled("os_update_apply"),
+        &["currentVersion", "targetVersion"]
+    );
+
+    let propose = (verb("action_propose").expect("action_propose").params)();
+    for ok in [
+        json!({ "action": "os_update_apply", "args": { "step": "stage" } }),
+        json!({ "action": "os_update_apply", "args": { "step": "reboot" }, "node": "node-b" }),
+        json!({ "action": "os_update_apply", "args": { "step": "rollback" } }),
+        json!({ "action": "os_update_apply", "args": { "step": "retry", "version": "202611050000" } }),
+    ] {
+        conforms(&propose, &ok).unwrap_or_else(|why| panic!("{ok}: {why}"));
+    }
+    for bad in [
+        json!({ "action": "os_update_apply", "args": {} }),
+        json!({ "action": "os_update_apply", "args": { "step": "invalid" } }),
+        json!({ "action": "os_update_apply", "args": { "step": "retry", "version": "bad version" } }),
+    ] {
+        assert!(conforms(&propose, &bad).is_err(), "{bad}");
     }
 }

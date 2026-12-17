@@ -34,6 +34,9 @@ pub mod lifecycle;
 /// The move writer: the migration push between two Incus daemons, the start, stop and delete a move needs, and nothing else.
 #[cfg(feature = "write")]
 pub mod migrate;
+/// Narrow incus-osd OS update client over the Incus Unix socket (`/os/1.0/...`).
+#[cfg(feature = "write")]
+pub mod os_update;
 pub mod read;
 /// A container service's `/run` in memory: the image's `/run` emptied on the root disk, and the mount read back.
 #[cfg(feature = "write")]
@@ -60,7 +63,7 @@ pub use adopt::{
 };
 #[cfg(feature = "write")]
 pub use assign::{DeviceAssigner, GpuChange, InstanceDevices, device_name, normalize_pci};
-pub use fake::{Appears, OpId, PushPlan};
+pub use fake::{Appears, OpId, OsUpdateCall, PushPlan};
 pub use fake::{
     FakeIncus, FakeState, LxcSplit, RecordedRequest, WriteRecord, lxc_execute_argv,
     oci_entrypoint_args,
@@ -75,6 +78,8 @@ pub use lifecycle::{
 };
 #[cfg(feature = "write")]
 pub use migrate::{MOVE_SNAPSHOT_PREFIX, MoveWriter, OpState, PushTarget, Receive, Snapshot};
+#[cfg(feature = "write")]
+pub use os_update::{IncusOsUpdate, NextBootVersion, UnixOsUpdate};
 pub use read::{IncusError, IncusRead, Target, Unconfirmed, UnixIncus};
 pub use read::{
     OPERATIONS_PATH, RunningOp, SESSION_DESCRIPTIONS, TOKEN_CLASS, operation_names, running_on,

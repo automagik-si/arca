@@ -1,6 +1,8 @@
 //! Consolidated adoption, import, migration, snapshot, function, and bridged-service integration tests.
 
 mod common;
+#[path = "../../arca-approval/tests/common/webauthn.rs"]
+mod webauthn;
 
 #[path = "instances/adopt_apply.rs"]
 mod adopt_apply;
@@ -22,6 +24,8 @@ mod instance_move;
 mod instance_move_live;
 #[path = "instances/instance_move_preflight.rs"]
 mod instance_move_preflight;
+#[path = "instances/os_update.rs"]
+mod os_update;
 #[path = "instances/services_bridged.rs"]
 mod services_bridged;
 #[path = "instances/snapshot_real_incus.rs"]
