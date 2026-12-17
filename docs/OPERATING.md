@@ -9947,6 +9947,25 @@ A recorded retirement rejects resume even if stopping failed. If the jail
 was removed first, retirement can finish recording it after verifying that
 the jail and its cgroup are absent.
 
+The pre-record crash and dual-failure window above remains an unresolved
+blocker (R1). Retrying cleanup cannot establish which host owns the workspace.
+
+If the kill succeeded but cgroup, tap or jail cleanup failed, retry
+`--retire-source`. An unavailable Firecracker API alone never proves death.
+With the jail locked, the helper requires readable cgroup v2 controllers and
+either an absent workspace cgroup or a real cgroup directory whose events
+report exactly one `populated 0`. It removes an empty group without sending
+another kill. Missing or ambiguous evidence, a symlink, or a failed group
+removal stops recovery. Even with `RETIRED`, a hung API and `populated 1`
+leave the jail and mark in place. Investigate the source before retrying.
+
+The helper keeps the local backing disk locked and checks surviving disk
+links. Only an already `RETIRED` source with proven absence of processes
+may finish cleaning up a partially removed jail with missing attachments
+or a missing `arca-pool`. A present pool marker must identify a workspace.
+The helper records retirement before finishing tap and jail cleanup.
+This recovery path never authorizes `--resume-source`.
+
 The next migration mark write for that workspace removes an orphaned
 `<id>.tmp` under the workspace lock before staging a fresh `.moved` or
 `.incoming` mark. The temporary file is never evidence of ownership.

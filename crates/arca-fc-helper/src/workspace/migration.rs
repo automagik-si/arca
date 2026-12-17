@@ -97,16 +97,6 @@ fn remove_mark(path: &Path) -> Result<(), String> {
         .map_err(err)
 }
 
-fn check_workspace_jail(jail: &Path) -> Result<(), String> {
-    if fs::read_to_string(jail.join("arca-pool")).as_deref().ok() != Some(MARK) {
-        return Err("Firecracker jail is not a workspace".into());
-    }
-    if !jail.join("root").symlink_metadata().map_err(err)?.is_dir() {
-        return Err("invalid Firecracker workspace root".into());
-    }
-    Ok(())
-}
-
 pub(super) fn require_unfenced(owner: &DiskOwnership) -> Result<(), String> {
     if !absent(&owner.marker.with_extension("moved"))? {
         return Err("workspace migration has fenced the source disk".into());
@@ -220,39 +210,111 @@ fn current_address(jail: &Path) -> Result<Ipv4Addr, String> {
         .map_err(err)
 }
 
-// Both send and recovery must act on the disk actually attached to this jail.
+enum Attachment {
+    Complete(Option<File>),
+    Partial,
+}
+
+// Partial removal can unlink any subset of the jail entries. Keep the backing
+// disk locked and check every surviving identity, even for a retired source.
+fn inspect_attachment(
+    settings: &Settings,
+    id: &str,
+    jail: &Path,
+) -> Result<(File, Attachment), String> {
+    let pool = jail.join("arca-pool");
+    let missing_pool = absent(&pool)?;
+    if !missing_pool && io::read_to_string(read_file(&pool)?).map_err(err)? != MARK {
+        return Err("Firecracker jail is not a workspace".into());
+    }
+    let disk = read_file(&disk_path(settings, id))?;
+    disk.try_lock().map_err(err)?;
+    raw_image::validate(&disk).map_err(err)?;
+    let root = jail.join("root");
+    if absent(&root)? {
+        return Ok((disk, Attachment::Partial));
+    }
+    if !root.symlink_metadata().map_err(err)?.is_dir() {
+        return Err("invalid Firecracker workspace root".into());
+    }
+    let metadata = disk.metadata().map_err(err)?;
+    let same_disk = |file: &File| -> Result<bool, String> {
+        let attached = file.metadata().map_err(err)?;
+        Ok(attached.ino() == metadata.ino() && attached.dev() == metadata.dev())
+    };
+    let data = root.join(DATA_DISK);
+    let has_data = !absent(&data)?;
+    if has_data && !same_disk(&read_file(&data)?)? {
+        return Err("workspace data disk does not match its local writable backing file".into());
+    }
+    let path = root.join(ROOT_DISK);
+    if absent(&path)? {
+        return Ok((disk, Attachment::Partial));
+    }
+    let rootfs = read_file(&path)?;
+    let image = if same_disk(&rootfs)? {
+        if has_data {
+            return Err("unsupported extra data disk on imported workspace".into());
+        }
+        None
+    } else {
+        if rootfs.metadata().map_err(err)?.mode() & 0o222 != 0 {
+            return Err("workspace disk does not match its local writable backing file".into());
+        }
+        if !has_data {
+            return Ok((disk, Attachment::Partial));
+        }
+        Some(rootfs)
+    };
+    if missing_pool {
+        return Ok((disk, Attachment::Partial));
+    }
+    Ok((disk, Attachment::Complete(image)))
+}
+
 fn attached_disk(
     settings: &Settings,
     id: &str,
     jail: &Path,
 ) -> Result<(File, Option<File>), String> {
-    check_workspace_jail(jail)?;
-    let root = jail.join("root");
-    let disk = read_file(&disk_path(settings, id))?;
-    disk.try_lock().map_err(err)?;
-    raw_image::validate(&disk).map_err(err)?;
-    let metadata = disk.metadata().map_err(err)?;
-    let writable_root = read_file(&root.join(ROOT_DISK))?;
-    let same_disk = |file: &File| {
-        file.metadata().is_ok_and(|attached| {
-            attached.ino() == metadata.ino() && attached.dev() == metadata.dev()
-        })
-    };
-    let rootfs = if same_disk(&writable_root) {
-        if !absent(&root.join(DATA_DISK))? {
-            return Err("unsupported extra data disk on imported workspace".into());
-        }
-        None
-    } else {
-        if !same_disk(&read_file(&root.join(DATA_DISK))?)
-            || writable_root.metadata().map_err(err)?.mode() & 0o222 != 0
-        {
-            return Err("workspace disk does not match its local writable backing file".into());
-        }
-        Some(writable_root)
-    };
+    let (disk, attachment) = inspect_attachment(settings, id, jail)?;
+    match attachment {
+        Attachment::Complete(image) => Ok((disk, image)),
+        Attachment::Partial => Err("incomplete workspace jail".into()),
+    }
+}
 
-    Ok((disk, rootfs))
+// A failed API probe is never evidence of death. Under the jail lock, use
+// cgroup v2 subtree membership and rmdir, which itself refuses a live group.
+// Never send cgroup.kill on this path, even for a RETIRED workspace.
+fn remove_empty_group(
+    cgroups: &Path,
+    group: &Path,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<(), String> {
+    io::read_to_string(read_file(&cgroups.join("cgroup.controllers"))?).map_err(err)?;
+    match group.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(err(error)),
+        Ok(meta) if !meta.is_dir() => return Err("invalid workspace cgroup".into()),
+        Ok(_) => (),
+    }
+    let events = io::read_to_string(read_file(&group.join("cgroup.events"))?).map_err(err)?;
+    let mut empty = false;
+    for line in events.lines() {
+        match line.split_once(' ') {
+            Some(("populated", "0")) if !empty => empty = true,
+            Some(("populated", _)) => {
+                return Err("workspace cgroup is populated or ambiguous".into());
+            }
+            Some((key, value)) if !key.is_empty() && value.parse::<u64>().is_ok() => (),
+            _ => return Err("invalid workspace cgroup events".into()),
+        }
+    }
+    if !empty {
+        return Err("workspace cgroup is populated or its state is unknown".into());
+    }
+    remove_cgroup_until(Instant::now() + END_WAIT, || remove(group)).map_err(err)
 }
 
 fn audit(marker: &Path, action: Resolution, phase: &str) -> Result<(), String> {
@@ -290,6 +352,19 @@ fn resolve_with_state(
     action: Resolution,
     state: impl FnOnce(&Firecracker) -> Result<String, String>,
 ) -> Result<String, String> {
+    resolve_with_cleanup(settings, cgroups, id, action, state, |path| {
+        fs::remove_dir(path)
+    })
+}
+
+fn resolve_with_cleanup(
+    settings: &Settings,
+    cgroups: &Path,
+    id: &str,
+    action: Resolution,
+    state: impl FnOnce(&Firecracker) -> Result<String, String>,
+    remove_group: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<String, String> {
     let owner = DiskOwnership::lock_with(settings, id, true)?;
     let mark = owner.marker.with_extension("moved");
     if absent(&mark)? || owner.owner()?.is_some() {
@@ -315,19 +390,37 @@ fn resolve_with_state(
             {
                 return Err("source jail is busy or missing".into());
             }
-            fs::read(cgroups.join("cgroup.controllers")).map_err(err)?;
+            io::read_to_string(read_file(&cgroups.join("cgroup.controllers"))?).map_err(err)?;
             write_migration_mark(&mark, RETIRED)?;
             return Ok(SourceState::Stopped);
         }
         if !local::private_dir(&local::directory(settings))? {
             return Err("missing local disk directory".into());
         }
-        let (_disk, _) = attached_disk(settings, id, &jail)?;
+        let (_disk, attachment) = inspect_attachment(settings, id, &jail)?;
         let vm = Firecracker {
             root: jail.join("root"),
             network_overrides: Vec::new(),
         };
-        match state(&vm)?.as_str() {
+        let observed = match attachment {
+            Attachment::Complete(_) => state(&vm),
+            Attachment::Partial if status == RETIRED => {
+                Err("partially removed retired jail".into())
+            }
+            Attachment::Partial => return Err("incomplete workspace jail".into()),
+        };
+        if action == Resolution::RetireSource
+            && let Err(probe) = &observed
+        {
+            remove_empty_group(cgroups, &cgroup(cgroups, &jail_name), remove_group)
+                .map_err(|why| format!("{probe}; cannot confirm source cleanup: {why}"))?;
+            // Persist retirement before removing any further identity evidence.
+            write_migration_mark(&mark, RETIRED)?;
+            clean_tap(settings, &jail, &jail_name)?;
+            remove_jail(&jail)?;
+            return Ok(SourceState::Stopped);
+        }
+        match observed?.as_str() {
             "Paused" => (),
             // A prior PATCH may have succeeded before the helper lost the
             // response or exited. Only finish a previously authorized resume.
@@ -827,6 +920,22 @@ mod tests {
             }
         }
 
+        fn fenced_jail(&self, status: &str) -> (PathBuf, PathBuf) {
+            let root = self.source();
+            let jail = root.parent().unwrap().to_owned();
+            assert!(absent(&network_path(&jail)).unwrap());
+            let transfer = self.transfer();
+            let mark = transfer.marker.with_extension("moved");
+            write_migration_mark(&mark, status).unwrap();
+            (jail, mark)
+        }
+
+        fn unreachable(&self, action: Resolution) -> Result<String, String> {
+            resolve_with_state(&self.0, &self.0.store, ID, action, |_| {
+                Err("API unavailable".into())
+            })
+        }
+
         fn retire_paused(&self) -> Result<String, String> {
             resolve_with_state(&self.0, &self.0.store, ID, Resolution::RetireSource, |_| {
                 Ok("Paused".into())
@@ -837,6 +946,174 @@ mod tests {
     fn image(file: &File) {
         file.set_len(4096).unwrap();
         file.write_all_at(&[0x53, 0xef], 1080).unwrap();
+    }
+
+    #[test]
+    fn retire_dead_source_with_absent_group_is_repeatable() {
+        let fixture = Fixture::new();
+        let (jail, mark) = fixture.fenced_jail(ACTIVATED);
+        for _ in 0..2 {
+            let reply = fixture.unreachable(Resolution::RetireSource).unwrap();
+            assert!(reply.contains("stopped"));
+            assert!(absent(&jail).unwrap());
+            assert_eq!(fs::read_to_string(&mark).unwrap(), RETIRED);
+            assert!(disk_path(&fixture.0, ID).is_file());
+        }
+    }
+
+    #[test]
+    fn retire_dead_source_removes_empty_group_without_kill() {
+        let fixture = Fixture::new();
+        let settings = &fixture.0;
+        let (jail, mark) = fixture.fenced_jail(RETIRED);
+        let group = cgroup(&settings.store, &name(ID));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.events"), "populated 0\n").unwrap();
+        fs::write(group.join("cgroup.kill"), "").unwrap();
+        let retire = |remove: fn(&Path) -> io::Result<()>| {
+            resolve_with_cleanup(
+                settings,
+                &settings.store,
+                ID,
+                Resolution::RetireSource,
+                |_| Err("API unavailable".into()),
+                remove,
+            )
+        };
+        assert!(
+            retire(|_| Err(io::Error::other("rmdir failed")))
+                .unwrap_err()
+                .contains("rmdir failed")
+        );
+        assert!(jail.is_dir() && group.is_dir());
+        assert_eq!(fs::read_to_string(&mark).unwrap(), RETIRED);
+        retire(|path| {
+            // Emulate cgroupfs dropping its virtual files on rmdir.
+            assert_eq!(fs::read(path.join("cgroup.kill"))?, b"");
+            fs::remove_file(path.join("cgroup.kill"))?;
+            fs::remove_file(path.join("cgroup.events"))?;
+            fs::remove_dir(path)
+        })
+        .unwrap();
+        assert!(absent(&group).unwrap() && absent(&jail).unwrap());
+        assert_eq!(fs::read_to_string(mark).unwrap(), RETIRED);
+    }
+
+    #[test]
+    fn retire_unreachable_source_refuses_uncertain_cgroups() {
+        for status in [ACTIVATED, RETIRED] {
+            let fixture = Fixture::new();
+            let (jail, mark) = fixture.fenced_jail(status);
+            let group = cgroup(&fixture.0.store, &name(ID));
+            let refuse = || {
+                let error = fixture.unreachable(Resolution::RetireSource).unwrap_err();
+                assert!(error.contains("API unavailable") && error.contains("cannot confirm"));
+                assert_eq!(fs::read_to_string(&mark).unwrap(), status);
+                assert_eq!(fs::read_to_string(jail.join("arca-pool")).unwrap(), MARK);
+                assert!(jail.join("root").join(ROOT_DISK).is_file());
+            };
+            fs::create_dir_all(&group).unwrap();
+            let events = group.join("cgroup.events");
+            let kill = group.join("cgroup.kill");
+            fs::write(&kill, "").unwrap();
+            refuse(); // Missing events.
+            for text in [
+                "populated 1\n",
+                "frozen 0\n",
+                "populated x\n",
+                "populated 0\npopulated 1\n",
+                "populated 0 extra\n",
+                "populated 0\ninvalid\n",
+            ] {
+                fs::write(&events, text).unwrap();
+                refuse();
+                assert_eq!(fs::read(&kill).unwrap(), b"");
+            }
+            fs::write(&events, "populated 0\n").unwrap();
+            let other = group.with_extension("other");
+            fs::rename(&group, &other).unwrap();
+            std::os::unix::fs::symlink(&other, &group).unwrap();
+            refuse();
+            fs::remove_file(&group).unwrap();
+            fs::write(&group, "").unwrap();
+            refuse();
+            fs::remove_file(&group).unwrap();
+            fs::remove_file(fixture.0.store.join("cgroup.controllers")).unwrap();
+            refuse();
+        }
+    }
+
+    #[test]
+    fn retire_partial_jail_requires_retired_identity_and_empty_group() {
+        let fixture = Fixture::new();
+        let settings = &fixture.0;
+        let (jail, mark) = fixture.fenced_jail(ACTIVATED);
+        let pool = jail.join("arca-pool");
+        fs::remove_file(jail.join("root").join(ROOT_DISK)).unwrap();
+        let retire = || fixture.unreachable(Resolution::RetireSource);
+        assert!(retire().is_err());
+        assert_eq!(fs::read_to_string(&mark).unwrap(), ACTIVATED);
+        {
+            let transfer = fixture.transfer();
+            write_migration_mark(&transfer.marker.with_extension("moved"), RETIRED).unwrap();
+        }
+        fs::write(&pool, "another pool").unwrap();
+        assert!(retire().unwrap_err().contains("not a workspace"));
+        assert_eq!(fs::read_to_string(&pool).unwrap(), "another pool");
+        fs::write(&pool, MARK).unwrap();
+        let disk = read_file(&disk_path(settings, ID)).unwrap();
+        disk.try_lock().unwrap();
+        assert!(retire().is_err());
+        drop(disk);
+        let group = cgroup(&settings.store, &name(ID));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
+        assert!(retire().is_err());
+        assert!(jail.is_dir());
+        fs::remove_dir_all(group).unwrap();
+        let jail_lock = lock_jail(&jail).unwrap().unwrap();
+        assert!(retire().is_err());
+        drop(jail_lock);
+        retire().unwrap();
+        assert!(absent(&jail).unwrap());
+        assert_eq!(fs::read_to_string(mark).unwrap(), RETIRED);
+
+        let fixture = Fixture::new();
+        let (jail, mark) = fixture.fenced_jail(RETIRED);
+        fs::remove_file(jail.join("arca-pool")).unwrap();
+        fs::remove_dir_all(jail.join("root")).unwrap();
+        let group = cgroup(&fixture.0.store, &name(ID));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
+        assert!(fixture.unreachable(Resolution::RetireSource).is_err());
+        assert!(jail.is_dir());
+        fs::remove_dir_all(group).unwrap();
+        fixture.unreachable(Resolution::RetireSource).unwrap();
+        assert!(absent(&jail).unwrap());
+        assert_eq!(fs::read_to_string(mark).unwrap(), RETIRED);
+    }
+
+    #[test]
+    fn resume_never_uses_dead_source_cleanup() {
+        for status in [ACTIVATED, RESUMING, RETIRED] {
+            let fixture = Fixture::new();
+            let (jail, mark) = fixture.fenced_jail(status);
+            let group = cgroup(&fixture.0.store, &name(ID));
+            fs::create_dir_all(&group).unwrap();
+            fs::write(group.join("cgroup.events"), "populated 0\n").unwrap();
+            let error = fixture.unreachable(Resolution::ResumeSource).unwrap_err();
+            if status == RETIRED {
+                assert_eq!(error, "target resumed; source must remain retired");
+            } else {
+                assert_eq!(error, "API unavailable");
+            }
+            assert_eq!(fs::read_to_string(&mark).unwrap(), status);
+            assert!(jail.is_dir() && group.is_dir());
+            fs::remove_dir_all(&jail).unwrap();
+            fs::remove_dir_all(group).unwrap();
+            assert!(fixture.unreachable(Resolution::ResumeSource).is_err());
+            assert_eq!(fs::read_to_string(mark).unwrap(), status);
+        }
     }
 
     #[test]
