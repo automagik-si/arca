@@ -165,6 +165,7 @@ mod tests {
             pool: "apps".into(),
             subnet: Subnet::parse("10.218.0.0/28").unwrap(),
             users: 21,
+            host_destinations: vec![],
         };
         assert_eq!(
             helper.run(&command).unwrap(),
