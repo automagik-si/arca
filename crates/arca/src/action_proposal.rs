@@ -2147,6 +2147,8 @@ fn template_rows(label: &str, changes: &Value) -> Vec<ActionDetail> {
         let words = match item["change"].as_str().unwrap_or_default() {
             "generated" => "added: secret, Arca makes its value now (never shown)",
             "removed" => "removed: the template no longer declares it",
+            "optional" => "changed: secret is now optional",
+            "required" => "changed: secret is now required",
             _ => "added: secret, value set separately",
         };
         rows.push(row(format!("Secret {name}"), words.to_string()));

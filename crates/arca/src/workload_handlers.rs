@@ -161,11 +161,12 @@ const INCUS_UPDATE_ONLY: [&str; 6] = [
 ];
 
 /// Resolve the approved settings and the diff from one read of the template. A normal
-/// update keeps the old mounts. Reconfiguration keeps the old image and source.
+/// update keeps the old mounts and secrets. Reconfiguration keeps the old image and source.
 pub(super) struct AppUpdate {
     updated: ServiceConfig,
     image: String,
     changes: Option<Value>,
+    generate: Vec<(String, String)>,
 }
 
 impl AppUpdate {
@@ -255,6 +256,99 @@ fn apply_mounts(
     Ok(changes)
 }
 
+fn secret_available(state_dir: &std::path::Path, entry_id: &str, key: &str) -> bool {
+    service::secret_file(&state_dir.join("secrets"), entry_id, key)
+        .is_some_and(|path| crate::cx::read_secret(&path).is_ok())
+}
+
+struct SecretSync {
+    rows: Vec<Value>,
+    generate: Vec<(String, String)>,
+}
+
+/// Sync template-declared secrets and optional secrets into a Firecracker app record, preserving
+/// existing secret references and files, reporting only secret names (never values) in the diff,
+/// and failing closed when a required non-optional secret is missing.
+fn apply_secrets(
+    state_dir: &std::path::Path,
+    updated: &mut ServiceConfig,
+    template: &service::Template,
+) -> Result<SecretSync, CallError> {
+    let entry_id = updated.entry_id();
+    let app = updated.workload_app.as_mut().ok_or_else(internal)?;
+    let old_secrets = app.secrets.clone();
+    let old_optional = app.optional_secrets.clone();
+    let mut seen = BTreeSet::new();
+    let mut rows = Vec::new();
+    let mut generate = Vec::new();
+
+    for key in &template.secrets {
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
+        let was_declared = old_secrets.iter().any(|name| name == key);
+        let was_optional = old_optional.iter().any(|name| name == key);
+        let is_optional = template.optional_secrets.iter().any(|name| name == key);
+        let held = secret_available(state_dir, &entry_id, key);
+
+        if !held {
+            if let Some(prefix) = template.generate.get(key) {
+                generate.push((key.clone(), prefix.clone()));
+                rows.push(json!({"name": key, "change": "generated"}));
+                continue;
+            }
+            if !is_optional && (!was_declared || was_optional || updated.start) {
+                return Err(service_refused(format!(
+                    "update service {}: required secret {key} is missing",
+                    updated.name
+                )));
+            }
+        }
+
+        if !was_declared {
+            rows.push(json!({"name": key, "change": "declared"}));
+        } else if was_optional != is_optional {
+            rows.push(json!({
+                "name": key,
+                "change": if is_optional { "optional" } else { "required" },
+            }));
+        }
+    }
+
+    let mut removed = BTreeSet::new();
+    for key in &old_secrets {
+        if !template.secrets.iter().any(|name| name == key) {
+            removed.insert(key.clone());
+        }
+    }
+    for key in updated.secret_refs.keys() {
+        if !template.secrets.iter().any(|name| name == key) {
+            removed.insert(key.clone());
+        }
+    }
+    for key in removed {
+        updated.secret_refs.remove(&key);
+        rows.push(json!({"name": key, "change": "removed"}));
+    }
+
+    app.secrets.clone_from(&template.secrets);
+    app.optional_secrets.clone_from(&template.optional_secrets);
+    Ok(SecretSync { rows, generate })
+}
+
+fn apply_template(
+    state_dir: &std::path::Path,
+    updated: &mut ServiceConfig,
+    template: &service::Template,
+) -> Result<(Value, Vec<(String, String)>), CallError> {
+    let mut changes = apply_mounts(updated, template)?;
+    let secret_sync = apply_secrets(state_dir, updated, template)?;
+    if !secret_sync.rows.is_empty() {
+        changes["secrets"] = json!(secret_sync.rows);
+    }
+    Ok((changes, secret_sync.generate))
+}
+
 pub(super) fn app_update_target(
     state_dir: &std::path::Path,
     cfg: &ServiceConfig,
@@ -293,7 +387,7 @@ pub(super) fn app_update_target(
     let with_template = reconfigure || args["withTemplate"] == true;
     if !with_template && args.get("changes").is_some() {
         return Err(CallError::Invalid(
-            "changes: give withTemplate to apply mount changes".into(),
+            "changes: give withTemplate to apply template changes".into(),
         ));
     }
     let digest = if reconfigure {
@@ -330,16 +424,20 @@ pub(super) fn app_update_target(
             .is_some_and(|app| app.image == image)
     {
         return Err(service_refused(
-            "withTemplate needs a new digest. Use service_reconfigure to change ephemeral mounts alone",
+            "withTemplate needs a new digest. Use service_reconfigure to apply template changes alone",
         ));
     }
-    let changes = with_template
-        .then(|| apply_mounts(&mut updated, &at))
-        .transpose()?;
+    let (changes, generate) = if with_template {
+        let (changes, generate) = apply_template(state_dir, &mut updated, &at)?;
+        (Some(changes), generate)
+    } else {
+        (None, Vec::new())
+    };
     Ok(AppUpdate {
         updated,
         image,
         changes,
+        generate,
     })
 }
 
@@ -1542,6 +1640,7 @@ impl ServiceHandler {
             updated,
             image,
             changes,
+            generate,
         } = plan;
         let digest = args["digest"]
             .as_str()
@@ -1654,6 +1753,21 @@ impl ServiceHandler {
             return Err(said(
                 "the service changed while its image was fetched: call service_update again. Nothing was changed",
             ));
+        }
+        if !generate.is_empty() {
+            let dir = self.cfg.state_dir.join("secrets");
+            for (key, prefix) in &generate {
+                if !secret_available(&self.cfg.state_dir, &id, key)
+                    && let Err(err) = secret_dir(&self.cfg, &id).and_then(|_| {
+                        service::generate_secret(&dir, &id, key, prefix)
+                            .map_err(service_template_error)
+                            .map(|_| ())
+                    })
+                {
+                    unchanged("secrets", format!("secret {key} could not be generated"));
+                    return Err(err);
+                }
+            }
         }
         // Write-ahead: the app's routes are kept off, on disk, before anything changes, so a restart at any point from
         // here on keeps them off until a record of the app is confirmed. Without the marker nothing is changed.
@@ -3775,6 +3889,288 @@ mod tests {
             assert_eq!(json!(after.workload_app.unwrap().env), template["env"]);
         }
         assert_eq!(json!(rig.record("workit")), json!(before));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_syncs_optional_secrets_for_service_secret_set_and_keeps_existing_refs() {
+        let rig = update_rig();
+        let before = rig.add_app(true);
+        rig.start(&before);
+        let secret_set = rig.handler("service_secret_set");
+        let set = |key: &str, value: &str| {
+            tokio::task::block_in_place(|| {
+                secret_set.call(
+                    json!({"name": "workit", "key": key, "value": value}),
+                    &doctor(),
+                )
+            })
+        };
+        assert!(matches!(
+            set("desktop_mcp_token", "desktop-secret-value-123"),
+            Err(CallError::Refused { message, .. })
+                if message.contains("does not declare this secret")
+        ));
+
+        let path = rig.cfg.state_dir.join("templates/workit.json");
+        let mut template: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        template["secrets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("desktop_mcp_token"));
+        template["optionalSecrets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("desktop_mcp_token"));
+        fs::write(&path, template.to_string()).unwrap();
+
+        let card = rig
+            .propose_action("service_reconfigure", &json!({"name": "workit"}))
+            .unwrap();
+        let changes = &card["args"]["changes"];
+        assert_eq!(
+            changes["secrets"],
+            json!([{"name": "desktop_mcp_token", "change": "declared"}])
+        );
+        assert_eq!(
+            card["summary"],
+            "Reconfigure the service workit as its template says now: 1 secret (restarting it once if it runs)"
+        );
+        assert_eq!(card_row(&card, "Changes"), "1 secret");
+        assert_eq!(
+            card_row(&card, "Secret desktop_mcp_token"),
+            "added: secret, value set separately"
+        );
+        assert!(!card.to_string().contains(SECRET_VALUE));
+
+        let answer = rig.run(&rig.approve(&card).unwrap()).unwrap();
+        assert_eq!(answer["reconfigured"], true);
+        assert_eq!(answer["restarted"], true);
+        assert_eq!(answer["changes"], *changes);
+
+        let after = rig.record("workit");
+        let app = after.workload_app.as_ref().unwrap();
+        assert!(app.secrets.iter().any(|key| key == "desktop_mcp_token"));
+        assert!(
+            app.optional_secrets
+                .iter()
+                .any(|key| key == "desktop_mcp_token")
+        );
+        assert_eq!(after.secret_refs, before.secret_refs);
+        let master_file = service::secret_file(
+            &rig.cfg.state_dir.join("secrets"),
+            &after.entry_id(),
+            "WK_MCP_MASTER_KEY",
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&master_file).unwrap(), SECRET_VALUE);
+
+        assert_eq!(
+            set("desktop_mcp_token", "desktop-secret-value-123").unwrap(),
+            json!({"ok": true})
+        );
+        let after_set = rig.record("workit");
+        assert_eq!(
+            after_set.secret_refs["WK_MCP_MASTER_KEY"],
+            before.secret_refs["WK_MCP_MASTER_KEY"]
+        );
+        assert_eq!(
+            after_set.secret_refs["desktop_mcp_token"],
+            service::secret_reference(&after_set.entry_id(), "desktop_mcp_token")
+        );
+        let desktop_file = service::secret_file(
+            &rig.cfg.state_dir.join("secrets"),
+            &after_set.entry_id(),
+            "desktop_mcp_token",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(desktop_file).unwrap(),
+            "desktop-secret-value-123"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_update_with_template_syncs_added_and_removed_secrets_without_leaking_values() {
+        const CLIENT_SECRET: &str = "client-secret-top-secret-value";
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let secret_set = rig.handler("service_secret_set");
+        let set = |key: &str, value: &str| {
+            tokio::task::block_in_place(|| {
+                secret_set.call(
+                    json!({"name": "workit", "key": key, "value": value}),
+                    &doctor(),
+                )
+            })
+        };
+        set("WK_CLIENT_ID", CLIENT_SECRET).unwrap();
+        let before_with_client = rig.record("workit");
+        assert!(before_with_client.secret_refs.contains_key("WK_CLIENT_ID"));
+        assert!(
+            before_with_client
+                .secret_refs
+                .contains_key("WK_MCP_MASTER_KEY")
+        );
+
+        let path = rig.cfg.state_dir.join("templates/workit.json");
+        let mut template: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for field in ["secrets", "optionalSecrets"] {
+            let list = template[field].as_array_mut().unwrap();
+            list.retain(|entry| entry != "WK_CLIENT_ID");
+            list.push(json!("desktop_mcp_token"));
+        }
+        fs::write(&path, template.to_string()).unwrap();
+
+        let args = json!({"name": "workit", "digest": NEW_DIGEST, "withTemplate": true});
+        let card = rig.propose(&args).unwrap();
+        let changes = &card["args"]["changes"];
+        assert_eq!(
+            changes["secrets"],
+            json!([
+                {"name": "desktop_mcp_token", "change": "declared"},
+                {"name": "WK_CLIENT_ID", "change": "removed"},
+            ])
+        );
+        assert_eq!(
+            card["summary"],
+            "Update the service workit to a new image and make it what its template says now: 2 secrets (one restart)"
+        );
+        assert_eq!(card_row(&card, "Template changes"), "2 secrets");
+        assert_eq!(
+            card_row(&card, "Secret desktop_mcp_token"),
+            "added: secret, value set separately"
+        );
+        assert_eq!(
+            card_row(&card, "Secret WK_CLIENT_ID"),
+            "removed: the template no longer declares it"
+        );
+        let card_text = card.to_string();
+        assert!(!card_text.contains(SECRET_VALUE));
+        assert!(!card_text.contains(CLIENT_SECRET));
+
+        let answer = rig.run(&rig.approve(&card).unwrap()).unwrap();
+        assert_eq!(answer["updated"], true);
+        assert_eq!(answer["changes"], *changes);
+        assert!(!rig.journal_text().contains(SECRET_VALUE));
+        assert!(!rig.journal_text().contains(CLIENT_SECRET));
+
+        let after = rig.record("workit");
+        let app = after.workload_app.as_ref().unwrap();
+        assert_eq!(app.image, new_image());
+        assert!(app.secrets.iter().any(|key| key == "desktop_mcp_token"));
+        assert!(!app.secrets.iter().any(|key| key == "WK_CLIENT_ID"));
+        assert!(
+            app.optional_secrets
+                .iter()
+                .any(|key| key == "desktop_mcp_token")
+        );
+        assert!(!app.optional_secrets.iter().any(|key| key == "WK_CLIENT_ID"));
+        assert_eq!(
+            after.secret_refs["WK_MCP_MASTER_KEY"],
+            before.secret_refs["WK_MCP_MASTER_KEY"]
+        );
+        assert!(!after.secret_refs.contains_key("WK_CLIENT_ID"));
+
+        assert_eq!(
+            set("desktop_mcp_token", "desktop-value-after-update").unwrap(),
+            json!({"ok": true})
+        );
+        assert!(matches!(
+            set("WK_CLIENT_ID", "should-be-rejected"),
+            Err(CallError::Refused { message, .. })
+                if message.contains("does not declare this secret")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn template_secret_sync_fails_closed_on_missing_required_secret_and_supports_generated() {
+        let rig = update_rig();
+        let before = rig.add_app(false);
+        let path = rig.cfg.state_dir.join("templates/workit.json");
+        let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+
+        // Adding a new required (non-optional, non-generated) secret fails closed before approval.
+        let mut missing_new = original.clone();
+        missing_new["secrets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("MISSING_REQUIRED_KEY"));
+        fs::write(&path, missing_new.to_string()).unwrap();
+        for err in [
+            rig.propose_action("service_reconfigure", &json!({"name": "workit"}))
+                .unwrap_err(),
+            rig.propose(&json!({"name": "workit", "digest": NEW_DIGEST, "withTemplate": true}))
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    CallError::Refused { ref message, .. }
+                        if message.contains("MISSING_REQUIRED_KEY")
+                            && !message.contains(SECRET_VALUE)
+                ),
+                "{err:?}"
+            );
+        }
+
+        // Promoting an unset optional secret to required also fails closed.
+        let mut promoted = original.clone();
+        promoted["optionalSecrets"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry != "WK_CLIENT_ID");
+        fs::write(&path, promoted.to_string()).unwrap();
+        assert!(matches!(
+            rig.propose_action("service_reconfigure", &json!({"name": "workit"})),
+            Err(CallError::Refused { message, .. }) if message.contains("WK_CLIENT_ID")
+        ));
+
+        // Adding a generated secret shows it on the card without writing before approval, then
+        // generates it on the approved run while preserving existing secret_refs.
+        let mut with_generated = original.clone();
+        with_generated["secrets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("AUTO_GEN_KEY"));
+        with_generated["generate"] = json!({"AUTO_GEN_KEY": "gen_"});
+        fs::write(&path, with_generated.to_string()).unwrap();
+        let gen_file = service::secret_file(
+            &rig.cfg.state_dir.join("secrets"),
+            &before.entry_id(),
+            "AUTO_GEN_KEY",
+        )
+        .unwrap();
+
+        let card = rig
+            .propose_action("service_reconfigure", &json!({"name": "workit"}))
+            .unwrap();
+        assert!(!gen_file.exists());
+        assert_eq!(
+            card["args"]["changes"]["secrets"],
+            json!([{"name": "AUTO_GEN_KEY", "change": "generated"}])
+        );
+        assert_eq!(
+            card_row(&card, "Secret AUTO_GEN_KEY"),
+            "added: secret, Arca makes its value now (never shown)"
+        );
+
+        let answer = rig.run(&rig.approve(&card).unwrap()).unwrap();
+        assert_eq!(answer["reconfigured"], true);
+        let generated = fs::read_to_string(&gen_file).unwrap();
+        assert!(generated.starts_with("gen_"));
+        assert!(!card.to_string().contains(&generated));
+        assert!(!rig.journal_text().contains(&generated));
+        let after = rig.record("workit");
+        assert!(
+            after
+                .workload_app
+                .as_ref()
+                .unwrap()
+                .secrets
+                .iter()
+                .any(|key| key == "AUTO_GEN_KEY")
+        );
+        assert_eq!(after.secret_refs, before.secret_refs);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
