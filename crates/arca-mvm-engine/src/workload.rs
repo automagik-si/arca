@@ -13,8 +13,8 @@ use sha2::{Digest as _, Sha256};
 use crate::api::{self, WorkloadRole};
 use crate::class;
 use crate::helper::{
-    Command, Helper, POOL_USERS, Subnet, VSOCK_SOCKET, WorkloadData, WorkloadImage, key_ok,
-    tap_name,
+    Command, Helper, HostDestination, POOL_USERS, Subnet, VSOCK_SOCKET, WorkloadData,
+    WorkloadImage, key_ok, tap_name,
 };
 use crate::image::BuiltImage;
 use crate::{LaunchError, new_identity, root_of};
@@ -28,6 +28,8 @@ pub struct Settings {
     pub egress: Vec<Ipv4Addr>,
     #[serde(default)]
     pub public_egress: bool,
+    #[serde(default)]
+    pub host_destinations: Vec<HostDestination>,
     pub kernel: String,
     pub supervisor: String,
     pub scratch: String,
@@ -171,6 +173,11 @@ impl Pool {
                 ));
             }
         }
+        if !pool.settings.host_destinations.is_empty() && matches!(role, WorkloadRole::Function) {
+            return Err(LaunchError(
+                "hostDestinations is only available for workload apps".into(),
+            ));
+        }
         Command::parse(&pool.network(false).args()).map_err(LaunchError)?;
         Command::parse(
             &pool
@@ -195,11 +202,17 @@ impl Pool {
     }
 
     fn network(&self, dns_only: bool) -> Command {
+        let host_destinations = if dns_only {
+            Vec::new()
+        } else {
+            self.settings.host_destinations.clone()
+        };
         if self.settings.public_egress && !dns_only {
             return Command::AppNetUp {
                 pool: self.name.clone(),
                 subnet: self.subnet,
                 users: self.settings.uid_range,
+                host_destinations,
             };
         }
         Command::CxNetUp {
@@ -208,6 +221,7 @@ impl Pool {
             users: self.settings.uid_range,
             egress: self.settings.egress.clone(),
             dns_only,
+            host_destinations,
         }
     }
 
@@ -539,6 +553,7 @@ mod tests {
                 pool: "apps".into(),
                 subnet: Subnet::parse("10.218.0.0/28").unwrap(),
                 users: 21,
+                host_destinations: vec![],
             }
         );
         assert_eq!(Command::parse(&network.args()).unwrap(), network);
@@ -595,6 +610,7 @@ mod tests {
                 users: 21,
                 egress: vec!["192.0.2.53".parse().unwrap()],
                 dns_only,
+                host_destinations: vec![],
             };
             assert_eq!(omitted.network(dns_only), expected);
             assert_eq!(disabled.network(dns_only), expected);
@@ -602,6 +618,114 @@ mod tests {
         }
         config["egress"] = json!([]);
         assert!(open(config, WorkloadRole::App).is_err());
+    }
+
+    #[test]
+    fn host_destinations_default_empty_and_flow_to_app_networks_only() {
+        let parsed: Settings = serde_json::from_value(settings()).unwrap();
+        assert!(parsed.host_destinations.is_empty());
+
+        let expected = vec![
+            HostDestination {
+                address: "10.218.0.1".parse().unwrap(),
+                port: 8765,
+            },
+            HostDestination {
+                address: "100.64.0.1".parse().unwrap(),
+                port: 9000,
+            },
+        ];
+
+        let mut public = settings();
+        public["hostDestinations"] = json!([
+            { "address": "10.218.0.1", "port": 8765 },
+            { "address": "100.64.0.1", "port": 9000 }
+        ]);
+        let public_pool = open(public, WorkloadRole::App).unwrap();
+        assert_eq!(
+            public_pool.network(false),
+            Command::AppNetUp {
+                pool: "apps".into(),
+                subnet: Subnet::parse("10.218.0.0/28").unwrap(),
+                users: 21,
+                host_destinations: expected.clone(),
+            }
+        );
+        assert!(matches!(
+            public_pool.network(true),
+            Command::CxNetUp {
+                dns_only: true,
+                ref host_destinations,
+                ..
+            } if host_destinations.is_empty()
+        ));
+
+        let mut static_egress = settings();
+        static_egress["publicEgress"] = json!(false);
+        static_egress["dns"] = json!(["192.0.2.53"]);
+        static_egress["egress"] = json!(["192.0.2.53"]);
+        static_egress["hostDestinations"] = json!([
+            { "address": "10.218.0.1", "port": 8765 },
+            { "address": "100.64.0.1", "port": 9000 }
+        ]);
+        let static_pool = open(static_egress.clone(), WorkloadRole::App).unwrap();
+        assert_eq!(
+            static_pool.network(false),
+            Command::CxNetUp {
+                pool: "apps".into(),
+                subnet: Subnet::parse("10.218.0.0/28").unwrap(),
+                users: 21,
+                egress: vec!["192.0.2.53".parse().unwrap()],
+                dns_only: false,
+                host_destinations: expected,
+            }
+        );
+        assert_eq!(
+            static_pool.network(true),
+            Command::CxNetUp {
+                pool: "apps".into(),
+                subnet: Subnet::parse("10.218.0.0/28").unwrap(),
+                users: 21,
+                egress: vec!["192.0.2.53".parse().unwrap()],
+                dns_only: true,
+                host_destinations: vec![],
+            }
+        );
+
+        let err = open(static_egress, WorkloadRole::Function)
+            .err()
+            .expect("function pool must reject hostDestinations");
+        assert_eq!(
+            err.0,
+            "hostDestinations is only available for workload apps"
+        );
+    }
+
+    #[test]
+    fn host_destinations_reject_invalid_entries_and_unknown_fields() {
+        for invalid in [
+            json!([{ "address": "10.218.0.1", "port": 0 }]),
+            json!([{ "address": "127.0.0.1", "port": 8080 }]),
+            json!([{ "address": "169.254.169.254", "port": 80 }]),
+            json!([{ "address": "8.8.8.8", "port": 443 }]),
+            json!([{ "address": "100.100.100.100", "port": 53 }]),
+            json!([
+                { "address": "10.218.0.1", "port": 8765 },
+                { "address": "10.218.0.1", "port": 8765 }
+            ]),
+        ] {
+            let mut config = settings();
+            config["hostDestinations"] = invalid.clone();
+            assert!(
+                open(config, WorkloadRole::App).is_err(),
+                "accepted invalid hostDestinations: {invalid}"
+            );
+        }
+
+        let mut unknown = settings();
+        unknown["hostDestinations"] =
+            json!([{ "address": "10.218.0.1", "port": 8765, "protocol": "tcp" }]);
+        assert!(serde_json::from_value::<Settings>(unknown).is_err());
     }
 
     /// An app pool on a fake helper in `dir`, and an image its activations restore.
