@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.146.0 (2026-12-18)
+
+- feat(workloads): add localOciDir source and pool hostDestinations (#604)
+
 ## 0.145.0 (2026-12-18)
 
 - fix(images): harden Live Bulletin OIDC login (#546)
