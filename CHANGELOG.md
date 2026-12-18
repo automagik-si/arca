@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.147.0 (2026-12-18)
+
+- feat(workloads): sync template secrets on Firecracker reconfigure and update (#605)
+
 ## 0.146.0 (2026-12-18)
 
 - feat(workloads): add localOciDir source and pool hostDestinations (#604)
