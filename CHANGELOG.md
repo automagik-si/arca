@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.145.0 (2026-12-18)
+
+- fix(images): harden Live Bulletin OIDC login (#546)
+
 ## 0.144.0 (2026-12-17)
 
 - feat(os-update): wire incus-osd OTA state and approval-gated apply (#601)
