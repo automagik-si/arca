@@ -388,7 +388,7 @@ fn parse_host_destinations(words: &[&str]) -> Result<Vec<HostDestination>, Strin
         ));
     }
     let mut destinations = Vec::with_capacity(count);
-    for pair in words.chunks_exact(2) {
+    for pair in words.as_chunks::<2>().0 {
         if pair[0] != "--host" {
             return Err(format!("unexpected host destination flag {:?}", pair[0]));
         }

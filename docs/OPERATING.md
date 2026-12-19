@@ -9767,7 +9767,7 @@ from a fork.
 
 A fifth, `runners`, comes first and only decides where those four run (below).
 
-The Rust toolchain is the one `rust-toolchain.toml` names (1.97.1, with clippy and rustfmt), installed by rustup
+The Rust toolchain is the one `rust-toolchain.toml` names (1.100.1, with clippy and rustfmt), installed by rustup
 1.29.3, which `scripts/ci-setup.sh` fetches and checks by SHA-256. Node is pinned to 24.11.0. The two actions, `actions/checkout` (v7.0.1) and `actions/setup-node` (v7.1.0), are named by
 commit, with the version in a comment beside it; to move one, change both together. The workflow's token can read the
 repository's contents and nothing else, and a job that passes its time limit is stopped. A newer push to a pull

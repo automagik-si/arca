@@ -337,7 +337,7 @@ async fn wire_admits_secret_free_classes_and_pins_follow_up_requests() {
     assert_eq!(slots(false), vec![0, 1]);
     let guest_calls = rig.helper.cx_calls();
     assert_eq!(guest_calls.len(), 4);
-    for calls in guest_calls.chunks_exact(2) {
+    for calls in guest_calls.as_chunks::<2>().0 {
         assert_eq!(calls[0].0, calls[1].0);
         assert_eq!([calls[0].1, calls[1].1], ["identity", "start"]);
         assert!(!calls[0].0.contains("-cxb-"));

@@ -796,19 +796,13 @@ fn schedule_reap(
     reaping
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .ok()?;
-    let guard = ReapGuard(reaping.clone());
+    let guard = std::mem::DropGuard::new(reaping.clone(), |flag| {
+        flag.store(false, Ordering::Release);
+    });
     Some(tokio::task::spawn_blocking(move || {
         let _guard = guard;
         reap();
     }))
-}
-
-struct ReapGuard(Arc<AtomicBool>);
-
-impl Drop for ReapGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
 }
 
 impl Pool {

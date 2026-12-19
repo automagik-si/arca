@@ -20,7 +20,6 @@ arca-approval = { path = "crates/arca-approval" }
 arca-cx = { path = "crates/arca-cx" }
 arca-fc-agent = { path = "crates/arca-fc-agent" }
 arca-fc-helper = { path = "crates/arca-fc-helper" }
-arca-fc-migrate = { path = "crates/arca-fc-migrate" }
 arca-gpu-fabric = { path = "crates/arca-gpu-fabric" }
 arca-hostnet = { path = "crates/arca-hostnet" }
 arca-import = { path = "crates/arca-import" }
@@ -43,12 +42,9 @@ arca-runners = { path = "crates/arca-runners" }
 arca-storage = { path = "crates/arca-storage" }
 arca-store = { path = "crates/arca-store" }
 arca-uffd = { path = "crates/arca-uffd" }
-arca-vm = { path = "crates/arca-vm" }
 arca-vmimport = { path = "crates/arca-vmimport" }
 arca-watch = { path = "crates/arca-watch" }
-arca-wit = { path = "crates/arca-wit" }
 arca-witness = { path = "crates/arca-witness", default-features = false }
-arca-ws-keeper = { path = "crates/arca-ws-keeper" }
 arc-swap = "=1.9.3"
 axum = "=0.8.9"
 blake3 = "=1.8.7"
@@ -114,6 +110,11 @@ wit-parser = "=0.261.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[workspace.lints.cargo]
+unused_dependencies = "warn"
+missing_lints_inheritance = "warn"
+unused_workspace_dependencies = "warn"
 
 # Compile heavy SQLite, crypto, WASM JIT, and QUIC dependencies with opt-level = 2 in dev/test builds.
 # They are compiled once into the target cache and reused across test runs while keeping workspace crates fast to compile.

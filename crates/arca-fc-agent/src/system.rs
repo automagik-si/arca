@@ -1050,13 +1050,9 @@ pub(crate) mod tests {
         let directory =
             std::env::temp_dir().join(format!("arca-userdb-test-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
-        struct Cleanup<'a>(&'a Path);
-        impl Drop for Cleanup<'_> {
-            fn drop(&mut self) {
-                fs::remove_dir_all(self.0).unwrap();
-            }
-        }
-        let _cleanup = Cleanup(&directory);
+        let _cleanup = std::mem::DropGuard::new(&directory, |dir| {
+            fs::remove_dir_all(dir).unwrap();
+        });
         let name = "arca-u10001.user";
         let alias = "10001.user";
         let record = directory.join(name);

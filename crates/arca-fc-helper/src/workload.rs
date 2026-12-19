@@ -488,13 +488,9 @@ mod tests {
             COUNT.fetch_add(1, Ordering::Relaxed),
         ));
         fs::create_dir(&lab).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let _cleanup = Cleanup(lab.clone());
+        let _cleanup = std::mem::DropGuard::new(lab.clone(), |dir| {
+            fs::remove_dir_all(dir).unwrap();
+        });
         let settings = Settings {
             images: lab.join("images"),
             store: lab.join("store"),
