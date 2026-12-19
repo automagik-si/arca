@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.148.0 (2026-12-19)
+
+- chore(toolchain): upgrade Rust to 1.100.1 and adopt Cargo 1.100 lints (#606)
+
 ## 0.147.0 (2026-12-18)
 
 - feat(workloads): sync template secrets on Firecracker reconfigure and update (#605)
