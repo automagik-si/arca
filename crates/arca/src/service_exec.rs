@@ -309,7 +309,7 @@ impl ServiceExec {
     }
     pub fn journal_permit(&self) -> Option<JournalPermit<'_>> {
         self.journal_reads
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < 4).then_some(n + 1)
             })
             .ok()

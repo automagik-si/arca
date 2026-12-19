@@ -36,6 +36,8 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
+  # Supply-chain cooldown (Cargo 1.100+): ignore newly published crate versions during resolution; locked Cargo.lock entries are unaffected.
+  CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE: "7 days"
 
 jobs:
   # Decides where the other jobs run. It runs on a hosted runner itself, because it runs for every event.

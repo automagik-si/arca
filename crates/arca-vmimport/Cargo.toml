@@ -9,7 +9,6 @@ description = "Moving a virtual machine from an outside hypervisor into Incus: t
 [dependencies]
 base64.workspace = true
 quick-xml.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 

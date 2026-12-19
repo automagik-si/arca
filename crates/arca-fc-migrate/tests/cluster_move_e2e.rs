@@ -70,7 +70,7 @@ impl BlockDeltaSource for MockVolume {
         let mut ceph = Vec::new();
         let mut thin =
             String::from("<superblock data_block_size=\"8\"><diff left=\"1\" right=\"2\">");
-        for (block, data) in now.chunks_exact(BLOCK).enumerate() {
+        for (block, data) in now.as_chunks::<BLOCK>().0.iter().enumerate() {
             let offset = block * BLOCK;
             let empty = data.iter().all(|&b| b == 0);
             if let Some(old) = before {

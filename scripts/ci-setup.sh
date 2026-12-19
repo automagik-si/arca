@@ -172,6 +172,8 @@ setup_rust() {
     echo "CARGO_TARGET_DIR=$cache/target"
     # A checkout is new every time, so incremental data is never reused; without it the target is about half the size.
     echo "CARGO_INCREMENTAL=0"
+    # Supply-chain cooldown (Cargo 1.100+): ignore crate versions published within 7 days during fresh resolution.
+    echo "CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE=${CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE:-7 days}"
     # Keep file:line backtraces while cutting DWARF size, link time, and dirty disk pages written before tests run.
     echo "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
     echo "CI_CACHE_STATE=$state"
