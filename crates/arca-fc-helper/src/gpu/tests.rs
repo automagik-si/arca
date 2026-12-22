@@ -548,11 +548,72 @@ fn the_config_holds_the_service_in() {
             (&json!(cdi::CDI_HOOK), &json!([]))
         );
     }
+    // What the kernel shows every container of itself, and what would change it: hidden, or read-only. `/proc` is always
+    // a mount of its own: crun's read-only remount trusted an image's `/proc` before 1.31 (CVE-2026-115521).
+    let mounted = |at: &str| {
+        let mounts = config["mounts"].as_array().unwrap();
+        mounts
+            .iter()
+            .find(|mount| mount["destination"] == at)
+            .unwrap()
+    };
+    assert_eq!(mounted("/proc")["type"], "proc");
+    assert_eq!(mounted("/dev")["type"], "tmpfs");
+    assert_eq!(mounted("/sys")["type"], "sysfs");
+    assert!(
+        mounted("/sys")["options"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ro"))
+    );
+    let paths = |key: &str| -> BTreeSet<&str> {
+        let paths = linux[key].as_array().unwrap();
+        paths.iter().map(|path| path.as_str().unwrap()).collect()
+    };
+    assert_eq!(
+        paths("maskedPaths"),
+        BTreeSet::from([
+            "/proc/acpi",
+            "/proc/asound",
+            "/proc/interrupts",
+            "/proc/kcore",
+            "/proc/keys",
+            "/proc/latency_stats",
+            "/proc/sched_debug",
+            "/proc/scsi",
+            "/proc/timer_list",
+            "/proc/timer_stats",
+            "/sys/devices/virtual/powercap",
+            "/sys/firmware",
+        ])
+    );
+    assert_eq!(
+        paths("readonlyPaths"),
+        BTreeSet::from([
+            "/proc/bus",
+            "/proc/fs",
+            "/proc/irq",
+            "/proc/sys",
+            "/proc/sysrq-trigger"
+        ])
+    );
     let env = process["env"].as_array().unwrap();
     assert!(
         env.contains(&json!("NVIDIA_VISIBLE_DEVICES=void"))
             && env.contains(&json!("PATH=/usr/bin"))
     );
+}
+
+#[test]
+fn an_image_has_a_size_that_is_neither_nothing_nor_over_the_limit() {
+    let copy = |bytes: usize| {
+        let mut to = Vec::new();
+        copy_image(&vec![7; bytes][..], &mut to, 100).map(|()| to.len())
+    };
+    assert_eq!((copy(1), copy(100)), (Ok(1), Ok(100)));
+    for bytes in [0, 101, 5000] {
+        assert_eq!(copy(bytes).unwrap_err(), "invalid image size", "{bytes}");
+    }
 }
 
 #[test]

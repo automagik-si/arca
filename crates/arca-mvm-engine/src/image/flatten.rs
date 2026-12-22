@@ -9,16 +9,18 @@ use std::rc::Rc;
 use super::ImageFormat;
 use super::tar::{self, Entry, OwnerNames, invalid};
 
-pub(super) const MAX_TAR_BYTES: u64 = 4 << 30;
+const MAX_TAR_BYTES: u64 = 4 << 30;
 const MAX_ENTRIES: usize = 250_000;
 const MAX_METADATA_BYTES: usize = 64 << 20;
 const MAX_PATH: usize = 4096;
 
-#[derive(Clone, Copy)]
-struct Limits {
-    bytes: u64,
-    entries: usize,
-    metadata: usize,
+/// What an image may make its builder read, write and hold in memory. The bytes are those of its unpacked layers, and
+/// again those of the merged archive; a build has both on disk, with the image it makes from them.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub bytes: u64,
+    pub entries: usize,
+    pub metadata: usize,
 }
 
 impl Default for Limits {
@@ -301,11 +303,7 @@ pub(super) struct Archive<'a> {
 }
 
 impl<'a> Archive<'a> {
-    pub fn read(layers: &'a [PathBuf]) -> io::Result<Self> {
-        Self::with_limits(layers, Limits::default())
-    }
-
-    fn with_limits(layers: &'a [PathBuf], limits: Limits) -> io::Result<Self> {
+    pub fn with_limits(layers: &'a [PathBuf], limits: Limits) -> io::Result<Self> {
         let mut tree = Tree::from([(
             Vec::new(),
             Rc::new(Node {

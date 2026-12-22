@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Value, json};
@@ -92,7 +92,10 @@ impl Lab {
         gpu_host::put(
             &lab.at("host"),
             "/usr/bin/crun",
-            &format!("#!/bin/sh\necho \"crun $*\" >> {top}/calls\n"),
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo crun version 1.26; exit; }}\n\
+                 echo \"crun $*\" >> {top}/calls\n"
+            ),
             0o755,
         );
         lab
@@ -123,8 +126,8 @@ impl Lab {
         gpu_host::put(&self.at("host"), path, text, 0o644);
     }
 
-    fn output(&self, words: &str, input: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
+    fn spawn(&self, words: &str) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
             .args(words.split(' '))
             .env_clear()
             .env("PATH", self.at("bin"))
@@ -134,7 +137,11 @@ impl Lab {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn output(&self, words: &str, input: &str) -> Output {
+        let mut child = self.spawn(words);
         // A refusal may come before the input is read.
         let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
         child.wait_with_output().unwrap()
@@ -213,7 +220,8 @@ fn a_start_makes_one_limited_unit_and_a_stop_leaves_nothing() {
         "--property=MemoryMax=8589934592",
         "--property=MemorySwapMax=0",
         "--property=CPUQuota=400%",
-        "--property=Restart=on-failure",
+        "--property=TasksMax=16384",
+        "--property=Restart=always",
         "--property=DevicePolicy=closed",
         "--property=DeviceAllow=/dev/nvidia0 rw",
         "gpu run gpu gpu-a",
@@ -385,6 +393,31 @@ fn a_start_that_fails_leaves_no_claim_on_a_card() {
         lab.refusal("gpu start gpu gpu-a", &other.to_string())
             .contains("volume is missing")
     );
+    // A name that leads to another file is not the volume, whoever made it, and neither is a link in the image store.
+    let volumes = lab.at("store/.workload-data/gpu");
+    let missing = |file: &str| {
+        let mut other = asked.clone();
+        other["data"] = json!({"file": file, "path": "/data"});
+        let refusal = lab.refusal("gpu start gpu gpu-a", &other.to_string());
+        assert!(refusal.contains("volume is missing"), "{file}: {refusal}");
+    };
+    symlink("one.ext4", volumes.join("link.ext4")).unwrap();
+    missing("link.ext4");
+    fs::hard_link(volumes.join("one.ext4"), volumes.join("hard.ext4")).unwrap();
+    missing("hard.ext4");
+    missing("one.ext4");
+    let linked = image().replace('a', "c");
+    symlink(
+        lab.at("store/.gpu/images").join(image()),
+        lab.at("store/.gpu/images").join(&linked),
+    )
+    .unwrap();
+    let mut other = asked.clone();
+    other["image"] = json!(linked);
+    assert!(
+        lab.refusal("gpu start gpu gpu-a", &other.to_string())
+            .contains("not published")
+    );
     let mut other = asked.clone();
     other["users"] = json!(4);
     assert!(
@@ -398,6 +431,129 @@ fn a_start_that_fails_leaves_no_claim_on_a_card() {
     );
     assert!(!lab.run_folder("gpu-a").exists());
     assert_eq!(lab.json("gpu probe", "")["cards"][0]["heldBy"], Value::Null);
+}
+
+#[test]
+fn a_request_has_a_size_and_runs_only_in_a_folder_of_roots_own() {
+    let lab = Lab::published();
+    let asked = request(0, json!(1));
+    let mut large = asked.clone();
+    large["env"]["FILL"] = json!("x".repeat(512 << 10));
+    assert!(
+        lab.refusal("gpu start gpu gpu-a", &large.to_string())
+            .contains("the request is too large")
+    );
+    // Whoever may write to the folder of the runs could swap a config between its check and its use.
+    let runs = lab.at("host/run/arca-gpu");
+    fs::create_dir(&runs).unwrap();
+    fs::set_permissions(&runs, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        lab.refusal("gpu start gpu gpu-a", &asked.to_string())
+            .contains("not a protected")
+    );
+    fs::remove_dir(&runs).unwrap();
+    fs::create_dir(lab.at("elsewhere")).unwrap();
+    symlink(lab.at("elsewhere"), &runs).unwrap();
+    assert!(
+        lab.refusal("gpu start gpu gpu-a", &asked.to_string())
+            .contains("not a protected")
+    );
+    assert_eq!(fs::read_dir(lab.at("elsewhere")).unwrap().count(), 0);
+    assert!(
+        !lab.calls()
+            .iter()
+            .any(|call| call.starts_with("systemd-run"))
+    );
+}
+
+#[test]
+fn two_starts_take_turns_so_that_both_cannot_choose_one_card() {
+    let lab = Lab::published();
+    let lock = fs::File::open(lab.at("jails").join("arca-fc-start.lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let mut start = lab.spawn("gpu start gpu gpu-a");
+    let asked = request(0, json!("all")).to_string();
+    start
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(asked.as_bytes())
+        .unwrap();
+    // It has to be seen waiting for the lock: the kernel lists who waits behind an arrow.
+    let waits = |id: u32| {
+        fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .any(|line| {
+                let words: Vec<_> = line.split_whitespace().collect();
+                words.get(1) == Some(&"->") && words.get(5) == Some(&id.to_string().as_str())
+            })
+    };
+    while !waits(start.id()) {
+        assert!(
+            start.try_wait().unwrap().is_none(),
+            "it did not wait for the lock"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        !lab.calls()
+            .iter()
+            .any(|call| call.starts_with("systemd-run"))
+    );
+    drop(lock);
+    assert!(start.wait_with_output().unwrap().status.success());
+    assert_eq!(lab.json("gpu state gpu gpu-a", "")["state"], "running");
+}
+
+#[test]
+fn a_stop_that_leaves_the_service_running_says_so_and_keeps_its_claim() {
+    let lab = Lab::published();
+    lab.ok("gpu start gpu gpu-a", &request(0, json!("all")).to_string());
+    lab.stub(
+        "systemctl",
+        "[ \"$1\" = show ] && { echo LoadState=loaded; echo ActiveState=deactivating; }; exit 0\n",
+    );
+    assert!(
+        lab.refusal("gpu stop gpu gpu-a", "")
+            .contains("still running")
+    );
+    assert!(lab.run_folder("gpu-a").join("claim.json").exists());
+    assert_eq!(lab.json("gpu probe", "")["cards"][1]["heldBy"], "gpu-a");
+}
+
+#[test]
+fn a_crun_that_would_end_every_start_at_the_hooks_is_refused_before_it_runs() {
+    let lab = Lab::published();
+    let crun = |answer: &str| {
+        let text = format!("#!/bin/sh\necho '{answer}'\n");
+        gpu_host::put(&lab.at("host"), "/usr/bin/crun", &text, 0o755);
+    };
+    for (answer, why) in [
+        (
+            "crun version 1.21",
+            "crun 1.21 is too old: a GPU service needs 1.26 or newer",
+        ),
+        ("crun version 1.25.1", "crun 1.25 is too old"),
+        ("crun version 0.27", "crun 0.27 is too old"),
+        ("runc version 1.3.0", "does not say its version"),
+        ("", "does not say its version"),
+    ] {
+        crun(answer);
+        let refusal = lab.refusal("gpu start gpu gpu-a", &request(0, json!(1)).to_string());
+        assert!(refusal.contains(why), "{answer}: {refusal}");
+        let probe = lab.json("gpu probe", "");
+        assert_eq!(probe["ready"], false, "{answer}");
+        assert!(probe["missing"].to_string().contains(why), "{probe}");
+    }
+    for answer in [
+        "crun version 1.26",
+        "crun version 1.31.0.0.4-1a2b",
+        "crun version 2.0",
+    ] {
+        crun(answer);
+        assert_eq!(lab.json("gpu probe", "")["ready"], true, "{answer}");
+    }
 }
 
 #[test]
@@ -509,6 +665,21 @@ fn only_an_image_no_service_holds_is_pruned() {
     let store = lab.at("store/.gpu/images");
     let left = |letter: &str| store.join(named(letter)).exists();
     assert_eq!((left("a"), left("b")), (true, false));
+    // A copy that was killed is deleted, by a removal or by the next copy. One whose process lives is not.
+    let mut gone = Command::new("/bin/true").spawn().unwrap();
+    gone.wait().unwrap();
+    let part = |process: u32| store.join(format!(".{}.{process}.part", named("c")));
+    for clear in [
+        "gpu prune".to_string(),
+        format!("gpu publish {}", named("a")),
+    ] {
+        for process in [gone.id(), std::process::id()] {
+            fs::write(part(process), "half").unwrap();
+        }
+        lab.ok(&clear, "");
+        assert!(!part(gone.id()).exists(), "{clear}");
+        assert!(part(std::process::id()).exists(), "{clear}");
+    }
     assert_eq!(fs::metadata(&store).unwrap().mode() & 0o777, 0o700);
     assert!(
         lab.refusal(&format!("gpu publish {}", named("d")), "")

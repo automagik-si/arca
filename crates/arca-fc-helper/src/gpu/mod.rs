@@ -38,9 +38,13 @@ pub const IDS: u32 = POOL_USERS / SLOTS;
 /// Holds one folder per service that is running or was: in memory, so a request's secrets never reach a disk.
 const RUNS: &str = "/run/arca-gpu";
 const CRUN: &str = "/usr/bin/crun";
+/// The oldest `crun` that can start a GPU service. An older one makes the container's root read-only before it runs the
+/// `createContainer` hooks, so NVIDIA's hooks cannot write the driver's links and every start ends there
+/// (containers/crun#1924, fixed by #1925 in 1.26). The root stays read-only; the runtime has to be new enough.
+const CRUN_NEEDED: (u32, u32) = (1, 26);
 const DRIVER_CARDS: &str = "/proc/driver/nvidia/gpus";
-/// The largest root image `gpu publish` takes.
-const MAX_IMAGE: u64 = 64 << 30;
+/// The largest root image `gpu publish` takes: Arca's own limit for a GPU image, with room for the file system.
+const MAX_IMAGE: u64 = 48 << 30;
 const MAX_LOG_LINES: u32 = 1000;
 const MAX_LOG_BYTES: usize = 1 << 20;
 
@@ -227,6 +231,36 @@ impl Host {
         Ok(real)
     }
 
+    /// Refuses a `crun` that is too old, or that does not say how old it is.
+    fn crun(&self) -> Result<PathBuf, String> {
+        let program = self.program(CRUN, "container runtime")?;
+        // A test's program was written a moment ago: read by a shell, it cannot be "busy".
+        let mut command = if self.fake {
+            let mut shell = std::process::Command::new("/bin/sh");
+            shell.arg(&program);
+            shell
+        } else {
+            std::process::Command::new(&program)
+        };
+        let output = command
+            .arg("--version")
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("{CRUN}: {error}"))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (major, minor) = CRUN_NEEDED;
+        match crun_version(&text) {
+            Some(version) if version >= CRUN_NEEDED => Ok(program),
+            Some((is, at)) => Err(format!(
+                "crun {is}.{at} is too old: a GPU service needs {major}.{minor} or newer, because an older one makes the root read-only before the NVIDIA hooks have written to it"
+            )),
+            None => Err(format!(
+                "{CRUN} does not say its version: a GPU service needs crun {major}.{minor} or newer"
+            )),
+        }
+    }
+
     fn device(&self, path: &str) -> Result<Device, String> {
         use std::os::unix::fs::FileTypeExt as _;
         let at = self.path(path);
@@ -279,6 +313,13 @@ impl Host {
             crate::chown(path, uid, gid)
         }
     }
+}
+
+/// The version in the first line of `crun --version`, such as `crun version 1.26` or `crun version 1.27.1-dirty`.
+fn crun_version(text: &str) -> Option<(u32, u32)> {
+    let version = text.lines().next()?.strip_prefix("crun version ")?;
+    let mut parts = version.split(|c: char| !c.is_ascii_digit());
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 /// A card as the driver lists it.
@@ -338,10 +379,7 @@ impl Ready {
         let mut missing = Vec::new();
         let mut keep = |why: String| missing.push(why);
         let cards = driver_cards(host).map_err(&mut keep).ok();
-        let crun = host
-            .program(CRUN, "container runtime")
-            .map_err(&mut keep)
-            .ok();
+        let crun = host.crun().map_err(&mut keep).ok();
         let hook = host
             .program(cdi::CDI_HOOK, "NVIDIA container hook")
             .map_err(&mut keep)
@@ -587,10 +625,51 @@ fn image_store(settings: &Settings, make: bool) -> Result<PathBuf, String> {
     Ok(store)
 }
 
+/// The name of a copy under way: the image's, and the process that writes it.
+fn part(image: &str, process: u32) -> String {
+    format!(".{image}.{process}.part")
+}
+
+/// Whether `name` is a copy whose process is gone: it was killed, and nobody will finish or delete the file.
+fn abandoned(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".part"))
+        .and_then(|name| name.rsplit_once('.'))
+        .filter(|(image, _)| WorkloadImage::parse(image).is_ok())
+        .and_then(|(_, process)| rustix::process::Pid::from_raw(process.parse().ok()?))
+        .is_some_and(|process| {
+            rustix::process::test_kill_process(process) == Err(rustix::io::Errno::SRCH)
+        })
+}
+
+/// Deletes the files of the store that `stale` names. The caller holds the lock.
+fn sweep(store: &Path, stale: impl Fn(&str) -> bool) -> Result<(), String> {
+    for file in fs::read_dir(store).map_err(|error| error.to_string())? {
+        let file = file.map_err(|error| error.to_string())?;
+        let name = file.file_name().to_string_lossy().into_owned();
+        if stale(&name) {
+            fs::remove_file(file.path()).map_err(|error| format!("{name}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies an image that is neither empty nor larger than `most`.
+fn copy_image(from: impl io::Read, to: &mut impl io::Write, most: u64) -> Result<(), String> {
+    match io::copy(&mut from.take(most + 1), to) {
+        Ok(bytes) if bytes == 0 || bytes > most => Err("invalid image size".into()),
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn publish(settings: &Settings, image: &WorkloadImage) -> Result<String, String> {
     let store = {
         let _lock = start_lock(settings)?;
-        image_store(settings, true)?
+        let store = image_store(settings, true)?;
+        // Before this copy takes its own room on the disk.
+        sweep(&store, abandoned)?;
+        store
     };
     let path = store.join(image.name());
     if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() != 0) {
@@ -598,21 +677,15 @@ fn publish(settings: &Settings, image: &WorkloadImage) -> Result<String, String>
     }
     // A model server's image takes minutes to copy: not under the lock every microVM start needs. The temporary name is
     // this process's own.
-    let temporary = store.join(format!(".{}.{}.part", image.name(), std::process::id()));
+    let temporary = store.join(part(image.name(), std::process::id()));
     staged(&temporary, &path, |file| {
-        let bytes = io::copy(&mut io::stdin().lock().take(MAX_IMAGE + 1), &mut &*file)
-            .map_err(|error| error.to_string())?;
-        if bytes == 0 || bytes > MAX_IMAGE {
-            return Err("invalid image size".into());
-        }
-        Ok(())
+        copy_image(io::stdin().lock(), &mut &*file, MAX_IMAGE)
     })
 }
 
 fn prune(settings: &Settings, host: &Host) -> Result<String, String> {
     let _lock = start_lock(settings)?;
-    let store = images(settings);
-    if !store.exists() {
+    if !images(settings).exists() {
         return Ok(String::new());
     }
     let store = image_store(settings, false)?;
@@ -620,14 +693,9 @@ fn prune(settings: &Settings, host: &Host) -> Result<String, String> {
         .into_values()
         .map(|claim| claim.image)
         .collect();
-    for file in fs::read_dir(&store).map_err(|error| error.to_string())? {
-        let file = file.map_err(|error| error.to_string())?;
-        let name = file.file_name().to_string_lossy().into_owned();
-        // A name that is no image's is a copy under way.
-        if WorkloadImage::parse(&name).is_ok() && !used.contains(&name) {
-            fs::remove_file(file.path()).map_err(|error| format!("{name}: {error}"))?;
-        }
-    }
+    sweep(&store, |name| {
+        abandoned(name) || (WorkloadImage::parse(name).is_ok() && !used.contains(name))
+    })?;
     Ok(String::new())
 }
 
@@ -811,7 +879,9 @@ fn start_unit(
         "TasksMax=16384",
         "LimitNOFILE=1048576",
         "LimitCORE=0",
-        "Restart=on-failure",
+        // A service is meant to run until it is stopped. A server killed under a wrapper script ends its unit with
+        // success, so how the program ended says nothing.
+        "Restart=always",
         "RestartSec=5",
         "StartLimitIntervalSec=600",
         "StartLimitBurst=5",

@@ -3,7 +3,7 @@
 
 use super::workload_handlers::{INCUS_CREATE_ONLY, base, caller_allowed, gate, put};
 use super::*;
-use crate::gpu_services::{GpuServices, Started};
+use crate::gpu_services::{GpuServices, Ready, Started, Turn};
 use crate::service::{self, Runtime, ServiceConfig, TemplateContent};
 
 /// What every owner's card and every status of a GPU service says.
@@ -236,7 +236,7 @@ pub(crate) fn power(
     };
     let verb = action.as_str();
     caller_allowed(verb, args, caller)?;
-    let _turn = node.turn(&seen).map_err(service_refused)?;
+    let mut turn = node.turn(&seen).map_err(service_refused)?;
     let mut record = current(kernel, &seen)?;
     let kind = verb.strip_prefix("instance_").expect("instance action");
     let answer = |record: &ServiceConfig, changed: bool, message: &str| {
@@ -246,14 +246,17 @@ pub(crate) fn power(
             "changed": changed, "message": format!("GPU service {message}"),
         })
     };
-    if action != ActionKind::InstanceStop {
-        // Before anything stops: a node that lost its driver or its CDI spec keeps what still runs.
-        record
-            .ensure_not_removing()
-            .map_err(String::from)
-            .and_then(|()| node.ready())
-            .map_err(service_refused)?;
+    if action == ActionKind::InstanceStop {
+        gate(&mut *lock(kernel)?, verb, args)?;
+        record.start = false;
+        save(kernel, &record, now)?;
+        node.stop(&record).map_err(|why| {
+            turn.unsettled = true;
+            service_refused(why)
+        })?;
+        return Ok(Some(answer(&record, true, "stopped; its cards are free")));
     }
+    record.ensure_not_removing().map_err(service_refused)?;
     if action == ActionKind::InstanceStart {
         if node.runs(&record).map_err(service_refused)? {
             if !record.start {
@@ -262,20 +265,60 @@ pub(crate) fn power(
             }
             return Ok(Some(answer(&record, false, "already runs")));
         }
-    } else {
+        GpuServices::asked(&record)
+            .and_then(|gpu| node.could_start(gpu.nvidia))
+            .map_err(service_refused)?;
+    } else if !args["approval"].as_str().is_some_and(|grant| {
+        lock(kernel).is_ok_and(|kernel| kernel.holds_action_grant(verb, args, grant))
+    }) {
+        return Err(import_not_approved());
+    }
+    // Before anything stops or an approval is spent: a node that lost its driver, its CDI spec or its registry keeps
+    // what still runs.
+    let ready = node.prepare(&record).map_err(service_refused)?;
+    if action == ActionKind::InstanceRestart {
         gate(&mut *lock(kernel)?, verb, args)?;
-        record.start = false;
-        save(kernel, &record, now)?;
-        node.stop(&record).map_err(service_refused)?;
+        node.stop(&record).map_err(|why| {
+            turn.unsettled = record.start;
+            service_refused(why)
+        })?;
     }
-    let mut message = "stopped; its cards are free";
-    if action != ActionKind::InstanceStop {
-        let started = node.start(&record).map_err(service_refused)?;
-        record.start = true;
-        save(kernel, &record, now)?;
-        message = started_words(&started);
+    let started = launch(kernel, &node, &mut turn, &mut record, &ready, now)?;
+    let started = started.map_err(service_refused)?;
+    Ok(Some(answer(&record, true, started_words(&started))))
+}
+
+/// Runs a service that is ready. It is recorded as one that should run before its program starts, so an Arca that ends
+/// while a model loads leaves it to the next one. A first start that fails leaves it recorded stopped. One that was
+/// meant to run stays so, and the node tries again by itself.
+fn launch(
+    kernel: &Mutex<Kernel>,
+    node: &GpuServices,
+    turn: &mut Turn,
+    record: &mut ServiceConfig,
+    ready: &Ready,
+    now: u64,
+) -> Result<Result<Started, String>, CallError> {
+    let meant_to_run = std::mem::replace(&mut record.start, true);
+    // Until this is over, whatever ends it early leaves something to look at.
+    turn.unsettled = true;
+    save(kernel, record, now)?;
+    let started = node.launch(record, ready);
+    match started {
+        Err(why) if meant_to_run => Ok(Err(format!(
+            "{why}. It is still meant to run: Arca tries again by itself until instance_stop"
+        ))),
+        Err(why) => {
+            record.start = false;
+            save(kernel, record, now)?;
+            turn.unsettled = false;
+            Ok(Err(why))
+        }
+        Ok(started) => {
+            turn.unsettled = false;
+            Ok(Ok(started))
+        }
     }
-    Ok(Some(answer(&record, true, message)))
 }
 
 fn started_words(started: &Started) -> &'static str {
@@ -440,7 +483,7 @@ impl ServiceHandler {
             // Before the owner's grant is spent: a node that cannot run the service leaves the approval usable.
             node.could_start(count).map_err(service_refused)?;
         }
-        let (mut record, _turn) = {
+        let (mut record, mut turn) = {
             let _write = self.writes.lock().map_err(|_| internal())?;
             let mut kernel = lock(&self.kernel)?;
             let record = record(Some(node), args, content, kernel.entries(), now)?;
@@ -464,15 +507,13 @@ impl ServiceHandler {
         } else if !missing.is_empty() {
             Some(format!("it needs the secret {}", missing.join(", ")))
         } else {
-            match node.start(&record) {
-                Ok(_) => {
-                    record.start = true;
-                    save(&self.kernel, &record, now)?;
-                    None
-                }
-                Err(why) => Some(format!("it did not start: {why}")),
-            }
+            let started = match node.prepare(&record) {
+                Ok(ready) => launch(&self.kernel, node, &mut turn, &mut record, &ready, now)?,
+                Err(why) => Err(why),
+            };
+            started.err().map(|why| format!("it did not start: {why}"))
         };
+        drop(turn);
         let mut view = view(node, &record);
         if let Some(why) = stopped_because {
             view["stoppedBecause"] = json!(why.chars().take(4096).collect::<String>());

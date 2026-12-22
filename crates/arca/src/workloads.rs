@@ -44,9 +44,16 @@ pub(crate) type ImageSource = Arc<dyn Fn(String, PathBuf, Instant) -> ImageBuild
 pub(crate) fn registry_images() -> ImageSource {
     Arc::new(|reference, dir, deadline| {
         Box::pin(async move {
-            crate::oci_image::build_registry_workload(&reference, platform(), dir, deadline)
-                .await
-                .map_err(|err| err.0)
+            let builder = arca_mvm_engine::image::FilesystemBuilder::default();
+            crate::oci_image::build_registry_workload(
+                &reference,
+                platform(),
+                dir,
+                builder,
+                deadline,
+            )
+            .await
+            .map_err(|err| err.0)
         })
     })
 }
@@ -1482,7 +1489,7 @@ impl Activator for Activate {
     }
 }
 
-fn platform() -> Platform<'static> {
+pub(crate) fn platform() -> Platform<'static> {
     Platform {
         os: "linux",
         architecture: if cfg!(target_arch = "aarch64") {

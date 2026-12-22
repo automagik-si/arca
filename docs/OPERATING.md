@@ -9308,8 +9308,10 @@ On a node without Incus, a service can use the node's NVIDIA cards from a contai
 installs `crun`. The root helper, `arca-fc-helper gpu`, reads the driver's CDI spec, builds the container's OCI
 configuration, and runs it with `crun` in a systemd unit of its own.
 
-**No real card has run this yet.** The tests use a synthetic CDI spec, device files and stub programs. Until the
-[proof on a machine with cards](#proof-on-a-machine-with-cards) is done, treat it as unproven.
+**No real card has run this yet.** The tests use a synthetic CDI spec, device files and stub programs. Arca's own verbs
+and the helper have also run in a disposable Debian 13 virtual machine with a real `crun`, systemd and NVIDIA's own hook
+program, but with a made-up driver. Until the [proof on a machine with cards](#proof-on-a-machine-with-cards) is done,
+treat it as unproven.
 
 What it is, and what it is not:
 
@@ -9320,8 +9322,15 @@ What it is, and what it is not:
 - **Whole cards.** Two services never share a card. A card another program computes on is not taken.
 - `service_update`, `service_reconfigure`, routes and links are refused for these services for now. To change one, remove
   it and create it again. **Removing it deletes its data volume.**
-- An image may hold 4 GiB unpacked, the limit every app image has. Keep models, and a large Python environment, on the
-  data volume.
+- An image may unpack to 40 GiB, and to a third of what the node's disk has free after 10 GiB are kept back: its layers,
+  the merged archive and the image made from them are on the disk at once. Two copies stay, Arca's and root's. Published
+  servers measured in December 2026 unpack to 4 GiB (`llama.cpp`), 5 GiB (`ollama`), 16 GiB (`vllm`) and 31 GiB
+  (`sglang`). Keep models on the data volume.
+- The fetch of an image may take two hours. No other change of that service runs meanwhile. Unpacking was measured at
+  about 30 MB/s, so `sglang` would take some 18 minutes after its download.
+- **A model reaches the volume in one way: the service downloads it itself, over HTTPS.** Point the server's download
+  folder at the volume, such as `--download-dir /data` or `"HF_HOME": "/data"`, and give a token as a secret. There is
+  no command to copy a file in, and a new volume starts empty.
 
 ### What the node needs
 
@@ -9330,8 +9339,14 @@ What it is, and what it is not:
 | the NVIDIA driver, with its `uvm` module | `/proc/driver/nvidia`, `/dev/nvidiactl`, `/dev/nvidia-uvm` |
 | a CDI spec, as JSON | `/run/cdi/nvidia.json` |
 | the CDI hook of the NVIDIA container toolkit | `/usr/bin/nvidia-cdi-hook` |
-| `crun` | `/usr/bin/crun` |
+| `crun` **1.26 or newer** | `/usr/bin/crun` |
 | `arca-fc-helper` of this release or newer | as for the Firecracker pools |
+
+The version of `crun` matters. An older one makes the container's root read-only before it runs the NVIDIA hooks, which
+then cannot write the driver's links, so every start fails ([containers/crun#1924](https://github.com/containers/crun/issues/1924),
+[nvidia-container-toolkit#2131](https://github.com/NVIDIA/nvidia-container-toolkit/issues/2131)). Debian 13 ships 1.21,
+which the node refuses with that reason. 1.26, 1.27.1, 1.31 and 1.32 were tried. Install the newest, since later releases
+fix security faults too. The root stays read-only whatever the version.
 
 The spec is JSON, because the program that reads it runs as root and already has a JSON parser. `nvidia-ctk` picks the
 format from the file's extension: `nvidia-ctk cdi generate --output=/run/cdi/nvidia.json`.
@@ -9377,15 +9392,23 @@ memory limit. A key a GPU service cannot honour is refused, not ignored.
 `service_create`, `service_status`, `service_logs`, `service_secret_set`, `service_remove`, `service_list`,
 `instance_start`, `instance_stop` and `instance_restart` work as for other services. A start waits three minutes for the
 health check. A program that still loads after that is left running and its state is `starting`. A program that ends is
-stopped, and the refusal carries its last lines without its secrets.
+stopped, and the refusal carries its last lines without its secrets. A stop asks the program to end and kills it after 30
+seconds.
 
-A start is refused, with every reason, when the node has no card, no CDI spec, no hook or no `crun`, or when the cards are
-taken. If `nvidia-smi` cannot say who uses the cards, the start is refused too. A refusal before the create leaves the
-owner's approval usable.
+A start is refused, with every reason, when the node has no card, no CDI spec, no hook or no usable `crun`, or when the
+cards are taken. If `nvidia-smi` cannot say who uses the cards, the start is refused too. A refusal before the create
+leaves the owner's approval usable.
+
+The registry is asked once for each pinned digest. The node keeps the image until the last service that holds it is
+removed, so a stop, a start or a restart works with the registry down. A restart fetches and checks everything before it
+stops what runs. If that fails, the service goes on running and the approval stays usable.
 
 The service's systemd unit does not stop with Arca. `systemctl list-units 'arca-gpu-*'` shows it, and its name ends in the
-service's stable ID. When Arca starts, it leaves a running service alone, starts one that should run and does not, and
-stops one that should not run. If a program fails, systemd starts it again, at most five times in ten minutes.
+service's stable ID. When Arca starts, it leaves a running service alone, also one whose model is still loading. It starts
+one that should run and does not, and stops one that should not run. What fails is tried again after 15 seconds, then
+after twice as long each time, up to 10 minutes, for as long as the service should run. The same holds for a restart that
+fails. The first start of a new service is not tried again. If a program ends later, however it ends, systemd starts it again, at
+most five times in ten minutes. After that it stays `failed` until `instance_start` or the next start of Arca.
 
 With `fleet.enabled`, the node advertises `oci.gpu.nvidia` and its cards while all the parts above are present and
 `nvidia-smi` answers. It looks once a minute.
@@ -9405,27 +9428,74 @@ The CDI spec and the image are untrusted input to the helper:
 - Display, modesetting and management devices and sockets are left out. This is compute only.
 - The image is mounted read-only, without devices or set-user-ID programs.
 
+**An accepted risk: the host's kernel reads an image that Arca made.** Arca runs without root. It checks the image's
+digest, unpacks it and makes the EROFS file, and the root helper mounts that file without checking what is in it. Someone
+who had already taken over the Arca process could hand the helper a crafted file and attack the kernel's file system code.
+The same file of a Firecracker app is read by the guest's kernel, not the host's. To close this, the helper would have to
+fetch, unpack and build the image itself, as root or in a sandbox of its own, which is a change of its own size. The data
+volume is not part of this: the helper makes it, and only the running service writes to it.
+
 ### Proof on a machine with cards
 
-Do these in order and keep each output. Stop at the first that differs.
+Arca OS 2 has no shell and no SSH. Every step here is a verb of Arca, and what a service prints is read with
+`service_logs`. Do the steps in order and keep each answer. Stop at the first that differs.
 
-1. On any Linux machine with the helper installed, `crun`, systemd and no card, run `arca-fc-helper gpu probe` as root. It
-   says `"ready":false` and names the driver as missing.
-2. On the machine with the cards, `nvidia-ctk cdi generate --output=/run/cdi/nvidia.json`, then
-   `arca-fc-helper gpu probe` as root. It says `"ready":true` and lists every card with `"heldBy":null`.
-3. From any glibc image, create a service whose entrypoint is `["/usr/bin/nvidia-smi", "-L"]`, with `"nvidia": 1` and no
-   `health`. The program ends at once, so the answer says it did not start, and its last lines (or `service_logs`) name
-   exactly one card. This also proves the user namespace: a driver that refuses it prints an NVML error here.
-4. Create a model server with a small model on its data volume. `service_status` goes from `starting` to `running`. Ask it
-   for one short answer at `http://<its ipv4>:<port>` from the node, and see its process in `nvidia-smi` on the host.
-5. On the host as root, take the server's process ID from `nvidia-smi`. `/proc/<pid>/status` shows
-   `CapEff: 0000000000000000`, `NoNewPrivs: 1` and `Seccomp: 2`, `/proc/<pid>/uid_map` maps its user 0 to a host user that
-   is not 0, and `/proc/<pid>/root/dev` holds only its own `/dev/nvidia<N>`.
-6. Ask for more cards than are free. The refusal names the holder.
-7. Restart Arca. The unit's start time (`systemctl show <unit> -p ActiveEnterTimestamp`) has not changed, and the model
-   still answers.
-8. Reboot the machine. The service comes back by itself and answers, with its data still on the volume.
-9. `instance_stop`, then `nvidia-smi` on the host: no process, and the card's memory is free.
+Until routes exist for these services, only the node itself can reach one, so a service asks itself. **Steps 3 to 9 need an
+image with a shell.** No image has to be built for that: NVIDIA's base image `nvcr.io/nvidia/cuda` (0.2 GiB) has `bash`, and
+the `llama.cpp` server image has `bash` and `curl`.
+
+Make the template `look` from the first one, with `"nvidia": 1`, a `data` volume of 1 GiB at `/data`, and no `health` or
+`ports`. Its digest is `sha256:c87e78933f4c16e3272123bf2f75537306596d0fbaa395a29696a22786e5ee0e` (tag
+`12.6.3-base-ubuntu24.04`). Its `env` is `ASK`, a list of `<address>:<port>` that must be out of reach: the host's side of
+the service's own link (`10.219.0.1:22` for the first service), the node's LAN address, and the router's. Its `entrypoint` is
+`["/bin/bash", "-c", "<this script>"]`:
+
+```bash
+t() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null && echo "$1 $2 OPEN" || echo "$1 $2 closed"; }
+nvidia-smi -L
+nvidia-smi --query-gpu=memory.used --format=csv
+ls /dev | grep nvidia
+grep -E '^(CapEff|NoNewPrivs|Seccomp):' /proc/self/status
+cat /proc/self/uid_map
+touch /x
+t 1.1.1.1 443
+for at in $ASK; do t ${at%:*} ${at#*:}; done
+cat /data/runs; date >> /data/runs
+echo LOOKED
+sleep 60
+[ -e /data/failed ] || { touch /data/failed; exit 1; }
+sleep infinity
+```
+
+1. On a node that lacks a part, `service_create` is refused with that reason, and the approval stays usable. On Arca OS 2
+   with Debian's own `crun` this is the expected first answer: `crun 1.21 is too old`.
+2. With every part present, propose `service_create` of `look`. The owner's card has the `NVIDIA cards` row. After the
+   approval, `service_status` is `running` and names one card.
+3. `service_logs` names exactly one card, and one `nvidia<N>` beside `nvidiactl` and the `uvm` nodes. This also proves the
+   user namespace: a driver that refuses it prints an NVML error here. `CapEff` is all zeros, `NoNewPrivs` is 1,
+   `Seccomp` is 2, the second number of the user map is not 0, and `touch` finds a read-only file system.
+4. In the same output `1.1.1.1 443` is `OPEN` and every address of `ASK` is `closed`.
+5. After a minute the script ends itself with a failure, once. systemd starts it again: `service_logs` has a second `LOOKED`
+   after the date the first run left on the volume, and `service_status` is `running` again. To kill a server from outside
+   takes a shell on the host, so on Arca OS 2 this step is the nearest there is. The virtual machine did the real thing.
+6. Create a second service from `look`. It names the other card. A third is refused, and the refusal names both holders.
+   Stop both, and create one from a copy of the template with `"nvidia": "all"`: it names every card.
+7. Create a model server with a **small** model. For the image `ghcr.io/ggml-org/llama.cpp` (tag `server-cuda`), with
+   `"env": {"LLAMA_CACHE": "/data"}` and `"health": {"port": 8000, "httpPath": "/health"}`, the script is below.
+   `service_status` goes from `starting` to `running`. `service_logs` shows the download, the layers put on the card, the
+   answer, and the card's memory in use. While it runs, a `look` on the other card with its address and port 8000 in `ASK` finds it `closed`.
+
+   ```bash
+   /app/llama-server --host 0.0.0.0 --port 8000 -ngl 99 --hf-repo <repository> --hf-file <file> &
+   until curl -sf localhost:8000/health; do sleep 1; done
+   curl -s localhost:8000/completion -d '{"prompt": "Once upon a time", "n_predict": 16}'
+   nvidia-smi
+   wait
+   ```
+8. Let Arca update itself, which restarts it. `service_logs` of the model server has no second start. Then restart the
+   machine with its power button. The service comes back by itself and answers, and its log shows no second download.
+9. `instance_stop` the model server and start `look`. Its card's memory in use is back to a few MiB. Then `service_remove`
+   `look`, and create it again under the same name: its log has no date of an earlier run, so its volume went with it.
 
 ## A registry that asks for a credential
 

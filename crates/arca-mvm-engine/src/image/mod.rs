@@ -10,6 +10,7 @@ mod pull;
 mod tar;
 
 pub use erofs::FilesystemBuilder;
+pub use flatten::Limits;
 pub use pull::{ImageConfig, LayerSource, Platform, image_config};
 
 use std::path::{Path, PathBuf};

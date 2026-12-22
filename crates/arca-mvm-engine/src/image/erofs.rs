@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use rustix::fs::{FlockOperation, flock};
 
-use super::flatten::Archive;
+use super::flatten::{Archive, Limits};
 use super::pull::{self, LayerSource, Platform};
 use super::{BuiltImage, ImageBuilder, ImageFormat};
 use crate::LaunchError;
@@ -22,6 +22,7 @@ pub struct FilesystemBuilder {
     pub prefer_erofs: bool,
     pub mkfs_erofs: PathBuf,
     pub mksquashfs: PathBuf,
+    pub limits: Limits,
 }
 
 impl Default for FilesystemBuilder {
@@ -30,6 +31,7 @@ impl Default for FilesystemBuilder {
             prefer_erofs: true,
             mkfs_erofs: "mkfs.erofs".into(),
             mksquashfs: "mksquashfs".into(),
+            limits: Limits::default(),
         }
     }
 }
@@ -76,6 +78,8 @@ impl FilesystemBuilder {
                 .arg(output)
                 .arg(tar)
                 .stdin(Stdio::null())
+                // It names every file it adds: a large image would fill Arca's log.
+                .stdout(Stdio::null())
                 .env_remove("SOURCE_DATE_EPOCH")
                 .status()
             {
@@ -168,10 +172,10 @@ impl ImageBuilder for FilesystemBuilder {
             }
         }
         let staging = Staging::new(images_dir)?;
-        let layers = pull::layers(source, &descriptors, &staging.0)?;
+        let layers = pull::layers(source, &descriptors, &staging.0, self.limits.bytes)?;
         let tar = staging.0.join("root.tar");
         let output = staging.0.join("image");
-        let archive = Archive::read(&layers).map_err(io_error)?;
+        let archive = Archive::with_limits(&layers, self.limits).map_err(io_error)?;
         let format = self.mkfs(&archive, &tar, &output)?;
         let path = name(format);
         let metadata = fs::symlink_metadata(&output).map_err(io_error)?;

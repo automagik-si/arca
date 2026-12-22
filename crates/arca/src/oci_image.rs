@@ -40,15 +40,10 @@ pub(crate) async fn build_registry_workload(
     reference: &str,
     platform: Platform<'_>,
     images_dir: PathBuf,
+    builder: FilesystemBuilder,
     deadline: Instant,
 ) -> Result<(BuiltImage, ImageConfig), LaunchError> {
-    let build = build_registry(
-        reference,
-        platform,
-        images_dir,
-        FilesystemBuilder::default(),
-        Some(deadline),
-    );
+    let build = build_registry(reference, platform, images_dir, builder, Some(deadline));
     let (image, config) = tokio::time::timeout_at(deadline.into(), build)
         .await
         .map_err(|_| registry_error("activation deadline expired"))??;
@@ -344,7 +339,9 @@ impl Registry {
                 .client
                 .get(url.clone())
                 .header(header::ACCEPT, accept)
-                .timeout(self.timeout(Duration::from_secs(600))?);
+                // One layer of a model server can be most of its image: the build's own deadline, when it has one, is
+                // what ends a slow download.
+                .timeout(self.timeout(Duration::from_secs(2 * 3600))?);
             Ok(match token {
                 Some(token) => request.bearer_auth(token),
                 None => request,
@@ -720,6 +717,31 @@ mod tests {
         let meta2 = fs::symlink_metadata(&second.path).unwrap();
         assert_eq!(meta2.ino(), meta1.ino());
         assert_eq!(meta2.modified().unwrap(), meta1.modified().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_image_that_unpacks_to_more_than_the_builders_limit_is_refused() {
+        let temp = TempDir::new("local-oci-limit");
+        let layout = temp.0.join("layout");
+        init_layout(&layout);
+        let (manifest_digest, _, _, _) =
+            write_image(&layout, "1000:1000", "/bin/app", "hello.txt", b"hello");
+        let reference = format!("registry.invalid/org/app@{manifest_digest}");
+        let build = async |bytes| {
+            let mut builder = squashfs_builder(&temp.0);
+            builder.limits.bytes = bytes;
+            let images = temp.0.join("images");
+            build_local(&layout, &reference, LINUX_AMD64, images, builder, false).await
+        };
+        // Before its layers are on the disk, not when they are merged.
+        let refused = build(100).await.unwrap_err();
+        assert!(
+            refused.0.contains("OCI layer exceeds byte limit"),
+            "{refused}"
+        );
+        // Nothing of it stays on the disk.
+        assert_eq!(fs::read_dir(temp.0.join("images")).unwrap().count(), 0);
+        build(1 << 20).await.unwrap();
     }
 
     #[tokio::test]

@@ -3,10 +3,10 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{flatten::MAX_TAR_BYTES, gzip};
+use super::gzip;
 use crate::LaunchError;
 
 const MAX_MANIFEST: u64 = 4 << 20;
@@ -161,7 +161,7 @@ pub(super) fn descriptors(
     Ok((manifest, document.layers.expect("resolved image manifest")))
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct ImageConfig {
     pub entrypoint: Option<Vec<String>>,
@@ -300,16 +300,17 @@ pub(super) fn layers(
     source: &dyn LayerSource,
     layers: &[Descriptor],
     staging: &Path,
+    max_bytes: u64,
 ) -> Result<Vec<PathBuf>, LaunchError> {
     let mut paths = Vec::with_capacity(layers.len());
-    let mut remaining = MAX_TAR_BYTES;
+    let mut remaining = max_bytes;
     for (index, layer) in layers.iter().enumerate() {
         let tar = staging.join(format!("layer-{index}.tar"));
         let encoding = encoding(&layer.media_type)?;
         let max_blob = if matches!(encoding, Encoding::Tar) {
             remaining
         } else {
-            MAX_TAR_BYTES
+            max_bytes
         };
         if layer.size > max_blob {
             return Err(LaunchError("OCI layer exceeds byte limit".into()));

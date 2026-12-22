@@ -56,6 +56,11 @@ pub fn make(root: &Path) {
     }
     put(root, "/usr/bin/nvidia-smi", "#!/bin/sh\n", 0o755);
     put(root, "/usr/bin/nvidia-cdi-hook", "#!/bin/sh\n", 0o755);
-    put(root, "/usr/bin/crun", "#!/bin/sh\n", 0o755);
+    put(
+        root,
+        "/usr/bin/crun",
+        "#!/bin/sh\necho crun version 1.26\n",
+        0o755,
+    );
     put(root, "/run/cdi/nvidia.json", CDI, 0o644);
 }

@@ -136,6 +136,8 @@ struct Rig {
     key: test_passkey::SoftPasskey,
     cards: Arc<Cards>,
     healthy: Arc<AtomicBool>,
+    /// The service's state and its recorded wish, at each fetch of an image and each look at a health check.
+    witness: Arc<Mutex<Vec<(&'static str, bool)>>>,
 }
 
 fn start_args() -> Value {
@@ -199,8 +201,17 @@ fn card(minor: u32) -> Value {
 
 /// The node on `scratch`'s state directory, as a start of Arca opens it.
 fn open(scratch: Scratch) -> Rig {
+    open_with(scratch, None)
+}
+
+/// With `real`, the command of a real root helper, only the driver's own tool is stood in for.
+fn open_with(scratch: Scratch, real: Option<&[&str]>) -> Rig {
     let dir = scratch.0.clone();
-    let cfg = Arc::new(serde_json::from_value::<NodeConfig>(node_config(&dir)).unwrap());
+    let mut cfg = node_config(&dir);
+    if let Some(helper) = real {
+        cfg["gpuServices"]["helper"] = json!(helper);
+    }
+    let cfg = Arc::new(serde_json::from_value::<NodeConfig>(cfg).unwrap());
     let key = test_passkey::SoftPasskey::from_seed(3);
     let lines = parse_passkeys(key.line(ARCA_NAMESPACE).as_bytes()).unwrap();
     let counts = FileSignCounts::open(&dir.join("passkey-counts")).unwrap();
@@ -227,20 +238,45 @@ fn open(scratch: Scratch) -> Rig {
     .unwrap();
     let kernel = Arc::new(Mutex::new(kernel));
     let (cards, healthy) = (Arc::new(Cards::default()), Arc::new(AtomicBool::new(true)));
+    let witness = Arc::new(Mutex::new(Vec::new()));
+    // What the owner would see, and what the next start of Arca would find, in the middle of a start.
+    let look = {
+        let (kernel, witness) = (Arc::downgrade(&kernel), witness.clone());
+        Arc::new(move |fetching: bool| {
+            let kernel = kernel.upgrade().unwrap();
+            let (node, record) = {
+                let kernel = kernel.lock().unwrap();
+                let record = super::records(kernel.entries()).remove(0);
+                (kernel.gpu_services.clone().unwrap(), record)
+            };
+            let state = if fetching {
+                node.seen(&record).state
+            } else {
+                "asked"
+            };
+            witness.lock().unwrap().push((state, record.start));
+        })
+    };
     let edges = Edges {
         helper: {
-            let at = dir.join("fc");
-            Arc::new(move |_, command, input| helper(&at, command, input))
+            let at = Mutex::new(dir.join("fc"));
+            Arc::new(move |_, command, input| helper(&at.lock().unwrap(), command, input))
         },
         images: {
-            let built = dir.join("built");
-            Arc::new(move |reference: String, _, _| {
-                let built = built.clone();
+            let (at, look) = (dir.join("fc"), look.clone());
+            Arc::new(move |reference: String, dir: PathBuf, _| {
+                let (at, look) = (at.clone(), look.clone());
                 Box::pin(async move {
+                    look(true);
+                    let fetches = fs::read_to_string(at.join("fetches")).unwrap_or_default();
+                    fs::write(at.join("fetches"), fetches + "x").unwrap();
+                    if at.join("registry-down").exists() {
+                        return Err("the registry does not answer".into());
+                    }
                     let hex = reference.rsplit_once("@sha256:").unwrap().1;
-                    fs::create_dir_all(&built).unwrap();
-                    let path = built.join(format!("{hex}.v1.erofs"));
+                    let path = dir.join(format!("{hex}.v1.erofs"));
                     fs::write(&path, "the image").unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
                     let image = BuiltImage {
                         path,
                         format: ImageFormat::Erofs,
@@ -254,11 +290,21 @@ fn open(scratch: Scratch) -> Rig {
             let healthy = healthy.clone();
             Arc::new(move |at, path| {
                 assert_eq!((at.port(), path), (8000, Some("/health")));
+                look(false);
                 healthy.load(Ordering::SeqCst)
             })
         },
         boot: Duration::from_millis(60),
         pace: Duration::from_millis(5),
+        retry: (Duration::from_millis(1), Duration::from_millis(4)),
+    };
+    let edges = if real.is_some() {
+        Edges {
+            nvidia: cards.clone(),
+            ..Edges::default()
+        }
+    } else {
+        edges
     };
     let node = GpuServices::open(&cfg, &kernel, tokio::runtime::Handle::current(), edges)
         .unwrap()
@@ -284,6 +330,7 @@ fn open(scratch: Scratch) -> Rig {
         key,
         cards,
         healthy,
+        witness,
     }
 }
 
@@ -338,6 +385,10 @@ impl Rig {
     }
 
     fn call(&self, verb: &str, args: Value) -> Result<Value, CallError> {
+        self.call_as(&operator(), verb, args)
+    }
+
+    fn call_as(&self, caller: &Caller, verb: &str, args: Value) -> Result<Value, CallError> {
         let handler = self
             .handlers
             .iter()
@@ -345,7 +396,7 @@ impl Rig {
             .unwrap()
             .1
             .clone();
-        let answer = tokio::task::block_in_place(|| handler.call(args, &operator()))?;
+        let answer = tokio::task::block_in_place(|| handler.call(args, caller))?;
         let verb = arca_api::verb(verb).unwrap();
         arca_api::check::conforms(&(verb.result)(), &answer).unwrap();
         Ok(answer)
@@ -437,8 +488,30 @@ impl Rig {
         self.records().remove(0)
     }
 
+    fn settle(&self) -> Vec<(String, String)> {
+        tokio::task::block_in_place(|| self.node.settle()).unwrap()
+    }
+
+    /// How often an image was asked of the registry.
+    fn fetches(&self) -> usize {
+        self.read("fetches").len()
+    }
+
+    /// The files Arca keeps of images.
+    fn kept_images(&self) -> Vec<String> {
+        let files = fs::read_dir(self.scratch.0.join("gpu-images")).unwrap();
+        let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    }
+
     /// The node after a restart of Arca: only what is on disk is kept, and the units, which systemd runs.
     fn reopen(self) -> Rig {
+        self.reopen_with(None)
+    }
+
+    fn reopen_with(self, real: Option<&[&str]>) -> Rig {
         let Rig {
             scratch,
             kernel,
@@ -449,7 +522,7 @@ impl Rig {
         drop(handlers);
         drop(node);
         drop(kernel);
-        open(scratch)
+        open_with(scratch, real)
     }
 }
 
@@ -500,7 +573,12 @@ async fn an_approved_service_gets_its_cards_and_gives_them_back() {
     );
     assert_eq!(
         rig.asked(),
-        ["workload-volume gpu", "gpu publish", "gpu start"]
+        [
+            "gpu publish",
+            "workload-volume gpu",
+            "gpu publish",
+            "gpu start"
+        ]
     );
     assert_eq!(rig.read("published"), "the image");
     let record = rig.records().remove(0);
@@ -563,6 +641,7 @@ async fn an_approved_service_gets_its_cards_and_gives_them_back() {
     assert_eq!(
         rig.asked(),
         [
+            "gpu publish",
             "gpu stop",
             "workload-volume gpu",
             "gpu publish",
@@ -757,6 +836,9 @@ async fn a_program_that_ends_is_stopped_and_its_last_words_are_told_without_secr
     let rig = rig();
     rig.running();
     let project = json!({"project": rig.records()[0].project, "instance": "llm"});
+    let mut failed = 0;
+    // The look every node takes when it starts.
+    tokio::task::block_in_place(|| rig.node.retry(&mut failed));
     rig.put("becomes", "failed");
     rig.put("log", &format!("no model for {TOKEN}\n"));
     let message = refusal(rig.approved("instance_restart", project));
@@ -768,6 +850,7 @@ async fn a_program_that_ends_is_stopped_and_its_last_words_are_told_without_secr
     assert_eq!(
         rig.asked(),
         [
+            "gpu publish",
             "gpu stop",
             "workload-volume gpu",
             "gpu publish",
@@ -775,11 +858,295 @@ async fn a_program_that_ends_is_stopped_and_its_last_words_are_told_without_secr
             "gpu stop"
         ]
     );
-    assert!(!rig.records()[0].start);
+    // It ran before, so it is still meant to run: the node tries again by itself, and the owner may.
+    assert!(message.contains("tries again by itself"), "{message}");
+    assert!(rig.records()[0].start);
+    tokio::task::block_in_place(|| rig.node.retry(&mut failed));
+    assert_eq!(failed, 1);
     // What the root helper refuses reaches the caller in the helper's own words.
     rig.put("refuse", "the data volume is in use");
     let message = refusal(rig.call("instance_start", start_args()));
     assert!(message.contains("the data volume is in use"), "{message}");
+    fs::remove_file(rig.scratch.0.join("fc/refuse")).unwrap();
+    rig.put("becomes", "running");
+    tokio::task::block_in_place(|| rig.node.retry(&mut failed));
+    assert_eq!(failed, 0);
+    let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
+    assert_eq!(status["state"], "running");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_start_that_fails_is_not_tried_again() {
+    let rig = rig();
+    let mut open = template();
+    open["secrets"] = json!([]);
+    open["env"] = json!({});
+    rig.template(&open);
+    rig.put("becomes", "failed");
+    let created = rig
+        .approved("service_create", json!({"name": "llm", "template": "llm"}))
+        .unwrap();
+    let why = created["stoppedBecause"].as_str().unwrap();
+    assert!(
+        why.contains("ended with 3") && !why.contains("tries again"),
+        "{why}"
+    );
+    assert_eq!(created["state"], "stopped");
+    assert!(!rig.records()[0].start);
+    rig.asked();
+    let mut failed = 0;
+    tokio::task::block_in_place(|| rig.node.retry(&mut failed));
+    assert!(rig.asked().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_is_recorded_as_one_that_should_run_before_its_model_loads() {
+    let rig = rig();
+    let record = rig.running();
+    // An Arca that ends here leaves the record as it is now, and the next one reads it.
+    let seen = std::mem::take(&mut *rig.witness.lock().unwrap());
+    assert_eq!(seen, [("starting", false), ("asked", true)]);
+    let project = json!({"project": record.project, "instance": "llm"});
+    rig.approved("instance_restart", project).unwrap();
+    let seen = std::mem::take(&mut *rig.witness.lock().unwrap());
+    assert_eq!(seen, [("asked", true)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_needs_no_registry_and_one_that_cannot_have_its_image_stops_nothing() {
+    let rig = rig();
+    let record = rig.running();
+    let project = json!({"project": record.project, "instance": "llm"});
+    assert_eq!(rig.fetches(), 1);
+    rig.put("registry-down", "");
+    rig.approved("instance_restart", project.clone()).unwrap();
+    assert_eq!(rig.fetches(), 1);
+
+    // The image is gone from the node, and so is the registry: the service goes on, and the approval holds.
+    for file in rig.kept_images() {
+        fs::remove_file(rig.scratch.0.join("gpu-images").join(file)).unwrap();
+    }
+    rig.asked();
+    // A call nobody approved makes the node fetch nothing.
+    assert!(refusal(rig.call("instance_restart", project.clone())).contains("approve"));
+    assert_eq!(rig.fetches(), 1);
+    let card = rig.propose("instance_restart", &project).unwrap();
+    let approved = rig.grant(&card).unwrap();
+    assert!(refusal(rig.run(&approved)).contains("the registry does not answer"));
+    assert_eq!(rig.fetches(), 2);
+    assert!(rig.asked().is_empty());
+    assert!(rig.records()[0].start);
+    fs::remove_file(rig.scratch.0.join("fc/registry-down")).unwrap();
+    assert_eq!(rig.run(&approved).unwrap()["status"], "running");
+    // It is spent now.
+    assert!(rig.run(&approved).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_image_stays_while_a_service_holds_it_and_goes_with_the_last() {
+    let rig = rig();
+    let hex = DIGEST.strip_prefix("sha256:").unwrap();
+    let files = [format!("{hex}.json"), format!("{hex}.v1.erofs")];
+    rig.running();
+    rig.approved(
+        "service_create",
+        json!({"name": "b", "template": "llm", "start": false}),
+    )
+    .unwrap();
+    assert_eq!(rig.kept_images(), files);
+    // What a killed build left, and an image nothing says the origin of, are gone after the next start of Arca.
+    let images = rig.scratch.0.join("gpu-images");
+    fs::create_dir(images.join(".image-0123")).unwrap();
+    fs::write(images.join(".image-0123/layer-0.tar"), "half").unwrap();
+    fs::write(images.join(format!("{}.v1.erofs", "c".repeat(64))), "x").unwrap();
+    let rig = rig.reopen();
+    assert_eq!(rig.kept_images(), files);
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap();
+    assert_eq!(rig.kept_images(), files);
+    rig.approved("service_remove", json!({"name": "b"}))
+        .unwrap();
+    assert!(rig.kept_images().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_with_limits_reaches_no_gpu_service() {
+    let rig = rig();
+    let project = start_args();
+    rig.running();
+    let approval = |mut args: Value| {
+        args["approval"] = json!("made-up");
+        args
+    };
+    let calls = [
+        (
+            "service_create",
+            approval(json!({"name": "b", "template": "llm"})),
+        ),
+        ("service_list", json!({})),
+        ("service_status", json!({"name": "llm"})),
+        ("service_logs", json!({"name": "llm"})),
+        (
+            "service_secret_set",
+            json!({"name": "llm", "key": "MODEL_TOKEN", "value": "theirs"}),
+        ),
+        ("service_remove", approval(json!({"name": "llm"}))),
+        ("instance_start", project.clone()),
+        ("instance_stop", approval(project.clone())),
+        ("instance_restart", approval(project)),
+    ];
+    // One bound to a tenant, one bound to this very service by its name, and one whose token does not name the verb.
+    let limited: [fn(&mut Caller); 3] = [
+        |caller| caller.limits.tenant = Some("acmeacme".into()),
+        |caller| caller.limits.services = arca_api::limits::ServiceLimit::parse("llm"),
+        |caller| caller.tools = Some(["arca_status".to_string()].into()),
+    ];
+    for limit in limited {
+        let mut caller = operator();
+        limit(&mut caller);
+        for (verb, args) in &calls {
+            let answer = rig.call_as(&caller, verb, args.clone());
+            assert!(
+                matches!(&answer, Err(CallError::Forbidden { verb: named }) if named == verb),
+                "{verb}: {answer:?}"
+            );
+        }
+    }
+    assert!(rig.asked().is_empty());
+    assert_eq!(rig.records().len(), 1);
+    let secret = rig.records()[0].entry_id();
+    let secret = service::secret_file(&rig.scratch.0.join("secrets"), &secret, "MODEL_TOKEN");
+    assert!(
+        !fs::read_to_string(secret.unwrap())
+            .unwrap()
+            .contains("theirs")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_that_is_being_removed_is_not_started() {
+    let rig = rig();
+    let mut record = rig.running();
+    let unit = rig.scratch.0.join("fc/units").join(format!(
+        "gpu-{}",
+        record.id.as_ref().unwrap().strip_prefix("svc_").unwrap()
+    ));
+    // Arca ended in the middle of a removal, whatever was recorded of the wish to run.
+    record.removing = true;
+    put(&mut rig.kernel.lock().unwrap(), &record, NOW).unwrap();
+    assert!(refusal(rig.call("instance_start", start_args())).contains("remov"));
+    assert!(rig.settle().is_empty());
+    assert_eq!(rig.asked(), ["gpu stop"]);
+    assert!(!unit.exists());
+    assert!(refusal(rig.call("instance_start", start_args())).contains("remov"));
+    assert!(tokio::task::block_in_place(|| rig.node.prepare(&record)).is_err());
+    assert!(rig.settle().is_empty());
+    assert!(rig.asked().is_empty());
+    // The removal can be finished.
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap();
+    assert!(rig.records().is_empty());
+}
+
+/// From the owner's approval to the removal with nothing stood in but `nvidia-smi`'s answer to Arca: the registry, the
+/// image tools, sudo, the root helper, systemd, `crun` and the NVIDIA hooks are real. The cards may be made up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "for a disposable machine: ARCA_GPU_HELPER is the command of its root helper, with a pool of services to lose"]
+async fn the_real_root_helper_runs_an_approved_service() {
+    let helper = std::env::var("ARCA_GPU_HELPER").unwrap();
+    let helper: Vec<_> = helper.split(' ').collect();
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("arca-gpu-{}", &fresh_nonce().unwrap()[..12])));
+    let templates = scratch.0.join("templates");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&templates)
+        .unwrap();
+    let rig = open_with(scratch, Some(&helper));
+    let mut own = template();
+    own["image"] = json!("docker.io/library/debian");
+    own["digest"] =
+        json!("sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea");
+    own["entrypoint"] = json!([
+        "/bin/bash",
+        "-c",
+        "nvidia-smi; echo token $MODEL_TOKEN; echo run >> /data/runs; echo runs $(wc -l < /data/runs); \
+         exec perl -MIO::Socket::INET -e \
+         '$s = IO::Socket::INET->new(LocalPort => 8000, Listen => 5) or die $!; close $c while $c = $s->accept'"
+    ]);
+    own["health"] = json!({"port": 8000});
+    own["data"]["size"] = json!("64MiB");
+    own["limits"]["memory"] = json!("512MiB");
+    own["ociGpu"]["shmSize"] = json!("64MiB");
+    rig.template(&own);
+    let create = json!({"name": "llm", "template": "llm"});
+    rig.approved("service_create", create).unwrap();
+    let secret = json!({"name": "llm", "key": "MODEL_TOKEN", "value": TOKEN});
+    rig.call("service_secret_set", secret).unwrap();
+    let project = json!({"project": rig.records()[0].project, "instance": "llm"});
+    let state = |rig: &Rig| {
+        let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
+        let logs = rig.call("service_logs", json!({"name": "llm"})).unwrap();
+        println!("{}: {} {logs}", status["state"], status["gpu"]["cards"]);
+        assert!(!logs.to_string().contains(TOKEN));
+        let runs = logs.to_string().matches("runs ").count();
+        (status["state"].as_str().unwrap().to_string(), runs)
+    };
+    let running = |runs| ("running".to_string(), runs);
+    rig.call("instance_start", project.clone()).unwrap();
+    assert_eq!(state(&rig), running(1));
+    rig.approved("instance_restart", project.clone()).unwrap();
+    assert_eq!(state(&rig), running(2));
+    // Arca restarts. The service does not.
+    let rig = rig.reopen_with(Some(&helper));
+    assert!(rig.settle().is_empty());
+    assert_eq!(state(&rig), running(2));
+    // The machine restarts: the unit is gone, and the record says that it should run.
+    let record = rig.records().remove(0);
+    tokio::task::block_in_place(|| rig.node.stop(&record)).unwrap();
+    assert_eq!(state(&rig).0, "failed");
+    assert!(rig.settle().is_empty());
+    assert_eq!(state(&rig), running(3));
+    rig.approved("instance_stop", project).unwrap();
+    assert_eq!(state(&rig).0, "stopped");
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap();
+    assert!(rig.records().is_empty() && rig.kept_images().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_node_never_gives_up_on_a_service_that_should_run() {
+    let rig = rig();
+    rig.running();
+    let mut failed = 0;
+    let mut retry = || tokio::task::block_in_place(|| rig.node.retry(&mut failed)).as_millis();
+    assert_eq!(retry(), 1);
+    // The machine restarts, and its driver is hours late.
+    for unit in fs::read_dir(rig.scratch.0.join("fc/units")).unwrap() {
+        fs::remove_file(unit.unwrap().path()).unwrap();
+    }
+    rig.probe(&["the node has no NVIDIA card"], &[]);
+    assert_eq!(retry(), 1, "nothing says that anything changed");
+    let rig = rig.reopen();
+    let mut failed = 0;
+    let mut retry = || tokio::task::block_in_place(|| rig.node.retry(&mut failed)).as_millis();
+    let pauses: Vec<_> = (0..100).map(|_| retry()).collect();
+    assert_eq!(pauses[..5], [1, 2, 4, 4, 4]);
+    assert!(pauses[5..].iter().all(|pause| *pause == 4));
+    assert!(rig.asked().iter().all(|call| call != "gpu start"));
+    // The threads of a real start, with nobody to help.
+    rig.node.resume().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    let wait = |what: &dyn Fn() -> bool| {
+        while !what() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait(&|| rig.read("calls").matches("gpu list").count() > 25);
+    rig.probe(&[], &[]);
+    wait(&|| rig.read("calls").contains("gpu start"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -823,19 +1190,23 @@ async fn a_restart_of_arca_leaves_a_running_service_alone_and_brings_back_a_miss
     assert_eq!(rig.read(&format!("units/{unit}")), "running");
     let rig = rig.reopen();
     assert_eq!(rig.asked(), ["app-net-up gpu"]);
-    let settle = |rig: &Rig| tokio::task::block_in_place(|| rig.node.settle()).unwrap();
-    assert!(settle(&rig).is_empty());
+    assert!(rig.settle().is_empty());
     assert!(rig.asked().is_empty());
 
     // The machine itself restarted: no unit is left. The driver is late, and the next try finds it.
     fs::remove_file(rig.scratch.0.join("fc/units").join(&unit)).unwrap();
     rig.probe(&["the node has no NVIDIA card"], &[]);
-    assert!(settle(&rig)[0].1.contains("no NVIDIA card"));
+    assert!(rig.settle()[0].1.contains("no NVIDIA card"));
     rig.probe(&[], &[]);
-    assert!(settle(&rig).is_empty());
+    assert!(rig.settle().is_empty());
     assert_eq!(
         rig.asked(),
-        ["workload-volume gpu", "gpu publish", "gpu start"]
+        [
+            "gpu publish",
+            "workload-volume gpu",
+            "gpu publish",
+            "gpu start"
+        ]
     );
     assert_eq!(rig.read(&format!("units/{unit}")), "running");
 
@@ -846,11 +1217,11 @@ async fn a_restart_of_arca_leaves_a_running_service_alone_and_brings_back_a_miss
     put(&mut rig.kernel.lock().unwrap(), &stopped, NOW).unwrap();
     // Not while somebody is changing it: a start in progress is recorded stopped until it is over.
     let turn = rig.node.turn(&stopped).unwrap();
-    assert!(settle(&rig).is_empty());
+    assert!(rig.settle().is_empty());
     assert_eq!(rig.asked(), ["gpu stop"]);
     assert_eq!(rig.read(&format!("units/{unit}")), "running");
     drop(turn);
-    assert!(settle(&rig).is_empty());
+    assert!(rig.settle().is_empty());
     assert_eq!(rig.asked(), ["gpu stop"]);
 }
 
@@ -860,11 +1231,7 @@ async fn one_change_of_a_service_at_a_time_and_four_services_a_node() {
     let record = rig.running();
     let turn = rig.node.turn(&record).unwrap();
     assert!(refusal(rig.call("instance_start", start_args())).contains("another change"));
-    assert!(
-        tokio::task::block_in_place(|| rig.node.settle())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(rig.settle().is_empty());
     drop(turn);
     assert!(rig.call("instance_start", start_args()).is_ok());
     for name in ["b", "c", "d"] {

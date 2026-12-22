@@ -8,30 +8,39 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use arca_metrics::gpu::{Nvidia, normalize_pci};
 use arca_mvm_engine::helper::gpu::spec::{DataVolume, GpuCount, Request};
 use arca_mvm_engine::helper::gpu::{Card, GpuCommand, Readiness, SLOTS, Status, UnitState, choose};
 use arca_mvm_engine::helper::{Command, Subnet, WorkloadImage, pool_tag};
+use arca_mvm_engine::image::{FilesystemBuilder, ImageConfig, Limits};
 use arca_mvm_engine::workload::public_dns;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 
 use crate::config::NodeConfig;
 use crate::fleet::heartbeat::{Gpu, GpuMode, Vendor};
 use crate::kernel::Kernel;
-use crate::service::{Runtime, ServiceConfig};
-use crate::workloads::{self, EXPLICIT_BOOT, IMAGE_BUILD, ImageSource};
+use crate::service::{GpuApp, Runtime, ServiceConfig};
+use crate::workloads::{self, EXPLICIT_BOOT, ImageSource};
 
 /// How often the node looks at its cards for the fleet.
 const WATCH: Duration = Duration::from_secs(60);
-/// How long a node that just started tries again: the driver may load after Arca does.
-const RESUME_TRIES: u32 = 20;
-const RESUME_PAUSE: Duration = Duration::from_secs(15);
+/// How long the node waits before it tries again to make what runs match the records: twice as long after each try that
+/// failed, up to the second. It never gives up, since a driver may load, or a disk be freed, hours after Arca started.
+const RETRY: (Duration, Duration) = (Duration::from_secs(15), Duration::from_secs(600));
+/// How long the fetch and build of an image may take. The published CUDA servers are 2 to 17 GiB to download, and
+/// unpacking goes at some 30 MB/s, so the largest takes 18 minutes after its download.
+const IMAGE_BUILD: Duration = Duration::from_secs(2 * 3600);
+/// What an image may unpack to. The published CUDA servers measure 4 to 31 GiB.
+const MAX_UNPACKED: u64 = 40 << 30;
+/// What the build of an image leaves free on the node's disk.
+const KEPT_FREE: u64 = 10 << 30;
 
 /// The one pool of GPU services: `gpuServices` in the node's config.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -132,6 +141,74 @@ pub(crate) enum Started {
     Loading,
 }
 
+/// What an image may unpack to on a disk with `free` bytes left: its layers, their merged archive and the image made
+/// from them are all there at once.
+fn image_limits(free: u64) -> Limits {
+    Limits {
+        bytes: MAX_UNPACKED.min(free.saturating_sub(KEPT_FREE) / 3),
+        entries: 1_000_000,
+        metadata: 256 << 20,
+    }
+}
+
+/// The registry, with room for a model server.
+fn registry_images() -> ImageSource {
+    Arc::new(|reference, dir, deadline| {
+        Box::pin(async move {
+            let disk = rustix::fs::statvfs(&dir).map_err(|error| error.to_string())?;
+            let limits = image_limits(disk.f_bavail.saturating_mul(disk.f_frsize));
+            let builder = FilesystemBuilder {
+                limits,
+                ..FilesystemBuilder::default()
+            };
+            crate::oci_image::build_registry_workload(
+                &reference,
+                workloads::platform(),
+                dir,
+                builder,
+                deadline,
+            )
+            .await
+            .map_err(|error| {
+                if error.0.contains("byte limit") {
+                    format!(
+                        "{}: with the disk's free space an image may unpack to {} MiB here, and never to more than {} GiB",
+                        error.0,
+                        limits.bytes >> 20,
+                        MAX_UNPACKED >> 30
+                    )
+                } else {
+                    error.0
+                }
+            })
+        })
+    })
+}
+
+/// What a fetch of a pinned digest gave, kept beside the image so that the next start asks no registry.
+#[derive(Serialize, Deserialize)]
+struct Fetched {
+    image: String,
+    config: ImageConfig,
+}
+
+/// The image `fetched` names in `dir`, when its file is there as the build left it.
+fn image_file(dir: &Path, fetched: &Fetched) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(WorkloadImage::parse(&fetched.image).ok()?.name());
+    std::fs::symlink_metadata(&path)
+        .is_ok_and(|meta| {
+            meta.is_file() && meta.len() > 0 && meta.permissions().mode() & 0o7777 == 0o444
+        })
+        .then_some(path)
+}
+
+/// The name of the file that says what `reference` gave.
+fn fetched_name(reference: &str) -> Option<String> {
+    let (_, digest) = reference.rsplit_once("@sha256:")?;
+    Some(format!("{digest}.json"))
+}
+
 type Probing = dyn Fn(SocketAddr, Option<&str>) -> bool + Send + Sync;
 type Helper = dyn Fn(&[String], &Command, Input) -> Result<String, String> + Send + Sync;
 
@@ -188,13 +265,15 @@ pub(crate) struct Edges {
     /// How long a start waits for health, and between two looks.
     pub boot: Duration,
     pub pace: Duration,
+    /// The first and the longest wait before what failed is tried again.
+    pub retry: (Duration, Duration),
 }
 
 impl Default for Edges {
     fn default() -> Self {
         Self {
             helper: Arc::new(run_helper),
-            images: workloads::registry_images(),
+            images: registry_images(),
             nvidia: Arc::new(arca_metrics::gpu::NvidiaSmi::new()),
             answers: Arc::new(|at, path| {
                 let wait = Duration::from_secs(3);
@@ -208,6 +287,7 @@ impl Default for Edges {
             }),
             boot: EXPLICIT_BOOT,
             pace: Duration::from_secs(2),
+            retry: RETRY,
         }
     }
 }
@@ -219,10 +299,13 @@ pub(crate) struct GpuServices {
     handle: Handle,
     state: PathBuf,
     edges: Edges,
-    /// The services a start, stop or removal is changing now.
-    changing: Mutex<BTreeSet<String>>,
-    /// Held from an image's publication until its service holds it, and while unheld images are deleted.
-    images: Mutex<()>,
+    /// The services a start, stop or removal is changing now, and what a start is busy with.
+    changing: Mutex<BTreeMap<String, &'static str>>,
+    /// Whether something may not be as recorded, so that it has to be looked at again.
+    unsettled: AtomicBool,
+    /// Read from an image's publication until its service holds it, so that one long copy does not keep another service
+    /// down. Written while unheld images are deleted.
+    images: RwLock<()>,
     /// The cards the last look found, or `None` when the node cannot run a GPU service now.
     fleet: Mutex<Option<Vec<Gpu>>>,
 }
@@ -231,6 +314,8 @@ pub(crate) struct GpuServices {
 pub(crate) struct Turn {
     node: Arc<GpuServices>,
     id: String,
+    /// The change left the service other than it is recorded: the node tries again by itself.
+    pub unsettled: bool,
 }
 
 impl Drop for Turn {
@@ -240,7 +325,19 @@ impl Drop for Turn {
             .lock()
             .expect("GPU service turns")
             .remove(&self.id);
+        // Only now: while the turn is held, the node passes the service over.
+        if self.unsettled {
+            self.node.unsettled.store(true, Ordering::SeqCst);
+        }
     }
+}
+
+/// A service ready to start: everything that can fail without a card or a running program has been done.
+pub(crate) struct Ready {
+    /// Complete but for the cards that are in use when it starts.
+    request: Request,
+    image: WorkloadImage,
+    path: PathBuf,
 }
 
 impl GpuServices {
@@ -263,9 +360,12 @@ impl GpuServices {
             state: cfg.state_dir.clone(),
             edges,
             changing: Mutex::default(),
-            images: Mutex::default(),
+            // What runs is as this start of Arca finds it.
+            unsettled: AtomicBool::new(true),
+            images: RwLock::default(),
             fleet: Mutex::default(),
         });
+        node.tidy_images()?;
         node.command(&network, Input::Nothing)?;
         Ok(Some(node))
     }
@@ -294,21 +394,27 @@ impl GpuServices {
     /// The service's turn, or a refusal while another change of it runs.
     pub(crate) fn turn(self: &Arc<Self>, config: &ServiceConfig) -> Result<Turn, String> {
         let id = config.entry_id();
-        if !self
-            .changing
-            .lock()
-            .expect("GPU service turns")
-            .insert(id.clone())
-        {
+        let mut changing = self.changing.lock().expect("GPU service turns");
+        if changing.contains_key(&id) {
             return Err(format!(
                 "another change of service {} is running",
                 config.name
             ));
         }
+        changing.insert(id.clone(), "");
         Ok(Turn {
             node: Arc::clone(self),
             id,
+            unsettled: false,
         })
+    }
+
+    /// Lets the status say what a start is busy with.
+    fn busy_with(&self, config: &ServiceConfig, what: &'static str) {
+        let mut changing = self.changing.lock().expect("GPU service turns");
+        if let Some(now) = changing.get_mut(&config.entry_id()) {
+            *now = what;
+        }
     }
 
     /// The first address of the pool that no record holds.
@@ -377,18 +483,108 @@ impl GpuServices {
         Ok(busy)
     }
 
-    /// Starts the service, whose turn the caller holds, and waits until it answers. A service whose program ends is
-    /// stopped again and its last lines are in the refusal.
-    pub(crate) fn start(&self, config: &ServiceConfig) -> Result<Started, String> {
+    fn images_dir(&self) -> PathBuf {
+        self.state.join("gpu-images")
+    }
+
+    /// What Arca keeps of images: what each pinned digest gave, by the name of its file.
+    fn fetched(&self) -> Result<BTreeMap<String, Fetched>, String> {
+        let mut found = BTreeMap::new();
+        for file in std::fs::read_dir(self.images_dir()).map_err(|error| error.to_string())? {
+            let name = file.map_err(|error| error.to_string())?.file_name();
+            let name = name.to_string_lossy().into_owned();
+            if !name.ends_with(".json") {
+                continue;
+            }
+            let bytes = std::fs::read(self.images_dir().join(&name)).unwrap_or_default();
+            if let Ok(fetched) = serde_json::from_slice(&bytes) {
+                found.insert(name, fetched);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Before anything is fetched: deletes what a build that was killed left behind.
+    fn tidy_images(&self) -> Result<(), String> {
+        let dir = self.images_dir();
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let fetched = self.fetched()?;
+        let kept: BTreeSet<_> = fetched
+            .iter()
+            .flat_map(|(name, fetched)| [name.as_str(), fetched.image.as_str()])
+            .collect();
+        for file in std::fs::read_dir(&dir).map_err(|error| error.to_string())? {
+            let file = file.map_err(|error| error.to_string())?;
+            if !kept.contains(&*file.file_name().to_string_lossy()) {
+                let path = file.path();
+                let gone = if file.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if let Err(error) = gone {
+                    eprintln!("arca: {} could not be deleted: {error}", path.display());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The image of a pinned reference. One that was fetched before needs no registry: the digest names its content.
+    fn image(
+        &self,
+        config: &ServiceConfig,
+        reference: &str,
+    ) -> Result<(PathBuf, ImageConfig), String> {
+        let dir = self.images_dir();
+        let name = fetched_name(reference).ok_or("the image is not pinned by its digest")?;
+        if let Some(fetched) = self.fetched()?.remove(&name)
+            && let Some(path) = image_file(&dir, &fetched)
+        {
+            return Ok((path, fetched.config));
+        }
+        self.busy_with(config, "its image is being fetched");
+        let deadline = Instant::now() + IMAGE_BUILD;
+        let build = (self.edges.images)(reference.into(), dir.clone(), deadline);
+        let (built, oci) = self
+            .handle
+            .block_on(async { tokio::time::timeout_at(deadline.into(), build).await })
+            .map_err(|_| "the image build deadline expired")??;
+        let image = built.path.file_name().and_then(|name| name.to_str());
+        let fetched = Fetched {
+            image: image.unwrap_or_default().into(),
+            config: oci,
+        };
+        let bytes = serde_json::to_vec(&fetched).map_err(|error| error.to_string())?;
+        crate::local_onboard::atomic_private(&dir, &name, &bytes)
+            .map_err(|error| error.to_string())?;
+        Ok((built.path, fetched.config))
+    }
+
+    /// Gives root its own copy of the image, unless it has one. The caller holds the images.
+    fn publish(&self, image: &WorkloadImage, path: &Path) -> Result<(), String> {
+        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        let publish = Command::Gpu(GpuCommand::Publish(image.clone()));
+        self.command(&publish, Input::File(file)).map(drop)
+    }
+
+    /// The approved cards of a service.
+    pub(crate) fn asked(config: &ServiceConfig) -> Result<&GpuApp, String> {
+        let app = config.workload_app.as_ref();
+        app.and_then(|app| app.gpu.as_ref())
+            .ok_or_else(|| "the service has no approved cards".into())
+    }
+
+    /// Everything a start needs that can fail while the service still runs: its secrets, its image, its settings.
+    pub(crate) fn prepare(&self, config: &ServiceConfig) -> Result<Ready, String> {
         config.ensure_not_removing()?;
+        self.ready()?;
+        self.busy()?;
+        let gpu = Self::asked(config)?;
         let app = config
             .workload_app
             .as_ref()
             .ok_or("the service has no approved settings")?;
-        let gpu = app
-            .gpu
-            .as_ref()
-            .ok_or("the service has no approved cards")?;
         let secrets = workloads::read_secrets(
             &self.state,
             &config.entry_id(),
@@ -396,23 +592,9 @@ impl GpuServices {
             &app.optional_secrets,
         )?;
         let slot = self.slot(config)?;
-        let busy = self.could_start(gpu.nvidia)?;
-        let deadline = Instant::now() + IMAGE_BUILD;
-        let build = (self.edges.images)(
-            app.image.clone(),
-            self.state.join("workload-images"),
-            deadline,
-        );
-        let (built, oci) = self
-            .handle
-            .block_on(async { tokio::time::timeout_at(deadline.into(), build).await })
-            .map_err(|_| "the image build deadline expired")??;
-        let image = built
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        let image = WorkloadImage::parse(image)?;
+        let (path, oci) = self.image(config, &app.image)?;
+        let image = path.file_name().and_then(|name| name.to_str());
+        let image = WorkloadImage::parse(image.unwrap_or_default())?;
         let (program, args) = workloads::command(&app.command, &oci)?;
         let address = self.subnet.guest(slot);
         let (mut env, secret_env) = workloads::environment(config, app, &oci, &secrets, address);
@@ -431,25 +613,12 @@ impl GpuServices {
             .map_or("/tmp", |data| data.path.as_str());
         env.entry("HOME".into()).or_insert_with(|| home.into());
         let resources = workloads::resources(config);
-        let pool = self.config.name.clone();
-        let data = match (&config.data, workloads::volume(config)?) {
-            (Some(data), Some(bytes)) => {
-                let file = self.volume(config)?;
-                self.command(
-                    &Command::WorkloadVolume {
-                        pool,
-                        name: file.clone(),
-                        bytes,
-                    },
-                    Input::Nothing,
-                )?;
-                Some(DataVolume {
-                    file,
-                    path: data.path.clone(),
-                })
-            }
-            _ => None,
-        };
+        let data = config.data.as_ref().map(|data| {
+            Ok::<_, String>(DataVolume {
+                file: self.volume(config)?,
+                path: data.path.clone(),
+            })
+        });
         let request = Request {
             image: image.name().into(),
             args: std::iter::once(program).chain(args).collect(),
@@ -458,23 +627,47 @@ impl GpuServices {
             uid: gpu.uid,
             gid: gpu.gid,
             cards: gpu.nvidia,
-            busy,
+            busy: Vec::new(),
             memory_bytes: resources.memory_mib << 20,
             cpus: resources.cpu,
             shm_bytes: gpu.shm_bytes().ok_or("invalid ociGpu.shmSize")?,
-            data,
+            data: data.transpose()?,
             subnet: self.config.subnet.clone(),
             slot,
             users: self.config.uid_range,
             dns: self.config.dns.clone(),
         };
         request.check()?;
-        let request = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+        self.busy_with(config, "its image is being copied");
+        let _images = self.images.read().expect("GPU images");
+        self.publish(&image, &path)?;
+        Ok(Ready {
+            request,
+            image,
+            path,
+        })
+    }
+
+    /// Starts a service that is ready and stopped, whose turn the caller holds, and waits until it answers. A service
+    /// whose program ends is stopped again and its last lines are in the refusal.
+    pub(crate) fn launch(&self, config: &ServiceConfig, ready: &Ready) -> Result<Started, String> {
+        self.busy_with(config, "its program is being started");
         let (pool, name) = self.named(config)?;
+        if let (Some(data), Some(bytes)) = (&ready.request.data, workloads::volume(config)?) {
+            let command = Command::WorkloadVolume {
+                pool: pool.clone(),
+                name: data.file.clone(),
+                bytes,
+            };
+            self.command(&command, Input::Nothing)?;
+        }
+        let mut request = ready.request.clone();
+        request.busy = self.busy()?;
+        let request = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
         {
-            let _images = self.images.lock().expect("GPU images");
-            let file = std::fs::File::open(&built.path).map_err(|error| error.to_string())?;
-            self.command(&Command::Gpu(GpuCommand::Publish(image)), Input::File(file))?;
+            let _images = self.images.read().expect("GPU images");
+            // Again: a removal of another service may have deleted the copy since.
+            self.publish(&ready.image, &ready.path)?;
             self.command(
                 &Command::Gpu(GpuCommand::Start { pool, name }),
                 Input::Bytes(request),
@@ -488,6 +681,13 @@ impl GpuServices {
                 );
             }
         })
+    }
+
+    /// Starts a service that does not run and is recorded as one that should.
+    fn start(&self, config: &ServiceConfig) -> Result<Started, String> {
+        self.could_start(Self::asked(config)?.nvidia)?;
+        let ready = self.prepare(config)?;
+        self.launch(config, &ready)
     }
 
     fn wait(&self, config: &ServiceConfig) -> Result<Started, String> {
@@ -573,7 +773,15 @@ impl GpuServices {
                 };
             }
         };
+        let busy_with = {
+            let changing = self.changing.lock().expect("GPU service turns");
+            changing
+                .get(&config.entry_id())
+                .copied()
+                .unwrap_or_default()
+        };
         let (state, note) = match unit.state {
+            UnitState::Stopped | UnitState::Failed if !busy_with.is_empty() => ("starting", Some(busy_with.into())),
             UnitState::Running if self.answers(config) => ("running", None),
             UnitState::Running => (
                 "starting",
@@ -588,7 +796,7 @@ impl GpuServices {
             UnitState::Failed => ("failed", Some(failure(&unit))),
             UnitState::Stopped if config.start => (
                 "failed",
-                Some("it should run and does not; instance_start starts it".into()),
+                Some("it should run and does not. Arca tries a start that failed again by itself; instance_start starts it now".into()),
             ),
             UnitState::Stopped => ("stopped", None),
         };
@@ -613,8 +821,30 @@ impl GpuServices {
             };
             self.command(&command, Input::Nothing)?;
         }
-        let _images = self.images.lock().expect("GPU images");
-        self.gpu(GpuCommand::Prune).map(drop)
+        let _images = self.images.write().expect("GPU images");
+        self.gpu(GpuCommand::Prune)?;
+        // Arca's own copies, and only those a fetch has finished: another service's may be under way.
+        let records = self.records().ok_or("the node is shutting down")?;
+        let held: BTreeSet<_> = records
+            .iter()
+            .filter(|record| record.id != config.id)
+            .filter_map(|record| fetched_name(&record.workload_app.as_ref()?.image))
+            .collect();
+        let (kept, gone): (Vec<_>, Vec<_>) = self
+            .fetched()?
+            .into_iter()
+            .partition(|(name, _)| held.contains(name));
+        for (name, fetched) in gone {
+            let mut files = vec![name];
+            if !kept.iter().any(|(_, kept)| kept.image == fetched.image) {
+                files.extend(image_file(&self.images_dir(), &fetched).map(|_| fetched.image));
+            }
+            for file in files {
+                std::fs::remove_file(self.images_dir().join(&file))
+                    .map_err(|error| format!("{file}: {error}"))?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn state_dir(&self) -> &std::path::Path {
@@ -633,11 +863,10 @@ impl GpuServices {
         )
     }
 
-    /// Makes what runs match the records once: a service that should run and does is left alone, one that does not is
+    /// Makes what runs match the records, once: a service that should run and does is left alone, one that does not is
     /// started, and one of this pool that should not run is stopped. The names of those that are still not as recorded.
     ///
-    /// A service is recorded stopped until its start is over, so one whose turn somebody holds is passed over: a model
-    /// the owner has just started and that still loads is not taken for a stray.
+    /// One whose turn somebody holds is passed over: whoever holds it says when it has to be looked at again.
     pub(crate) fn settle(self: &Arc<Self>) -> Result<Vec<(String, String)>, String> {
         let gone = "the node is shutting down";
         // Before the records: a unit always has its record first, so one without a record is nobody's.
@@ -683,36 +912,61 @@ impl GpuServices {
         Ok(unsettled)
     }
 
-    /// At the node's start, on a thread of its own: settles, trying again while the driver may still be loading, and
-    /// then watches the cards for the fleet.
+    /// Settles what may not be as recorded, and says how long to wait before the next look. `failed` counts the tries in
+    /// a row that left something undone.
+    pub(crate) fn retry(self: &Arc<Self>, failed: &mut u32) -> Duration {
+        let (first, longest) = self.edges.retry;
+        // Cleared before the look, so that what goes wrong meanwhile is seen by the next one.
+        if !self.unsettled.swap(false, Ordering::SeqCst) {
+            return first;
+        }
+        let left = match self.settle() {
+            Ok(left) => left,
+            Err(why) => vec![("GPU services".into(), why)],
+        };
+        if left.is_empty() {
+            *failed = 0;
+            return first;
+        }
+        self.unsettled.store(true, Ordering::SeqCst);
+        let pause = first.saturating_mul(1 << (*failed).min(16)).min(longest);
+        *failed = failed.saturating_add(1);
+        for (name, why) in left {
+            eprintln!(
+                "arca: {name}: {why}. Try {failed}; the next is in {} s",
+                pause.as_secs()
+            );
+        }
+        pause
+    }
+
+    /// From the node's start on: one thread makes what runs match the records, for as long as something does not, and
+    /// one watches the cards for the fleet.
     pub(crate) fn resume(self: &Arc<Self>) -> std::io::Result<()> {
+        let mut failed = 0;
+        self.keep("gpu-services", move |node| node.retry(&mut failed))?;
+        self.keep("gpu-cards", |node| {
+            node.look();
+            WATCH
+        })
+    }
+
+    /// Repeats `work` on a thread of its own, after the pause it answers, until the node is gone.
+    fn keep(
+        self: &Arc<Self>,
+        name: &str,
+        mut work: impl FnMut(&Arc<Self>) -> Duration + Send + 'static,
+    ) -> std::io::Result<()> {
         let weak = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("gpu-services".into())
-            .spawn(move || {
-                for attempt in 1..=RESUME_TRIES {
-                    let Some(node) = weak.upgrade() else { return };
-                    node.look();
-                    let left = match node.settle() {
-                        Ok(left) => left,
-                        Err(why) => vec![("GPU services".into(), why)],
-                    };
-                    drop(node);
-                    if left.is_empty() {
-                        break;
-                    }
-                    for (name, why) in left {
-                        eprintln!("arca: {name}: attempt {attempt} of {RESUME_TRIES}: {why}");
-                    }
-                    std::thread::sleep(RESUME_PAUSE);
-                }
-                while let Some(node) = weak.upgrade() {
-                    node.look();
-                    drop(node);
-                    std::thread::sleep(WATCH);
-                }
-            })?;
-        Ok(())
+        let thread = std::thread::Builder::new().name(name.into());
+        let run = move || {
+            while let Some(node) = weak.upgrade() {
+                let pause = work(&node);
+                drop(node);
+                std::thread::sleep(pause);
+            }
+        };
+        thread.spawn(run).map(drop)
     }
 
     /// Reads the cards for the fleet. A node that lacks any part, or whose driver does not answer, has none to offer.
@@ -760,6 +1014,30 @@ impl GpuServices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_may_unpack_to_a_third_of_what_the_disk_can_spare() {
+        let gib = |free: u64| image_limits(free << 30).bytes >> 30;
+        assert_eq!((gib(1000), gib(130), gib(70), gib(9)), (40, 40, 20, 0));
+        let default = Limits::default();
+        let own = image_limits(1 << 40);
+        assert!(own.entries > default.entries && own.metadata > default.metadata);
+    }
+
+    #[tokio::test]
+    #[ignore = "downloads a CUDA model server into ARCA_GPU_IMAGE_DIR: needs mkfs.erofs and 25 GB of disk"]
+    async fn a_published_model_server_is_built_within_the_limits() {
+        let dir = PathBuf::from(std::env::var_os("ARCA_GPU_IMAGE_DIR").unwrap());
+        let reference = "ghcr.io/ggml-org/llama.cpp@sha256:8ea427ae20c168110d9c6cbbcb0bc9f0d4578ca9223d402906aa1910103e69e5";
+        let began = Instant::now();
+        let build = registry_images()(reference.into(), dir.clone(), began + IMAGE_BUILD);
+        let (image, config) = build.await.unwrap();
+        let bytes = image.path.metadata().unwrap().len();
+        println!("{bytes} bytes in {:?}: {config:?}", began.elapsed());
+        // More than any other image may unpack to.
+        assert!(bytes > Limits::default().bytes);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
 
     #[test]
     fn the_root_helper_gets_its_input_and_is_heard_when_it_refuses() {

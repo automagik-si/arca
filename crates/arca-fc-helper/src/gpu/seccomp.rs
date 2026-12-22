@@ -131,5 +131,29 @@ mod tests {
             assert!(always.contains(&call), "{call}");
         }
         assert_eq!(profile["defaultAction"], "SCMP_ACT_ERRNO");
+        // The calls listed again are allowed only with these arguments: a clone that makes no namespace, and no socket of
+        // a family that reaches the host's links (packet, 17) or its hypervisor (vsock, 40).
+        let only = |call: &str| -> Vec<&Value> {
+            let rules = profile["syscalls"].as_array().unwrap()[1..].iter();
+            rules
+                .filter(|rule| rule["names"] == json!([call]))
+                .collect()
+        };
+        let [clone] = only("clone")[..] else {
+            panic!("one rule for clone")
+        };
+        assert_eq!(
+            clone["args"],
+            json!([{"index": 0, "value": 0x7E02_0000, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}])
+        );
+        assert_eq!(only("clone3")[0]["action"], "SCMP_ACT_ERRNO");
+        for (call, families) in [("socket", vec![1, 2, 10, 16]), ("socketpair", vec![1])] {
+            let rules = only(call);
+            for (rule, family) in rules.iter().zip(&families) {
+                let args = json!([{"index": 0, "value": family, "op": "SCMP_CMP_EQ"}]);
+                assert_eq!(rule["args"], args, "{call}");
+            }
+            assert_eq!(rules.len(), families.len(), "{call}");
+        }
     }
 }
