@@ -120,10 +120,12 @@ the source now hides files that the earlier copy has, it starts from nothing.
 When Arca ends, the processes of its copy on this machine end too. If one of
 them is still there after 10 seconds, the next apply says that an earlier copy
 is still ending. On a dead connection that takes about 5 minutes. Then run it
-again. rsync on the source is told to end within about 10 seconds after the SSH
-server there sees that the connection is gone. If the network failed, the server
-may see that much later. Until then a retry and the old rsync both read the
-source's disk. The old one only reads, and cannot reach the new copy.
+again. Arca ends no process on the source. After a lost connection rsync there
+reads on until it next has something to send, which can take hours for a large
+database folder, or until the SSH server there notices the loss, if that is
+later. The next apply does not have to wait for it: the old rsync only reads
+and cannot reach the new copy. Both read the source's disk, so the retry is
+slower.
 The kept files need as much disk space as the source uses, until the VM is
 created on the peer or you remove the import directory.
 

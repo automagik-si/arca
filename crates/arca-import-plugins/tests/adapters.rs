@@ -703,56 +703,54 @@ fn the_source_passes_on_data_and_exit_code_and_ends_with_rsync() {
     }
 }
 #[test]
-fn rsync_on_the_source_ends_with_the_connection_and_nothing_else_does() {
-    // Alone in its group, or in the group of another process.
-    for (before, ends) in [("", true), ("sleep 60 & echo $! >other; true | ", false)] {
+fn a_lost_connection_ends_no_process_on_the_source() {
+    // Alone, beside a process that the login started in the same group, or in a foreign group.
+    let other = "sleep 60 & echo $! >other; ";
+    let mut sources = vec![];
+    for before in ["", other, &format!("{other}true | ")] {
         for shell in shells() {
-            let scratch = Scratch::new("cut");
+            let scratch = Scratch::new(&format!("cut-{}", sources.len()));
             // It reads for 90 seconds or more and never writes, so it does not notice a lost
             // connection by itself.
             let rsync = "echo $$ >pid\ni=0; while [ $i -lt 900 ]; do read -r x </etc/os-release; /bin/sleep 0.1; i=$((i+1)); done";
             let mut command = on_source(&scratch, shell, before, rsync);
-            script(
-                &scratch.0.join("bin/sleep"),
-                "[ $1 = 1 ] && set 0.05\nexec /bin/sleep $1",
-            );
-            let mut source = command.current_dir(&scratch.0).spawn().unwrap();
-            let pid = |file: &str| {
-                let text = fs::read_to_string(scratch.0.join(file)).unwrap_or_default();
-                text.trim().parse::<u32>().ok()
-            };
-            let alive = |pid: u32| {
-                fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .is_ok_and(|stat| !stat.contains(") Z "))
-            };
-            let within = |limit, done: &dyn Fn() -> bool| {
-                let started = Instant::now();
-                while !done() && started.elapsed() < Duration::from_secs(limit) {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                done()
-            };
-            assert!(within(60, &|| pid("pid").is_some()), "{shell}");
-            let rsync = pid("pid").unwrap();
-            drop((
-                source.stdin.take(),
-                source.stdout.take(),
-                source.stderr.take(),
-            ));
-            assert_eq!(
-                within(if ends { 60 } else { 3 }, &|| !alive(rsync)),
-                ends,
-                "{shell}"
-            );
-            if !ends {
-                assert!(alive(pid("other").unwrap()), "{shell}");
-            }
-            // The first shell is not collected yet, so its group is still this test's own.
-            let group = rustix::process::Pid::from_child(&source);
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-            source.wait().unwrap();
+            assert!(!format!("{command:?}").contains("kill"));
+            let source = command.current_dir(&scratch.0).spawn().unwrap();
+            sources.push((scratch, source, format!("{shell} {before}")));
         }
     }
+    let alive = |scratch: &Scratch, file: &str| {
+        let pid = fs::read_to_string(scratch.0.join(file)).unwrap_or_default();
+        fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    for (scratch, source, case) in &mut sources {
+        let started = Instant::now();
+        while !alive(scratch, "pid") {
+            assert!(started.elapsed() < Duration::from_secs(60), "{case}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop((
+            source.stdin.take(),
+            source.stdout.take(),
+            source.stderr.take(),
+        ));
+    }
+    // The next report comes after 10 seconds and finds the connection gone.
+    std::thread::sleep(Duration::from_secs(13));
+    let mut ended = vec![];
+    for (scratch, source, case) in &mut sources {
+        for file in ["pid", "other"] {
+            if scratch.0.join(file).exists() && !alive(scratch, file) {
+                ended.push(format!("{file}: {case}"));
+            }
+        }
+        // The first shell is not collected yet, so its group is still this test's own.
+        let group = rustix::process::Pid::from_child(source);
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        source.wait().unwrap();
+    }
+    assert!(ended.is_empty(), "{ended:?}");
 }
 #[test]
 fn a_source_that_reads_without_sending_is_progress() {

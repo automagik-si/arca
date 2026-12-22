@@ -15,26 +15,20 @@ pub struct Ssh {
 }
 // Fixed, read-only remote queries. The SSH destination and paths never become remote shell text.
 const PROBE: &str = "set -eu; cat /etc/machine-id; uname -m; getconf _NPROCESSORS_ONLN; awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo; sed -n 's/^PRETTY_NAME=//p' /etc/os-release; echo ARCA_MOUNTS; cat /proc/self/mountinfo; echo ARCA_POOLS; d=/var/snap/lxd/common/lxd/storage-pools; if [ -d $d ]; then ls -A $d || echo unreadable; fi; echo ARCA_UNITS; systemctl list-unit-files --no-legend --no-pager --plain";
-/// Runs rsync on the source in a shell that looks after it. Every 10 seconds the shell reports
+/// Runs rsync on the source with a small reporter beside it. Every 10 seconds the reporter says
 /// whether rsync has read data since: with --checksum it reads up to 1,900 files before it sends
-/// anything about them. When the report finds the connection gone, it ends rsync. It needs only sh
-/// and /proc there, and writes no file.
+/// anything about them. It needs only sh and /proc there, and writes no file.
 ///
-/// Nothing here signals a process by its number: the number may belong to another process by then.
-/// `kill 0` reaches the shell's own process group, and only when the shell leads it, which is what
-/// OpenSSH's server arranges. Elsewhere rsync ends at its next write.
+/// Nothing here ends another process, not even rsync. The shell becomes rsync, so exit code, input
+/// and output are rsync's own. The reporter is its child and stops when its parent has changed or
+/// nobody reads the reports. After a lost connection rsync ends at its next write.
 fn sender() -> String {
     let script = [
-        // A shell gives a background command an empty input, so keep the connection in 3.
-        "exec 3<&0; rsync \"$@\" <&3 3<&- & p=$!; exec 3<&- </dev/null; trap \"\" PIPE".into(),
-        "read -r _ _ _ _ g _ </proc/$$/stat; i=0; n=".into(),
-        // Until rsync has ended. A new process with its number has another parent.
-        "while read -r _ _ z q _ </proc/$p/stat && [ \"$z\" != Z ] && [ \"$q\" = $$ ]".to_owned()
-            + " && sleep 1 >/dev/null 2>&1",
-        "do i=$((i+1)); [ $i -lt 10 ] && continue; i=0; s=$n; read -r _ n </proc/$p/io".into(),
+        "(i=0; n=; while sleep 1 >/dev/null 2>&1 &&".to_owned()
+            + " read -r _ _ _ q _ </proc/self/stat && [ \"$q\" = $$ ]",
+        "do i=$((i+1)); [ $i -lt 10 ] && continue; i=0; s=$n; read -r _ n </proc/$$/io".into(),
         format!("[ \"$n\" = \"$s\" ] && m=arca-source-waits || m={READS}"),
-        "echo $m >&2 || { [ \"$g\" = $$ ] && kill 0; break; }".into(),
-        "done; wait $p; exit $?".into(),
+        "echo $m >&2 || exit; done) </dev/null >/dev/null & exec rsync \"$@\"".into(),
     ];
     format!("exec sh -c '{}' arca", script.join("; "))
 }
