@@ -323,6 +323,19 @@ impl Fetch {
     }
 }
 
+/// Why a download stopped.
+pub(crate) enum Stopped {
+    /// What arrived could not be stored here.
+    Disk(io::Error),
+    Source(Fetch),
+}
+
+impl From<Fetch> for Stopped {
+    fn from(fetch: Fetch) -> Self {
+        Self::Source(fetch)
+    }
+}
+
 /// The updater's HTTP client: TLS through rustls and ring with the Mozilla roots, so a static program needs no system
 /// certificate store. An `https` source follows only `https` redirects (GitHub's assets redirect to its storage).
 pub struct Http {
@@ -360,8 +373,8 @@ impl Http {
 
     /// Appends the rest of the `size` bytes at `url` to `file`, from the length it has. A server that does not continue
     /// where asked starts the file over. What arrived before an error stays in `file` for the next try.
-    pub(crate) fn resume(&self, url: &str, file: &mut File, size: u64) -> Result<(), Fetch> {
-        let disk = |e: io::Error| Fetch::Failed(format!("the download could not be stored: {e}"));
+    pub(crate) fn resume(&self, url: &str, file: &mut File, size: u64) -> Result<(), Stopped> {
+        let disk = Stopped::Disk;
         let mut have = file.metadata().map_err(disk)?.len();
         if have > size {
             file.set_len(0).map_err(disk)?;
@@ -386,14 +399,14 @@ impl Http {
                     .get("Content-Range")
                     .and_then(|range| range.to_str().ok())
                     .is_some_and(|range| range.starts_with(&format!("bytes {have}-")));
-            if !continues {
+            if !continues && have > 0 {
                 file.set_len(0).map_err(disk)?;
                 have = 0;
             }
             match status {
                 200 | 206 if status == 200 || continues => {}
-                404 => return Err(Fetch::NotFound),
-                _ => return Err(Fetch::Failed(format!("{url} answered {status}"))),
+                404 => return Err(Fetch::NotFound.into()),
+                _ => return Err(Fetch::Failed(format!("{url} answered {status}")).into()),
             }
             while let Some(chunk) = response
                 .chunk()
@@ -403,9 +416,9 @@ impl Http {
                 have += chunk.len() as u64;
                 if have > size {
                     file.set_len(0).map_err(disk)?;
-                    return Err(Fetch::Failed(format!(
-                        "{url} is larger than its signed size"
-                    )));
+                    return Err(
+                        Fetch::Failed(format!("{url} is larger than its signed size")).into(),
+                    );
                 }
                 file.write_all(&chunk).map_err(disk)?;
             }

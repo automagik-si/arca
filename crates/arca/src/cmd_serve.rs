@@ -50,6 +50,7 @@ use crate::handlers::{
     spawn_watcher,
 };
 use crate::kernel::Kernel;
+use crate::os2_update::{TRIAL_LOOK, Trial};
 use crate::{Failure, Flags};
 
 /// The file that holds the node's ed25519 key, in the state directory.
@@ -297,14 +298,20 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     if kernel_mode && (cfg.workloads.is_some() || cfg.gpu_services.is_some()) {
         crate::runners::remove_gone_pools(&cfg).map_err(Failure::Runtime)?;
     }
-    let trial = crate::os2_update::Os2Updates::installed(&cfg, None);
-    // What runs needs no template, so a node whose templates cannot be written still starts.
-    if let Err(error) = crate::os2_update::offer_templates(trial.as_ref(), &cfg) {
-        eprintln!(
-            "arca: the shipped templates were not installed: {}",
-            error.message()
-        );
-    }
+    let trial = Trial::new(crate::os2_update::Os2Updates::installed(&cfg, None));
+    // What runs needs no template, so a node whose templates cannot be written still starts. On trial they wait: the
+    // version before takes a file it did not ship for one the owner edited, which it never replaces.
+    let templates = cfg.clone();
+    trial.when_confirmed(TRIAL_LOOK, move || {
+        crate::cmd_templates::offer(&templates)
+            .map(drop)
+            .map_err(|error| {
+                format!(
+                    "the shipped templates were not installed: {}",
+                    error.message()
+                )
+            })
+    });
     let workloads = crate::workloads::Workloads::open(&cfg, &kernel, runtime.handle().clone())
         .map_err(Failure::Runtime)?;
     kernel.lock().expect("kernel mutex at startup").workloads = workloads.clone();
@@ -323,8 +330,10 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
 
     // The store opens before anything listens, so a store that refuses its pragmas stops the start with exit 1. The sampler
     // thread is its only writer; the handlers read it on their own read-only connection.
-    let opened = crate::os2_update::open_store(trial.as_ref(), &cfg.state_dir, now_ms())
+    let opened = trial
+        .open_store(&cfg.state_dir, now_ms())
         .map_err(store_failure)?;
+    let held_steps = opened.held.then(|| trial.confirmed());
     let reader = Store::open_read_only(&cfg.state_dir).map_err(store_failure)?;
     let engine = Engine::start(
         opened.store,
@@ -349,6 +358,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         .with_host_network(cfg.host_network.status.clone())
         .with_os_update(os_update.clone())
         .with_kernel_update(cfg.state_dir.clone());
+    if let Some(confirmed) = held_steps {
+        ticker = ticker.with_held_steps(confirmed);
+    }
     if let Some(watch) = &watch {
         spawn_watcher(Arc::clone(watch), Arc::clone(&clock))
             .map_err(|e| Failure::Runtime(e.to_string()))?;

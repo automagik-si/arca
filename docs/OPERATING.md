@@ -1001,8 +1001,8 @@ before anything is created. A listing that cannot be read decides nothing, and t
 #### Templates on a node without a shell
 
 Arca OS 2 has nobody to run `arca templates install`. So when a node that makes changes starts and has no templates
-directory, Arca makes one, with the shipped templates the node can run and their scripts. An OS version on trial does not
-do this yet; its first start after the confirmation does. A template says what it needs:
+directory, Arca makes one, with the shipped templates the node can run and their scripts. An OS version on trial does
+this as soon as it is confirmed. A template says what it needs:
 
 | In the template | The node needs |
 |-----------------|----------------|
@@ -3593,32 +3593,62 @@ only the first start of a machine can set. Signatures are checked in the same wa
 { "osUpdate": { "source": "https://mirror.example/arca-os", "channel": "testing", "checkEverySeconds": 21600 } }
 ```
 
-**Stored data stays readable for the version before.** While an OS version is on trial, `serve` opens `arca.db` without
-migrating it, because the version before may start again and refuses a newer schema. For everybody who changes stored data
-in this repository, this gives three rules. `crates/arca-store/tests/store.rs` fails when a start on trial changes a file of
-the first schema, cannot work with it, or makes a new file with another one; the third rule is for the reviewer:
+A look that finds `update.json` without its `update.json.sig` reports `network`: the source holds only half of the release,
+and no bridge is looked for.
 
-1. A new schema is a new step in `MIGRATIONS`. The first schema and the steps that shipped never change.
-2. The program works on the schema of the release before as well, until its first start after the confirmation.
-3. A step ships only when the release before can already read what it makes, or the owner's rollback finds a file that the
-   older Arca refuses. So a change takes two releases: one that can read it, then one that makes it.
+When the OS cannot tell its state, or takes no version now, a proposal is refused with a fixed sentence and its kind. The
+OS's own sentence, which says what to do, is shown for a proposal with the node's admin token and for an approved step.
 
-The JSON files in the state directory need more care, because the version before is strict with them. It refuses
-`desired.json` and `journal.jsonl` with a key, a value or a kind of line that it does not know, and `route-intents.json`
-when it does not parse. One refused file keeps `serve` from starting, and then nobody can reach or update the machine. A
-start on trial can write all three, so:
+#### Stored data stays readable for the version before
 
-1. A version on trial writes these files only in the form that Arca 0.151.0 reads. Not even a new optional field is allowed.
-   The version before can be any older release, because a machine may skip some.
-2. A new form waits for the first start after the confirmation, and it ships only when the release before can already read
-   it, as for `arca.db`.
-3. `crates/arca/tests/core/before.rs` is a copy of how 0.151.0 reads the files, and `tests/fixtures/state-0.151.0` holds such
-   files. The tests that use them fail when a start on trial writes another form. Never change the copy or the files.
+A version on trial can fail, and then the version before starts again and reads the same state directory. A file that it
+refuses keeps `serve` from starting, and then nobody can reach or update the machine. That version can be any older release,
+because a machine may skip some. So for everybody who changes stored data in this repository:
 
-A start that changes nothing does not write `desired.json`. The `config` of an entry may gain fields: a version that does
-not know them refuses that entry alone, and starts.
+1. **On trial, nothing new is written.** A version on trial leaves each file in the form it found, or in the form of 0.151.0,
+   which is older than every version that can update itself. Not even a new optional field is allowed.
+2. **Every release reads every older form,** and works with it. A machine can come from any of them.
+3. **A new form takes two releases.** The first can read it and does not write it. A later one writes it, and only after its
+   own confirmation. The note of the later release names the first one.
 
-The shipped templates wait as well: a node of Arca OS 2 gets new ones with the first start after the confirmation.
+After that, the owner's `rollback` works back to the first of the two releases. A machine that skipped it can hold an older
+one in its other slot. That one does not start with the new form, so its trial fails, and the machine returns to the running
+version by itself after up to four restarts. Nothing is lost and nobody has to go there, but there is no way back to that
+older version.
+
+**What waits for the confirmation** is done by the running `serve`, not by a later start. It asks the update step every ten
+seconds whether the trial is over, and then does the work once; the shipped templates are tried again until they are written.
+An OS that cannot tell counts as on trial. When the process ends before the work is done, the next start does it. `Trial` in
+`crates/arca/src/os2_update.rs` is the place for new work of this kind. It must be able to run again after it was cut off.
+
+**The first migration of `arca.db`.** A new schema is a new step in `MIGRATIONS` of `crates/arca-store`; the first schema and
+the steps that shipped never change. On Arca OS 2 `serve` always opens the file without the steps and runs them in the open
+store, on the first tick after the confirmation. Arca does not restart for it, so no microVM, copy or download notices. For
+the step this means:
+
+- It is SQL alone, in one transaction, and short: no sample is taken while it runs. A power cut leaves the old schema.
+- The program works before and after it without opening the file again, so it never keeps in memory which schema it found.
+- When it fails, the program goes on with the old schema, the log says so, and the next start tries again. A failed step never
+  stops a start.
+- The release that comes first by rule 3 accepts the new schema number in `migrate`, without the step.
+
+`crates/arca-store/tests/store.rs` fails when a start on trial changes a file of the first schema, cannot work with it, or
+makes a new file with another one. Rule 3 is for the reviewer.
+
+**The files that the version before is strict with:**
+
+| File in the state directory | It does not start with |
+|---|---|
+| `desired.json`, `journal.jsonl` | a key, a value or a kind of line that it does not know |
+| `route-intents.json` | a file that does not parse, or a new key inside a route |
+| `approval-nonces.jsonl`, `passkey-counts.jsonl` | a line that is not exactly what it writes itself |
+| `runner-firecracker-helpers.json` | anything but a list of commands |
+| `mcp-oauth.json` | a file that does not parse. It ignores a new key and loses it with its next write |
+
+`crates/arca/tests/core/before.rs` is a copy of how 0.151.0 reads them, and `tests/fixtures/state-0.151.0` holds such files.
+The tests that use them fail when this program writes another form. Never change the copy or the files: a form that rule 3
+allows gets a reader and files of its own release beside them. The `config` of an entry may gain fields: a version that does
+not know them refuses that entry alone, and starts. A start that changes nothing does not write `desired.json`.
 
 Images whose `/usr/lib/arca-os2/os-update` is missing cannot update themselves, and `os_update` says nothing is known. They
 need one step at the machine first: see "Updates and rehearsal" in `os2/README.md` of the arca-os repository.

@@ -241,8 +241,12 @@ impl Rig {
     }
 
     pub(crate) fn propose(&self, args: Value) -> Result<Value, CallError> {
+        self.propose_as(Scope::Viewer, args)
+    }
+
+    pub(crate) fn propose_as(&self, scope: Scope, args: Value) -> Result<Value, CallError> {
         self.call_as(
-            Scope::Viewer,
+            scope,
             "action_propose",
             json!({ "action": "os_update_apply", "args": args }),
         )

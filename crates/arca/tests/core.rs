@@ -6,6 +6,8 @@ mod common;
 mod desired_store;
 #[path = "core/export_contract.rs"]
 mod export_contract;
+#[path = "core/held_steps.rs"]
+mod held_steps;
 #[path = "core/mode.rs"]
 mod mode;
 #[path = "core/ontology_query.rs"]

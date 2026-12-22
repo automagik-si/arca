@@ -7,11 +7,13 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use arca::config::{NodeConfig, OsUpdateConfig};
-use arca::os2_update::{Os2Updates, RECORD_FILE, offer_templates, open_store};
+use arca::os2_update::{Os2Updates, RECORD_FILE, Trial};
+use arca_api::Scope;
 use arca_incus::IncusOsUpdate;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -211,10 +213,13 @@ impl Machine {
             let os = dir.join("os");
             fs::create_dir(&os).unwrap();
             let helper = os.join("os-update");
-            // The stand-in keeps what it received and answers from files the test writes.
+            // The stand-in keeps what it received and answers from files the test writes. With a pipe `gate` it says on the
+            // pipe `reached` that it was asked after a result was stored, and waits.
             fs::write(
                 &helper,
-                "#!/bin/sh\ncd \"${0%/*}\"\ncase \"$1\" in\nstatus) cat status; exit ;;\nstage | retry) cat >stream ;;\nesac\n\
+                "#!/bin/sh\ncd \"${0%/*}\"\ncase \"$1\" in\nstatus)\n echo >>asked\n\
+                 [ ! -p gate ] || [ ! -e ../os-update-state.json ] || { echo >reached; read -r _ <gate; }\n\
+                 cat status; exit ;;\nstage | retry) cat >stream ;;\nesac\n\
                  echo \"$*\" >>calls\n[ ! -e refuse ] || { cat refuse; exit 1; }\n[ ! -e after ] || mv after status\n",
             )
             .unwrap();
@@ -264,31 +269,22 @@ impl Machine {
         fs::read_to_string(self.os.join("calls")).unwrap_or_default()
     }
 
-    /// Waits for the step that runs and gives `os_update` as it is then.
+    /// Waits for the step that runs, and gives `os_update` as it is then: a step publishes how it ended before it ends.
     fn settled(&self) -> Value {
-        let until = Instant::now() + Duration::from_secs(20);
-        while self.updates.get_update().unwrap()["state"]["status"] == "Checking for OS updates"
-            || self.rig.read_cached_os_update()["lastCheckAt"] != json!(self.rig.now())
-        {
+        let until = Instant::now() + Duration::from_secs(60);
+        while self.updates.get_update().unwrap()["state"]["status"] == "Checking for OS updates" {
             assert!(Instant::now() < until, "the step ends");
             std::thread::sleep(Duration::from_millis(5));
         }
         self.rig.read_cached_os_update()
     }
 
-    /// Waits for a look that a refused proposal started.
-    fn updates_settle(&self) {
-        let until = Instant::now() + Duration::from_secs(20);
-        while self.updates.get_update().unwrap()["state"]["status"] == "Checking for OS updates" {
-            assert!(Instant::now() < until, "the look ends");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     fn look(&self) -> Value {
         self.rig.set_now(self.rig.now() + 1000);
         self.updates.look().unwrap();
-        self.settled()
+        let state = self.settled();
+        assert_eq!(state["lastCheckAt"], json!(self.rig.now()));
+        state
     }
 
     /// Proposes a step, approves it with the owner's passkey and waits for it.
@@ -433,7 +429,7 @@ fn the_card_names_the_release_and_only_that_release_is_installed() {
     // Nothing is known yet, so nothing can be approved. The node looks at once.
     let refused = machine.rig.propose(json!({ "step": "stage" }));
     assert_eq!(refusal_code(refused), "OsUpdatePreconditionFailed");
-    machine.updates_settle();
+    machine.settled();
 
     let release = Release::new(NEW);
     machine.offer(&release);
@@ -510,7 +506,7 @@ fn a_release_older_than_a_confirmed_one_is_not_offered_and_an_old_one_is_called_
         refusal_code(machine.rig.propose(json!({ "step": "stage" }))),
         "OsUpdatePreconditionFailed"
     );
-    machine.updates_settle();
+    machine.settled();
 
     let made = arca_metrics::rfc3339_ms("2026-11-08T00:00:00Z").unwrap();
     for (days, old) in [(89, false), (91, true)] {
@@ -518,11 +514,17 @@ fn a_release_older_than_a_confirmed_one_is_not_offered_and_an_old_one_is_called_
         assert_eq!(machine.look()["releaseOld"], old, "{days} days");
     }
 
-    // The root step says why nothing can be staged, and the owner reads that.
+    // The root step says why nothing can be staged. The owner reads that, and everybody else a fixed sentence.
     let words = "the running version is not confirmed yet: wait ten minutes";
     machine.status("status", json!({ "blocked": words }));
-    let refused = format!("{:?}", machine.rig.propose(json!({ "step": "stage" })));
-    assert!(refused.contains(words), "{refused}");
+    let stage = |scope| {
+        let refused = machine.rig.propose_as(scope, json!({ "step": "stage" }));
+        format!("{refused:?}")
+    };
+    assert!(stage(Scope::Admin).contains(words));
+    let refused = stage(Scope::Operator);
+    assert!(refused.contains("the OS takes no version now (state)"));
+    assert!(!refused.contains("ten minutes"), "{refused}");
 }
 
 #[test]
@@ -564,6 +566,22 @@ fn a_machine_that_missed_a_change_of_the_key_takes_the_bridge_first() {
 
     let bridge = Release::new(NEW);
     bridge_at(&bridge, &machine.offline);
+
+    // Only a key that this image does not know asks for the bridge. Every other fault of the newest release is named.
+    let signature = format!("/{TREE}-stable/update.json.sig");
+    let mut other = Release::new("202611200000");
+    other.metadata["channels"] = json!(["testing"]);
+    other.publish(&machine.feed, &machine.key);
+    machine.feed.asked();
+    assert_eq!(machine.look()["lastErrorKind"], "trust");
+    newest.publish(&machine.feed, &new_key);
+    machine.feed.served.lock().unwrap().files.remove(&signature);
+    let state = machine.look();
+    assert_eq!(state["lastErrorKind"], "network");
+    assert_eq!(state["availableVersion"], Value::Null);
+    assert!(!machine.feed.asked().iter().any(|a| a.contains("bridge")));
+
+    newest.publish(&machine.feed, &new_key);
     let state = machine.look();
     assert_eq!(state["availableVersion"], NEW);
     assert_eq!(state["lastErrorKind"], Value::Null);
@@ -624,21 +642,10 @@ fn the_owner_moves_the_node_to_another_source_and_channel() {
 }
 
 #[test]
-fn a_version_on_trial_changes_no_stored_data_for_good() {
+fn what_waits_for_the_confirmation_is_done_by_itself_and_once() {
     let machine = Machine::new();
-    let held = || {
-        let dir = machine.rig.dir.join("store");
-        let _ = fs::create_dir(&dir);
-        open_store(Some(&machine.updates), &dir, NOW).unwrap().held
-    };
-    assert!(!held());
-    machine.status("status", json!({ "trying": true }));
-    assert!(held());
-    // An OS that cannot say whether it is on trial may be on trial.
-    fs::write(machine.os.join("status"), "").unwrap();
-    assert!(held());
-
-    // The shipped templates wait too, and come with the first start after the confirmation.
+    let trial = || Trial::new(Some(machine.updates.clone()));
+    let (say, said) = mpsc::channel();
     let cfg: NodeConfig = serde_json::from_value(json!({
         "stateDir": machine.rig.dir.join("store"),
         "incus": { "socket": machine.rig.dir.join("incus.sock") },
@@ -647,26 +654,84 @@ fn a_version_on_trial_changes_no_stored_data_for_good() {
         "kernel": { "projects": ["arcak-svc"], "droiddProjects": [] },
     }))
     .unwrap();
-    let templates = cfg.state_dir.join("templates");
-    assert_eq!(offer_templates(Some(&machine.updates), &cfg).unwrap(), None);
-    assert!(!templates.exists());
-    machine.status("status", json!({}));
-    assert!(
-        offer_templates(Some(&machine.updates), &cfg)
+    fs::create_dir(&cfg.state_dir).unwrap();
+
+    // An OS that cannot say whether it is on trial may be on trial.
+    fs::write(machine.os.join("status"), "").unwrap();
+    assert!(!trial().confirmed().load(Ordering::SeqCst));
+
+    machine.status("status", json!({ "trying": true }));
+    let running = trial();
+    assert!(running.open_store(&cfg.state_dir, NOW).unwrap().held);
+    let mut tries = 0;
+    running.when_confirmed(Duration::from_millis(1), move || {
+        tries += 1;
+        say.send(tries).unwrap();
+        if tries == 1 { Err("not yet") } else { Ok(()) }
+    });
+    let asked = || {
+        fs::read_to_string(machine.os.join("asked"))
             .unwrap()
-            .is_some()
+            .lines()
+            .count()
+    };
+    let before = asked();
+    let until = Instant::now() + Duration::from_secs(60);
+    while asked() < before + 3 {
+        assert!(Instant::now() < until, "the end of the trial is looked for");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(said.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(!running.confirmed().load(Ordering::SeqCst));
+
+    // Nothing restarts: the running process does the work, again after a failure, and then never again.
+    machine.status("status", json!({}));
+    let wait = Duration::from_secs(60);
+    assert_eq!(said.recv_timeout(wait), Ok(1));
+    assert_eq!(said.recv_timeout(wait), Ok(2));
+    assert_eq!(
+        said.recv_timeout(wait),
+        Err(mpsc::RecvTimeoutError::Disconnected)
     );
-    assert!(templates.join("nats.json").exists());
+    assert!(running.confirmed().load(Ordering::SeqCst));
+
+    // A start that is not on trial, as after a power cut before the work was done, does it before it goes on. The store
+    // still opens without its migrations: one that fails must not stop the start.
+    let (say, said) = mpsc::channel();
+    let later = trial();
+    assert!(later.open_store(&cfg.state_dir, NOW).unwrap().held);
+    assert!(later.confirmed().load(Ordering::SeqCst));
+    later.when_confirmed(wait, move || say.send(()));
+    assert_eq!(said.try_recv(), Ok(()));
+    let without = Trial::new(None).open_store(&cfg.state_dir, NOW).unwrap();
+    assert!(!without.held);
+}
+
+#[test]
+fn a_step_that_ended_is_already_published() {
+    let machine = Machine::new();
+    Release::new(NEW).publish(&machine.feed, &machine.key);
+    let pipes = ["gate", "reached"].map(|name| machine.os.join(name));
+    let made = std::process::Command::new("mkfifo").args(&pipes).status();
+    assert!(made.unwrap().success());
+    machine.updates.look().unwrap();
+    // The result is stored, and the state is being read to publish it. The step is not over yet.
+    fs::read(&pipes[1]).unwrap();
+    assert!(machine.updates.check_os_only().is_err());
+    let mut gate = fs::OpenOptions::new().write(true).open(&pipes[0]).unwrap();
+    fs::remove_file(&pipes[0]).unwrap();
+    gate.write_all(b"\n").unwrap();
+    assert_eq!(machine.settled()["availableVersion"], NEW);
 }
 
 #[test]
 fn nothing_untrusted_reaches_the_root_step() {
     type Change = fn(&Machine, &mut Release);
-    let cases: [(&str, &str, Change); 8] = [
+    let cases: [(&str, &str, Change); 9] = [
         ("another key", "signature", |machine, release| {
             release.publish(&machine.feed, &SigningKey::from_bytes(&[8; 32]));
         }),
-        ("no signature", "signature", |machine, release| {
+        ("no signature", "network", |machine, release| {
             release.publish(&machine.feed, &machine.key);
             machine
                 .feed
@@ -705,6 +770,12 @@ fn nothing_untrusted_reaches_the_root_step() {
             release.metadata["files"][3]["size"] = json!(1u64 << 60);
             release.publish(&machine.feed, &machine.key);
         }),
+        ("a disk that fills up", "space", |machine, release| {
+            release.publish(&machine.feed, &machine.key);
+            let dir = machine.rig.dir.join("os-update").join(NEW);
+            fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink("/dev/full", dir.join(&release.files[1].0)).unwrap();
+        }),
         ("not a release", "parse", |machine, release| {
             release.metadata["files"][0]["filename"] = json!("x86_64/ArcaOS $(id).efi.gz");
             release.publish(&machine.feed, &machine.key);
@@ -724,6 +795,7 @@ fn nothing_untrusted_reaches_the_root_step() {
         assert_eq!(machine.calls(), "", "{name}");
 
         // The next approval starts over and works.
+        let _ = fs::remove_dir_all(machine.rig.dir.join("os-update"));
         Release::new(NEW).publish(&machine.feed, &machine.key);
         machine.look();
         machine.status("after", json!({ "pending": NEW }));
@@ -747,7 +819,7 @@ fn an_older_version_an_empty_feed_and_a_refusal_of_the_root_step_change_nothing(
             refusal_code(machine.rig.propose(json!({ "step": "stage" }))),
             "OsUpdatePreconditionFailed"
         );
-        machine.updates_settle();
+        machine.settled();
         assert_eq!(machine.calls(), "");
     }
 
@@ -775,12 +847,31 @@ fn a_machine_that_cannot_tell_its_slot_says_so() {
         r#"{"error":"state","message":"cannot tell which slot is running"}"#,
     )
     .unwrap();
+    // The owner reads the OS's own sentence, and everybody else the kind and a fixed one.
+    let words = "cannot tell which slot is running";
+    let told = |scope, step: &str| {
+        let refused = machine.rig.propose_as(scope, json!({ "step": step }));
+        format!("{:?}", refused.unwrap_err())
+    };
     for step in ["stage", "reboot", "rollback"] {
-        let refused = machine.rig.propose(json!({ "step": step })).unwrap_err();
-        assert!(
-            format!("{refused:?}").contains("cannot tell which slot is running"),
-            "{refused:?}"
-        );
+        assert!(told(Scope::Admin, step).contains(words));
+        for scope in [Scope::Viewer, Scope::Operator] {
+            let refused = told(scope, step);
+            assert!(!refused.contains(words), "{refused}");
+            assert!(refused.contains("the OS cannot tell its update state (state)"));
+        }
+    }
+
+    // What is not meant for the owner is shown to nobody.
+    fs::write(
+        machine.os.join("status"),
+        r#"{"error":"internal","message":"cannot tell which slot is running"}"#,
+    )
+    .unwrap();
+    for scope in [Scope::Viewer, Scope::Admin] {
+        let refused = told(scope, "stage");
+        assert!(!refused.contains(words), "{refused}");
+        assert!(refused.contains("the OS did not report its update state (other)"));
     }
     assert_eq!(machine.calls(), "");
 }

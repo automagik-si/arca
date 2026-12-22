@@ -6,14 +6,19 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use arca::desired_store::{DesiredStore, EntryChange};
-use before::{reads_desired, reads_journal, reads_route_intents};
+use arca_approval::{FileNonces, FileSignCounts, NonceStore as _};
+use arca_kernel::journal::JournalRecord;
+use before::{
+    reads_counts, reads_desired, reads_helpers, reads_journal, reads_nonces, reads_oauth,
+    reads_route_intents,
+};
 use serde_json::json;
 
 use crate::common::*;
 
 mod before;
 
-const FILES: [(&str, &str); 3] = [
+const FILES: [(&str, &str); 7] = [
     (
         "desired.json",
         include_str!("../fixtures/state-0.151.0/desired.json"),
@@ -25,6 +30,22 @@ const FILES: [(&str, &str); 3] = [
     (
         "route-intents.json",
         include_str!("../fixtures/state-0.151.0/route-intents.json"),
+    ),
+    (
+        "approval-nonces.jsonl",
+        include_str!("../fixtures/state-0.151.0/approval-nonces.jsonl"),
+    ),
+    (
+        "passkey-counts.jsonl",
+        include_str!("../fixtures/state-0.151.0/passkey-counts.jsonl"),
+    ),
+    (
+        "runner-firecracker-helpers.json",
+        include_str!("../fixtures/state-0.151.0/runner-firecracker-helpers.json"),
+    ),
+    (
+        "mcp-oauth.json",
+        include_str!("../fixtures/state-0.151.0/mcp-oauth.json"),
     ),
 ];
 /// The secret half of the test node that signed `desired.json`.
@@ -39,6 +60,59 @@ fn all_readable(scratch: &Scratch) {
     reads_desired(&fs::read(scratch.path("desired.json")).unwrap());
     reads_journal(&fs::read(scratch.path("journal.jsonl")).unwrap());
     reads_route_intents(&fs::read(scratch.path("route-intents.json")).unwrap());
+    reads_nonces(&fs::read(scratch.path("approval-nonces.jsonl")).unwrap());
+    reads_counts(&fs::read(scratch.path("passkey-counts.jsonl")).unwrap());
+    reads_helpers(&fs::read(scratch.path("runner-firecracker-helpers.json")).unwrap());
+    reads_oauth(&fs::read(scratch.path("mcp-oauth.json")).unwrap());
+}
+
+/// Every form of a journal line, as this version writes it.
+#[test]
+fn this_version_writes_each_journal_line_in_the_form_of_the_version_before() {
+    let written: String = FILES[1]
+        .1
+        .lines()
+        .map(|line| {
+            let record: JournalRecord = serde_json::from_str(line).unwrap();
+            serde_json::to_string(&record).unwrap() + "\n"
+        })
+        .collect();
+    reads_journal(written.as_bytes());
+    assert_eq!(written, FILES[1].1);
+}
+
+/// An approval and a pool of job machines on trial write these three. The tests of `mcp-oauth.json` are in `mcp_oauth.rs`.
+#[test]
+fn an_approval_and_a_pool_on_trial_leave_their_files_readable() {
+    let scratch = Scratch::new("before-approval");
+    for (name, content) in FILES {
+        put(&scratch, name, content.as_bytes());
+    }
+    let mut nonces = FileNonces::open(&scratch.path("approval-nonces.jsonl")).unwrap();
+    nonces.spend(&"5a".repeat(16), NOW).unwrap();
+    let mut counts = FileSignCounts::open(&scratch.path("passkey-counts.jsonl")).unwrap();
+    counts.advance(&"ab".repeat(32), 9).unwrap();
+    let cfg = serde_json::from_value(json!({
+        "stateDir": scratch.dir,
+        "listen": { "unix": scratch.path("arca.sock") },
+        "tokens": { "hashDir": scratch.path("tokens") },
+        "kernel": { "droiddProjects": ["droid"] },
+        "runners": { "pools": [{
+            "name": "example", "binding": "example", "launcher": "firecracker",
+            "budget": { "cpu": 2, "memory": "2GiB" },
+            "classes": [{ "labels": ["example"], "cpu": 2, "memory": "2GiB", "max": 1 }],
+            "firecracker": {
+                "kernel": "vmlinux", "rootfs": "root.ext4", "subnet": "192.0.2.0/24", "helper": ["true"],
+            },
+        }] },
+    }))
+    .unwrap();
+    arca::runners::remove_gone_pools(&cfg).unwrap();
+    all_readable(&scratch);
+    for (name, content) in &FILES[3..6] {
+        let now = fs::read_to_string(scratch.path(name)).unwrap();
+        assert!(now.len() > content.len(), "{name} was written: {now}");
+    }
 }
 
 #[test]

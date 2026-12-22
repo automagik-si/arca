@@ -541,7 +541,12 @@ pub fn read_live_with_memory(
     at: u64,
     memory: &mut UpdateMemory,
 ) -> Result<OsUpdate, CallError> {
-    read_live_internal(client, at, memory).map(|read| read.state)
+    read_live_internal(client, at, memory, false).map(|read| read.state)
+}
+
+/// The state in an update document that was just read.
+pub(crate) fn read_document(update: &Value, at: u64) -> Result<OsUpdate, CallError> {
+    live_of(update, || None, at, &mut UpdateMemory::default()).map(|read| read.state)
 }
 
 struct LiveRead {
@@ -551,11 +556,13 @@ struct LiveRead {
 }
 
 /// Internal live read that also returns the raw `state.status` string (for allow-listed settlement checks) and
-/// whether a non-null `bake` object was present in the raw document (never persisted or returned to callers).
+/// whether a non-null `bake` object was present in the raw document (never persisted or returned to callers). Only the
+/// `owner` is told what the OS itself says of its trouble.
 fn read_live_internal(
     client: &dyn IncusOsUpdate,
     at: u64,
     memory: &mut UpdateMemory,
+    owner: bool,
 ) -> Result<LiveRead, CallError> {
     let update = match client.get_update() {
         Ok(doc) => doc,
@@ -570,12 +577,24 @@ fn read_live_internal(
                 "OsUpdateUnavailable",
                 format!(
                     "could not read live Arca OS update state: {}",
-                    client.trouble().unwrap_or_else(|| safe_incus_error(&error))
+                    client
+                        .trouble()
+                        .map_or_else(|| safe_incus_error(&error), |trouble| trouble.told(owner))
                 ),
             ));
         }
     };
-    if !validate_update_document(&update) {
+    live_of(&update, || client.get_os().ok(), at, memory)
+}
+
+/// What an update document says, with the OS environment document of `get_os` where it names no running version.
+fn live_of(
+    update: &Value,
+    get_os: impl FnOnce() -> Option<Value>,
+    at: u64,
+    memory: &mut UpdateMemory,
+) -> Result<LiveRead, CallError> {
+    if !validate_update_document(update) {
         return Err(refused(
             "OsUpdateUnavailable",
             "the OS update service returned an empty or malformed OS update document",
@@ -589,15 +608,13 @@ fn read_live_internal(
         .pointer("/state/health/bake")
         .is_some_and(|v| !v.is_null())
         || update.pointer("/state/bake").is_some_and(|v| !v.is_null());
-    memory.observe_document(&update);
+    memory.observe_document(update);
     let has_health_version = update
         .pointer("/state/health/current_version")
         .and_then(Value::as_str)
         .is_some_and(|v| !v.is_empty());
-    let os = (!has_health_version)
-        .then(|| client.get_os().ok())
-        .flatten();
-    let state = update_state(&update, os.as_ref(), at, memory);
+    let os = (!has_health_version).then(get_os).flatten();
+    let state = update_state(update, os.as_ref(), at, memory);
     if !state.known {
         return Err(refused(
             "OsUpdateUnavailable",
@@ -790,13 +807,25 @@ fn check_rollback_eligible<'a>(
     Ok(previous)
 }
 
-/// Validates preconditions against live incus-osd state and binds `currentVersion` (and `targetVersion` for
-/// `reboot`, `rollback`, `retry`) into the proposal arguments. Any caller-supplied kernel-filled fields are stripped first.
+/// [`enrich_proposal_of`] for a caller who is not known to be the owner.
 pub fn enrich_proposal(
     client: &dyn IncusOsUpdate,
     args: &Value,
     now: u64,
     in_flight: &OsUpdateFlight,
+) -> Result<Value, CallError> {
+    enrich_proposal_of(client, args, now, in_flight, false)
+}
+
+/// Validates preconditions against live incus-osd state and binds `currentVersion` (and `targetVersion` for
+/// `reboot`, `rollback`, `retry`) into the proposal arguments. Any caller-supplied kernel-filled fields are stripped first.
+/// Only the `owner` is told what the OS itself says when it refuses.
+pub(crate) fn enrich_proposal_of(
+    client: &dyn IncusOsUpdate,
+    args: &Value,
+    now: u64,
+    in_flight: &OsUpdateFlight,
+    owner: bool,
 ) -> Result<Value, CallError> {
     let mut payload = args.clone();
     let Some(object) = payload.as_object_mut() else {
@@ -851,7 +880,7 @@ pub fn enrich_proposal(
         state,
         raw_status,
         raw_bake_present,
-    } = read_live_internal(client, now, &mut memory)?;
+    } = read_live_internal(client, now, &mut memory, owner)?;
     in_flight.ensure_idle(raw_status.as_deref(), &state)?;
 
     let Some(current_version) = state.version.as_deref() else {
@@ -942,10 +971,10 @@ pub fn enrich_proposal(
     if let Some(release) =
         release_step(&step).and_then(|step| client.release(step, retry_version.as_deref()))
     {
-        let release = release.map_err(|words| {
+        let release = release.map_err(|trouble| {
             refused(
                 "OsUpdatePreconditionFailed",
-                format!("cannot propose {step}: {words}"),
+                format!("cannot propose {step}: {}", trouble.told(owner)),
             )
         })?;
         object.insert("targetVersion".to_string(), json!(release.version));
@@ -1244,7 +1273,7 @@ impl ToolHandler for OsUpdateApply {
             state: live,
             raw_status,
             raw_bake_present,
-        } = read_live_internal(client.as_ref(), now, &mut memory)?;
+        } = read_live_internal(client.as_ref(), now, &mut memory, true)?;
         self.in_flight.ensure_idle(raw_status.as_deref(), &live)?;
         // Without a name in the approval, an OS that names its releases runs nothing.
         let staged = client.release(ReleaseStep::Reboot, None);
@@ -1319,7 +1348,7 @@ impl ToolHandler for OsUpdateApply {
         match step {
             "stage" | "retry" | "follow" => {
                 let refreshed =
-                    read_live_internal(client.as_ref(), (self.clock)(), &mut memory).ok();
+                    read_live_internal(client.as_ref(), (self.clock)(), &mut memory, true).ok();
                 if let Some(read) = &refreshed {
                     self.in_flight
                         .clear_if_settled(read.raw_status.as_deref(), &read.state);

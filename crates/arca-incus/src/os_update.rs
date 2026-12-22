@@ -57,6 +57,33 @@ pub struct NamedRelease {
     pub digest: String,
 }
 
+/// Why the OS cannot tell its state or has no release for a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trouble {
+    /// A fixed sentence for everybody who may propose.
+    pub words: String,
+    /// What the OS itself says, for the owner alone.
+    pub detail: Option<String>,
+}
+
+impl Trouble {
+    pub fn told(self, owner: bool) -> String {
+        match self.detail {
+            Some(detail) if owner => detail,
+            _ => self.words,
+        }
+    }
+}
+
+impl From<String> for Trouble {
+    fn from(words: String) -> Self {
+        Self {
+            words,
+            detail: None,
+        }
+    }
+}
+
 /// A step the owner approves for one [`NamedRelease`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseStep {
@@ -70,8 +97,8 @@ pub trait IncusOsUpdate: Send + Sync {
     /// Live `GET /os/1.0/system/update`.
     fn get_update(&self) -> Result<Value, IncusError>;
 
-    /// Why the OS cannot tell its state, in its own words. They may be shown to the owner.
-    fn trouble(&self) -> Option<String> {
+    /// Why the OS cannot tell its state.
+    fn trouble(&self) -> Option<Trouble> {
         None
     }
 
@@ -93,7 +120,7 @@ pub trait IncusOsUpdate: Send + Sync {
         &self,
         _step: ReleaseStep,
         _version: Option<&str>,
-    ) -> Option<Result<NamedRelease, String>> {
+    ) -> Option<Result<NamedRelease, Trouble>> {
         None
     }
 

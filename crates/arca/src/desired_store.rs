@@ -600,3 +600,43 @@ fn io_error(path: &Path, error: &io::Error) -> KernelError {
         why: error.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_writes_a_changed_retained_set_and_always_syncs_the_directory() {
+        let dir = std::env::temp_dir().join(format!("arca-start-saves-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = DesiredStore::open(&dir, NodeKey::generate()).unwrap();
+        store.save_applied(Vec::new(), Retained::new()).unwrap();
+        let file = || fs::metadata(dir.join(STATE_FILE)).unwrap().ino();
+        let written = file();
+
+        store
+            .save_applied_at_start(Vec::new(), Retained::new())
+            .unwrap();
+        assert_eq!(file(), written);
+        // The process before may have ended before its rename was durable.
+        AFTER_RENAME_FAULTS.set(1);
+        assert!(
+            store
+                .save_applied_at_start(Vec::new(), Retained::new())
+                .is_err()
+        );
+        assert_eq!(AFTER_RENAME_FAULTS.replace(0), 0);
+
+        let entry = EntryId("service-gone".into());
+        let retained = Retained::from([(
+            entry.clone(),
+            (PluginId("toy.scratch".into()), Digest::of(b"plan")),
+        )]);
+        store.save_applied_at_start(Vec::new(), retained).unwrap();
+        let state = read_state(&dir.join(STATE_FILE)).unwrap();
+        assert_eq!(state.retained.len(), 1);
+        assert_eq!(state.retained[0].entry, entry);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

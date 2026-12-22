@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -550,6 +551,8 @@ pub struct Ticker<S: TickStore, R: IncusRead = UnixIncus> {
     os_update: Option<OsUpdatePublished>,
     runners: Option<arca_runners::SignInBoard>,
     kernel_update: Option<std::path::PathBuf>,
+    /// Set until the store's held migrations ran: it turns true when the running OS version is confirmed.
+    held_steps: Option<Arc<AtomicBool>>,
 }
 
 impl<S: TickStore, R: IncusRead> Ticker<S, R> {
@@ -570,7 +573,15 @@ impl<S: TickStore, R: IncusRead> Ticker<S, R> {
             os_update: None,
             runners: None,
             kernel_update: None,
+            held_steps: None,
         }
+    }
+
+    /// The same ticker, which runs the migrations its store held back on the first tick after `confirmed` is true. It tries
+    /// once: after a failure the store goes on in its old form, and the next start tries again.
+    pub fn with_held_steps(mut self, confirmed: Arc<AtomicBool>) -> Self {
+        self.held_steps = Some(confirmed);
+        self
     }
 
     /// The same ticker, which reads the kernel updater's last result in the state directory `dir` on each tick for the
@@ -616,6 +627,15 @@ impl<S: TickStore, R: IncusRead> Ticker<S, R> {
     /// and the newest watch sweep, evaluates the alerts, commits the tick to the store, and publishes the alert snapshot, whether
     /// the commit worked or not.
     pub fn tick(&mut self, now_ms: u64) {
+        if let Some(confirmed) = &self.held_steps
+            && confirmed.load(Ordering::SeqCst)
+        {
+            self.held_steps = None;
+            match self.engine.run_held_steps() {
+                Ok(()) => eprintln!("arca: the store is in the form of this version"),
+                Err(error) => eprintln!("arca: the store keeps its earlier form: {error}"),
+            }
+        }
         self.sampler.sample(now_ms);
         self.published
             .publish(self.sampler.history(HISTORY_MINUTES));
@@ -2417,11 +2437,12 @@ impl ToolHandler for ActionPropose {
             let Some(client) = &self.os_update else {
                 return Err(substrate_absent(name));
             };
-            crate::os_update::enrich_proposal(
+            crate::os_update::enrich_proposal_of(
                 client.as_ref(),
                 &payload,
                 now,
                 &self.os_update_flight,
+                caller.scope == Scope::Admin && !caller.is_issued(),
             )?
         } else {
             payload

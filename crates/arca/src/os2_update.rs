@@ -17,10 +17,11 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use arca_incus::{IncusError, IncusOsUpdate, NamedRelease, NextBootVersion, ReleaseStep};
+use arca_incus::{IncusError, IncusOsUpdate, NamedRelease, NextBootVersion, ReleaseStep, Trouble};
 use arca_metrics::sysupdate::{Systemd, SysupdateSource};
 use arca_store::{Opened, Store, StoreError};
 use base64::Engine as _;
@@ -31,7 +32,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::config::{NodeConfig, OsUpdateConfig, check_os_update};
 use crate::handlers::{Clock, OsUpdatePublished, now_ms};
-use crate::self_update::{Fetch, Http, run_for, sha256_file, signed_by};
+use crate::self_update::{Fetch, Http, Stopped, run_for, sha256_file, signed_by};
 
 /// The root step of an Arca OS 2 image. An image without it cannot be updated by Arca.
 pub const HELPER: &str = "/usr/lib/arca-os2/os-update";
@@ -41,6 +42,11 @@ pub const RECORD_FILE: &str = "os-update-state.json";
 pub const SOURCE_FILE: &str = "os-update-source.json";
 /// Where a release is downloaded, in the state directory.
 const DOWNLOADS: &str = "os-update";
+
+/// A stand-in for the root step, in a scratch kernel of a build with debug assertions alone.
+const TEST_HELPER_ENV: &str = "ARCA_TEST_OS_UPDATE";
+/// How often a start on trial asks whether the trial is over.
+pub const TRIAL_LOOK: Duration = Duration::from_secs(10);
 
 const FIRST_LOOK: Duration = Duration::from_secs(120);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -233,15 +239,23 @@ pub struct Os2Updates(Arc<Inner>);
 impl Os2Updates {
     /// `None` on a machine without the root step.
     pub fn installed(cfg: &NodeConfig, published: Option<OsUpdatePublished>) -> Option<Self> {
-        Path::new(HELPER).exists().then(|| {
-            Self::new(
-                &cfg.state_dir,
-                cfg.os_update.clone(),
-                ["/usr/bin/sudo", "-n", HELPER].map(String::from).to_vec(),
-                Arc::new(now_ms),
-                published,
-            )
-        })
+        let stand_in = std::env::var(TEST_HELPER_ENV)
+            .ok()
+            .filter(|_| cfg!(debug_assertions) && cfg.kernel.scratch);
+        let helper = match stand_in {
+            Some(program) => vec![program],
+            None if Path::new(HELPER).exists() => {
+                ["/usr/bin/sudo", "-n", HELPER].map(String::from).to_vec()
+            }
+            None => return None,
+        };
+        Some(Self::new(
+            &cfg.state_dir,
+            cfg.os_update.clone(),
+            helper,
+            Arc::new(now_ms),
+            published,
+        ))
     }
 
     /// An updater that runs `helper` as the root step.
@@ -298,17 +312,25 @@ impl Os2Updates {
         command
     }
 
-    fn status(&self) -> Result<Status, String> {
-        let (ok, out, _) = run_for(&mut self.command(&["status"]), STATUS_TIMEOUT)?;
+    fn status(&self) -> Result<Status, Trouble> {
+        let silent = |detail| Trouble {
+            words: "the OS did not report its update state (other)".into(),
+            detail,
+        };
+        let (ok, out, _) = run_for(&mut self.command(&["status"]), STATUS_TIMEOUT)
+            .map_err(|words| silent(Some(words)))?;
         let answer: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
         if let (Some("state"), Some(words)) = (answer["error"].as_str(), answer["message"].as_str())
         {
-            return Err(words.into());
+            return Err(Trouble {
+                words: "the OS cannot tell its update state (state)".into(),
+                detail: Some(words.into()),
+            });
         }
         serde_json::from_value::<Status>(answer)
             .ok()
             .filter(|status| ok && status.schema == 1)
-            .ok_or_else(|| "the OS did not report its update state".to_string())
+            .ok_or_else(|| silent(None))
     }
 
     fn record(&self) -> Value {
@@ -349,9 +371,8 @@ impl Os2Updates {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The update document incus-osd would serve for this machine.
-    fn document(&self) -> Result<Value, String> {
-        let started = *self.running();
+    /// The update document incus-osd would serve for this machine, while the step that started at `started` runs.
+    fn document(&self, started: Option<u64>) -> Result<Value, Trouble> {
         let status = self.status()?;
         let record = self.record();
         let config = self.config();
@@ -467,12 +488,14 @@ impl Os2Updates {
         if let Err(error) = write_whole(&self.0.state_dir.join(RECORD_FILE), &record) {
             eprintln!("arca: the OS update result could not be stored: {error}");
         }
-        *self.running() = None;
+        // Published first: whoever sees that no step runs also sees how this one ended.
         if let Some(published) = &self.0.published
-            && let Ok(state) = crate::os_update::read_live(self, (self.0.clock)())
+            && let Ok(document) = self.document(None)
+            && let Ok(state) = crate::os_update::read_document(&document, (self.0.clock)())
         {
             published.publish_live(state);
         }
+        *self.running() = None;
     }
 
     /// The newest signed release the last look found.
@@ -492,7 +515,7 @@ impl Os2Updates {
     ) -> Result<Option<String>, Problem> {
         let status = self
             .status()
-            .map_err(|words| Problem::new("other", words))?;
+            .map_err(|trouble| Problem::new("other", trouble.told(true)))?;
         let config = self.config();
         let http = Http::new(&config.source).map_err(|words| Problem::new("other", words))?;
         let at = |name: &str| {
@@ -557,8 +580,15 @@ impl Os2Updates {
         let Some(raw) = fetch("update.json")? else {
             return Ok(None);
         };
-        let signature = fetch("update.json.sig")?
-            .ok_or_else(|| Problem::new("signature", "the release has no signature"))?;
+        // Half a release is a fault of the source, not a key that this image does not know, so no bridge is looked for.
+        let signature = fetch("update.json.sig")?.ok_or_else(|| {
+            Problem::new(
+                "network",
+                format!(
+                    "{at}/update.json.sig is missing: the source does not hold the whole release"
+                ),
+            )
+        })?;
         if !signed_by(&keys, &raw, &signature) {
             return Err(Problem::new(
                 "signature",
@@ -670,7 +700,11 @@ impl Os2Updates {
             if had == file.size {
                 break;
             }
-            let error = http.resume(url, &mut out, file.size).err();
+            let error = match http.resume(url, &mut out, file.size) {
+                Ok(()) => None,
+                Err(Stopped::Disk(error)) => return Err(Problem::disk(&error)),
+                Err(Stopped::Source(error)) => Some(error),
+            };
             if length(&out)? > had {
                 idle = 0;
                 continue;
@@ -742,10 +776,12 @@ impl Os2Updates {
 
 impl IncusOsUpdate for Os2Updates {
     fn get_update(&self) -> Result<Value, IncusError> {
-        self.document().map_err(IncusError::Decode)
+        let started = *self.running();
+        self.document(started)
+            .map_err(|trouble| IncusError::Decode(trouble.words))
     }
 
-    fn trouble(&self) -> Option<String> {
+    fn trouble(&self) -> Option<Trouble> {
         self.status().err()
     }
 
@@ -763,7 +799,9 @@ impl IncusOsUpdate for Os2Updates {
 
     /// Only the rollback goes by its place. The staged version is started by its name, with [`Self::apply`].
     fn reboot(&self, next: NextBootVersion) -> Result<(), IncusError> {
-        let status = self.status().map_err(IncusError::Decode)?;
+        let status = self
+            .status()
+            .map_err(|trouble| IncusError::Decode(trouble.words))?;
         match (next, status.previous) {
             (NextBootVersion::Oldest, Some(previous)) => self.restart("rollback", &previous),
             _ => Err(IncusError::Refused("no such version is installed".into())),
@@ -774,10 +812,10 @@ impl IncusOsUpdate for Os2Updates {
         &self,
         step: ReleaseStep,
         version: Option<&str>,
-    ) -> Option<Result<NamedRelease, String>> {
+    ) -> Option<Result<NamedRelease, Trouble>> {
         let status = match self.status() {
             Ok(status) => status,
-            Err(words) => return Some(Err(words)),
+            Err(trouble) => return Some(Err(trouble)),
         };
         let named = |version: &str, digest: &str| NamedRelease {
             version: version.into(),
@@ -788,16 +826,20 @@ impl IncusOsUpdate for Os2Updates {
             let _ = self.look();
             "this node knows no newer release yet and is looking now. Read os_update in a minute, and propose the step again"
                 .to_string()
+                .into()
         };
         let known = self.available();
         Some(match step {
             ReleaseStep::Reboot => match (&status.pending, &status.pending_digest) {
                 (Some(version), Some(digest)) => Ok(named(version, digest)),
-                _ => Err("no staged release is known here: stage it again".into()),
+                _ => Err("no staged release is known here: stage it again"
+                    .to_string()
+                    .into()),
             },
-            ReleaseStep::Stage | ReleaseStep::Retry if status.blocked.is_some() => {
-                Err(status.blocked.unwrap_or_default())
-            }
+            ReleaseStep::Stage | ReleaseStep::Retry if status.blocked.is_some() => Err(Trouble {
+                words: "the OS takes no version now (state)".into(),
+                detail: status.blocked,
+            }),
             ReleaseStep::Retry => {
                 let version = version.unwrap_or_default();
                 known
@@ -813,12 +855,13 @@ impl IncusOsUpdate for Os2Updates {
                 Some(release) => match status.refusal(&release.version) {
                     Some(words) => {
                         let _ = self.look();
-                        Err(format!("{words}. It is looking for a newer one now"))
+                        Err(format!("{words}. It is looking for a newer one now").into())
                     }
                     None if status.failure(&release.version).is_some() => Err(format!(
                         "version {} failed on this node. Propose a retry of it, or wait for a newer release",
                         release.version
-                    )),
+                    )
+                    .into()),
                     None => Ok(release),
                 },
             },
@@ -893,34 +936,87 @@ impl SysupdateSource for Os2Updates {
     }
 
     fn update_document(&self) -> Option<Value> {
-        self.document().ok()
+        let started = *self.running();
+        self.document(started).ok()
     }
 }
 
-/// Opens the store. Nothing in it changes for good before the running OS version is confirmed, since the version before it
-/// must still be able to open it when this one fails.
-pub fn open_store(
-    updates: Option<&Os2Updates>,
-    state_dir: &Path,
-    now_ms: u64,
-) -> Result<Opened, StoreError> {
-    if updates.is_some_and(Os2Updates::on_trial) {
-        Store::open_held(state_dir, now_ms)
-    } else {
-        Store::open(state_dir, now_ms)
-    }
+/// What waits until the running OS version is confirmed. The version before starts again when this one fails, so nothing it
+/// may not be able to read is written before: no migration of the store and no newer template. Decided once for a start, so
+/// that its parts agree.
+pub struct Trial {
+    updates: Option<Os2Updates>,
+    confirmed: Arc<AtomicBool>,
 }
 
-/// Puts the shipped templates in their directory, but not on trial: the version before may refuse a newer template, and
-/// takes a file it did not ship for one the owner edited, which it never replaces.
-pub fn offer_templates(
-    updates: Option<&Os2Updates>,
-    cfg: &NodeConfig,
-) -> Result<Option<Value>, crate::Failure> {
-    if updates.is_some_and(Os2Updates::on_trial) {
-        return Ok(None);
+impl Trial {
+    /// A machine without the root step has no trials.
+    pub fn new(updates: Option<Os2Updates>) -> Self {
+        let confirmed = Arc::new(AtomicBool::new(
+            !updates.as_ref().is_some_and(Os2Updates::on_trial),
+        ));
+        Self { updates, confirmed }
     }
-    crate::cmd_templates::offer(cfg)
+
+    /// Turns true when the trial is over, and is true from the start when there is none.
+    pub fn confirmed(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.confirmed)
+    }
+
+    /// Opens the store. On Arca OS 2 its migrations always run in the open store after [`Self::confirmed`], so that one
+    /// that fails never keeps Arca, the way to the next update, from starting.
+    pub fn open_store(&self, state_dir: &Path, now_ms: u64) -> Result<Opened, StoreError> {
+        match self.updates {
+            Some(_) => Store::open_held(state_dir, now_ms),
+            None => Store::open(state_dir, now_ms),
+        }
+    }
+
+    /// Does `work` now, or on a thread as soon as the version is confirmed, which it asks for `every` so often. There it is
+    /// tried until it succeeds. A process that ends before that leaves it to the next start, so `work` can run again.
+    pub fn when_confirmed<E: std::fmt::Display>(
+        &self,
+        every: Duration,
+        mut work: impl FnMut() -> Result<(), E> + Send + 'static,
+    ) {
+        let mut said = false;
+        let mut done = move || match work() {
+            Ok(()) => true,
+            Err(error) => {
+                if !std::mem::replace(&mut said, true) {
+                    eprintln!("arca: work that waited for the OS version is not done: {error}");
+                }
+                false
+            }
+        };
+        let waiting = self
+            .updates
+            .clone()
+            .filter(|_| !self.confirmed.load(Ordering::SeqCst));
+        let Some(updates) = waiting else {
+            done();
+            return;
+        };
+        eprintln!(
+            "arca: this OS version is on trial: stored data keeps its form until it is confirmed"
+        );
+        let confirmed = self.confirmed();
+        let spawned = std::thread::Builder::new()
+            .name("arca-os-trial".into())
+            .spawn(move || {
+                while updates.on_trial() {
+                    std::thread::sleep(every);
+                }
+                eprintln!("arca: this OS version is confirmed");
+                confirmed.store(true, Ordering::SeqCst);
+                while !done() {
+                    std::thread::sleep(every);
+                }
+            });
+        if let Err(error) = spawned {
+            eprintln!("arca: the end of the trial is noticed at the next start only: {error}");
+        }
+    }
 }
 
 /// Where the sampler reads the update state of a machine without incus-osd.

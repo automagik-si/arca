@@ -8,6 +8,44 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::Value;
 
+fn hex(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn name(text: &str, extra: &[u8]) -> bool {
+    text.len() <= 63
+        && text.starts_with(|c: char| c.is_ascii_lowercase())
+        && text
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'z') || extra.contains(&c))
+}
+
+macro_rules! text_of {
+    ($($type:ident: $form:expr;)*) => {$(
+        #[derive(Deserialize)]
+        #[serde(try_from = "String")]
+        struct $type(String);
+
+        impl TryFrom<String> for $type {
+            type Error = String;
+            fn try_from(text: String) -> Result<Self, String> {
+                let form: fn(&str) -> bool = $form;
+                if form(&text) {
+                    Ok(Self(text))
+                } else {
+                    Err(format!("not the form of {}: {text}", stringify!($type)))
+                }
+            }
+        }
+    )*};
+}
+text_of! {
+    EntryId: |text| name(text, b"-");
+    PluginId: |text| name(text, b"-.");
+    Digest: |text| hex(text, 64);
+    Signature: |text| hex(text, 128);
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateFile {
@@ -20,16 +58,16 @@ struct StateFile {
 #[serde(deny_unknown_fields)]
 struct SignedDocument {
     document: Document,
-    signer: String,
-    signature: String,
+    signer: Digest,
+    signature: Signature,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
-    node: String,
+    node: Digest,
     seq: u64,
-    prev: Option<String>,
+    prev: Option<Digest>,
     issued_at: String,
     expires_at: String,
     entries: Vec<Entry>,
@@ -39,10 +77,10 @@ struct Document {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
-    id: String,
-    plugin: String,
+    id: EntryId,
+    plugin: PluginId,
     version: String,
-    digest: String,
+    digest: Digest,
     signer: String,
     config: Value,
     disabled: bool,
@@ -51,9 +89,9 @@ struct Entry {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Retained {
-    entry: String,
-    plugin: String,
-    plan: String,
+    entry: EntryId,
+    plugin: PluginId,
+    plan: Digest,
 }
 
 #[derive(Deserialize)]
@@ -70,9 +108,9 @@ enum Line {
 #[serde(deny_unknown_fields)]
 struct Effect {
     id: u64,
-    entry: String,
+    entry: EntryId,
     class: Class,
-    op_digest: String,
+    op_digest: Digest,
     target: Object,
     pre_image: Option<BTreeMap<String, Option<String>>>,
     #[serde(default)]
@@ -80,7 +118,7 @@ struct Effect {
     #[serde(default)]
     intent: Option<Intent>,
     #[serde(default)]
-    plugin: Option<String>,
+    plugin: Option<PluginId>,
     #[serde(default)]
     object: Option<Object>,
     inverse: Option<Inverse>,
@@ -142,11 +180,11 @@ enum Inverse {
     AclRuleRemove {
         project: String,
         acl: String,
-        rule: String,
+        rule: Digest,
     },
     FileRemove {
         path: String,
-        digest: String,
+        digest: Digest,
     },
     Emission {},
 }
@@ -185,7 +223,7 @@ enum BindingKind {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
-    entry: String,
+    entry: EntryId,
     from: Bound,
     to: Bound,
     at_ms: u64,
@@ -226,6 +264,71 @@ enum Reach {
     Lan,
 }
 
+/// 0.151.0 ignores a key it does not know here, and loses it with the next write: a limit on what a client may do would be
+/// gone after a fallback. So a new key is refused as well.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Oauth {
+    clients: Vec<Client>,
+    grants: Vec<Grant>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Client {
+    id: String,
+    name: String,
+    redirect_uris: Vec<String>,
+    #[serde(default)]
+    grant_types: Vec<String>,
+    registered_at: u64,
+    #[serde(default)]
+    revoked_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hashed {
+    sha256: Digest,
+    expires: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Grant {
+    id: String,
+    client_id: String,
+    scope: String,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+    resource: String,
+    approved_at: u64,
+    key: String,
+    refresh: Option<Hashed>,
+    #[serde(default)]
+    rotated: Vec<Digest>,
+    #[serde(default)]
+    access: Vec<Hashed>,
+    #[serde(default)]
+    revoked_at: Option<u64>,
+    #[serde(default)]
+    approved: Option<Approved>,
+    #[serde(default)]
+    approvals: bool,
+    #[serde(default)]
+    stepped_up_until: u64,
+    #[serde(default)]
+    step_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approved {
+    scope: String,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+}
+
 fn read<T: serde::de::DeserializeOwned>(name: &str, bytes: &[u8]) {
     if let Err(error) = serde_json::from_slice::<T>(bytes) {
         panic!(
@@ -240,15 +343,66 @@ pub fn reads_desired(bytes: &[u8]) {
     read::<StateFile>("desired.json", bytes);
 }
 
-/// Panics when a whole line of the journal would stop the version before.
+/// The whole lines of a file, of which there must be one, or nothing was checked.
+fn lines<'a>(name: &str, bytes: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let whole = bytes.strip_suffix(b"\n");
+    whole
+        .unwrap_or_else(|| panic!("{name} has no whole last line"))
+        .split(|b| *b == b'\n')
+}
+
+/// Panics when a line of the journal would stop the version before.
 pub fn reads_journal(bytes: &[u8]) {
-    assert!(
-        bytes.is_empty() || bytes.ends_with(b"\n"),
-        "the journal ends with a whole line"
-    );
-    for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+    for line in lines("journal.jsonl", bytes) {
         read::<Line>("journal.jsonl", line);
     }
+}
+
+/// Panics when `approval-nonces.jsonl` would stop the version before, which takes only the exact bytes it writes itself.
+pub fn reads_nonces(bytes: &[u8]) {
+    let mut spent = std::collections::BTreeSet::new();
+    for line in lines("approval-nonces.jsonl", bytes) {
+        let value: Value = serde_json::from_slice(line).expect("a line of approval-nonces.jsonl");
+        let nonce = value["nonce"].as_str().unwrap_or_default().to_string();
+        let known = (32..=64).contains(&nonce.len())
+            && hex(&nonce, nonce.len())
+            && value["at"].is_u64()
+            && line == format!(r#"{{"at":{},"nonce":"{nonce}"}}"#, value["at"]).as_bytes();
+        assert!(
+            known && spent.insert(nonce),
+            "Arca 0.151.0 does not start with this approval-nonces.jsonl: {value}"
+        );
+    }
+}
+
+/// Panics when `passkey-counts.jsonl` would stop the version before, which takes only the exact bytes it writes itself.
+pub fn reads_counts(bytes: &[u8]) {
+    let mut counts = BTreeMap::new();
+    for line in lines("passkey-counts.jsonl", bytes) {
+        let value: Value = serde_json::from_slice(line).expect("a line of passkey-counts.jsonl");
+        let key = value["fingerprint"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let count = value["count"].as_u64().unwrap_or_default();
+        let known = u32::try_from(count).is_ok()
+            && hex(&key, 64)
+            && line == format!(r#"{{"count":{count},"fingerprint":"{key}"}}"#).as_bytes();
+        assert!(
+            known && counts.insert(key, count).unwrap_or_default() < count,
+            "Arca 0.151.0 does not start with this passkey-counts.jsonl: {value}"
+        );
+    }
+}
+
+/// Panics when `runner-firecracker-helpers.json` would stop the version before.
+pub fn reads_helpers(bytes: &[u8]) {
+    read::<std::collections::BTreeSet<Vec<String>>>("runner-firecracker-helpers.json", bytes);
+}
+
+/// Panics when `mcp-oauth.json` would stop the version before, or lose something there.
+pub fn reads_oauth(bytes: &[u8]) {
+    read::<Oauth>("mcp-oauth.json", bytes);
 }
 
 /// Panics when `route-intents.json` would stop the version before.

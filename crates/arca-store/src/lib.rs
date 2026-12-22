@@ -32,8 +32,9 @@ pub const SCHEMA_VERSION: i32 = 1 + MIGRATIONS.len() as i32;
 /// What makes schema version 2 of version 1, then 3 of 2, and so on. A step that shipped never changes.
 ///
 /// A version that was migrated can no longer be opened by the Arca before it, and on Arca OS 2 that Arca starts again when
-/// this one fails its trial. So a start on trial holds the steps back ([`Store::open_held`]), and everything here works on
-/// the schema of the release before as well, until a start after the confirmation.
+/// this one fails its trial. So `serve` opens the file there without the steps ([`Store::open_held`]) and runs them in the
+/// open store once the trial is over ([`Store::run_held_steps`]). Everything here works on every earlier schema until then,
+/// and each step is one transaction that the running program does not notice. See "On Arca OS 2" in `docs/OPERATING.md`.
 const MIGRATIONS: &[&str] = &[];
 /// The `schema` of every alert event the store gives out.
 pub const ALERT_SCHEMA: &str = "arca.alert.v1";
@@ -297,6 +298,12 @@ impl Store {
     /// Arca starts while its OS version is on trial, so that the version before it can still open the file.
     pub fn open_held(state_dir: &Path, now_ms: u64) -> Result<Opened, StoreError> {
         Self::open_with(state_dir, now_ms, true)
+    }
+
+    /// Runs the steps that [`Self::open_held`] held back, in this open store. A step that fails or is cut off leaves the
+    /// schema before it, which the program works with as well.
+    pub fn run_held_steps(&mut self) -> Result<(), StoreError> {
+        migrate(&mut self.conn, 0, MIGRATIONS)
     }
 
     fn open_with(state_dir: &Path, now_ms: u64, held: bool) -> Result<Opened, StoreError> {
@@ -800,5 +807,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(late, 0);
+    }
+
+    /// The steps run in the open store of a program that goes on: no reader and no writer has to open the file again.
+    #[test]
+    fn the_steps_run_under_an_open_reader_and_writer() {
+        let dir = std::env::temp_dir().join(format!("arca-store-steps-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut store = Store::open_held(&dir, 0).unwrap().store;
+        let reader = Store::open_read_only(&dir).unwrap();
+        let commit = |store: &mut Store, at| {
+            let event = AlertEvent {
+                seq: None,
+                alert_id: None,
+                rule: "rule".into(),
+                severity: "warning".into(),
+                state: EventState::Firing,
+                labels: BTreeMap::new(),
+                value: None,
+                threshold: None,
+                started_at: at,
+                resolved_at: None,
+                reason: None,
+                at,
+            };
+            store.commit_tick(at, &[], &[event]).unwrap();
+            store.rollup(at).unwrap();
+            assert_eq!(reader.events_after(0, 10).unwrap(), store.firing().unwrap());
+            store.firing().unwrap().len()
+        };
+        assert_eq!(commit(&mut store, 60_000), 1);
+        migrate(
+            &mut store.conn,
+            0,
+            &["ALTER TABLE alert_events ADD COLUMN note TEXT; ALTER TABLE points ADD COLUMN note TEXT"],
+        )
+        .unwrap();
+        assert_eq!(version(&store.conn), 2);
+        assert_eq!(commit(&mut store, 120_000), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

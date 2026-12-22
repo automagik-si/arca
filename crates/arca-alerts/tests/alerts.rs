@@ -415,6 +415,10 @@ impl TickStore for Flaky {
         };
         Ok(report)
     }
+
+    fn run_held_steps(&mut self) -> Result<(), StoreError> {
+        self.inner.run_held_steps()
+    }
 }
 
 /// An engine over a new store in `dir`, started at [`T0`].
