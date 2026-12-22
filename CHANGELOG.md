@@ -4,6 +4,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.151.0 (2026-12-22)
+
 - **A node that makes changes and has no templates directory gets one when this release starts,** with the shipped
   templates it can run. That is for Arca OS 2, where nobody can run `arca templates install`. A node that has the directory
   keeps it as it is. A template you edit or delete stays that way at later starts.
@@ -21,6 +23,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - `arca templates install` has three new templates for it: `gpu-look`, `gpu-look-all` and `gpu-llama`.
 - An app or function image whose packed layers are already over the 4 GiB limit is refused before the first layer is
   fetched.
+
+- feat(gpu): run the owner's NVIDIA services with crun on a node without Incus (#611)
 
 ## 0.150.0 (2026-12-22)
 
