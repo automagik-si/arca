@@ -10,6 +10,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   does not list the guest yet, so do not use this for a guest that Arca must keep managing.
 - `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
   asks the target for its signed record. Settle any open move with the old release before you update.
+
+## 0.152.0 (2026-12-22)
+
 - **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
   been stopped halfway could deliver its days-old copy as the last one, with a new plan and without an error. After a dry run
   Arca even told you to use `--resume`, which did the same. Now:
@@ -32,6 +35,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - Install the new `arca`, the new plugin and its manifest, and make a new plan. Make it while everything on the source still
   runs: Docker unmounts a volume that has its own disk when it stops, and Arca does not see the disk then.
   [Import a Linux VM](docs/IMPORT-PLUGINS.md) has the steps.
+
+- fix(import): copy Docker machines over SSH, and never deliver an old copy (#615)
 
 ## 0.151.0 (2026-12-22)
 
