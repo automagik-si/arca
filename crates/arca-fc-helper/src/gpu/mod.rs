@@ -1287,7 +1287,9 @@ pub(crate) fn execute(settings: &Settings, command: &GpuCommand) -> Result<Strin
         GpuCommand::Volume { pool, name, bytes } => {
             provision(settings, VOLUMES, pool, name, *bytes)
         }
-        GpuCommand::VolumeRemove { pool, name } => remove(settings, VOLUMES, pool, name),
+        GpuCommand::VolumeRemove { pool, name } => {
+            remove(settings, VOLUMES, pool, name, &host.path("/sys/block"))
+        }
         GpuCommand::Start { pool, name } => start(settings, &host, pool, name),
         GpuCommand::Stop { pool: _, name } => stop(settings, &host, name),
         GpuCommand::State { pool: _, name } => {

@@ -231,13 +231,14 @@ pub(crate) fn remove(
     kind: &[&str],
     pool: &str,
     name: &str,
+    sys_block: &Path,
 ) -> Result<String, String> {
     remove_checked(
         settings,
         kind,
         pool,
         name,
-        Path::new("/sys/block"),
+        sys_block,
         crate::loop_status::backing_identity,
     )
 }
@@ -555,7 +556,16 @@ mod tests {
         let second = lab.join("second.ext4");
         data_disk(&settings, "test", &data, &disk).unwrap();
         assert!(data_disk(&settings, "test", &data, &second).is_err());
-        assert!(remove(&settings, VOLUMES, "test", "data.ext4").is_err());
+        assert!(
+            remove(
+                &settings,
+                VOLUMES,
+                "test",
+                "data.ext4",
+                Path::new("/sys/block")
+            )
+            .is_err()
+        );
         fs::remove_file(&disk).unwrap();
         data_disk(&settings, "test", &data, &second).unwrap();
         assert_eq!(fs::read(&second).unwrap(), b"persistent data");

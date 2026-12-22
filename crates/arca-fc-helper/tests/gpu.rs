@@ -758,6 +758,11 @@ fn a_volume_is_kept_where_no_microvm_finds_it() {
     lab.ok("workload-volume-remove gpu three.ext4", "");
     assert!(volume.exists());
     assert!(!lab.at("store/.workload-data").exists());
+    // It stays while nobody can say whether a loop device still uses it.
+    let unknown = lab.refusal("gpu volume-remove gpu three.ext4", "");
+    assert!(unknown.contains("could not verify"), "{unknown}");
+    assert!(volume.exists());
+    fs::create_dir_all(lab.at("host/sys/block")).unwrap();
     lab.ok("gpu volume-remove gpu three.ext4", "");
     assert!(!volume.exists());
     lab.ok("gpu volume-remove gpu three.ext4", "");

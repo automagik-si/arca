@@ -2482,9 +2482,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         Command::WorkloadVolume { pool, name, bytes } => {
             workload::provision(settings, workload::VOLUMES, pool, name, *bytes)
         }
-        Command::WorkloadVolumeRemove { pool, name } => {
-            workload::remove(settings, workload::VOLUMES, pool, name)
-        }
+        Command::WorkloadVolumeRemove { pool, name } => workload::remove(
+            settings,
+            workload::VOLUMES,
+            pool,
+            name,
+            Path::new("/sys/block"),
+        ),
         Command::JailImage {
             pool,
             name,
