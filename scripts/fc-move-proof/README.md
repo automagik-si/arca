@@ -32,6 +32,9 @@ A printed number is a confirmed write. For every step and every cut:
 | `at:fence+/` to `at:retired+/` | before (`-`) or after (`+`) a record of the switch is written |
 | `settle:aborted+/` to `settle:cleared-/` | the same while an earlier cut is being settled |
 
+A record that is written (`+`) has its name but is not yet on the disk for good, so
+a reset may still undo it. The helper goes on only once it is.
+
 The cuts are the link, a helper (killed) and a machine (reset, so its page cache
 is lost), each on the source, on the target and on both. `plain` moves the guest
 there and back and prints both pauses. `refused` checks an arrival without
