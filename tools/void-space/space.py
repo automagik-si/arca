@@ -30,6 +30,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.dont_write_bytecode = True  # leave no __pycache__ in the repository
 import image
 
 # The same three values as root.sh.
@@ -38,7 +39,10 @@ SUBNET = "10.219.0.0/28"
 RANGE = 0
 # A documentation address (RFC 5737): Arca wants one DNS server in the pool's allowlist, and a space calls nobody.
 NOWHERE = "192.0.2.53"
-HELPER = ["/usr/bin/sudo", "-n", os.environ.get("VOID_SPACE_HELPER", "/opt/arca-void-space/helper")]
+# Classic sudo where Ubuntu keeps it beside sudo-rs: sudo-rs 0.2.13 now and then misses that its command ended and waits
+# for ever, which stops the test Arca in the middle of a start. Both read the same sudo rule.
+SUDO = "/usr/bin/sudo.ws" if os.path.exists("/usr/bin/sudo.ws") else "/usr/bin/sudo"
+HELPER = [SUDO, "-n", os.environ.get("VOID_SPACE_HELPER", "/opt/arca-void-space/helper")]
 
 ARCA = os.environ.get("ARCA_BIN", "/opt/arca-fc-runtime/arca")
 HOME = Path(os.environ.get("VOID_SPACE_HOME", Path.home() / ".local/state/void-space"))
@@ -53,7 +57,9 @@ NODE = "void-space-test"
 OWNER_SITE = "owner.void-space.invalid"
 ORIGIN = f"https://{OWNER_SITE}"
 SERVICE = "space"
-TOKEN_NAME = "void_node_token"
+# Arca's own project for services, and the file it keeps the template's void_node_token in.
+PROJECT = "arcak-svc"
+TOKEN_NAME = "void-node-token"
 
 
 class Failed(Exception):
@@ -61,7 +67,10 @@ class Failed(Exception):
 
 
 def run(args, **more):
-    out = subprocess.run([str(a) for a in args], capture_output=True, text=True, **more)
+    try:
+        out = subprocess.run([str(a) for a in args], capture_output=True, text=True, **more)
+    except subprocess.TimeoutExpired as error:
+        raise Failed(f"no answer in {error.timeout:.0f} seconds from {' '.join(str(a) for a in args[:3])}") from None
     if out.returncode != 0:
         said = (out.stderr.strip() or out.stdout.strip())[-1500:]
         raise Failed(f"{Path(str(args[0])).name} {' '.join(str(a) for a in args[1:4])}: {said}")
@@ -114,7 +123,7 @@ def approval_of(card: dict) -> str:
     """The owner's answer to one waiting card: the statement Arca checks, and the passkey's signature over it."""
 
     def utc(seconds: float) -> str:
-        return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
     now = int(time.time())
     statement = json.dumps(
@@ -161,11 +170,12 @@ def approval_of(card: dict) -> str:
 # --- the test Arca
 
 
-def call(verb: str, args: dict) -> dict:
+def call(verb: str, args: dict, seconds: float | None = None) -> dict:
     file = HOME / "call.json"
     private(file, json.dumps(args))
     try:
-        out = run([ARCA, "call", verb, "--config", CONFIG, "--token-file", HOME / "doctor.secret", "--args-file", file])
+        command = [ARCA, "call", verb, "--config", CONFIG, "--token-file", HOME / "doctor.secret", "--args-file", file]
+        out = run(command, timeout=seconds)
     finally:
         file.unlink()
     return json.loads(out)
@@ -213,6 +223,8 @@ def serve() -> None:
     run(
         ["systemd-run", "--user", "--quiet", "--collect", f"--unit={UNIT}"]
         + ["--setenv=PATH=/usr/sbin:/usr/bin:/sbin:/bin", "--property=UMask=0077"]
+        # A start that is still waiting for its space holds a stop back, and purge ends the microVM anyway.
+        + ["--property=TimeoutStopSec=5"]
         + [ARCA, "serve", "--config", CONFIG]
     )
 
@@ -247,17 +259,14 @@ def ask(path: str, token: str | None) -> tuple[int, dict]:
 
 
 def boot() -> None:
-    call("instance_start", {"project": project(), "instance": SERVICE})
+    # Two or three seconds when all is well. Arca waits many minutes for a kernel that ended, and does not say so.
+    call("instance_start", {"project": PROJECT, "instance": SERVICE}, seconds=30)
     until("the space's health answer", 60, lambda: ask("/health", None)[0] == 200)
     if ask("/world", None)[0] not in (401, 403):
         raise Failed("the space answers /world without its token")
     status, node = ask("/node", token_file().read_text().strip())
     if status != 200 or node.get("mode") != "practice":
         raise Failed(f"the space is not in practice mode: /node answered {status}, mode {node.get('mode')!r}")
-
-
-def project() -> str:
-    return call("service_status", {"name": SERVICE})["project"]
 
 
 def describe() -> None:
@@ -305,7 +314,7 @@ def start(options) -> None:
 def restart(_options) -> None:
     if not serving():
         serve()
-    approved("instance_stop", {"project": project(), "instance": SERVICE})
+    approved("instance_stop", {"project": PROJECT, "instance": SERVICE})
     boot()
     describe()
 
