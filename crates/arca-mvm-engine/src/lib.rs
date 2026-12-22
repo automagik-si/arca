@@ -1,7 +1,8 @@
 //! The Firecracker launcher: a job machine restored from its class's memory snapshot, not booted.
 //!
-//! At the pool's start the launcher ends every jail the pool left and puts the pool's network rules in place, then
-//! answers at once; each class whose snapshot is missing has it made in the background, retried after a failure: a
+//! At the pool's start the launcher ends every jail the pool left, but for the ones it is told to keep
+//! ([`Engine::with_kept`]), which go on running as jobs in their slots, and puts the pool's network rules in place,
+//! then answers at once; each class whose snapshot is missing has it made in the background, retried after a failure: a
 //! microVM of the class's size boots once from a copy of the root file, the guest agent says Docker is up, the microVM
 //! is paused and fully snapshotted, then ended without ever resuming. Until then the class takes no machine. Per job:
 //!
@@ -152,6 +153,8 @@ struct Shared {
     made: Condvar,
     jobs: Mutex<BTreeMap<String, Job>>,
     slots: Mutex<BTreeSet<u32>>,
+    /// The folder of the helper's store, once the helper has named it ([`Engine::store_free_mib`]).
+    store: std::sync::OnceLock<PathBuf>,
     /// The names whose jail and bookkeeping one party is changing: the snapshot maker for a whole try, or a destroy.
     /// Neither waits for the other: a name claimed already is left alone, and its caller tries again later.
     claimed: Mutex<Claims>,
@@ -211,6 +214,13 @@ impl Drop for Taken<'_> {
     }
 }
 
+/// Where a job's microVM is: what a later run of the daemon needs to find it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub slot: u32,
+    pub root: PathBuf,
+}
+
 /// The Firecracker launcher of one pool.
 pub struct Engine {
     shared: Arc<Shared>,
@@ -249,6 +259,29 @@ fn random(count: usize) -> Result<Vec<u8>, LaunchError> {
     Ok(bytes)
 }
 
+/// The sum of `RssAnon` over the processes in the jail's cgroup, in MiB, rounded up. `None` when the cgroup lists no
+/// process, or any of them cannot be read. The PIDs are only read.
+fn resident_mib(cgroups: &Path, proc_root: &Path, name: &str) -> Option<u64> {
+    let group = cgroups.join(helper::PARENT_CGROUP).join(name);
+    let procs = std::fs::read_to_string(group.join("cgroup.procs")).ok()?;
+    let mut sum: Option<u64> = None;
+    for pid in procs.split_whitespace() {
+        let pid: u32 = pid.parse().ok()?;
+        let status =
+            std::fs::read_to_string(proc_root.join(pid.to_string()).join("status")).ok()?;
+        let kib: u64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("RssAnon:"))?
+            .trim()
+            .strip_suffix("kB")?
+            .trim()
+            .parse()
+            .ok()?;
+        sum = Some(sum.unwrap_or_default().checked_add(kib)?);
+    }
+    sum.map(|kib| kib.div_ceil(1024))
+}
+
 impl Engine {
     /// The launcher of `pool`, whose classes are `classes` (`(vCPUs, MiB)`): it ends the pool's old jails, puts its
     /// network rules in place and deletes the pool's snapshots of other keys, then answers at once. A class whose
@@ -263,13 +296,29 @@ impl Engine {
         Self::with_waits(helper, pool, config, classes, Waits::default())
     }
 
-    /// As [`Self::new`], with other waits.
+    /// As [`Self::new`], with other waits: every jail the pool left is ended.
     pub fn with_waits(
         helper: Box<dyn Helper>,
         pool: &str,
         config: &PoolSettings<'_>,
         classes: &[(u32, u64)],
         waits: Waits,
+    ) -> Result<Self, LaunchError> {
+        Self::with_kept(helper, pool, config, classes, waits, &[])
+    }
+
+    /// As [`Self::with_waits`], but the jails in `kept` go on running, each in its slot. `with_waits` is this with none.
+    ///
+    /// An entry keeps its jail only when the pool has a jail of that name, the name is not a snapshot jail's, the slot
+    /// is one of the subnet's that no earlier entry has, and the root is an absolute path in a folder of that name. Any
+    /// other listed jail is ended; an entry whose name is not listed is ignored ([`Self::place`] then has none).
+    pub fn with_kept(
+        helper: Box<dyn Helper>,
+        pool: &str,
+        config: &PoolSettings<'_>,
+        classes: &[(u32, u64)],
+        waits: Waits,
+        kept: &[(String, Place)],
     ) -> Result<Self, LaunchError> {
         let subnet = Subnet::parse(config.subnet).map_err(LaunchError)?;
         let mut launcher = Self {
@@ -286,6 +335,7 @@ impl Engine {
                 made: Condvar::new(),
                 jobs: Mutex::new(BTreeMap::new()),
                 slots: Mutex::new(BTreeSet::new()),
+                store: std::sync::OnceLock::new(),
                 claimed: Mutex::new(Claims::default()),
                 stopping: AtomicBool::new(false),
                 #[cfg(test)]
@@ -293,10 +343,14 @@ impl Engine {
             }),
             _stop: None,
         };
-        // Nothing of the pool runs yet: every jail it has is left from an earlier run, snapshot jails too, and holds a
-        // tap a slot names.
-        for name in launcher.shared.list()? {
-            launcher.shared.end(&name)?;
+        // Every jail the pool has is left from an earlier run and holds a tap a slot names. The kept ones take their
+        // slots first; every other one, snapshot jails too, is ended.
+        let listed = launcher.shared.list()?;
+        launcher.shared.keep(kept, &listed);
+        for name in &listed {
+            if !locked(&launcher.shared.jobs).contains_key(name) {
+                launcher.shared.end(name)?;
+            }
         }
         let answer = launcher.shared.helper.run(&Command::NetUp {
             pool: pool.to_string(),
@@ -362,6 +416,42 @@ impl Engine {
         locked(&self.shared.jobs)
             .get(name)
             .map(|job| job.root.join(VSOCK_SOCKET))
+    }
+
+    /// The place of a job's microVM; `None` for a name the engine does not run.
+    pub fn place(&self, name: &str) -> Option<Place> {
+        locked(&self.shared.jobs)
+            .get(name)
+            .filter(|job| job.made)
+            .map(|job| Place {
+                slot: job.slot,
+                root: job.root.clone(),
+            })
+    }
+
+    /// The host memory a job's microVM holds that cannot be reclaimed, in MiB, rounded up. `None` when it cannot be
+    /// read.
+    pub fn memory_used_mib(&self, name: &str) -> Option<u64> {
+        self.place(name)?;
+        resident_mib(Path::new(helper::CGROUPS), Path::new("/proc"), name)
+    }
+
+    /// The free space of the jails' store, in MiB. `None` when it cannot be read.
+    pub fn store_free_mib(&self) -> Option<u64> {
+        let store = match self.shared.store.get() {
+            Some(store) => store,
+            None => {
+                let answer = self.shared.helper.run(&Command::Store).ok()?;
+                let helper::HelperStore::Store(store) =
+                    helper::HelperStore::parse(answer.as_bytes())?
+                else {
+                    return None;
+                };
+                self.shared.store.get_or_init(|| store)
+            }
+        };
+        let disk = rustix::fs::statvfs(store).ok()?;
+        Some(disk.f_bavail.saturating_mul(disk.f_frsize) / (1024 * 1024))
     }
 }
 
@@ -537,6 +627,34 @@ impl Shared {
 
     fn release_slot(&self, slot: u32) {
         locked(&self.slots).remove(&slot);
+    }
+
+    /// Records each entry of `kept` that fits a jail of `listed` ([`Engine::with_kept`]) as a job in its slot.
+    fn keep(&self, kept: &[(String, Place)], listed: &[String]) {
+        let snapshot = format!("{}-s-", self.pool);
+        let mut jobs = locked(&self.jobs);
+        let mut slots = locked(&self.slots);
+        for (name, place) in kept {
+            let fits = listed.contains(name)
+                && !name.starts_with(&snapshot)
+                && !jobs.contains_key(name)
+                && place.slot < self.subnet.slots()
+                && place.root.is_absolute()
+                && place.root.parent().and_then(Path::file_name)
+                    == Some(std::ffi::OsStr::new(name));
+            // Taken last: the insert refuses a slot an earlier entry has, and only an entry that fits takes one.
+            if fits && slots.insert(place.slot) {
+                jobs.insert(
+                    name.clone(),
+                    Job {
+                        slot: place.slot,
+                        root: place.root.clone(),
+                        identified: true,
+                        made: true,
+                    },
+                );
+            }
+        }
     }
 
     /// Every jail of the pool, the snapshot maker's included.
@@ -1038,6 +1156,11 @@ mod tests {
 
         /// A launcher of `classes`: its snapshot maker makes the missing ones in the background.
         fn launcher(&self, classes: &[(u32, u64)]) -> Engine {
+            self.restarted(classes, &[])
+        }
+
+        /// A launcher of `classes` over the jails an earlier one left, told to keep `kept`.
+        fn restarted(&self, classes: &[(u32, u64)], kept: &[(String, Place)]) -> Engine {
             let subnet = format!("{}/24", std::net::Ipv4Addr::new(10, 217, 0, 0));
             let config = PoolSettings {
                 uid_range: 0,
@@ -1056,7 +1179,21 @@ mod tests {
                 helper: self.helper.clone(),
                 _alive: alive,
             });
-            Engine::with_waits(helper, "acme", &config, classes, waits).expect("launcher")
+            Engine::with_kept(helper, "acme", &config, classes, waits, kept).expect("launcher")
+        }
+
+        /// A launcher that made the jobs `names`, then was dropped with their jails still running, as at a daemon's
+        /// restart: each job with its place.
+        fn left(&self, names: &[&str]) -> Vec<(String, Place)> {
+            let launcher = self.launcher(&[(2, 4096)]);
+            assert!(launcher.wait_classes(Duration::from_secs(10)));
+            names
+                .iter()
+                .map(|name| {
+                    launcher.create(name, 2, 4096).expect("create");
+                    (name.to_string(), launcher.place(name).expect("place"))
+                })
+                .collect()
         }
     }
 
@@ -1076,6 +1213,17 @@ mod tests {
                 assert!(finished, "every snapshot maker finished");
             }
         }
+    }
+
+    /// The jails the helper was told to end, from its command `from` on.
+    fn ended(helper: &FakeHelper, from: usize) -> Vec<String> {
+        helper.commands()[from..]
+            .iter()
+            .filter_map(|command| match command {
+                Command::End { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The command a gate of the fake helper holds the reply of.
@@ -1137,6 +1285,7 @@ mod tests {
             launcher.agent_socket(&name).is_some(),
             "a placeholder holds its slot"
         );
+        assert_eq!(launcher.place(&name), None, "a placeholder is no job");
         launcher.destroy(&name).expect("the sweep's destroy");
         assert!(
             !helper.jails().contains(&name),
@@ -1195,5 +1344,206 @@ mod tests {
         );
         launcher.destroy(live).expect("destroy");
         assert_eq!(helper.jails(), Vec::<String>::new(), "no jail is left");
+    }
+
+    #[test]
+    fn a_kept_jail_goes_on_in_its_slot() {
+        let bench = Bench::new();
+        let helper = &bench.helper;
+        helper.exit_code(7);
+        let (a, b) = ("acme-0-0000000a", "acme-0-0000000b");
+        let first = bench.launcher(&[(2, 4096)]);
+        assert!(first.wait_classes(Duration::from_secs(10)));
+        first.create(a, 2, 4096).expect("create");
+        first.create(b, 2, 4096).expect("create");
+        assert!(first.ready(a).expect("ready"));
+        first
+            .start(
+                a,
+                Start {
+                    script: "arca-job".into(),
+                    jit: "one-time".into(),
+                    runner_dir: "/runner".into(),
+                    work_folder: "work".into(),
+                },
+            )
+            .expect("start");
+        let kept: Vec<_> = [a, b]
+            .map(|name| (name.to_string(), first.place(name).expect("place")))
+            .into();
+        drop(first);
+        let seen = helper.commands().len();
+        let identities = helper.identities().len();
+
+        let launcher = bench.restarted(&[(2, 4096)], &kept);
+        assert_eq!(ended(helper, seen), Vec::<String>::new());
+        for (name, place) in &kept {
+            assert_eq!(launcher.place(name).as_ref(), Some(place));
+        }
+        let third = "acme-0-0000000c";
+        launcher.create(third, 2, 4096).expect("create");
+        let slot = launcher.place(third).expect("place").slot;
+        assert!(
+            kept.iter().all(|(_, place)| place.slot != slot),
+            "slot {slot} is a kept job's"
+        );
+        assert_eq!(
+            launcher.runner_exited(a, Duration::ZERO).expect("wait"),
+            Some(7)
+        );
+        assert!(launcher.ready(b).expect("ready"));
+        assert_eq!(
+            helper.identities().len(),
+            identities,
+            "a kept machine is not made unique again"
+        );
+    }
+
+    #[test]
+    fn a_jail_that_is_not_kept_is_ended() {
+        let bench = Bench::new();
+        let helper = &bench.helper;
+        let left = bench.left(&["acme-0-0000000a", "acme-0-0000000b"]);
+        let seen = helper.commands().len();
+        let launcher = bench.restarted(&[(2, 4096)], &left[..1]);
+        assert_eq!(ended(helper, seen), ["acme-0-0000000b"]);
+        assert_eq!(launcher.place("acme-0-0000000a").as_ref(), Some(&left[0].1));
+        assert_eq!(launcher.place("acme-0-0000000b"), None);
+        assert_eq!(helper.jails(), ["acme-0-0000000a"]);
+    }
+
+    #[test]
+    fn a_kept_entry_that_does_not_fit_is_ended() {
+        /// Makes the second entry one that does not fit, given the first one's place.
+        type Spoil = fn(&Place, &mut Place);
+        let cases: [(&str, &str, Spoil); 5] = [
+            // A /24 holds 64 slots.
+            ("slot out of range", "acme-0-0000000b", |_, place| {
+                place.slot = 64;
+            }),
+            (
+                "an earlier entry's slot",
+                "acme-0-0000000b",
+                |first, place| place.slot = first.slot,
+            ),
+            ("a relative root", "acme-0-0000000b", |_, place| {
+                place.root = PathBuf::from("acme-0-0000000b/root");
+            }),
+            ("another jail's root", "acme-0-0000000b", |first, place| {
+                place.root.clone_from(&first.root);
+            }),
+            ("a snapshot jail's name", "acme-s-0000000b", |_, _| {}),
+        ];
+        for (case, second, spoil) in cases {
+            let bench = Bench::new();
+            let helper = &bench.helper;
+            let mut kept = bench.left(&["acme-0-0000000a", second]);
+            let first = kept[0].1.clone();
+            spoil(&first, &mut kept[1].1);
+            let seen = helper.commands().len();
+            let launcher = bench.restarted(&[(2, 4096)], &kept);
+            assert_eq!(ended(helper, seen), [second], "{case}");
+            assert_eq!(launcher.place(second), None, "{case}");
+            assert_eq!(launcher.place(&kept[0].0).as_ref(), Some(&first), "{case}");
+            assert_eq!(
+                *locked(&launcher.shared.slots),
+                BTreeSet::from([first.slot]),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kept_name_without_a_jail_is_ignored() {
+        let bench = Bench::new();
+        let gone = "acme-0-0000000a";
+        let place = Place {
+            slot: 0,
+            root: std::env::temp_dir().join(gone).join("root"),
+        };
+        let launcher = bench.restarted(&[(2, 4096)], &[(gone.to_string(), place)]);
+        assert_eq!(launcher.place(gone), None);
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        launcher.create("acme-0-0000000b", 2, 4096).expect("create");
+        assert_eq!(
+            launcher.place("acme-0-0000000b").expect("place").slot,
+            0,
+            "the slot is free"
+        );
+    }
+
+    #[test]
+    fn a_kept_microvm_that_died_reads_as_ended() {
+        let bench = Bench::new();
+        let name = "acme-0-0000000a";
+        let kept = bench.left(&[name]);
+        bench.helper.crash(name);
+        let launcher = bench.restarted(&[(2, 4096)], &kept);
+        assert_eq!(
+            launcher.runner_exited(name, Duration::ZERO).expect("wait"),
+            Some(MACHINE_ENDED)
+        );
+    }
+
+    #[test]
+    fn destroying_a_kept_job_frees_its_slot() {
+        let bench = Bench::new();
+        let name = "acme-0-0000000a";
+        let kept = bench.left(&[name]);
+        let launcher = bench.restarted(&[(2, 4096)], &kept);
+        launcher.destroy(name).expect("destroy");
+        assert_eq!(launcher.place(name), None);
+        assert_eq!(bench.helper.jails(), Vec::<String>::new());
+        launcher.create("acme-0-0000000b", 2, 4096).expect("create");
+        assert_eq!(
+            launcher.place("acme-0-0000000b").expect("place").slot,
+            kept[0].1.slot
+        );
+    }
+
+    #[test]
+    fn resident_memory_is_the_sum_of_the_jails_processes() {
+        let dir = std::env::temp_dir().join(format!("afcu-rss-{}", std::process::id()));
+        let (cgroups, proc_root) = (dir.join("cgroup"), dir.join("proc"));
+        let name = "acme-0-0000000a";
+        let group = cgroups.join(helper::PARENT_CGROUP).join(name);
+        std::fs::create_dir_all(&group).expect("the cgroup");
+        std::fs::write(group.join("cgroup.procs"), "101\n102\n").expect("the processes");
+        for (pid, kib) in [(101, 2048), (102, 1)] {
+            let folder = proc_root.join(pid.to_string());
+            std::fs::create_dir_all(&folder).expect("a process");
+            std::fs::write(
+                folder.join("status"),
+                format!("Name:\tfirecracker\nRssAnon:\t{kib:>8} kB\nRssFile:\t    4096 kB\n"),
+            )
+            .expect("its status");
+        }
+        let read = || resident_mib(&cgroups, &proc_root, name);
+        assert_eq!(read(), Some(3), "2049 kB, rounded up");
+        std::fs::remove_file(proc_root.join("102/status")).expect("remove");
+        assert_eq!(read(), None, "a missing status file");
+        std::fs::write(group.join("cgroup.procs"), "").expect("no process");
+        assert_eq!(read(), None, "an empty list");
+        std::fs::remove_dir_all(&group).expect("remove");
+        assert_eq!(read(), None, "a missing folder");
+        std::fs::remove_dir_all(&dir).expect("remove");
+    }
+
+    #[test]
+    fn the_store_is_asked_once() {
+        let bench = Bench::new();
+        let launcher = bench.launcher(&[(2, 4096)]);
+        let asked = || {
+            bench
+                .helper
+                .commands()
+                .iter()
+                .filter(|command| **command == Command::Store)
+                .count()
+        };
+        assert_eq!(asked(), 0, "not at construction");
+        assert!(launcher.store_free_mib().is_some());
+        assert!(launcher.store_free_mib().is_some());
+        assert_eq!(asked(), 1);
     }
 }

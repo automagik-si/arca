@@ -1,17 +1,26 @@
 //! What a pool keeps on the host: one line per job in `jobs.jsonl`, each job machine's packed runner output and
-//! `_diag` in its own folder, and the id of each open GitHub session. Folders are 0700 and files 0600: root reads them,
-//! nobody else. Logs older than the pool's `logDays` are deleted.
+//! `_diag` in its own folder, a record of each job machine until it is over, and the id of each open GitHub session.
+//! Beside the pools' folders is the drain mark: while it is there, this host is to take no new CI jobs. Folders are 0700
+//! and files 0600: root reads them, nobody else. Logs older than the pool's `logDays` are deleted.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::scaleset::JobMessage;
+
 /// `jobs.jsonl` is set aside as `jobs.jsonl.1` past this size.
 const JOBS_MAX: u64 = 16 * 1024 * 1024;
+
+/// The version of [`MachineRecord`] this build writes and reads.
+pub const MACHINE_RECORD_V: u32 = 1;
 
 /// One finished machine: the job it ran, if any, and how it went.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -60,8 +69,41 @@ pub struct SavedSession {
     pub session_id: String,
 }
 
+/// A machine whose runner was started or is about to be, as `machines/<name>.json` keeps it until the machine is over.
+/// It never holds the runner's configuration or any other credential.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineRecord {
+    /// [`MACHINE_RECORD_V`].
+    pub v: u32,
+    pub name: String,
+    /// The class's first label.
+    pub scale_set: String,
+    pub cpu: u32,
+    pub memory_mib: u64,
+    pub slot: u32,
+    pub root: PathBuf,
+    pub created_ms: u64,
+    pub runner_start_ms: u64,
+    pub runner_id: u64,
+    pub mint_id: u64,
+    /// The job the machine took, once GitHub said so, without its `acquire_job_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobMessage>,
+}
+
+/// What `machines/` holds.
+#[derive(Debug, Default)]
+pub struct MachineRecords {
+    /// By name.
+    pub machines: Vec<MachineRecord>,
+    /// The names of the files that hold no record this build can read.
+    pub unreadable: Vec<String>,
+}
+
 /// Whether a session's id is one part of a URL's path as it is: no `.` or `..`, and no `/`, `?`, `#`, white space or
-/// control character, nor a `\` or `%`, which a URL may read as one of them.
+/// control character, nor a `\` or `%`, which a URL may read as one of them. A machine's name is held to the same
+/// before it names a file.
 fn path_part(id: &str) -> bool {
     !matches!(id, "" | "." | "..")
         && !id.chars().any(|c| {
@@ -69,23 +111,163 @@ fn path_part(id: &str) -> bool {
         })
 }
 
+/// Makes the folder and what is missing above it, 0700.
+fn private_folder(folder: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)
+}
+
+fn sync_folder(folder: &Path) -> io::Result<()> {
+    fs::File::open(folder)?.sync_all()
+}
+
+/// Deletes the file at `path`, when it is there, and syncs its folder, when that is there.
+fn remove_synced(path: &Path) -> io::Result<()> {
+    let absent_is_fine = |done: io::Result<()>| match done {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    absent_is_fine(fs::remove_file(path))?;
+    absent_is_fine(path.parent().map_or(Ok(()), sync_folder))
+}
+
+/// Writes `bytes` as the file at `path`, whole or absent after a crash: a temporary file beside it, synced, renamed
+/// into place, and the folder synced. The folder is made 0700 and the file 0600.
+fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    private_folder(folder)?;
+    let part = path.with_extension("json.part");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&part)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&part, path)?;
+    sync_folder(folder)
+}
+
+/// The record in the file at `path`: one of this build's version, of the machine `name`.
+fn read_machine(path: &Path, name: &str) -> io::Result<MachineRecord> {
+    let invalid = |why| io::Error::new(io::ErrorKind::InvalidData, why);
+    let record: MachineRecord = serde_json::from_slice(&fs::read(path)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if record.v != MACHINE_RECORD_V {
+        return Err(invalid("a machine record of another version"));
+    }
+    if record.name != name {
+        return Err(invalid("a machine record of another machine"));
+    }
+    Ok(record)
+}
+
+/// Writes a machine's record, without the job's `acquire_job_url`: it is not ours to keep.
+fn write_machine(path: &Path, mut record: MachineRecord) -> io::Result<()> {
+    if let Some(job) = &mut record.job {
+        job.acquire_job_url.clear();
+    }
+    write_whole(
+        path,
+        &serde_json::to_vec(&record).map_err(io::Error::other)?,
+    )
+}
+
+/// The `*.json` files of a `machines/` folder, by name and path. No folder holds none.
+fn machine_files(folder: &Path) -> io::Result<Vec<(OsString, PathBuf)>> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            files.push((entry.file_name(), path));
+        }
+    }
+    Ok(files)
+}
+
+/// The drain mark, in the folder that holds the pools' folders.
+fn drain_mark(runners: &Path) -> PathBuf {
+    runners.join("drain")
+}
+
+/// Sets or clears the mark that this host takes no new CI jobs. `runners` is `<stateDir>/runners`, the folder that holds
+/// the pools' folders. Setting a mark that is set, or clearing one that is not, does nothing.
+pub fn set_drain(runners: &Path, on: bool) -> io::Result<()> {
+    let mark = drain_mark(runners);
+    if !on {
+        return remove_synced(&mark);
+    }
+    private_folder(runners)?;
+    match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&mark)
+    {
+        Ok(file) => file.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    sync_folder(runners)
+}
+
+/// Whether the drain mark is set.
+pub fn draining(runners: &Path) -> io::Result<bool> {
+    drain_mark(runners).try_exists()
+}
+
+/// How many machine records each pool's folder holds, by pool name. A record this build cannot read counts too.
+pub fn machines_left(runners: &Path) -> io::Result<BTreeMap<String, usize>> {
+    let mut left = BTreeMap::new();
+    let pools = match fs::read_dir(runners) {
+        Ok(pools) => pools,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(left),
+        Err(error) => return Err(error),
+    };
+    for pool in pools {
+        let pool = pool?;
+        let path = pool.path();
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => continue,
+        }
+        let count = machine_files(&path.join("machines"))?.len();
+        left.insert(pool.file_name().to_string_lossy().into_owned(), count);
+    }
+    Ok(left)
+}
+
 /// The pool's folder on the host.
 #[derive(Debug, Clone)]
 pub struct Recorder {
     dir: PathBuf,
     keep: Duration,
+    /// Held for each change of a machine's record, so that a record read to be written again is not one that was
+    /// forgotten in between.
+    machines: Arc<Mutex<()>>,
 }
 
 impl Recorder {
     /// The recorder of the pool whose folder is `dir`, keeping logs `days` days. The folder is made 0700.
     pub fn open(dir: PathBuf, days: u32) -> std::io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
+        private_folder(&dir)?;
         Ok(Self {
             dir,
             keep: Duration::from_secs(u64::from(days) * 86_400),
+            machines: Arc::default(),
         })
     }
 
@@ -136,24 +318,8 @@ impl Recorder {
     /// Keeps the open session of a scale set, in place of the one kept before. The file is whole or absent after a
     /// crash.
     pub fn save_session(&self, session: &SavedSession) -> std::io::Result<()> {
-        let path = self.session_file(session.scale_set_id);
-        let folder = path.parent().unwrap_or(&self.dir);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(folder)?;
         let bytes = serde_json::to_vec(session).map_err(std::io::Error::other)?;
-        let part = path.with_extension("json.part");
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&part)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&part, &path)?;
-        fs::File::open(folder)?.sync_all()
+        write_whole(&self.session_file(session.scale_set_id), &bytes)
     }
 
     /// The session kept for a scale set: one that was not closed. A file that cannot be read as one is none, and so is
@@ -171,6 +337,73 @@ impl Recorder {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
+    }
+
+    fn machines_folder(&self) -> PathBuf {
+        self.dir.join("machines")
+    }
+
+    fn machine_file(&self, name: &str) -> io::Result<PathBuf> {
+        if !path_part(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a machine's name that cannot name a file",
+            ));
+        }
+        Ok(self.machines_folder().join(format!("{name}.json")))
+    }
+
+    fn hold_machines(&self) -> MutexGuard<'_, ()> {
+        // The lock guards no value, so a holder that panicked left nothing half made in it.
+        self.machines.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps a machine's record, in place of the one kept before. The file is whole or absent after a crash. The job's
+    /// `acquire_job_url` is not kept.
+    pub fn save_machine(&self, record: &MachineRecord) -> io::Result<()> {
+        let path = self.machine_file(&record.name)?;
+        let _held = self.hold_machines();
+        write_machine(&path, record.clone())
+    }
+
+    /// Adds the job to a machine's record. `false` when there is no record: it never makes one. A file that cannot be
+    /// read as the machine's record is an error, and is left as it is.
+    pub fn note_job(&self, name: &str, job: &JobMessage) -> io::Result<bool> {
+        let path = self.machine_file(name)?;
+        let _held = self.hold_machines();
+        let mut record = match read_machine(&path, name) {
+            Ok(record) => record,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        record.job = Some(job.clone());
+        write_machine(&path, record)?;
+        Ok(true)
+    }
+
+    /// Forgets a machine's record, once the machine is over. One that is not there is fine.
+    pub fn forget_machine(&self, name: &str) -> io::Result<()> {
+        let path = self.machine_file(name)?;
+        let _held = self.hold_machines();
+        remove_synced(&path)
+    }
+
+    /// The machines on record. A file that holds no record this build can read is named in `unreadable` and left as it
+    /// is; a folder that cannot be read is an error, for then the records are not known.
+    pub fn machines(&self) -> io::Result<MachineRecords> {
+        let mut found = MachineRecords::default();
+        for (file, path) in machine_files(&self.machines_folder())? {
+            let name = file.to_str().and_then(|file| file.strip_suffix(".json"));
+            match name.map(|name| read_machine(&path, name)) {
+                Some(Ok(record)) => found.machines.push(record),
+                // Forgotten since the folder was listed.
+                Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => found.unreadable.push(file.to_string_lossy().into_owned()),
+            }
+        }
+        found.machines.sort_by(|a, b| a.name.cmp(&b.name));
+        found.unreadable.sort();
+        Ok(found)
     }
 
     /// Deletes the logs older than the pool keeps them. Returns how many folders went.
@@ -264,6 +497,300 @@ mod tests {
         recorder.save_session(&session(7, id)).expect("save");
         assert_eq!(recorder.saved_session(7), Some(session(7, id)));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// An empty place for one test's files.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("arca-runners-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).expect("meta").permissions().mode() & 0o777
+    }
+
+    fn machine(name: &str) -> MachineRecord {
+        MachineRecord {
+            v: MACHINE_RECORD_V,
+            name: name.to_string(),
+            scale_set: "acme-small".to_string(),
+            cpu: 2,
+            memory_mib: 4096,
+            slot: 1,
+            root: PathBuf::from("/srv/acme/machines").join(name),
+            created_ms: 1_000,
+            runner_start_ms: 2_000,
+            runner_id: 31,
+            mint_id: 32,
+            job: None,
+        }
+    }
+
+    fn job() -> JobMessage {
+        JobMessage {
+            job_id: "job-1".to_string(),
+            job_display_name: "build".to_string(),
+            acquire_job_url: "https://192.0.2.1/acquire?token=planted".to_string(),
+            ..JobMessage::default()
+        }
+    }
+
+    fn keys(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn a_machine_is_kept_whole_private_and_without_a_credential() {
+        let dir = scratch("machine");
+        let recorder = Recorder::open(dir.clone(), 7).expect("open");
+        let path = dir.join("machines/acme-1.json");
+        let kept = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&path).expect("file")).expect("json")
+        };
+        let machine_keys = [
+            "cpu",
+            "createdMs",
+            "memoryMib",
+            "mintId",
+            "name",
+            "root",
+            "runnerId",
+            "runnerStartMs",
+            "scaleSet",
+            "slot",
+            "v",
+        ];
+        recorder.save_machine(&machine("acme-1")).expect("save");
+        assert_eq!(keys(&kept()), machine_keys);
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(&dir.join("machines")), 0o700);
+
+        let with_job = MachineRecord {
+            job: Some(job()),
+            ..machine("acme-1")
+        };
+        let kept_job = JobMessage {
+            acquire_job_url: String::new(),
+            ..job()
+        };
+        let mut with_job_keys = machine_keys.to_vec();
+        with_job_keys.push("job");
+        with_job_keys.sort_unstable();
+        // Saved with a job, and a job noted on the record: neither keeps the job's address.
+        for noted in [false, true] {
+            if noted {
+                recorder.save_machine(&machine("acme-1")).expect("save");
+                assert!(recorder.note_job("acme-1", &job()).expect("note"));
+            } else {
+                recorder.save_machine(&with_job).expect("save");
+            }
+            let json = kept();
+            assert_eq!(keys(&json), with_job_keys);
+            assert_eq!(
+                keys(&json["job"]),
+                [
+                    "acquireJobUrl",
+                    "eventName",
+                    "finishTime",
+                    "jobDisplayName",
+                    "jobId",
+                    "jobWorkflowRef",
+                    "messageType",
+                    "ownerName",
+                    "queueTime",
+                    "repositoryName",
+                    "requestLabels",
+                    "result",
+                    "runnerAssignTime",
+                    "runnerId",
+                    "runnerName",
+                    "runnerRequestId",
+                    "scaleSetAssignTime",
+                    "workflowRunId",
+                ]
+            );
+            assert_eq!(json["job"]["acquireJobUrl"], "");
+            assert_eq!(
+                recorder.machines().expect("read").machines,
+                [MachineRecord {
+                    job: Some(kept_job.clone()),
+                    ..machine("acme-1")
+                }]
+            );
+        }
+        let files: Vec<_> = fs::read_dir(dir.join("machines"))
+            .expect("folder")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(files, ["acme-1.json"], "no .part is left");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_job_is_added_only_to_a_machine_on_record() {
+        let dir = scratch("note");
+        let recorder = Recorder::open(dir.clone(), 7).expect("open");
+        assert!(!recorder.note_job("acme-1", &job()).expect("no folder yet"));
+        recorder.save_machine(&machine("acme-1")).expect("save");
+        assert!(recorder.note_job("acme-1", &job()).expect("note"));
+        recorder.forget_machine("acme-1").expect("forget");
+        assert!(!recorder.note_job("acme-1", &job()).expect("forgotten"));
+        assert!(!dir.join("machines/acme-1.json").exists());
+        recorder
+            .forget_machine("acme-1")
+            .expect("nothing to forget");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn noting_and_forgetting_at_once_never_leaves_a_record() {
+        let dir = scratch("race");
+        let recorder = Recorder::open(dir.clone(), 7).expect("open");
+        let path = dir.join("machines/acme-1.json");
+        for round in 0..200 {
+            recorder.save_machine(&machine("acme-1")).expect("save");
+            let start = std::sync::Barrier::new(2);
+            let (noting, forgetting) = (recorder.clone(), recorder.clone());
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    start.wait();
+                    noting.note_job("acme-1", &job()).expect("note");
+                });
+                threads.spawn(|| {
+                    start.wait();
+                    forgetting.forget_machine("acme-1").expect("forget");
+                });
+            });
+            assert!(!path.exists(), "round {round}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_damaged_record_costs_itself_only() {
+        let dir = scratch("damaged");
+        let recorder = Recorder::open(dir.clone(), 7).expect("open");
+        assert!(recorder.machines().expect("no folder").machines.is_empty());
+        recorder.save_machine(&machine("good")).expect("save");
+        let folder = dir.join("machines");
+        let json = |record: &MachineRecord| serde_json::to_value(record).expect("json");
+        // A field this build does not know is no damage.
+        let mut later = json(&machine("good"));
+        later["addedLater"] = serde_json::json!(true);
+        fs::write(folder.join("good.json"), later.to_string()).expect("good");
+        fs::write(folder.join("cut.json"), r#"{"v":1,"name":"cut""#).expect("cut");
+        let other_version = MachineRecord {
+            v: 2,
+            ..machine("newer")
+        };
+        fs::write(folder.join("newer.json"), json(&other_version).to_string()).expect("newer");
+        fs::write(
+            folder.join("moved.json"),
+            json(&machine("good")).to_string(),
+        )
+        .expect("moved");
+        fs::write(folder.join("half.json.part"), "{").expect("part");
+
+        let found = recorder.machines().expect("read");
+        assert_eq!(found.machines, [machine("good")]);
+        assert_eq!(found.unreadable, ["cut.json", "moved.json", "newer.json"]);
+        for name in ["cut", "moved", "newer"] {
+            let file = folder.join(format!("{name}.json"));
+            let before = fs::read(&file).expect("still there");
+            let error = recorder.note_job(name, &job()).expect_err("unreadable");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{name}");
+            assert_eq!(fs::read(&file).expect("still there"), before, "{name}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_is_an_error() {
+        let runners = scratch("unreadable");
+        let dir = runners.join("acme");
+        let recorder = Recorder::open(dir.clone(), 7).expect("open");
+        fs::write(dir.join("machines"), "no folder").expect("plain file");
+        assert!(recorder.machines().is_err());
+        assert!(machines_left(&runners).is_err());
+        assert!(recorder.save_machine(&machine("acme-1")).is_err());
+        assert!(recorder.note_job("acme-1", &job()).is_err());
+        let _ = fs::remove_dir_all(runners);
+    }
+
+    #[test]
+    fn a_name_that_is_no_file_name_is_refused() {
+        let dir = scratch("names");
+        let recorder = Recorder::open(dir.clone(), 7).expect("open");
+        for name in ["..", "a/b", ""] {
+            let refused = [
+                recorder.save_machine(&machine(name)).err(),
+                recorder.note_job(name, &job()).err(),
+                recorder.forget_machine(name).err(),
+            ];
+            for error in refused {
+                let kind = error.expect("refused").kind();
+                assert_eq!(kind, io::ErrorKind::InvalidInput, "{name:?}");
+            }
+        }
+        assert_eq!(fs::read_dir(&dir).expect("folder").count(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_drain_mark_is_set_once_and_cleared_once() {
+        let dir = scratch("drain");
+        let runners = dir.join("runners");
+        assert!(!draining(&runners).expect("no folder"));
+        set_drain(&runners, false).expect("nothing to clear, no folder");
+        for _ in 0..2 {
+            set_drain(&runners, true).expect("on");
+            assert!(draining(&runners).expect("read"));
+        }
+        assert_eq!(mode_of(&runners), 0o700);
+        assert_eq!(mode_of(&runners.join("drain")), 0o600);
+        for _ in 0..2 {
+            set_drain(&runners, false).expect("off");
+            assert!(!draining(&runners).expect("read"));
+        }
+        // A mark that cannot be looked for is not taken as absent.
+        fs::remove_dir(&runners).expect("empty");
+        fs::write(&runners, "no folder").expect("plain file");
+        assert!(draining(&runners).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn machines_left_counts_each_pool() {
+        let runners = scratch("left");
+        assert_eq!(machines_left(&runners).expect("no folder"), BTreeMap::new());
+        let pool = |name: &str| Recorder::open(runners.join(name), 7).expect("open");
+        let busy = pool("acme-busy");
+        busy.save_machine(&machine("acme-1")).expect("save");
+        busy.save_machine(&machine("acme-2")).expect("save");
+        fs::write(runners.join("acme-busy/machines/acme-3.json.part"), "{").expect("part");
+        let emptied = pool("acme-emptied");
+        emptied.save_machine(&machine("acme-1")).expect("save");
+        emptied.forget_machine("acme-1").expect("forget");
+        pool("acme-new");
+        set_drain(&runners, true).expect("a file beside the pools");
+        let count = |name: &str, left| (name.to_string(), left);
+        assert_eq!(
+            machines_left(&runners).expect("count"),
+            BTreeMap::from([
+                count("acme-busy", 2),
+                count("acme-emptied", 0),
+                count("acme-new", 0),
+            ])
+        );
+        let _ = fs::remove_dir_all(runners);
     }
 
     #[test]
