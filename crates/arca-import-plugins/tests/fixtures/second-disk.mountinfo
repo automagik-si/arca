@@ -1,0 +1,1 @@
+60 22 253:16 / /srv/my\040data rw,relatime shared:40 - ext4 /dev/vdb1 rw

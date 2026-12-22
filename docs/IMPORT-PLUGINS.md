@@ -43,9 +43,38 @@ rsync receiver needs permissions to preserve their owners, ACLs and xattrs.
 ```
 
 SSH checks that the mounted data fits the single-root import before copying.
+It accepts mounts that hold no other data: tmpfs, nsfs, snaps, bind mounts of
+an ext or XFS root, and container layers (overlay) whose directories are all on
+the root filesystem. It refuses any other mount and names it, for example a
+second disk, NFS, FUSE or a Docker volume on its own disk. It also refuses a
+btrfs root, because rsync skips nested subvolumes, and a machine whose LXD or
+Docker snap has storage of its own, because the mount table does not show it.
+
 It takes two rsync passes over the root filesystem with numeric owners,
-hardlinks, ACLs, xattrs and sparse files preserved. It omits pseudo-filesystems
-and builds ext4 offline. Quiesce applications for a consistent final copy.
+hardlinks, ACLs, xattrs and sparse files preserved. It leaves out `/proc`,
+`/sys`, `/dev`, `/run`, `/tmp` and separate disks at `/boot` and `/boot/efi`,
+and builds ext4 offline. It refuses a disk, NFS or FUSE below `/dev`, `/run`,
+`/tmp` or `/boot`, except the FUSE mounts of a login session in `/run/user`.
+
+For the last copy, in this order:
+
+1. Run `inspect` and `plan` while everything on the source still runs, just
+   before you stop it. Docker unmounts a volume that has its own disk when the
+   last container that uses it stops. Arca does not see that disk then.
+2. Stop every service on the source that writes data, and leave the machine and
+   SSH running. For Docker, run
+   `systemctl stop docker.socket docker containerd`. This stops the containers
+   too, unless `live-restore` is on. In that case stop the containers first.
+3. Run `apply` with `--source-fenced`.
+
+The plugin stops nothing and takes no snapshot. Its second pass follows the
+first at once, so files that change during it, such as a database in
+`/var/lib/docker/volumes`, can arrive damaged without an error. When files
+disappear during the copy, a rehearsal goes on and says so in `copy.warnings`.
+A last copy stops, because something on the source still writes. A disk that
+appears at `/tmp`, `/boot` or `/boot/efi` after the plan was made needs a new
+plan. Container mounts may come and go.
+
 The image tools are e2fsprogs and sfdisk, plus qemu-img for qcow2. No pass
 mounts a guest disk on the host.
 
@@ -64,7 +93,29 @@ pass `--source-fenced` to apply. The operator attests that the source will
 stay fenced while the imported identity can be active.
 
 Apply re-inspects with the pinned executable and compares the canonical plan.
-Use `--resume` after an interruption or a dry-run. The private staging area is
+Without `--resume` it makes a new copy and removes the earlier image of this
+plan once the source has answered. With `--resume` a rehearsal continues
+with the earlier copy and says how old it is. `--resume` with `--source-fenced`
+is refused when there is an earlier copy: Arca cannot tell whether the source
+was stopped before it. If the upload of a last copy fails, run apply again
+without `--resume`. `copy` in the result says when the copy was begun
+(`started_at`), its age, and whether an earlier apply made it (`reused`). An
+apply that fails prints its folder.
+
+A copy may take as long as it needs. It is stopped after 60 minutes in which no
+data moves. A source that reads one very large file for its checksum can be
+silent that long: allow more with `--max-silence <minutes>`.
+
+After a copy that was stopped or failed, the SSH adapter keeps the files it
+already has, and the next apply transfers only what is missing or different.
+To be sure that no old content stays, its second pass then compares the
+checksum of every file, so the source and this machine each read all their
+files once more. At 200 MB/s that is about 9 minutes for 100 GB. If a mount on
+the source now hides files that the earlier copy has, it starts from nothing.
+The kept files need as much disk space as the source uses, until the VM is
+created on the peer or you remove the import directory.
+
+The private staging area is
 under `$XDG_STATE_HOME/arca/import` (default `~/.local/state/arca/import`).
 The returned path identifies the normalized image. Preserve its enclosing
 import directory for retries. Once finished, the operator can remove that
@@ -85,15 +136,24 @@ following symlinks. It checks ownership, modes and the digest, and executes a
 sealed snapshot of the verified bytes. Its environment contains a fixed system
 PATH and the C locale. Send one UTF-8 JSON-RPC 2.0 message per line. Echo the
 integer request ID. Frames including the newline are limited to 2 MiB. Send
-protocol data on stdout. Diagnostics and raw error payloads are discarded.
+protocol data on stdout. Diagnostics and raw error payloads are discarded. One
+error detail is shown to the operator: `"data":{"uncopied_mounts":["/data (ext4)"]}`
+lists the filesystems that the import would miss, and
+`"data":{"source_changed":true}` says that files disappeared during a last copy.
+
+While `extract` works, a plugin may send `{"jsonrpc":"2.0","method":"progress"}`
+when data has moved. Each one starts the limit on silence again. The other
+methods have 60 seconds in all. Before a new copy Arca empties the plugin's
+folder, except for `snapshot/tree`. Keep only files there that the plugin
+compares with the source again, never a finished artifact.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
 | inspect | `sourceRef`, a descriptor path or opaque source identifier | Inventory with a lower-case SHA-256 source fingerprint, OS, arch, vCPU, MiB of RAM, disks, mounts, units, services, capabilities, dependencies and warnings |
 | plan | `inventory`, `options: {rehearsal}` | A typed ImportPlan. Its SHA-256 covers compact UTF-8 JSON with sorted object keys and array order preserved |
 | extract | `planDigest`, `artifactId`, `cursor` (byte offset, initially 0) | `cursor`, `next_cursor`, standard base64 `data` (at most 1 MiB decoded), chunk `sha256`, and `final_sha256` (null until EOF) |
-| verify | `receipt: {plan_digest, artifact_id, bytes, sha256}` | `{"ok":true}` when the extracted source matches |
-| rollback | `receipt` | `{"ok":true}` after cleaning plugin-owned temporary resources |
+| verify | `receipt: {plan_digest, artifact_id, bytes, sha256}` | `{"ok":true}` when the extracted source matches, with optional `warnings: [{code}]` about the copy |
+| rollback | `receipt` | `{"ok":true}` after cleaning plugin-owned temporary resources, except `snapshot/tree` |
 
 The host can start a new session, repeat inspect and plan, and request any
 previously checkpointed byte offset, including EOF. Return an empty final

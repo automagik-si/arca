@@ -1,12 +1,14 @@
 use arca_import::{self as wire, staging};
-use arca_import_plugins::{Adapter, Block, Runner, Ssh};
+use arca_import_plugins::{Active, Adapter, Block, Exit, Runner, Ssh, System};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Stdio},
+    time::Duration,
 };
 
 struct Scratch(PathBuf);
@@ -22,19 +24,53 @@ impl Drop for Scratch {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+const BASE: &str = include_str!("fixtures/base.mountinfo");
+const DOCKER: &str = include_str!("fixtures/docker.mountinfo");
+const SNAP: &str = include_str!("fixtures/snap.mountinfo");
+const SECOND_DISK: &str = include_str!("fixtures/second-disk.mountinfo");
+
+fn probe(mounts: &str) -> String {
+    machine(&format!("{BASE}{mounts}"), "")
+}
+fn machine(mounts: &str, pools: &str) -> String {
+    format!(
+        "fixture-machine\nx86_64\n2\n4096\nDebian 13\nARCA_MOUNTS\n{}\nARCA_POOLS\n{pools}ARCA_UNITS\napp.service enabled enabled\n",
+        mounts.trim_end()
+    )
+}
+/// Inspect a machine that answers with exactly this probe output.
+struct Reply(String);
+impl Runner for Reply {
+    fn run(&self, _: &str, _: &[String]) -> io::Result<Vec<u8>> {
+        Ok(self.0.clone().into_bytes())
+    }
+}
+fn refusal(reply: String) -> String {
+    let ssh: Ssh = serde_json::from_value(ssh_source()).unwrap();
+    ssh.inspect(&Reply(reply)).unwrap_err().to_string()
+}
+fn ssh_source() -> Value {
+    json!({"name":"linux","host":"fixture","identity_file":"/keys/identity","known_hosts":"/keys/hosts","expected_bytes":16<<20})
+}
 #[derive(Default)]
-struct Mock(RefCell<Vec<(String, Vec<String>)>>);
+struct Mock {
+    calls: RefCell<Vec<(String, Vec<String>)>>,
+    mounts: String,
+    /// The exit codes of the rsync passes, 0 when there are no more.
+    rsync: RefCell<Vec<i32>>,
+}
 impl Runner for Mock {
     fn run(&self, program: &str, args: &[String]) -> io::Result<Vec<u8>> {
-        self.0.borrow_mut().push((program.into(), args.to_vec()));
+        self.calls
+            .borrow_mut()
+            .push((program.into(), args.to_vec()));
         match program {
-            "ssh" => Ok(concat!(
-                "fixture-machine\nx86_64\n2\n4096\nDebian 13\n",
-                "ARCA_MOUNTS\n/\n/proc\nARCA_UNITS\napp.service enabled enabled\n"
-            )
-            .as_bytes()
-            .to_vec()),
+            "ssh" => Ok(probe(&self.mounts).into_bytes()),
             "debugfs" => arca_import_plugins::System.run(program, args),
+            "rsync" if !self.rsync.borrow().is_empty() => match self.rsync.borrow_mut().remove(0) {
+                0 => Ok(vec![]),
+                code => Err(io::Error::other(Exit(code))),
+            },
             "rsync" | "mkfs.ext4" => Ok(vec![]),
             "rbd" if args[0] == "info" => Ok(br#"{"size":8388608,"id":"fixture"}"#.to_vec()),
             "rbd" if args[0] == "snap" => Ok(br#"[{"name":"fenced","id":7}]"#.to_vec()),
@@ -50,16 +86,16 @@ impl Runner for Mock {
 fn ssh_probes_then_copies_twice_and_reuses_the_snapshot() {
     let dir = Scratch::new("ssh");
     let runner = Mock::default();
-    let ssh:Ssh=serde_json::from_value(json!({"name":"linux","host":"fixture","identity_file":"/keys/identity","known_hosts":"/keys/hosts","expected_bytes":16<<20})).unwrap();
+    let ssh: Ssh = serde_json::from_value(ssh_source()).unwrap();
     let i = ssh.inspect(&runner).unwrap();
     assert_eq!(i.os, "Debian 13");
     assert_eq!(i.services, ["app.service"]);
-    assert_eq!(i.mounts, ["/", "/proc"]);
+    assert_eq!(i.mounts[..2], ["/", "/proc"]);
     assert_eq!(i.warnings.len(), 2);
-    let first = ssh.materialize(&runner, &dir.0).unwrap();
-    assert_eq!(first, ssh.materialize(&runner, &dir.0).unwrap());
+    let first = ssh.materialize(&runner, &dir.0, false).unwrap();
+    assert_eq!(first, ssh.materialize(&runner, &dir.0, false).unwrap());
     assert_eq!(fs::metadata(first).unwrap().len(), 16 << 20);
-    let calls = runner.0.borrow();
+    let calls = runner.calls.borrow();
     assert_eq!(
         calls.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
         ["ssh", "rsync", "rsync", "mkfs.ext4"]
@@ -82,6 +118,541 @@ fn ssh_probes_then_copies_twice_and_reuses_the_snapshot() {
             .1
             .iter()
             .any(|a| a == "-oStrictHostKeyChecking=yes")
+    );
+}
+fn inspect(mounts: &str) -> io::Result<arca_import::Inventory> {
+    let ssh: Ssh = serde_json::from_value(ssh_source()).unwrap();
+    ssh.inspect(&Mock {
+        mounts: mounts.into(),
+        ..Mock::default()
+    })
+}
+#[test]
+fn ssh_accepts_docker_and_snap_mounts_whose_data_the_root_copy_has() {
+    for mounts in [DOCKER, SNAP, &format!("{DOCKER}{SNAP}")] {
+        let i = inspect(mounts).unwrap();
+        assert_eq!(i.mounts.len(), format!("{BASE}{mounts}").lines().count());
+    }
+}
+#[test]
+fn ssh_names_every_filesystem_the_root_copy_would_miss() {
+    // Each line adds one mount to a machine that runs Docker and has snaps.
+    for (line, named) in [
+        (SECOND_DISK.trim_end(), "/srv/my data (ext4)"),
+        ("61 22 253:2 / /home rw - xfs /dev/vda2 rw", "/home (xfs)"),
+        (
+            "61 22 253:16 /www /var/www rw - ext4 /dev/vdb1 rw",
+            "/var/www (ext4)",
+        ),
+        (
+            "61 22 0:60 / /mnt/share rw - nfs4 storage:/share rw,vers=4.2",
+            "/mnt/share (nfs4)",
+        ),
+        (
+            "61 22 0:61 / /mnt/bucket rw - fuse.s3fs s3fs rw",
+            "/mnt/bucket (fuse.s3fs)",
+        ),
+        (
+            "61 22 253:16 / /var/lib/docker rw - ext4 /dev/vdb1 rw",
+            "/var/lib/docker (ext4)",
+        ),
+        (
+            "61 22 253:16 / /var/lib/docker/volumes/db/_data rw - ext4 /dev/vdb1 rw",
+            "/var/lib/docker/volumes/db/_data (ext4)",
+        ),
+        (
+            "61 22 0:72 / /srv/ram rw - ramfs none rw",
+            "/srv/ram (ramfs)",
+        ),
+        // A read-only data image, on a disk of its own or in a file.
+        (
+            "61 22 253:16 / /srv/archive ro - squashfs /dev/vdb1 ro",
+            "/srv/archive (squashfs)",
+        ),
+        (
+            "61 22 7:9 / /srv/image ro - squashfs /dev/loop9 ro",
+            "/srv/image (squashfs)",
+        ),
+        (
+            "61 22 7:9 / /snapshots ro - squashfs /dev/loop9 ro",
+            "/snapshots (squashfs)",
+        ),
+        (
+            "61 22 253:16 / /snap/archive/1 ro - squashfs /dev/vdb1 ro",
+            "/snap/archive/1 (squashfs)",
+        ),
+        // Overlays that write, or read, where the copy does not look.
+        (
+            "61 22 0:62 / /srv/app rw - overlay overlay rw,lowerdir=/usr/share/app,upperdir=/run/disk/up,workdir=/run/disk/work",
+            "/srv/app (overlay)",
+        ),
+        (
+            "61 22 0:62 / /srv/app rw - overlay overlay rw,lowerdir=/tmp/app,upperdir=/srv/up,workdir=/srv/work",
+            "/srv/app (overlay)",
+        ),
+        (
+            "61 22 0:62 / /srv/app rw - overlay overlay rw,lowerdir=low,upperdir=up,workdir=work",
+            "/srv/app (overlay)",
+        ),
+        (
+            "61 22 0:62 / /srv/app rw - overlay overlay rw,lowerdir=low,upperdir=/srv/app-data/fs,workdir=/srv/work",
+            "/srv/app (overlay)",
+        ),
+        (
+            "61 22 0:62 / /srv/app rw - overlay overlay rw,lowerdir=/srv/low,upperdir=/srv/../run/up,workdir=/srv/work",
+            "/srv/app (overlay)",
+        ),
+    ] {
+        let err = inspect(&format!("{DOCKER}{SNAP}{line}\n")).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("not copy: {named}")),
+            "{line}: {text}"
+        );
+    }
+    // Docker's folder is on the second disk: the disk is named before the container layers.
+    let on_disk = DOCKER.replace("/var/lib/docker", "/srv/my\\040data/docker");
+    let text = inspect(&format!("{SECOND_DISK}{on_disk}"))
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains("not copy: /srv/my data (ext4)"), "{text}");
+}
+#[test]
+fn ssh_refuses_a_btrfs_root_whose_nested_subvolumes_no_mount_shows() {
+    // Docker's btrfs driver makes a subvolume per layer. rsync -x skips each one.
+    let text = refusal(machine(
+        "22 1 0:30 /@ / rw - btrfs /dev/vda1 rw,subvol=/@\n23 22 0:30 /@home /home rw - btrfs /dev/vda1 rw,subvol=/@home",
+        "",
+    ));
+    assert!(text.contains("not copy: / (btrfs"), "{text}");
+    assert!(text.contains("/home (btrfs)"), "{text}");
+}
+#[test]
+fn ssh_refuses_a_probe_without_a_root() {
+    let text = refusal(machine("23 22 0:21 / /proc rw - proc proc rw", ""));
+    assert_eq!(text, "SSH source lists no root filesystem");
+}
+#[test]
+fn ssh_judges_mounts_in_the_folders_the_copy_leaves_out() {
+    for line in [
+        "61 28 0:70 / /run/user/1000 rw - tmpfs tmpfs rw",
+        "61 28 0:71 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw",
+        "61 28 0:72 / /run/credentials/x ro - ramfs none ro",
+        "61 28 0:73 / /run/rpc_pipefs rw - rpc_pipefs sunrpc rw",
+        "61 26 0:74 / /dev/hugepages rw - hugetlbfs hugetlbfs rw",
+        "61 26 0:75 / /dev/mqueue rw - mqueue mqueue rw",
+        "61 22 253:16 / /tmp rw - ext4 /dev/vdb1 rw",
+        "61 22 253:16 / /boot rw - ext4 /dev/vda16 rw",
+        "61 23 0:76 / /proc/cpuinfo rw - fuse.lxcfs lxcfs rw",
+        "61 28 0:77 / /run/containerd/io.containerd.runtime.v2.task/k8s.io/a/rootfs rw - overlay overlay rw,lowerdir=/var/lib/containerd/s/1/fs,upperdir=/var/lib/containerd/s/2/fs,workdir=/var/lib/containerd/s/2/work",
+    ] {
+        inspect(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+    }
+    for (line, named) in [
+        (
+            "61 28 253:16 / /run/media/data rw - ext4 /dev/vdb1 rw",
+            "/run/media/data (ext4)",
+        ),
+        (
+            "61 28 0:60 / /run/share rw - nfs4 storage:/share rw",
+            "/run/share (nfs4)",
+        ),
+        (
+            "61 28 0:61 / /run/bucket rw - fuse.s3fs s3fs rw",
+            "/run/bucket (fuse.s3fs)",
+        ),
+        (
+            "61 28 253:16 / /run/user/1000/usb rw - fuseblk /dev/vdb1 rw",
+            "/run/user/1000/usb (fuseblk)",
+        ),
+        (
+            "61 22 253:16 / /tmp/data rw - xfs /dev/vdb1 rw",
+            "/tmp/data (xfs)",
+        ),
+        (
+            "61 26 253:16 / /dev/data rw - ext4 /dev/vdb1 rw",
+            "/dev/data (ext4)",
+        ),
+        (
+            "61 22 253:16 / /boot/data rw - ext4 /dev/vdb1 rw",
+            "/boot/data (ext4)",
+        ),
+        // A root folder shown as /run is left out all the same.
+        (
+            "61 22 253:1 /srv/run /run rw - ext4 /dev/vda1 rw",
+            "/run (ext4)",
+        ),
+    ] {
+        let text = inspect(line).unwrap_err().to_string();
+        assert!(
+            text.contains(&format!("not copy: {named}")),
+            "{line}: {text}"
+        );
+    }
+}
+#[test]
+fn ssh_refuses_snaps_that_keep_mounts_in_a_namespace_of_their_own() {
+    for (line, named) in [
+        (
+            "61 22 0:80 / /var/snap/lxd/common/ns rw - tmpfs tmpfs rw,size=1024k",
+            "/var/snap/lxd/common/ns (",
+        ),
+        (
+            "61 28 0:4 mnt:[4026532202] /run/snapd/ns/docker.mnt rw - nsfs nsfs rw",
+            "/run/snapd/ns/docker.mnt (",
+        ),
+    ] {
+        let text = inspect(&format!("{SNAP}{line}")).unwrap_err().to_string();
+        assert!(
+            text.contains(&format!("not copy: {named}")),
+            "{line}: {text}"
+        );
+    }
+    // Its pools are known by their folders, also when LXD does not run.
+    let text = refusal(machine(&format!("{BASE}{SNAP}"), "default\nfast\n"));
+    for pool in ["default", "fast"] {
+        assert!(
+            text.contains(&format!(
+                "/var/snap/lxd/common/lxd/storage-pools/{pool} (LXD pool)"
+            )),
+            "{text}"
+        );
+    }
+}
+#[test]
+fn ssh_plan_changes_with_the_data_mounts_and_not_with_container_mounts() {
+    let print = |mounts: &str| inspect(mounts).unwrap().source_fingerprint;
+    let running = print(&format!("{DOCKER}{SNAP}"));
+    // The owner plans while Docker runs, stops it, and applies the same plan.
+    assert_eq!(running, print(SNAP));
+    assert_eq!(running, print(""));
+    let tmp = print("61 22 253:16 / /tmp rw - ext4 /dev/vdb1 rw");
+    assert_ne!(running, tmp);
+    assert_ne!(tmp, print("61 22 253:16 / /boot rw - ext4 /dev/vdb1 rw"));
+}
+#[test]
+fn ssh_follows_overlay_folders_and_binds_through_other_mounts() {
+    let overlay =
+        |options: &str| format!("70 22 0:90 / /srv/app rw - overlay overlay rw,{options}\n");
+    let separate = "lowerdir+=/srv/low,datadir+=/srv/data,upperdir=/srv/up,workdir=/srv/work";
+    inspect(&overlay(separate)).unwrap();
+    inspect(&overlay("lowerdir=/srv/one:/srv/two")).unwrap();
+    // A bind of a root folder is read through, so its folders count as copied.
+    let bind = "61 22 253:1 /real /srv rw - ext4 /dev/vda1 rw\n";
+    inspect(&format!("{bind}{}", overlay(separate))).unwrap();
+    for (mounts, named) in [
+        // One layer in a place that is left out.
+        (overlay(&separate.replace("/srv/low", "/run/low")), "/srv/app (overlay)"),
+        (overlay(&separate.replace("/srv/data", "/run/data")), "/srv/app (overlay)"),
+        (overlay("upperdir=/srv/up,workdir=/srv/work"), "/srv/app (overlay)"),
+        // tmpfs hides the root folder that the options name.
+        (
+            format!("61 22 0:91 / /srv/up rw - tmpfs tmpfs rw\n{}", overlay(separate)),
+            "/srv/app (overlay)",
+        ),
+        // The later of two mounts on one folder is the visible one.
+        (
+            format!("{bind}62 61 0:91 / /srv rw - tmpfs tmpfs rw\n{}", overlay(separate)),
+            "/srv/app (overlay)",
+        ),
+        // rsync -x does not enter the tmpfs, so it does not reach a root bind below it.
+        (
+            "61 22 0:91 / /mnt rw - tmpfs tmpfs rw\n62 61 253:1 /real /mnt/real rw - ext4 /dev/vda1 rw\n".into(),
+            "/mnt/real (ext4)",
+        ),
+    ] {
+        let text = inspect(&mounts).unwrap_err().to_string();
+        assert!(text.contains(named), "{mounts}: {text}");
+    }
+}
+fn ssh() -> Ssh {
+    serde_json::from_value(ssh_source()).unwrap()
+}
+/// Runs the plugin's own rsync command against a folder on this machine.
+struct Local {
+    source: PathBuf,
+    shell: PathBuf,
+    passes: RefCell<Vec<Vec<String>>>,
+    /// This pass ends as if the connection was lost.
+    lost: usize,
+}
+impl Runner for Local {
+    fn run(&self, program: &str, args: &[String]) -> io::Result<Vec<u8>> {
+        match program {
+            "ssh" => Ok(probe("").into_bytes()),
+            "rsync" => {
+                self.passes.borrow_mut().push(args.to_vec());
+                if self.passes.borrow().len() == self.lost {
+                    return Err(io::Error::other(Exit(12)));
+                }
+                let mut args = args.to_vec();
+                for arg in &mut args {
+                    if arg.starts_with("ssh ") {
+                        *arg = self.shell.display().to_string();
+                    } else if arg == "fixture:/" {
+                        *arg = format!("fixture:{}/", self.source.display());
+                    }
+                }
+                System.run(program, &args)
+            }
+            _ => System.run(program, args),
+        }
+    }
+}
+#[test]
+fn ssh_brings_the_files_of_a_lost_copy_up_to_date() {
+    let scratch = Scratch::new("kept");
+    let source = scratch.0.join("source");
+    let work = scratch.0.join("work");
+    fs::create_dir_all(source.join("folder")).unwrap();
+    fs::create_dir(source.join("run")).unwrap();
+    fs::create_dir(&work).unwrap();
+    let shell = scratch.0.join("shell");
+    fs::write(&shell, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+    for (name, text) in [
+        ("deleted", "old"),
+        ("same-size", "old"),
+        ("file", "old"),
+        ("folder/inner", "old"),
+        ("unchanged", "good"),
+    ] {
+        fs::write(source.join(name), text).unwrap();
+    }
+    let runner = |lost| Local {
+        source: source.clone(),
+        shell: shell.clone(),
+        passes: RefCell::default(),
+        lost,
+    };
+    let first = runner(2);
+    ssh().materialize(&first, &work, false).unwrap_err();
+    let tree = work.join("tree");
+    assert_eq!(fs::read_to_string(tree.join("same-size")).unwrap(), "old");
+    assert!(tree.join("deleted").exists() && !work.join("linux.ext4").exists());
+
+    fs::remove_file(source.join("deleted")).unwrap();
+    let time = fs::metadata(source.join("same-size"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    fs::write(source.join("same-size"), "new").unwrap();
+    File::options()
+        .write(true)
+        .open(source.join("same-size"))
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    fs::remove_file(source.join("file")).unwrap();
+    fs::create_dir(source.join("file")).unwrap();
+    fs::write(source.join("file/inner"), "new").unwrap();
+    fs::remove_dir_all(source.join("folder")).unwrap();
+    fs::write(source.join("folder"), "new").unwrap();
+    // What a killed rsync leaves behind.
+    fs::write(tree.join(".unchanged.Ab12Cd"), "part").unwrap();
+
+    let second = runner(0);
+    let image = ssh().materialize(&second, &work, false).unwrap();
+    let ls = |folder: &str| {
+        let out = System
+            .run(
+                "debugfs",
+                &[
+                    "-R".into(),
+                    format!("ls -p {folder}"),
+                    image.display().to_string(),
+                ],
+            )
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let mut names: Vec<_> = out
+            .lines()
+            .filter_map(|line| line.split('/').nth(5))
+            .filter(|name| ![".", "..", "lost+found"].contains(name))
+            .map(str::to_owned)
+            .collect();
+        names.sort();
+        names.join(" ")
+    };
+    assert_eq!(
+        ls("/"),
+        "dev file folder proc run same-size sys tmp unchanged"
+    );
+    assert_eq!(ls("/file"), "inner");
+    for (name, text) in [
+        ("same-size", "new"),
+        ("file/inner", "new"),
+        ("folder", "new"),
+        ("unchanged", "good"),
+    ] {
+        let cat = System
+            .run(
+                "debugfs",
+                &[
+                    "-R".into(),
+                    format!("cat /{name}"),
+                    image.display().to_string(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(String::from_utf8(cat).unwrap(), text, "{name}");
+    }
+    // Only a copy that starts from older files pays for reading everything again.
+    let checksum = |runner: &Local| {
+        let passes = runner.passes.borrow();
+        passes
+            .iter()
+            .map(|args| args.iter().any(|a| a == "--checksum"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(checksum(&first), [false, false]);
+    assert_eq!(checksum(&second), [false, true]);
+}
+#[test]
+fn ssh_drops_old_files_that_a_new_mount_hides() {
+    // rsync -x sends the directory below a mount as empty and keeps what the receiver has in it.
+    let mount = "61 22 0:91 / /srv/cache rw - tmpfs tmpfs rw";
+    for (mounts, old, stays) in [
+        (mount, "srv/cache/old", false),
+        (mount, "srv/other/old", true),
+        ("", "srv/cache/old", true),
+        // The copy enters this one, so rsync --delete handles it.
+        (
+            "61 22 253:1 /real /srv/cache rw - ext4 /dev/vda1 rw",
+            "srv/cache/old",
+            true,
+        ),
+    ] {
+        let work = Scratch::new("hidden");
+        let old = work.0.join("tree").join(old);
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, "old").unwrap();
+        let runner = Mock {
+            mounts: mounts.into(),
+            ..Mock::default()
+        };
+        ssh().materialize(&runner, &work.0, false).unwrap();
+        assert_eq!(old.exists(), stays, "{mounts}");
+    }
+    // A link of the guest is not followed to a folder of this machine.
+    let work = Scratch::new("link");
+    let outside = work.0.join("outside");
+    fs::create_dir_all(outside.join("cache")).unwrap();
+    fs::write(outside.join("cache/mine"), "mine").unwrap();
+    fs::create_dir(work.0.join("tree")).unwrap();
+    std::os::unix::fs::symlink(&outside, work.0.join("tree/srv")).unwrap();
+    let runner = Mock {
+        mounts: mount.into(),
+        ..Mock::default()
+    };
+    ssh().materialize(&runner, &work.0, false).unwrap();
+    assert!(outside.join("cache/mine").exists() && work.0.join("tree/srv").is_symlink());
+}
+#[test]
+fn ssh_accepts_vanished_files_in_a_rehearsal_only() {
+    for (codes, rehearsal, accepted, warned) in [
+        (vec![24, 0], true, true, false),
+        (vec![0, 24], true, true, true),
+        (vec![24, 24], true, true, true),
+        (vec![24, 0], false, false, false),
+        (vec![0, 24], false, false, false),
+        (vec![0, 23], true, false, false),
+        (vec![23, 0], true, false, false),
+    ] {
+        let work = Scratch::new("vanished");
+        let runner = Mock {
+            rsync: RefCell::new(codes.clone()),
+            ..Mock::default()
+        };
+        let result = ssh().materialize(&runner, &work.0, rehearsal);
+        assert_eq!(result.is_ok(), accepted, "{codes:?} {rehearsal}");
+        assert_eq!(work.0.join("linux.ext4").exists(), accepted);
+        assert_eq!(work.0.join(wire::VANISHED).exists(), warned, "{codes:?}");
+        if let Err(e) = result
+            && !rehearsal
+        {
+            let text = e.to_string();
+            assert!(
+                text.contains("still writes") && text.contains("stop it"),
+                "{text}"
+            );
+        }
+    }
+}
+#[test]
+fn ssh_does_not_share_its_files_with_a_copy_that_still_runs() {
+    let work = Scratch::new("locked");
+    let tree = work.0.join("tree");
+    fs::create_dir(&tree).unwrap();
+    // The image that the other copy finishes meanwhile is not taken either.
+    fs::write(work.0.join("linux.ext4"), "old").unwrap();
+    let lock = File::open(&tree).unwrap();
+    lock.try_lock().unwrap();
+    // A child that outlives its command keeps the lock.
+    Active::new(Duration::from_secs(30), || {})
+        .run_locked(
+            &lock,
+            "sh",
+            &["-c".into(), "exec 3<&0; sleep 5 <&3 >/dev/null &".into()],
+        )
+        .unwrap();
+    drop(lock);
+    let err = ssh()
+        .materialize(&Mock::default(), &work.0, false)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "an earlier copy is still running");
+}
+#[test]
+fn a_long_command_beats_only_while_data_moves() {
+    let scratch = Scratch::new("beat");
+    let beats = |program: &str, script: &str| {
+        let count = RefCell::new(0);
+        Active::new(Duration::from_millis(100), || *count.borrow_mut() += 1)
+            .run(program, &["-c".into(), script.into()])
+            .unwrap();
+        count.into_inner()
+    };
+    let busy = "i=0; while [ $i -lt 10 ]; do echo x; sleep 0.2; i=$((i+1)); done >/dev/null";
+    // In a child, as rsync's receiver is one.
+    assert!(beats("sh", &format!("({busy}); true")) >= 4);
+    // Starting the program is the only thing that moves here.
+    assert!(beats("sh", "sleep 2") <= 2);
+    // Keepalive traffic of ssh is no progress.
+    let ssh = scratch.0.join("ssh");
+    fs::copy(fs::canonicalize("/bin/sh").unwrap(), &ssh).unwrap();
+    let ssh = format!(
+        "'{}' -c 'n=0; while [ $n -lt 300000 ]; do echo x; n=$((n+1)); done' >/dev/null; true",
+        ssh.display()
+    );
+    assert!(beats("sh", &ssh) <= 2);
+}
+#[test]
+fn ssh_plugin_sends_the_refused_mounts_and_nothing_else() {
+    let scratch = Scratch::new("refusal");
+    let source = scratch.0.join("source.json");
+    fs::write(&source, ssh_source().to_string()).unwrap();
+    fs::write(scratch.0.join("probe"), probe(SECOND_DISK)).unwrap();
+    let ssh = scratch.0.join("ssh");
+    fs::write(&ssh, "#!/bin/sh\nexec /bin/cat probe\n").unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut plugin = Command::new(env!("CARGO_BIN_EXE_arca-import-ssh-linux"))
+        .current_dir(&scratch.0)
+        .env("PATH", &scratch.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        plugin.stdin.take().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"inspect","params":{"sourceRef":source}})
+    )
+    .unwrap();
+    let output = plugin.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        reply["error"],
+        json!({"code":-32000,"message":"source operation failed","data":{"uncopied_mounts":["/srv/my data (ext4)"]}})
     );
 }
 #[test]
@@ -110,8 +681,8 @@ fn explicit_backing_chain_and_immutable_rbd_snapshot_use_fixed_commands() {
         assert_eq!(b.inspect(&runner).unwrap().disks[0].expected_bytes, 8 << 20);
         let work = scratch.0.join(tool);
         staging::private_dir(&work).unwrap();
-        b.materialize(&runner, &work).unwrap();
-        assert_eq!(runner.0.borrow().last().unwrap().0, tool);
+        b.materialize(&runner, &work, false).unwrap();
+        assert_eq!(runner.calls.borrow().last().unwrap().0, tool);
     }
     assert!(arca_import_normalize::disk::block_graph(&[top]).is_err());
 }
@@ -175,7 +746,8 @@ fn raw_gpt_ext4_and_both_external_manifests() {
         16 << 20
     );
     assert_eq!(
-        arca_import_normalize::disk::ranges(&b.materialize(&runner, &scratch.0).unwrap()).unwrap(),
+        arca_import_normalize::disk::ranges(&b.materialize(&runner, &scratch.0, false).unwrap())
+            .unwrap(),
         [(1 << 20, 8 << 20)]
     );
     let mut source = File::open(&image).unwrap();

@@ -270,6 +270,50 @@ async fn remote_error_preserves_code_and_data_only() {
 }
 
 #[tokio::test]
+async fn progress_restarts_the_limit_on_silence() {
+    const SILENCE: Duration = Duration::from_millis(600);
+    let beat = r#"echo '{"jsonrpc":"2.0","method":"progress"}'"#;
+    let answer = r#"echo '{"id":1,"jsonrpc":"2.0","result":1}'"#;
+    let install = Install::new(&format!(
+        "for i in 1 2 3 4 5 6; do sleep 0.2; {beat}; done; {answer}; read -r next; {beat}; sleep 30"
+    ));
+    let open = || {
+        Session::start(
+            &install.load().unwrap(),
+            &install.0,
+            128,
+            Policy::Compatible,
+        )
+        .unwrap()
+    };
+    let mut client = open();
+    let started = std::time::Instant::now();
+    let reply = client
+        .call_with_progress::<u64>("read", Value::Null, SILENCE)
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Result(1)));
+    assert!(started.elapsed() > SILENCE * 2);
+    let err = client
+        .call_with_progress::<u64>("read", Value::Null, SILENCE)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    let err = client.call::<u64>("read", Value::Null, TIME).await.err();
+    assert_eq!(err.unwrap().to_string(), "plugin session closed");
+    // Every other call keeps its fixed limit, and a strict session has no such messages.
+    assert!(open().call::<u64>("read", Value::Null, TIME).await.is_err());
+    assert!(
+        install
+            .start(128)
+            .call_with_progress::<u64>("read", Value::Null, SILENCE)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn timeout_and_drop_stop_the_entire_process_group() {
     for timeout in [false, true] {
         let install = Install::new(

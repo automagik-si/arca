@@ -283,6 +283,55 @@ pub struct Receipt {
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub ok: bool,
+    /// What the operator should know about the copy, from `verify`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
+}
+/// The only directory of a plugin that outlives a new copy. A plugin may keep files there that it
+/// compares with the source again, never a finished artifact.
+pub const KEPT: &str = "snapshot/tree";
+/// A warning of `verify`: files disappeared on the source while a rehearsal copied it.
+pub const VANISHED: &str = "source-files-vanished";
+
+/// Optional `data` of a plugin's error: what the operator has to change on the source.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Refusal {
+    /// The mounts whose data the import would miss.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uncopied_mounts: Vec<String>,
+    /// Files disappeared during a last copy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub source_changed: bool,
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SHOWN: usize = 8;
+        if self.source_changed {
+            return f.write_str("files disappeared on the source during the last copy, so something there still writes. Find it, stop it, and run apply again. The files copied so far are kept");
+        }
+        f.write_str("the source has filesystems that the import does not copy: ")?;
+        for (n, mount) in self.uncopied_mounts.iter().take(SHOWN).enumerate() {
+            // The source chose this text. Keep it short and free of terminal controls.
+            let mount: String = mount.chars().take(256).collect();
+            write!(
+                f,
+                "{}{}",
+                if n > 0 { ", " } else { "" },
+                mount.escape_debug()
+            )?;
+        }
+        match self.uncopied_mounts.len().saturating_sub(SHOWN) {
+            0 => Ok(()),
+            more => write!(f, " and {more} more"),
+        }
+    }
+}
+impl std::error::Error for Refusal {}
+impl From<Refusal> for io::Error {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(io::ErrorKind::InvalidData, refusal)
+    }
 }
 pub fn methods_ok(methods: &[String]) -> bool {
     methods.len() == METHODS.len()
