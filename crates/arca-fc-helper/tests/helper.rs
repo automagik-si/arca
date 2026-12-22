@@ -799,6 +799,19 @@ fn an_app_image_is_no_guests_kernel_or_root_file() {
     }
 }
 
+/// Whether `why` names `path` as one that is not root's alone, and says how to put that right.
+fn says_how_to_fix(why: &str, path: &Path) -> bool {
+    let path = path.display();
+    why.contains(&format!("{path} must be root's"))
+        && why.contains(&format!("sudo chown root:root {path}"))
+        && why.contains(&format!("sudo chmod go-w {path}"))
+}
+
+/// Whether `why` names `folder` as a shared one, such as /tmp, which nobody should close to others.
+fn says_to_move(why: &str, folder: &Path) -> bool {
+    why.contains(&format!("{} is shared with others", folder.display())) && !why.contains("sudo")
+}
+
 /// What each start says of the file it cannot hand out, and that it leaves no jail.
 #[test]
 fn a_guest_is_given_only_files_that_nobody_else_may_write() {
@@ -820,8 +833,7 @@ fn a_guest_is_given_only_files_that_nobody_else_may_write() {
         let output = lab.helper_with(args, b"");
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
-    let refused =
-        |file: &Path, why: &str| why.contains(&format!("{} must be root's", file.display()));
+    let refused = |file: &Path, why: &str| says_how_to_fix(why, file);
     let boots = boots("vmlinux", "root.ext4");
     // The others need a block device or root before they reach the files; they share these ones' code.
     let started = [0, 1, 2, 5].map(|at: usize| &boots[at]);
@@ -862,6 +874,23 @@ fn a_guest_is_given_only_files_that_nobody_else_may_write() {
     assert!(!refused(&scratch, &run(&attach)));
 }
 
+/// An import asks this before it stops the old VM, so it must not promise a file that the boot refuses.
+#[test]
+fn a_file_exists_for_a_boot_only_if_the_boot_would_take_it() {
+    let lab = Lab::user();
+    let root = lab.image("root.ext4", "root");
+    let ask = |name: &str| lab.helper(&["workspace", "rootfs-exists", name]);
+    assert_eq!(text(&ask("root.ext4")), "true");
+    let missing = ask("missing.ext4");
+    assert!(missing.status.success());
+    assert_eq!(text(&missing), "false");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o464)).unwrap();
+    let refused = ask("root.ext4");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(says_how_to_fix(&why, &root), "{why}");
+}
+
 /// Its root file is its own disk, so only the kernel comes from the image folder.
 #[test]
 fn an_imported_vm_boots_its_own_disk_with_a_shipped_kernel() {
@@ -882,7 +911,7 @@ fn an_imported_vm_boots_its_own_disk_with_a_shipped_kernel() {
     let why = |output: Output| String::from_utf8_lossy(&output.stderr).into_owned();
     fs::set_permissions(&kernel, fs::Permissions::from_mode(0o446)).unwrap();
     let refused = why(lab.helper_with(&boot, b""));
-    assert!(refused.contains("vmlinux must be root's"), "{refused}");
+    assert!(says_how_to_fix(&refused, &kernel), "{refused}");
     // With a proper one only the next step fails: a test's user cannot give the disk to the jail's.
     fs::set_permissions(&kernel, fs::Permissions::from_mode(0o444)).unwrap();
     let next = why(lab.helper_with(&boot, b""));
@@ -914,7 +943,7 @@ fn a_link_in_the_image_folder_counts_as_the_file_it_leads_to() {
     assert!(!to(Path::new("missing")).status.success());
     let folder = to(&lab.store());
     assert!(
-        String::from_utf8_lossy(&folder.stderr).contains("must be root's"),
+        String::from_utf8_lossy(&folder.stderr).contains("is not a file"),
         "{folder:?}"
     );
 
@@ -934,6 +963,39 @@ fn a_link_in_the_image_folder_counts_as_the_file_it_leads_to() {
             "{mode:o}"
         );
     }
+
+    // So can a link on the way, whether to the file itself or to its folder, though the file is well kept.
+    let kept = lab.dir.join("kept");
+    fs::create_dir(&kept).unwrap();
+    fs::copy(lab.dir.join("images/vmlinux-6.18.65"), kept.join("vmlinux")).unwrap();
+    fs::set_permissions(&kept, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("../kept/vmlinux", other.join("file")).unwrap();
+    symlink(&kept, other.join("folder")).unwrap();
+    symlink("other/folder", lab.dir.join("way")).unwrap();
+    for by in ["other/file", "other/folder/vmlinux", "way/vmlinux"] {
+        for (mode, taken) in [(0o755, true), (0o775, false), (0o1777, false)] {
+            fs::set_permissions(&other, fs::Permissions::from_mode(mode)).unwrap();
+            let answer = to(&lab.dir.join(by));
+            assert_eq!(answer.status.success(), taken, "{by} with mode {mode:o}");
+            let why = String::from_utf8_lossy(&answer.stderr);
+            let fix = if mode == 0o1777 {
+                says_to_move(&why, &other)
+            } else {
+                says_how_to_fix(&why, &other)
+            };
+            assert!(taken || fix, "{by}: {why}");
+        }
+    }
+    // Anyone may add a link to /tmp, though only its owner may replace it.
+    let shared = PathBuf::from(format!("/tmp/afh-link-{}", std::process::id()));
+    let _ = fs::remove_file(&shared);
+    symlink(kept.join("vmlinux"), &shared).unwrap();
+    let answer = to(&shared);
+    fs::remove_file(&shared).unwrap();
+    let why = String::from_utf8_lossy(&answer.stderr);
+    assert!(says_to_move(&why, Path::new("/tmp")), "{why}");
+    to(Path::new("vmlinux"));
+    assert!(!key("vmlinux").status.success(), "a link to itself ends");
 }
 
 #[test]
@@ -949,7 +1011,15 @@ fn folders_another_user_may_write_are_refused() {
             Some(2),
             "{folder:?} open to others is refused"
         );
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("close it");
+        let why = String::from_utf8_lossy(&output.stderr);
+        let path = Path::new(path.to_str().unwrap().trim_end_matches('/'));
+        assert!(says_how_to_fix(&why, path), "{why}");
+        // Only root's own shared folder may be above them.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o1777)).expect("share it");
+        let output = lab.helper(&["list", "acme"]);
+        let why = String::from_utf8_lossy(&output.stderr);
+        assert!(says_to_move(&why, path), "{why}");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("close it");
     }
     assert!(lab.helper(&["list", "acme"]).status.success());
 }

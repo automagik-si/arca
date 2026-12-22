@@ -1652,12 +1652,48 @@ mod tests {
 
     #[test]
     fn workspace_import_prepare_with_local_storage_leaves_the_source_running() {
-        let dir = std::env::temp_dir().join(format!("arca-ws-import-{}", std::process::id()));
-        let helper = r#"case "$2 $3" in
-            'workspace storage') printf '"local"';;
-            'workspace rootfs-exists') printf true;;
-            *) exit 1;;
-        esac"#;
+        assert_import_leaves_the_source_running(
+            "local",
+            r#"case "$2 $3" in
+                'workspace storage') printf '"local"';;
+                'workspace rootfs-exists') printf true;;
+                *) exit 1;;
+            esac"#,
+            "requires workspaceStorage=rbd",
+        );
+    }
+
+    /// Once the source is stopped, it is too late to learn that the workspace cannot boot.
+    #[test]
+    fn workspace_import_prepare_with_a_refused_boot_file_leaves_the_source_running() {
+        for (file, how) in [
+            ("vmlinux", "echo \"vmlinux must be root's\" >&2; exit 1"),
+            (
+                "workspace.ext4",
+                "echo \"workspace.ext4 must be root's\" >&2; exit 1",
+            ),
+            ("vmlinux", "printf false"),
+            ("workspace.ext4", "printf false"),
+        ] {
+            let helper = format!(
+                r#"case "$2 $3 $4" in
+                    'workspace storage ') printf '"rbd"';;
+                    'workspace rootfs-exists {file}') {how};;
+                    'workspace rootfs-exists '*) printf true;;
+                    *) exit 1;;
+                esac"#
+            );
+            let why = if how.ends_with("exit 1") {
+                " must be root's"
+            } else {
+                " is missing"
+            };
+            assert_import_leaves_the_source_running("file", &helper, &format!("{file}{why}"));
+        }
+    }
+
+    fn assert_import_leaves_the_source_running(tag: &str, helper: &str, why: &str) {
+        let dir = std::env::temp_dir().join(format!("arca-ws-import-{}-{tag}", std::process::id()));
         let (incus, mut node, mut kernel, mut record) = workspace_fixture(&dir, helper);
         node.kernel.workspace_microvm = Some(WorkspaceMicrovm {
             tenant: None,
@@ -1717,13 +1753,8 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(
-            error
-                .refusal()
-                .unwrap()
-                .1
-                .contains("requires workspaceStorage=rbd")
-        );
+        let refusal = error.refusal().unwrap().1;
+        assert!(refusal.contains(why), "{refusal}");
         assert!(!dir.join(format!("workspace-import-{id}.json")).exists());
         let source = changer.read(&record.project, &record.instance).unwrap();
         assert_eq!(source.status, "Running");

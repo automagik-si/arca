@@ -482,9 +482,11 @@ never one of them.
 
 The image folder holds two kinds of files. The kernels, root files and scratch disk templates are the ones you put there. The
 helper gives a guest only those that are root's and that nobody else may write, for example mode 0444. A link counts as the
-file it leads to, and that file's folders must be root's as well. The app images, `<digest>.v<number>.erofs` or `.squashfs`,
-are stored there by Arca through `publish-workload-image`, and the helper refuses them as a kernel or a root file. An imported
-VM's root file is its own disk in the store, so only its kernel comes from this folder.
+file it leads to, and every folder on the way must be root's as well. To put a file or folder right, run
+`sudo chown root:root <path>` and `sudo chmod go-w <path>`. The app images, `<digest>.v<number>.erofs` or `.squashfs`, are
+stored there by Arca through `publish-workload-image`, and the helper refuses them as a kernel or a root file. An imported
+VM's root file is its own disk in the store, so only its kernel comes from this folder. These checks do not yet guarantee which
+kernel runs.
 
 `workspaceStorage` in `/etc/arca/firecracker.json` selects the workspace disk backend.
 It defaults to `"rbd"` when omitted. Set it to `"local"` on a standalone host to keep

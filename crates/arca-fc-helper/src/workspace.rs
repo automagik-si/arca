@@ -42,6 +42,7 @@ pub enum WorkspaceCommand {
         ticket: String,
     },
     ImportReady(String),
+    /// Whether a boot would find this kernel or root file. One that it would refuse is an error, with the reason.
     RootfsExists(String),
     Boot {
         id: String,
@@ -1459,8 +1460,11 @@ pub fn execute(
             ownership.require_rbd(settings, id)?;
             import::ready(id)
         }
-        WorkspaceCommand::RootfsExists(rootfs) => {
-            Ok(settings.images.join(rootfs).is_file().to_string())
+        WorkspaceCommand::RootfsExists(file) => {
+            match fs::symlink_metadata(settings.images.join(file)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok("false".into()),
+                _ => shipped(settings, file).map(|_| "true".into()),
+            }
         }
         WorkspaceCommand::Boot {
             id,

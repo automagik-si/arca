@@ -235,7 +235,9 @@ impl Settings {
             folders.push(&exec);
         }
         for folder in folders {
-            only_roots(folder, me)?;
+            for at in folder.ancestors() {
+                only_roots(at, at != folder, me)?;
+            }
         }
         Ok(())
     }
@@ -259,23 +261,37 @@ impl Settings {
     }
 }
 
-/// Refuses `folder` unless it and every folder above it are root's or `me`'s and closed to writes by anyone else.
-fn only_roots(folder: &Path, me: u32) -> Result<(), String> {
-    for at in folder.ancestors() {
-        let meta = fs::metadata(at).map_err(|error| format!("{}: {error}", at.display()))?;
-        // A root-owned sticky folder such as /tmp may be above it, never it.
-        let sticky = at != folder && meta.mode() & 0o1000 != 0 && meta.uid() == 0;
-        if !meta.is_dir()
-            || (meta.uid() != 0 && meta.uid() != me)
-            || (meta.mode() & 0o022 != 0 && !sticky)
-        {
-            return Err(format!(
-                "{} must be a folder of root's (or the helper's user) that nobody else may write",
-                at.display()
-            ));
-        }
+/// Refuses `folder` unless it is root's or `me`'s and closed to writes by anyone else. One that is only on the way to
+/// what matters may also be a root-owned sticky folder, such as /tmp.
+fn only_roots(folder: &Path, on_the_way: bool, me: u32) -> Result<(), String> {
+    let meta = fs::metadata(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a folder", folder.display()));
+    }
+    let (open, sticky) = (meta.mode() & 0o022 != 0, meta.mode() & 0o1000 != 0);
+    if on_the_way && sticky && meta.uid() == 0 {
+        return Ok(());
+    }
+    if open && sticky {
+        let folder = folder.display();
+        return Err(format!(
+            "{folder} is shared with others: use another folder"
+        ));
+    }
+    if (meta.uid() != 0 && meta.uid() != me) || open {
+        let why = not_only_roots(folder);
+        return Err(format!("{why}, or use another folder"));
     }
     Ok(())
+}
+
+/// Says that `path` must be root's alone, and how to make it so.
+fn not_only_roots(path: &Path) -> String {
+    let path = path.display();
+    format!(
+        "{path} must be root's (or the helper's user's), and nobody else may write it; to fix it: \
+         sudo chown root:root {path} && sudo chmod go-w {path}"
+    )
 }
 
 /// A pool's subnet: a private IPv4 range of `/16` to `/28`, one `/30` per job machine.
