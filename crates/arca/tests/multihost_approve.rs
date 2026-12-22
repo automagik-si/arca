@@ -21,10 +21,11 @@ use arca::config::LinkedHost;
 use arca::desired_store::EntryChange;
 use arca::handlers::{
     ActionExecutor, ActionSlot, ApprovalStatus, Clock, StatusHandler, action_statement,
-    plan_handlers_with,
+    plan_handlers_with, plan_handlers_with_os_update,
 };
 use arca::kernel::{AppliedSeq, Kernel};
 use arca::linked::{self, RelayError};
+use arca::os2_update::Os2Updates;
 use arca::page_gate::{Page, SetupCodeDisplay};
 use arca_api::Scope;
 use arca_approval::{
@@ -134,7 +135,53 @@ struct Pair {
     /// Beta's state directory, where its state-file passkeys live.
     beta_state: PathBuf,
     beta_requester: LinkedHost,
+    /// Beta runs Arca OS 2 with [`STAGED`] waiting for a restart.
+    beta_os: Os2Updates,
     _runtime: Runtime,
+}
+
+const STAGED: &str = "202611080000";
+
+/// Arca OS 2's root step on beta: a stand-in that logs its calls in the scratch directory.
+fn staged_os(scratch: &Scratch, clock: &Clock) -> Os2Updates {
+    let helper = scratch.path("os-update");
+    let status = json!({
+        "schema": 1, "version": "202611010000", "origin": "arca-os2/tpm2/required", "key": "", "trying": false,
+        "pending": STAGED,
+    });
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" != status ] || exec echo '{status}'\necho \"$*\" >>\"$0.log\"\n"
+    );
+    write_mode(&helper, &script, 0o700);
+    Os2Updates::new(
+        &scratch.path(""),
+        arca::config::OsUpdateConfig::default(),
+        vec![helper.to_str().expect("a path").to_string()],
+        Arc::clone(clock),
+        None,
+    )
+}
+
+/// Beta's handlers, on a machine whose OS updates are `os`.
+fn beta_handlers(
+    kernel: &Arc<Mutex<Kernel>>,
+    clock: &Clock,
+    slot: &ActionSlot,
+    os: &Os2Updates,
+) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
+    plan_handlers_with_os_update(
+        Arc::clone(kernel),
+        Arc::clone(clock),
+        None,
+        None,
+        None,
+        None,
+        Arc::clone(slot),
+        None,
+        Arc::new(arca::image_version::VersionLookup::ghcr()),
+        None,
+        Some(Arc::new(os.clone())),
+    )
 }
 
 /// A passkey of beta's own, answering only beta's page origin.
@@ -272,16 +319,20 @@ impl Pair {
         let beta_clock: Clock = Arc::new(move || beta_clock.load(Ordering::SeqCst));
         let slot = ActionSlot::default();
         let mut beta_server = Server::new(arca_api::verbs(), tokens);
-        for (verb, handler) in plan_handlers_with(
-            Arc::clone(&beta),
-            beta_clock.clone(),
-            None,
-            None,
-            Arc::clone(&slot),
-        ) {
+        let beta_os = staged_os(&beta_scratch, &beta_clock);
+        let mut actions: Vec<(&'static str, Arc<dyn ToolHandler>)> = vec![(
+            "service_create",
+            Arc::new(CountingAction {
+                runs: Arc::clone(&beta_runs),
+            }),
+        )];
+        for (verb, handler) in beta_handlers(&beta, &beta_clock, &slot, &beta_os) {
+            if verb == "os_update_apply" {
+                actions.push((verb, Arc::clone(&handler)));
+            }
             beta_server = beta_server.handle(verb, handler);
         }
-        let _ = slot.set(executor(&beta_runs));
+        let _ = slot.set(ActionExecutor::new(actions));
         let beta_socket = beta_scratch.path("beta.sock");
         let beta_state = beta_scratch.path("state");
         private_dir(&beta_state);
@@ -360,6 +411,7 @@ impl Pair {
             token_file,
             foreign,
             beta_state,
+            beta_os,
             beta_requester: LinkedHost {
                 name: "beta".to_string(),
                 socket: beta_socket,
@@ -1231,13 +1283,9 @@ impl Fleet {
         )
         .handle("watch_report", Arc::new(Report("beta-web")))
         .handle("arca_status", Arc::new(status_of(&"b".repeat(64))));
-        for (verb, handler) in plan_handlers_with(
-            Arc::clone(&pair.beta),
-            Arc::clone(&clock),
-            None,
-            None,
-            ActionSlot::default(),
-        ) {
+        for (verb, handler) in
+            beta_handlers(&pair.beta, &clock, &ActionSlot::default(), &pair.beta_os)
+        {
             beta_door = beta_door.handle(verb, handler);
         }
 
@@ -1427,6 +1475,32 @@ fn a_proposal_on_a_linked_node_waits_there_and_the_owner_approves_it_on_this_pag
         "alpha ran nothing"
     );
     assert!(!Pair::waiting(&pair.beta, &id));
+}
+
+#[test]
+fn an_os_update_on_a_linked_node_is_approved_on_this_page_and_restarts_only_that_node() {
+    let fleet = Fleet::new("mh-node-os-update");
+    let pair = &fleet.pair;
+    let restart =
+        json!({ "action": "os_update_apply", "args": { "step": "reboot" }, "node": "beta" });
+    let (status, reply) = fleet.call(&fleet.agent, "action_propose", restart);
+    assert_eq!(status, 200, "{reply}");
+    let proposal = &reply["result"]["structuredContent"];
+    assert_eq!(proposal["linkedNode"], json!("beta"), "{reply}");
+    let id = proposal["id"].as_str().expect("an id");
+    let log = pair._beta_scratch.path("os-update.log");
+    assert!(!log.exists(), "nothing runs before the approval");
+
+    let card = pair.row(id, Some("beta")).expect("beta's card");
+    assert!(card.to_string().contains(STAGED), "{card}");
+    let statement = card["statement"].as_str().expect("a statement");
+    let body = json!({ "plan": id, "approval": approval(&fleet.owner, statement), "host": "beta" });
+    let (status, answer) = pair.request("POST", "/approve/approve", Some(body));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        fs::read_to_string(log).expect("beta's root step ran"),
+        format!("reboot {STAGED}\n")
+    );
 }
 
 #[test]

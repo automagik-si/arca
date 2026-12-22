@@ -114,7 +114,10 @@ pub fn program_version(path: &Path) -> Option<String> {
 
 /// Runs a command for at most `wait`: whether it succeeded, its stdout and its stderr. A command still running at the
 /// end is killed.
-fn run_for(command: &mut Command, wait: Duration) -> Result<(bool, String, String), String> {
+pub(crate) fn run_for(
+    command: &mut Command,
+    wait: Duration,
+) -> Result<(bool, String, String), String> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -298,7 +301,7 @@ fn sha256_of(mut reader: impl io::Read) -> io::Result<String> {
         .collect())
 }
 
-fn sha256_file(path: &Path) -> io::Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
     sha256_of(File::open(path)?)
 }
 
@@ -312,7 +315,7 @@ pub enum Fetch {
 }
 
 impl Fetch {
-    fn words(self) -> String {
+    pub(crate) fn words(self) -> String {
         match self {
             Self::NotFound => "not found".to_string(),
             Self::Failed(words) => words,
@@ -353,6 +356,61 @@ impl Http {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self { runtime, client })
+    }
+
+    /// Appends the rest of the `size` bytes at `url` to `file`, from the length it has. A server that does not continue
+    /// where asked starts the file over. What arrived before an error stays in `file` for the next try.
+    pub(crate) fn resume(&self, url: &str, file: &mut File, size: u64) -> Result<(), Fetch> {
+        let disk = |e: io::Error| Fetch::Failed(format!("the download could not be stored: {e}"));
+        let mut have = file.metadata().map_err(disk)?.len();
+        if have > size {
+            file.set_len(0).map_err(disk)?;
+            have = 0;
+        }
+        self.runtime.block_on(async {
+            let mut request = self
+                .client
+                .get(url)
+                .header("Accept", "application/octet-stream");
+            if have > 0 {
+                request = request.header("Range", format!("bytes={have}-"));
+            }
+            let mut response = request
+                .send()
+                .await
+                .map_err(|e| Fetch::Failed(format!("{url} did not answer: {}", without_url(&e))))?;
+            let status = response.status().as_u16();
+            let continues = status == 206
+                && response
+                    .headers()
+                    .get("Content-Range")
+                    .and_then(|range| range.to_str().ok())
+                    .is_some_and(|range| range.starts_with(&format!("bytes {have}-")));
+            if !continues {
+                file.set_len(0).map_err(disk)?;
+                have = 0;
+            }
+            match status {
+                200 | 206 if status == 200 || continues => {}
+                404 => return Err(Fetch::NotFound),
+                _ => return Err(Fetch::Failed(format!("{url} answered {status}"))),
+            }
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| Fetch::Failed(format!("{url} was cut short: {}", without_url(&e))))?
+            {
+                have += chunk.len() as u64;
+                if have > size {
+                    file.set_len(0).map_err(disk)?;
+                    return Err(Fetch::Failed(format!(
+                        "{url} is larger than its signed size"
+                    )));
+                }
+                file.write_all(&chunk).map_err(disk)?;
+            }
+            Ok(())
+        })
     }
 
     /// The body at `url`, at most `max` bytes.

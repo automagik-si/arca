@@ -814,6 +814,14 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     } else {
         None
     };
+    let os2_update = crate::os2_update::Os2Updates::installed(&cfg, Some(os_update.clone()));
+    if let Some(updates) = &os2_update {
+        updates
+            .spawn_looks()
+            .map_err(|e| Failure::Runtime(format!("the OS update check could not start: {e}")))?;
+    }
+    let os2_update =
+        os2_update.map(|updates| Arc::new(updates) as Arc<dyn arca_incus::IncusOsUpdate>);
     let action_handlers: Vec<(&'static str, Arc<dyn arca_mcp::ToolHandler>)> =
         plan_handlers_with_os_update(
             Arc::clone(&kernel),
@@ -826,6 +834,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             Some(Arc::new(cfg.clone())),
             Arc::new(crate::image_version::VersionLookup::ghcr()),
             Some(os_update),
+            os2_update,
         )
         .into_iter()
         .chain(crate::handlers::postgres_handlers(

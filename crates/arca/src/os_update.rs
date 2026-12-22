@@ -32,14 +32,18 @@ fn refused(code: &str, message: impl Into<String>) -> CallError {
 /// socket paths, host IPs, or instance names.
 fn safe_incus_error(error: &IncusError) -> String {
     match error {
-        IncusError::Status { code, .. } => format!("incus-osd answered HTTP {code}"),
-        IncusError::Io(_) => "incus-osd socket I/O failed".to_string(),
-        IncusError::Decode(_) => "incus-osd returned a malformed response".to_string(),
-        IncusError::Timeout => "incus-osd timed out".to_string(),
-        IncusError::TooLarge => "incus-osd response exceeded size limit".to_string(),
-        IncusError::Refused(_) => "incus-osd request was refused locally".to_string(),
+        IncusError::Status { code, .. } => format!("the OS update service answered HTTP {code}"),
+        IncusError::Io(_) => "the OS update service could not be reached".to_string(),
+        IncusError::Decode(_) => "the OS update service returned a malformed response".to_string(),
+        IncusError::Timeout => "the OS update service timed out".to_string(),
+        IncusError::TooLarge => {
+            "the answer of the OS update service exceeded size limit".to_string()
+        }
+        IncusError::Refused(_) => {
+            "the request to the OS update service was refused locally".to_string()
+        }
         IncusError::AppliedUnconfirmed(_) | IncusError::CreatedButUnprepared { .. } => {
-            "incus-osd did not confirm the request".to_string()
+            "the OS update service did not confirm the request".to_string()
         }
     }
 }
@@ -116,13 +120,13 @@ impl OsUpdateFlight {
             }
             return Err(refused(
                 "OsUpdateInProgress",
-                "a previously triggered OS update check or retry is still in flight in incus-osd; wait for it to finish before starting another step",
+                "a previously triggered OS update check or retry is still in flight; wait for it to finish before starting another step",
             ));
         }
         if !is_status_idle_admissible(raw_status) {
             return Err(refused(
                 "OsUpdateInProgress",
-                "incus-osd is not in a settled OS update state (check may be in progress or status is unrecognized); wait for it to finish before starting another step",
+                "the OS is not in a settled OS update state (check may be in progress or status is unrecognized); wait for it to finish before starting another step",
             ));
         }
         Ok(())
@@ -558,7 +562,7 @@ fn read_live_internal(
         Err(IncusError::Status { code: 404, .. }) => {
             return Err(refused(
                 "OsUpdateUnavailable",
-                "this node does not report Arca OS update state (incus-osd answered 404)",
+                "this node does not report Arca OS update state (the OS update service answered 404)",
             ));
         }
         Err(error) => {
@@ -574,7 +578,7 @@ fn read_live_internal(
     if !validate_update_document(&update) {
         return Err(refused(
             "OsUpdateUnavailable",
-            "incus-osd returned an empty or malformed OS update document",
+            "the OS update service returned an empty or malformed OS update document",
         ));
     }
     let raw_status = update
@@ -597,13 +601,13 @@ fn read_live_internal(
     if !state.known {
         return Err(refused(
             "OsUpdateUnavailable",
-            "incus-osd returned an unreadable OS update document",
+            "the OS update service returned an unreadable OS update document",
         ));
     }
     if raw_bake_present && state.bake.is_none() {
         return Err(refused(
             "OsUpdateUnavailable",
-            "incus-osd returned an empty or malformed OS bake object",
+            "the OS update service returned an empty or malformed OS bake object",
         ));
     }
     Ok(LiveRead {
@@ -714,7 +718,7 @@ fn check_rollback_eligible<'a>(
     if state.last_result.as_deref() == Some("rolled_back") {
         return Err(refused(
             code,
-            "cannot roll back: incus-osd already reports a rolled_back state, so the alternate slot cannot be guaranteed to hold previousVersion",
+            "cannot roll back: the OS already reports a rolled_back state, so the alternate slot cannot be guaranteed to hold previousVersion",
         ));
     }
     let Some(previous) = state
@@ -813,7 +817,7 @@ pub fn enrich_proposal(
     if plain_version(current_version).is_none() {
         return Err(refused(
             "OsUpdateUnavailable",
-            "incus-osd reported a non-plain running OS version",
+            "the OS reported a non-plain running OS version",
         ));
     }
     object.insert("currentVersion".to_string(), json!(current_version));
@@ -922,18 +926,18 @@ pub fn details(args: &Value) -> Vec<(String, String)> {
     }
     let effect = match step {
         "stage" => {
-            "Asks incus-osd to check for an OS-only update, verify its signature, and stage it into the inactive A/B slot. Depending on the node's incus-osd update policy, incus-osd may reboot automatically immediately after staging (when auto_updates_off and auto_reboot are enabled) or during its configured restart window, without a separate reboot approval."
+            "Asks the OS to check for an OS-only update, verify its signature, and stage it into the inactive A/B slot. Depending on the node's OS update policy, the OS may reboot automatically immediately after staging (when auto_updates_off and auto_reboot are enabled) or during its configured restart window, without a separate reboot approval."
         }
         "reboot" => {
-            "Reboots this node immediately into the staged OS version (next_boot_version: newest). Running instances will stop during the reboot; incus-osd health-bakes the new slot and rolls back automatically if it fails."
+            "Reboots this node immediately into the staged OS version (next_boot_version: newest). Running instances will stop during the reboot; the OS health-bakes the new slot and rolls back automatically if it fails."
         }
         "rollback" => {
             "Reboots this node immediately into the previous OS version (next_boot_version: oldest). Running instances will stop during the reboot."
         }
         "retry" => {
-            "Clears the failed marker for this OS version in incus-osd and triggers an update check. Depending on the node's incus-osd update policy, if an update is installed incus-osd may reboot automatically immediately or during its configured restart window, without a separate reboot approval."
+            "Clears the failed marker for this OS version and triggers an update check. Depending on the node's OS update policy, if an update is installed the OS may reboot automatically immediately or during its configured restart window, without a separate reboot approval."
         }
-        _ => "Runs an Arca OS update operation through incus-osd.",
+        _ => "Runs an Arca OS update operation.",
     };
     rows.push(("Effect".to_string(), effect.to_string()));
     rows
@@ -943,16 +947,16 @@ pub fn details(args: &Value) -> Vec<(String, String)> {
 pub fn undo_words_for(args: &Value) -> &'static str {
     match args["step"].as_str() {
         Some("reboot") => {
-            "If the new OS fails its health bake, incus-osd rolls back automatically. Otherwise ask your assistant to propose an OS rollback to boot back into the previous version."
+            "If the new OS fails its health bake, the OS rolls back automatically. Otherwise ask your assistant to propose an OS rollback to boot back into the previous version."
         }
         Some("rollback") => {
             "To return to the newer version after rolling back, ask your assistant to propose an OS update stage and reboot once the host is back."
         }
         Some("retry") => {
-            "Clearing the failed marker lets incus-osd check that version again. Depending on the node's update policy, incus-osd may reboot automatically immediately or during its configured restart window; if the new OS fails its health bake, incus-osd rolls back automatically."
+            "Clearing the failed marker lets the OS check that version again. Depending on the node's update policy, the OS may reboot automatically immediately or during its configured restart window; if the new OS fails its health bake, the OS rolls back automatically."
         }
         _ => {
-            "Staging writes into the inactive slot. Depending on the node's update policy, incus-osd may reboot automatically immediately or during its configured restart window; if the new OS fails its health bake, incus-osd rolls back automatically."
+            "Staging writes into the inactive slot. Depending on the node's update policy, the OS may reboot automatically immediately or during its configured restart window; if the new OS fails its health bake, the OS rolls back automatically."
         }
     }
 }
@@ -1146,7 +1150,7 @@ impl ToolHandler for OsUpdateApply {
             return Err(refused(
                 "OsUpdateFailed",
                 format!(
-                    "the approval was used, and incus-osd did not complete {step}: {}. Propose again once the host is ready",
+                    "the approval was used, and the OS did not complete {step}: {}. Propose again once the host is ready",
                     safe_incus_error(&error)
                 ),
             ));

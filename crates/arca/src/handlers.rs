@@ -262,7 +262,7 @@ fn new_sampler_with_helper_store(
     )
     .with_mode_choice(Arc::clone(&shared))
     .with_native_readers(
-        Arc::new(arca_metrics::sysupdate::Systemd),
+        crate::os2_update::native_source(cfg),
         cfg.state_dir.join("os-update-state.json"),
         PathBuf::from("/dev/disk/by-id"),
     );
@@ -1704,6 +1704,7 @@ pub fn plan_handlers_versioned(
         node,
         versions,
         None,
+        None,
     )
 }
 
@@ -1721,6 +1722,7 @@ pub fn plan_handlers_with_os_update(
     node: Option<Arc<NodeConfig>>,
     versions: Arc<crate::image_version::VersionLookup>,
     os_update_published: Option<OsUpdatePublished>,
+    os2_update: Option<Arc<dyn arca_incus::IncusOsUpdate>>,
 ) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
     let incus_absent = node.as_ref().is_some_and(|node| node.incus.is_none());
     let rate = Arc::new(ProposalRateLimiter::default());
@@ -1752,12 +1754,12 @@ pub fn plan_handlers_with_os_update(
     let os_update_watch_only = node.as_deref().is_some_and(node_only_looks);
     let os_update_client: Option<Arc<dyn arca_incus::IncusOsUpdate>> = (!os_update_watch_only)
         .then(|| {
-            node.as_ref()
-                .and_then(|node| node.incus.as_ref())
-                .map(|incus| {
-                    Arc::new(arca_incus::UnixOsUpdate::new(incus.socket.clone()))
-                        as Arc<dyn arca_incus::IncusOsUpdate>
-                })
+            os2_update.or_else(|| {
+                let incus = node.as_ref()?.incus.as_ref()?;
+                Some(Arc::new(arca_incus::UnixOsUpdate::new(
+                    incus.socket.clone(),
+                )))
+            })
         })
         .flatten();
     let os_update_flight = crate::os_update::OsUpdateFlight::default();

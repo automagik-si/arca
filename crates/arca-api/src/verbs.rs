@@ -1820,7 +1820,7 @@ static VERBS: [Verb; 133] = [
     },
     Verb {
         name: "os_update_apply",
-        summary: "Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. Every step requires the owner's passkey.",
+        summary: "Stage, retry, reboot into, or roll back an Arca OS A/B update, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before asking the OS. Every step requires the owner's passkey.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,

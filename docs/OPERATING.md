@@ -3506,6 +3506,37 @@ than echoed verbatim; the verb remains marked `untrusted` because its inputs ori
 The canvas's Fleet view reads this verb on every configured host. The update server's newest version for a channel is not
 in the update document, so the view compares a node with the newest version reported on the fleet's own nodes.
 
+### On Arca OS 2
+
+Arca OS 2 has no incus-osd. `serve` there builds the same document from the image's own update step,
+`sudo -n /usr/lib/arca-os2/os-update`, and the owner uses the same verbs: `os_update` to read, and `os_update_apply` with
+`stage`, `reboot`, `rollback` or `retry`, each approved with the owner's passkey, here or from a linked host (`node`).
+
+- **Where updates come from.** Two minutes after start, and every six hours, `serve` reads the signed release list of its
+  image and channel: `update.json` and `update.json.sig` of the release `arca-os2-<encryption>-<secure boot>-stable` in the
+  source, which is the release downloads of Arca OS on GitHub by default. A look reads only those two files. A source with
+  nothing published is a completed check with no version, not an error.
+- **Approving `stage`** downloads the newest version into `<stateDir>/os-update` (about 500 MB, continued after a cut, never
+  below 512 MiB of free space), checks the signature with the public key in the running image and every digest, and hands
+  the files to the update step as one stream. The update step runs as root and trusts none of that: it checks the signature,
+  the image kind, the version, every size and every digest again on its own copy, and writes only the slot that is not
+  running. Data partitions are not touched. Nothing restarts.
+- **Approving `reboot`** starts the staged version. It has three tries to start healthy, and `lastResult` is `baking` until it
+  does. Then it is `good`, or the previous version starts again and `lastResult` is `rolled_back`, with the version in
+  `failedVersions`. That version is staged again only with `retry`.
+- **Approving `rollback`** starts the previous version, while its slot still holds it. There is no other way to an older
+  version.
+- `automatic` is always `false`, and the OS never restarts by itself to update.
+
+A mirror or another channel is the `osUpdate` key of the node config. The signature is checked in the same way.
+
+```json
+{ "osUpdate": { "source": "https://mirror.example/arca-os", "channel": "testing", "checkEverySeconds": 21600 } }
+```
+
+Images whose `/usr/lib/arca-os2/os-update` is missing cannot update themselves, and `os_update` says nothing is known. They
+need one step at the machine first: see "Updates and rehearsal" in `os2/README.md` of the arca-os repository.
+
 ## Keeping Arca up to date: the kernel update
 
 Every node keeps the Arca programs of its machine on the newest release by itself. Nobody runs anything and nobody types
@@ -3644,8 +3675,8 @@ removes only staged releases (`arca-<version>`) that are neither the current one
 Arca OS runs the node as the system unit `arca.service`, from `/usr/local/bin/arca` in the OS image, which is read-only;
 its other file systems may not run programs (`noexec`). The kernel update finds that program, sees that it is on a
 read-only file system, and leaves it alone: the look says `os-managed` (no alert, nothing downloaded, nothing staged).
-The Arca program on Arca OS comes with the OS image, so it is brought up to date by the OS update (incus-osd's channel,
-read by `os_update`): a new image carries the newer `arca`, and the node runs it from its next boot. The kernel update
+The Arca program on Arca OS comes with the OS image, so it is brought up to date by the OS update (read by
+`os_update`): a new image carries the newer `arca`, and the node runs it from its next boot. The kernel update
 and the OS update therefore never touch the same program. A node on Arca OS that runs a program of its own outside the
 image (a link from a writable path, say) still has that program updated by the kernel update.
 
