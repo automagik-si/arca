@@ -4,6 +4,27 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.149.0 (2026-12-22)
+
+- **Check your Firecracker image folder before you install this release's `arca-fc-helper`.** Arca's own update leaves the
+  installed helper in place. The new one takes a kernel, a root file or a scratch disk template only when it is root's and
+  nobody else may write it. The same goes for every folder on the way to it. Runner jobs, workspaces, imported VMs and apps do
+  not start with:
+  - a file that a user still owns, for example one put there with `sudo mv`, `cp -a` or `rsync -a`;
+  - a file with mode 0664;
+  - a link into a folder that a group or others may write, or through one, `/tmp` included.
+
+  To look, run `sudo namei -l <file>` for each file in the `images` folder of `/etc/arca/firecracker.json`. To fix one, run
+  `sudo chown root:root <file>` and `sudo chmod go-w <file>`, and the same for a folder. The error names the file or folder and
+  gives these commands.
+- The helper no longer accepts an app image as a guest's kernel or root file. This does not yet guarantee which kernel runs.
+- A workspace import checks the kernel and the root file before it stops the old VM. `instance_restart` of a workspace or an
+  imported VM does the same, and leaves the guest running when a file is refused or missing.
+- When the node's configured root file is refused or missing, a workspace still starts with the one it had. The answer and
+  Arca's log now say so: `started with <old>; <new> was refused: <reason>`.
+
+- fix(fc-helper): take kernels, root files and scratch disks only from root's files (#613)
+
 ## 0.148.0 (2026-12-19)
 
 - chore(toolchain): upgrade Rust to 1.100.1 and adopt Cargo 1.100 lints (#606)

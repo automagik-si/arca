@@ -3760,6 +3760,12 @@ waiting has a `restart_unfinished` line. A frozen instance, or one in an error s
 (`InstanceStateUnsupported`). An instance recreated between the owner check and the change is refused with
 `InstanceChanged`, and nothing is sent to it.
 
+A workspace or an imported VM on Firecracker is not in Incus. Before `instance_restart` stops its guest, Arca asks the root
+helper about the kernel, and for a workspace also about the root file. When one is missing or refused, the call is refused
+with the reason and the guest keeps running. A workspace takes the root file the node is configured with now. When that one
+is missing or refused, it starts with the one it had, and the answer and Arca's log say
+`started with <old>; <new> was refused: <reason>`.
+
 The result is `{project, instance, action, status, changed, message}`: `status` is the state after the call and `message`
 is the sentence a person reads.
 
@@ -9305,7 +9311,8 @@ and each has a separate name, UID range and private subnet. For example:
 ```
 
 Place the kernel, supervisor ext4 and blank ext4 scratch template in the
-helper's images directory. Build the supervisor with
+helper's images directory. They must be root's, and nobody else may write them:
+`sudo install -o root -g root -m 0444 <file> <images>/`. Build the supervisor with
 `ARCA_WORKLOAD_ROOTFS=1 images/firecracker/rootfs.sh SOURCE workload.ext4 AGENT`
 and systemd 254 or newer. The node builds unprivileged OCI filesystems under
 `stateDir/workload-images`. The helper publishes the read-only backing file
