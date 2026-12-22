@@ -227,16 +227,9 @@ pub(crate) fn cutover(
             return Err(refused("workspace import needs a workspace root image"));
         };
         with(node, &config, |workspace| {
-            let answer =
-                workspace
-                    .helper
-                    .run(&Command::Workspace(WorkspaceCommand::RootfsExists(
-                        rootfs.clone(),
-                    )))?;
-            if answer.trim() != "true" {
-                return Err(LaunchError("the Firecracker root image is missing".into()));
-            }
-            Ok(())
+            // Both, before the source is stopped: the boot refuses either one.
+            boot_file(&workspace, workspace.kernel)?;
+            boot_file(&workspace, rootfs)
         })?;
         Ok::<_, CallError>(backend)
     };
