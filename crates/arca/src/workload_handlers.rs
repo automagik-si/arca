@@ -9017,7 +9017,7 @@ mod tests {
         assert_eq!(
             request("/boot-source")["boot_args"],
             format!(
-                "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={address}:::255.255.255.255::eth0:off"
+                "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={address}:::255.255.255.255::eth0:off clocksource=kvm-clock"
             )
         );
         let entry = service::entry_id(Some(TENANT_A), "linux");

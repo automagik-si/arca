@@ -10334,12 +10334,14 @@ paused, and says why, when:
 When both hosts keep time with the CPU's counter (`current_clocksource` is
 `tsc`, as on a real server), the guest's clock is stepped over the pause.
 Otherwise it stays behind by the pause until the guest's own time service corrects
-it. A small difference between the two hosts' clocks goes into the guest's clock too, so
-let both hosts run a time service.
+it, and so does the clock of a guest that an older release started. A small
+difference between the two hosts' clocks goes into the guest's clock too, so let
+both hosts run a time service.
 
 Open vsock connections end at the switch, so an exec session has to reconnect. A
 guest that an older release started pauses for longer, because none of its memory
-can be copied early. Restart it once to shorten that.
+can be copied early. Restart it once to shorten that and to give it a clock that
+follows the move.
 
 **After a cut.** Run `arca fc-migrate status <workspace-id>` on both hosts and do
 what it says. At most one of them says that it may start the guest.

@@ -15,6 +15,9 @@ use crate::snapshot::{FirecrackerApi, UnixFirecracker, boot_vm};
 /// protection on mounted block devices such as the durable `/dev/vdb` data volume.
 const BOOT_ARGS: &str = "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule root=/dev/vda ro quiet \
     bdev_allow_write_mounted=0 arca.role=workspace";
+/// A guest that can move to another host reads time from KVM's clock, which a move steps over its pause.
+/// With a real host's CPU Linux would choose the CPU's own counter, and that stands still meanwhile.
+pub(crate) const MOVABLE_CLOCK: &str = "clocksource=kvm-clock";
 const VCPU: u32 = 2;
 const MEM_MIB: u64 = 4096;
 
@@ -38,7 +41,11 @@ pub(crate) fn boot_with(
     identity: &Identity,
     storage: helper::WorkspaceStorage,
 ) -> Result<(), LaunchError> {
-    let args = format!("{BOOT_ARGS} systemd.machine_id={}", identity.machine_id);
+    let movable = storage == helper::WorkspaceStorage::Local;
+    let mut args = format!("{BOOT_ARGS} systemd.machine_id={}", identity.machine_id);
+    if movable {
+        args = format!("{args} {MOVABLE_CLOCK}");
+    }
     boot_vm(
         vm,
         root,
@@ -46,7 +53,7 @@ pub(crate) fn boot_with(
         MEM_MIB,
         &args,
         &helper::workspace_tap(id),
-        storage == helper::WorkspaceStorage::Local,
+        movable,
     )
 }
 
@@ -146,6 +153,8 @@ mod tests {
             "{args}"
         );
         assert!(!words.contains(&"arca.snapshot=template"), "{args}");
+        // On a real host the guest would pick the CPU's counter, which stands still while a move pauses it.
+        assert!(words.contains(&"clocksource=kvm-clock"), "{args}");
     }
 
     #[test]

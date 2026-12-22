@@ -8,7 +8,7 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   `settle` and `finish` move a guest whose disk is a local file, with its memory and its open files. The two hosts sign each
   step, so the guest never runs on both, and `status` says on each host what to do next. Both need the same Firecracker
   version, kernel series and CPU model. The target's Arca does not list the guest yet, so do not use this for a guest that Arca
-  must keep managing.
+  must keep managing. Restart a guest once before its first move: only then its clock follows and its pause is short.
 - `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
   asks the target for its signed record. Settle any open move with the old release before you update.
 - **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from

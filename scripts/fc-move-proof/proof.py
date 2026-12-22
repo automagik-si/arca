@@ -187,7 +187,7 @@ umount /run/guest; chmod 0600 {image}""", limit=600)
         tap = host.sh(f"ip -4 -o route show {self.address}/32").split()[2]
         calls = [
             ("/machine-config", {"vcpu_count": 2, "mem_size_mib": mib, "smt": False, "track_dirty_pages": True}),
-            ("/boot-source", {"kernel_image_path": "vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw quiet init=/init " + self.options.guest_args}),
+            ("/boot-source", {"kernel_image_path": "vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw quiet init=/init clocksource=kvm-clock " + self.options.guest_args}),
             ("/drives/rootfs", {"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": True, "is_read_only": False, "cache_type": "Writeback"}),
             ("/network-interfaces/eth0", {"iface_id": "eth0", "host_dev_name": tap, "guest_mac": "06:00:0a:d9:00:02"}),
             ("/vsock", {"guest_cid": 3, "uds_path": "v.sock"}),
