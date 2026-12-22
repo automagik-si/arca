@@ -4,6 +4,23 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
+  been stopped halfway could deliver its days-old copy as the last one, with a new plan and without an error. After a dry run
+  Arca even told you to use `--resume`, which did the same. Now:
+  - without `--resume`, Arca first checks that the source answers, then deletes the earlier copy and copies again;
+  - `--resume` says how old the copy is, and is refused with `--source-fenced`, because Arca cannot tell whether the source was
+    already stopped then. If the upload of a last copy fails, run apply again without `--resume`, which copies again;
+  - the result has `copy` with `started_at`, `age_seconds` and `reused`, and a failed apply names its folder;
+  - `plan`, `apply` and the error about `--source-fenced` say what to stop on the source before the last copy.
+- `arca-import-ssh-linux` now copies a machine that runs Docker or has snaps. It took their mounts for more data disks and
+  refused. It still refuses a second disk or partition, NFS, FUSE and a Docker volume on its own disk, and the error now names
+  them: `the source has filesystems that the import does not copy: /data (ext4)`.
+- The plugin now also refuses a btrfs root, disks, NFS and FUSE below `/run`, `/tmp`, `/dev` or `/boot`, and a machine whose LXD
+  or Docker snap has storage of its own. It accepted the first two before and left their data out without a word.
+- Install the new `arca`, the new plugin and its manifest, and make a new plan. Make it while everything on the source still
+  runs: Docker unmounts a volume that has its own disk when it stops, and Arca does not see the disk then.
+  [Import a Linux VM](docs/IMPORT-PLUGINS.md) has the steps.
+
 ## 0.149.0 (2026-12-22)
 
 - **Check your Firecracker image folder before you install this release's `arca-fc-helper`.** Arca's own update leaves the
@@ -22,12 +39,6 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   imported VM does the same, and leaves the guest running when a file is refused or missing.
 - When the node's configured root file is refused or missing, a workspace still starts with the one it had. The answer and
   Arca's log now say so: `started with <old>; <new> was refused: <reason>`.
-- `arca-import-ssh-linux` now copies a machine that runs Docker or has snaps. It took their mounts for more data disks and
-  refused. It still refuses a second disk or partition, NFS, FUSE and a Docker volume on its own disk, and the error now names
-  them: `the source has filesystems that the import does not copy: /data (ext4)`. Install the new plugin and its manifest, and
-  the new `arca`, which shows that error. Make a new plan: one from the old plugin does not work with the new one.
-- Stop Docker and the other services on the source before the final copy. The plugin does not, and a database that is still
-  writing can arrive damaged. [Import a Linux VM](docs/IMPORT-PLUGINS.md) has the commands.
 
 - fix(fc-helper): take kernels, root files and scratch disks only from root's files (#613)
 

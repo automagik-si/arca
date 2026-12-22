@@ -11,7 +11,7 @@ pub struct Ssh {
     expected_bytes: u64,
 }
 // Fixed, read-only remote queries. The SSH destination and paths never become remote shell text.
-const PROBE: &str = "set -eu; cat /etc/machine-id; uname -m; getconf _NPROCESSORS_ONLN; awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo; sed -n 's/^PRETTY_NAME=//p' /etc/os-release; echo ARCA_MOUNTS; cat /proc/self/mountinfo; echo ARCA_UNITS; systemctl list-unit-files --no-legend --no-pager --plain";
+const PROBE: &str = "set -eu; cat /etc/machine-id; uname -m; getconf _NPROCESSORS_ONLN; awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo; sed -n 's/^PRETTY_NAME=//p' /etc/os-release; echo ARCA_MOUNTS; cat /proc/self/mountinfo; echo ARCA_POOLS; d=/var/snap/lxd/common/lxd/storage-pools; if [ -d $d ]; then ls -A $d || echo unreadable; fi; echo ARCA_UNITS; systemctl list-unit-files --no-legend --no-pager --plain";
 impl Ssh {
     fn transport(&self) -> io::Result<Vec<String>> {
         if self.host.is_empty()
@@ -48,7 +48,10 @@ impl Ssh {
         ])
     }
 }
-/// Directories the copy leaves out, whatever is mounted there.
+/// Where LXD's snap makes one folder per pool. It mounts the pools in a namespace of its own, so
+/// the mount table does not show them.
+const LXD_POOLS: &str = "/var/snap/lxd/common/lxd/storage-pools";
+/// Directories the copy leaves out.
 const OMITTED: [&str; 5] = ["proc", "sys", "dev", "run", "tmp"];
 
 fn omitted(path: &Path) -> bool {
@@ -177,15 +180,22 @@ impl<'a> Mounts<'a> {
                 .iter()
                 .rfind(|root| root.target == Path::new("/"))
                 .is_some_and(|root| root.dev == m.dev)
+            && !omitted(&m.target)
             && m.target.parent().is_some_and(|dir| self.copied(dir))
     }
-    /// True when the copy loses nothing without this mount.
-    fn safe(&self, m: &Mount) -> bool {
+    /// What the copy means for this mount's data.
+    fn judge(&self, m: &Mount) -> Data {
         let at = |dir: &str| m.target.starts_with(dir);
-        if at("/boot") || omitted(&m.target) || m.target == Path::new("/") {
-            return true;
-        }
-        match m.fstype {
+        let is = |dir: &str| m.target == Path::new(dir);
+        let safe = match m.fstype {
+            // Docker's btrfs driver and others nest subvolumes that no mount shows.
+            "btrfs" if is("/") => return Data::Missed("btrfs, rsync skips its nested subvolumes"),
+            _ if is("/") => return Data::Known,
+            _ if at("/proc") || at("/sys") => true,
+            // These snaps mount data where the mount table of the machine does not show it.
+            "tmpfs" | "nsfs" if at("/var/snap/lxd") || is("/run/snapd/ns/docker.mnt") => {
+                return Data::Missed("a snap with mounts of its own that are not visible here");
+            }
             // Memory, and handles of kernel namespaces.
             "tmpfs" | "nsfs" => true,
             // A snap is a file in /var/lib/snapd/snaps. Other images may be a disk of their own.
@@ -196,26 +206,57 @@ impl<'a> Mounts<'a> {
             "overlay" => m
                 .layers()
                 .is_some_and(|dirs| dirs.iter().all(|dir| self.copied(dir))),
+            // The owner of these three expects a new /tmp and boot files from Arca.
+            _ if is("/tmp") || is("/boot") || is("/boot/efi") => return Data::Known,
+            // The kernel's own file systems, in the directories the copy leaves out.
+            "devtmpfs" | "devpts" | "mqueue" | "hugetlbfs" | "ramfs" | "rpc_pipefs" | "proc"
+            | "sysfs" | "cgroup" | "cgroup2" => omitted(&m.target),
+            // A desktop session's view of files that are elsewhere.
+            fuse if fuse.starts_with("fuse.") && at("/run/user") => true,
             _ => self.root_bind(m),
-        }
+        };
+        if safe { Data::None } else { Data::Missed("") }
     }
-    /// rsync -x copies one device. Refuse any other mount that may hold data, by name.
-    fn validate(&self) -> io::Result<()> {
+    /// Refuse, by name, every mount and pool with data that rsync -x from / does not read. Return
+    /// the mounts that hold data and may stay behind. Container mounts are not among them: they
+    /// go away when the owner stops the services between plan and apply.
+    fn validate(&self, pools: &str) -> io::Result<Vec<String>> {
         if !self.0.iter().any(|m| m.target == Path::new("/")) {
             return Err(invalid("SSH source lists no root filesystem"));
         }
-        let mut refused: Vec<_> = self.0.iter().filter(|m| !self.safe(m)).collect();
-        if refused.is_empty() {
-            return Ok(());
+        let mut known = vec![];
+        let mut missed = vec![];
+        for m in &self.0 {
+            match self.judge(m) {
+                Data::None => {}
+                Data::Known => known.push(format!("{} ({})", m.target.display(), m.fstype)),
+                Data::Missed(why) => missed.push((m, why)),
+            }
+        }
+        if missed.is_empty() && pools.is_empty() {
+            return Ok(known);
         }
         // The disk first, then what sits on it, and the many container layers last.
-        refused.sort_by_key(|m| (m.fstype == "overlay", m.target.components().count()));
-        let uncopied_mounts = refused
-            .iter()
-            .map(|m| format!("{} ({})", m.target.display(), m.fstype))
+        missed.sort_by_key(|(m, _)| (m.fstype == "overlay", m.target.components().count()));
+        let pools = pools
+            .lines()
+            .map(|pool| format!("{LXD_POOLS}/{pool} (LXD pool)"));
+        let uncopied_mounts = pools
+            .chain(missed.iter().map(|(m, why)| {
+                let why = if why.is_empty() { m.fstype } else { why };
+                format!("{} ({why})", m.target.display())
+            }))
             .collect();
         Err(wire::Refusal { uncopied_mounts }.into())
     }
+}
+enum Data {
+    /// No data, or data that the copy reads elsewhere.
+    None,
+    /// The root, and disks whose content the import leaves behind on purpose.
+    Known,
+    /// Data that would be missing, with the reason when the type does not tell it.
+    Missed(&'static str),
 }
 impl Adapter for Ssh {
     fn name(&self) -> &str {
@@ -237,13 +278,20 @@ impl Adapter for Ssh {
         let (mounts, units) = rest
             .split_once("\nARCA_UNITS\n")
             .ok_or_else(|| invalid("missing unit inventory"))?;
+        let (mounts, pools) = mounts
+            .split_once("\nARCA_POOLS")
+            .ok_or_else(|| invalid("missing pool inventory"))?;
         let [machine, arch, cpu, ram, os] = meta
             .lines()
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| invalid("invalid Linux metadata"))?;
+        let mounts = Mounts::parse(mounts)?;
+        let known = mounts.validate(pools.trim_start_matches('\n'))?;
         let mut identity = serde_json::to_vec(self)?;
         identity.extend(machine.as_bytes());
+        // The plan digest covers the fingerprint, so a change of these mounts needs a new plan.
+        identity.extend(serde_json::to_vec(&known)?);
         let mut i = inventory(
             self.expected_bytes,
             wire::sha(&identity),
@@ -252,8 +300,6 @@ impl Adapter for Ssh {
         );
         i.arch = arch.into();
         i.os = os.trim_matches('"').into();
-        let mounts = Mounts::parse(mounts)?;
-        mounts.validate()?;
         i.mounts = mounts
             .0
             .iter()

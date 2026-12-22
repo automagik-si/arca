@@ -29,10 +29,24 @@ const SNAP: &str = include_str!("fixtures/snap.mountinfo");
 const SECOND_DISK: &str = include_str!("fixtures/second-disk.mountinfo");
 
 fn probe(mounts: &str) -> String {
+    machine(&format!("{BASE}{mounts}"), "")
+}
+fn machine(mounts: &str, pools: &str) -> String {
     format!(
-        "fixture-machine\nx86_64\n2\n4096\nDebian 13\nARCA_MOUNTS\n{BASE}{}\nARCA_UNITS\napp.service enabled enabled\n",
+        "fixture-machine\nx86_64\n2\n4096\nDebian 13\nARCA_MOUNTS\n{}\nARCA_POOLS\n{pools}ARCA_UNITS\napp.service enabled enabled\n",
         mounts.trim_end()
     )
+}
+/// Inspect a machine that answers with exactly this probe output.
+struct Reply(String);
+impl Runner for Reply {
+    fn run(&self, _: &str, _: &[String]) -> io::Result<Vec<u8>> {
+        Ok(self.0.clone().into_bytes())
+    }
+}
+fn refusal(reply: String) -> String {
+    let ssh: Ssh = serde_json::from_value(ssh_source()).unwrap();
+    ssh.inspect(&Reply(reply)).unwrap_err().to_string()
 }
 fn ssh_source() -> Value {
     json!({"name":"linux","host":"fixture","identity_file":"/keys/identity","known_hosts":"/keys/hosts","expected_bytes":16<<20})
@@ -139,10 +153,22 @@ fn ssh_names_every_filesystem_the_root_copy_would_miss() {
             "61 22 253:16 / /var/lib/docker/volumes/db/_data rw - ext4 /dev/vdb1 rw",
             "/var/lib/docker/volumes/db/_data (ext4)",
         ),
+        (
+            "61 22 0:72 / /srv/ram rw - ramfs none rw",
+            "/srv/ram (ramfs)",
+        ),
         // A read-only data image, on a disk of its own or in a file.
         (
             "61 22 253:16 / /srv/archive ro - squashfs /dev/vdb1 ro",
             "/srv/archive (squashfs)",
+        ),
+        (
+            "61 22 7:9 / /srv/image ro - squashfs /dev/loop9 ro",
+            "/srv/image (squashfs)",
+        ),
+        (
+            "61 22 7:9 / /snapshots ro - squashfs /dev/loop9 ro",
+            "/snapshots (squashfs)",
         ),
         (
             "61 22 253:16 / /snap/archive/1 ro - squashfs /dev/vdb1 ro",
@@ -185,20 +211,152 @@ fn ssh_names_every_filesystem_the_root_copy_would_miss() {
     assert!(text.contains("not copy: /srv/my data (ext4)"), "{text}");
 }
 #[test]
-fn ssh_refuses_a_btrfs_subvolume_that_shares_the_root_device_number() {
-    // mountinfo gives both the same number. stat does not, so rsync -x skips /home.
-    let text = "22 1 0:30 /@ / rw - btrfs /dev/vda1 rw,subvol=/@\n23 22 0:30 /@home /home rw - btrfs /dev/vda1 rw,subvol=/@home";
-    let ssh: Ssh = serde_json::from_value(ssh_source()).unwrap();
-    struct Btrfs(String);
-    impl Runner for Btrfs {
-        fn run(&self, _: &str, _: &[String]) -> io::Result<Vec<u8>> {
-            Ok(self.0.clone().into_bytes())
-        }
+fn ssh_refuses_a_btrfs_root_whose_nested_subvolumes_no_mount_shows() {
+    // Docker's btrfs driver makes a subvolume per layer. rsync -x skips each one.
+    let text = refusal(machine(
+        "22 1 0:30 /@ / rw - btrfs /dev/vda1 rw,subvol=/@\n23 22 0:30 /@home /home rw - btrfs /dev/vda1 rw,subvol=/@home",
+        "",
+    ));
+    assert!(text.contains("not copy: / (btrfs"), "{text}");
+    assert!(text.contains("/home (btrfs)"), "{text}");
+}
+#[test]
+fn ssh_refuses_a_probe_without_a_root() {
+    let text = refusal(machine("23 22 0:21 / /proc rw - proc proc rw", ""));
+    assert_eq!(text, "SSH source lists no root filesystem");
+}
+#[test]
+fn ssh_judges_mounts_in_the_folders_the_copy_leaves_out() {
+    for line in [
+        "61 28 0:70 / /run/user/1000 rw - tmpfs tmpfs rw",
+        "61 28 0:71 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw",
+        "61 28 0:72 / /run/credentials/x ro - ramfs none ro",
+        "61 28 0:73 / /run/rpc_pipefs rw - rpc_pipefs sunrpc rw",
+        "61 26 0:74 / /dev/hugepages rw - hugetlbfs hugetlbfs rw",
+        "61 26 0:75 / /dev/mqueue rw - mqueue mqueue rw",
+        "61 22 253:16 / /tmp rw - ext4 /dev/vdb1 rw",
+        "61 22 253:16 / /boot rw - ext4 /dev/vda16 rw",
+        "61 23 0:76 / /proc/cpuinfo rw - fuse.lxcfs lxcfs rw",
+        "61 28 0:77 / /run/containerd/io.containerd.runtime.v2.task/k8s.io/a/rootfs rw - overlay overlay rw,lowerdir=/var/lib/containerd/s/1/fs,upperdir=/var/lib/containerd/s/2/fs,workdir=/var/lib/containerd/s/2/work",
+    ] {
+        inspect(line).unwrap_or_else(|e| panic!("{line}: {e}"));
     }
-    let err = ssh
-        .inspect(&Btrfs(probe("").replace(BASE.trim_end(), text)))
-        .unwrap_err();
-    assert!(err.to_string().contains("/home (btrfs)"), "{err}");
+    for (line, named) in [
+        (
+            "61 28 253:16 / /run/media/data rw - ext4 /dev/vdb1 rw",
+            "/run/media/data (ext4)",
+        ),
+        (
+            "61 28 0:60 / /run/share rw - nfs4 storage:/share rw",
+            "/run/share (nfs4)",
+        ),
+        (
+            "61 28 0:61 / /run/bucket rw - fuse.s3fs s3fs rw",
+            "/run/bucket (fuse.s3fs)",
+        ),
+        (
+            "61 28 253:16 / /run/user/1000/usb rw - fuseblk /dev/vdb1 rw",
+            "/run/user/1000/usb (fuseblk)",
+        ),
+        (
+            "61 22 253:16 / /tmp/data rw - xfs /dev/vdb1 rw",
+            "/tmp/data (xfs)",
+        ),
+        (
+            "61 26 253:16 / /dev/data rw - ext4 /dev/vdb1 rw",
+            "/dev/data (ext4)",
+        ),
+        (
+            "61 22 253:16 / /boot/data rw - ext4 /dev/vdb1 rw",
+            "/boot/data (ext4)",
+        ),
+        // A root folder shown as /run is left out all the same.
+        (
+            "61 22 253:1 /srv/run /run rw - ext4 /dev/vda1 rw",
+            "/run (ext4)",
+        ),
+    ] {
+        let text = inspect(line).unwrap_err().to_string();
+        assert!(
+            text.contains(&format!("not copy: {named}")),
+            "{line}: {text}"
+        );
+    }
+}
+#[test]
+fn ssh_refuses_snaps_that_keep_mounts_in_a_namespace_of_their_own() {
+    for (line, named) in [
+        (
+            "61 22 0:80 / /var/snap/lxd/common/ns rw - tmpfs tmpfs rw,size=1024k",
+            "/var/snap/lxd/common/ns (",
+        ),
+        (
+            "61 28 0:4 mnt:[4026532202] /run/snapd/ns/docker.mnt rw - nsfs nsfs rw",
+            "/run/snapd/ns/docker.mnt (",
+        ),
+    ] {
+        let text = inspect(&format!("{SNAP}{line}")).unwrap_err().to_string();
+        assert!(
+            text.contains(&format!("not copy: {named}")),
+            "{line}: {text}"
+        );
+    }
+    // Its pools are known by their folders, also when LXD does not run.
+    let text = refusal(machine(&format!("{BASE}{SNAP}"), "default\nfast\n"));
+    for pool in ["default", "fast"] {
+        assert!(
+            text.contains(&format!(
+                "/var/snap/lxd/common/lxd/storage-pools/{pool} (LXD pool)"
+            )),
+            "{text}"
+        );
+    }
+}
+#[test]
+fn ssh_plan_changes_with_the_data_mounts_and_not_with_container_mounts() {
+    let print = |mounts: &str| inspect(mounts).unwrap().source_fingerprint;
+    let running = print(&format!("{DOCKER}{SNAP}"));
+    // The owner plans while Docker runs, stops it, and applies the same plan.
+    assert_eq!(running, print(SNAP));
+    assert_eq!(running, print(""));
+    let tmp = print("61 22 253:16 / /tmp rw - ext4 /dev/vdb1 rw");
+    assert_ne!(running, tmp);
+    assert_ne!(tmp, print("61 22 253:16 / /boot rw - ext4 /dev/vdb1 rw"));
+}
+#[test]
+fn ssh_follows_overlay_folders_and_binds_through_other_mounts() {
+    let overlay =
+        |options: &str| format!("70 22 0:90 / /srv/app rw - overlay overlay rw,{options}\n");
+    let separate = "lowerdir+=/srv/low,datadir+=/srv/data,upperdir=/srv/up,workdir=/srv/work";
+    inspect(&overlay(separate)).unwrap();
+    inspect(&overlay("lowerdir=/srv/one:/srv/two")).unwrap();
+    // A bind of a root folder is read through, so its folders count as copied.
+    let bind = "61 22 253:1 /real /srv rw - ext4 /dev/vda1 rw\n";
+    inspect(&format!("{bind}{}", overlay(separate))).unwrap();
+    for (mounts, named) in [
+        // One layer in a place that is left out.
+        (overlay(&separate.replace("/srv/low", "/run/low")), "/srv/app (overlay)"),
+        (overlay(&separate.replace("/srv/data", "/run/data")), "/srv/app (overlay)"),
+        (overlay("upperdir=/srv/up,workdir=/srv/work"), "/srv/app (overlay)"),
+        // tmpfs hides the root folder that the options name.
+        (
+            format!("61 22 0:91 / /srv/up rw - tmpfs tmpfs rw\n{}", overlay(separate)),
+            "/srv/app (overlay)",
+        ),
+        // The later of two mounts on one folder is the visible one.
+        (
+            format!("{bind}62 61 0:91 / /srv rw - tmpfs tmpfs rw\n{}", overlay(separate)),
+            "/srv/app (overlay)",
+        ),
+        // rsync -x does not enter the tmpfs, so it does not reach a root bind below it.
+        (
+            "61 22 0:91 / /mnt rw - tmpfs tmpfs rw\n62 61 253:1 /real /mnt/real rw - ext4 /dev/vda1 rw\n".into(),
+            "/mnt/real (ext4)",
+        ),
+    ] {
+        let text = inspect(&mounts).unwrap_err().to_string();
+        assert!(text.contains(named), "{mounts}: {text}");
+    }
 }
 #[test]
 fn ssh_plugin_sends_the_refused_mounts_and_nothing_else() {

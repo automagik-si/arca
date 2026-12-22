@@ -17,6 +17,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Arca cannot see whether a source still writes, so it says this at every step.
+const STOP: &str = "Before the last copy, stop every service on the source that writes data, such as databases and applications. For Docker, run `systemctl stop docker.socket docker containerd` there; if live-restore is on, stop the containers first. A copy over SSH needs the machine and its SSH server running.";
+
 fn failed(e: io::Error) -> Failure {
     Failure::Runtime(e.to_string())
 }
@@ -161,6 +164,9 @@ pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
             rehearsal: f.switch("rehearsal"),
         };
         let p = plan(&mut client, &i, &options).await?;
+        eprintln!(
+            "Make this plan while everything on the source still runs. Docker unmounts a volume that has its own disk when it stops, and a plan does not see that disk then. {STOP}"
+        );
         let saved = SavedPlan {
             plugin: plugin.manifest.name,
             plugin_sha256: plugin.manifest.sha256,
@@ -179,33 +185,110 @@ pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
     .map_err(failed)
 }
 
+/// When a copy was begun. Its data can be this old, however late the apply finished.
+#[derive(Serialize, serde::Deserialize)]
+struct Copied {
+    started_at: u64,
+}
+impl Copied {
+    fn now() -> u64 {
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |since| since.as_secs())
+    }
+    fn at(&self) -> String {
+        arca_mcp::auth::format_rfc3339(self.started_at)
+    }
+    fn age(&self) -> u64 {
+        Self::now().saturating_sub(self.started_at)
+    }
+    fn told(&self) -> String {
+        let minutes = self.age() / 60;
+        let (days, hours) = (minutes / 1440, minutes / 60 % 24);
+        format!(
+            "the copy begun at {}, {days} days {hours} hours {} minutes ago",
+            self.at(),
+            minutes % 60
+        )
+    }
+}
+/// Start the plugin in `dir` and check that the source still gives the approved plan.
+async fn open(plugin: &Verified, s: &SavedPlan, dir: &Path, mode: Identity) -> io::Result<Session> {
+    staging::private_dir(dir)?;
+    let mut client = Session::start(plugin, dir)?;
+    let i = inspect(&mut client, &s.source_ref).await?;
+    let options = Options {
+        rehearsal: mode == Identity::Rehearsal,
+    };
+    if plan(&mut client, &i, &options).await?.digest()? != s.plan_digest {
+        return Err(invalid(
+            "the source, its mounts or the plan changed since the plan was made; make a new plan",
+        ));
+    }
+    Ok(client)
+}
+/// Remove everything an earlier apply left, except the lock this apply holds.
+fn clear(work: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(work)? {
+        let entry = entry?;
+        if entry.file_name() == "lock" {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns the receipt, when its copy was begun, and whether an earlier apply began it.
 async fn prepare(
     plugin: &Verified,
     s: &SavedPlan,
     work: &Path,
     mode: Identity,
     resume: bool,
-) -> io::Result<Value> {
+) -> io::Result<(Value, Copied, bool)> {
     let plugin_dir = work.join("plugin");
-    staging::private_dir(&plugin_dir)?;
-    let mut client = Session::start(plugin, &plugin_dir)?;
-    let i = inspect(&mut client, &s.source_ref).await?;
-    if plan(
-        &mut client,
-        &i,
-        &Options {
-            rehearsal: mode == Identity::Rehearsal,
-        },
-    )
-    .await?
-    .digest()?
-        != s.plan_digest
-    {
-        return Err(invalid("source or plan changed since inspection"));
-    }
     let output = work.join("prepared");
+    let copied_path = work.join("copy.json");
+    let earlier = [&plugin_dir, &output, &work.join("source.part")]
+        .iter()
+        .any(|path| path.exists());
+    let reused = earlier && resume;
+    let copied = if reused {
+        let copied: Copied = read(&copied_path).map_err(|_| {
+            invalid("Arca does not know how old the earlier copy is; run apply without --resume to copy again")
+        })?;
+        if mode == Identity::FencedCutover {
+            return Err(io::Error::other(format!(
+                "--resume would continue with {}. Arca cannot tell that the source was already stopped then, so this is not a last copy. Run apply without --resume to copy again. {STOP}",
+                copied.told()
+            )));
+        }
+        eprintln!(
+            "--resume continues with {}. Later changes on the source are not in it.",
+            copied.told()
+        );
+        copied
+    } else {
+        if earlier {
+            // An unreachable or changed source must not cost the owner the earlier copy.
+            let check = Scratch::new(work)?;
+            drop(open(plugin, s, &check.0, mode).await?);
+        }
+        clear(work)?;
+        let copied = Copied {
+            started_at: Copied::now(),
+        };
+        save(&copied_path, &copied)?;
+        copied
+    };
+    let mut client = open(plugin, s, &plugin_dir, mode).await?;
     let disk_path = output.join("root.ext4");
-    if resume && output.exists() {
+    if output.exists() {
         let record: Value = read(&output.join("receipt.json"))?;
         if record["plan_digest"] != s.plan_digest
             || record["sha256"] != wire::hash_reader(File::open(&disk_path)?)?
@@ -213,10 +296,7 @@ async fn prepare(
         {
             return Err(invalid("prepared artifact receipt mismatch"));
         }
-        return Ok(record);
-    }
-    if output.exists() {
-        return Err(invalid("prepared artifact exists; use --resume"));
+        return Ok((record, copied, reused));
     }
     let (disk, ..) = s.plan.vm()?;
     let staged = work.join("source.part");
@@ -255,7 +335,7 @@ async fn prepare(
     save(&scratch.0.join("receipt.json"), &record)?;
     fs::rename(&scratch.0, output)?;
     fs::remove_file(staged)?;
-    Ok(record)
+    Ok((record, copied, reused))
 }
 fn apply(
     rt: &tokio::runtime::Runtime,
@@ -270,20 +350,18 @@ fn apply(
     {
         return Err(failed(invalid("plan or plugin digest mismatch")));
     }
-    let (_, name, vcpu, mem_mib) = s.plan.vm().map_err(failed)?;
+    s.plan.vm().map_err(failed)?;
     let rehearsal = s.options.rehearsal || f.switch("rehearsal");
     let mode = match (rehearsal, f.switch("source-fenced")) {
         (true, false) => Identity::Rehearsal,
         (false, true) => Identity::FencedCutover,
         _ => {
-            return Err(Failure::Usage(
-                "choose rehearsal or attest the cutover source is fenced with --source-fenced"
-                    .into(),
-            ));
+            return Err(Failure::Usage(format!(
+                "choose --rehearsal to try the import, or --source-fenced for the last copy, which says that the source is stopped. {STOP}"
+            )));
         }
     };
-    let dry = f.switch("dry-run");
-    if !dry {
+    if !f.switch("dry-run") {
         f.required("peer")?;
         f.required("token-file")?;
         crate::load_node_config_to(f, crate::Does::Acts)?;
@@ -303,12 +381,29 @@ fn apply(
         .expect("JSON fields"),
     );
     let work = state.join(key);
-    staging::private_dir(&work).map_err(failed)?;
+    if mode == Identity::FencedCutover {
+        eprintln!("--source-fenced says that the source is stopped and stays so. {STOP}");
+    } else {
+        eprintln!("A rehearsal is not the last copy. {STOP}");
+    }
+    deliver(rt, f, &plugin, &s, &work, mode)
+        .inspect_err(|_| eprintln!("The files of this import are in {}", work.display()))
+}
+fn deliver(
+    rt: &tokio::runtime::Runtime,
+    f: &Flags,
+    plugin: &Verified,
+    s: &SavedPlan,
+    work: &Path,
+    mode: Identity,
+) -> Result<Value, Failure> {
+    let (_, name, vcpu, mem_mib) = s.plan.vm().map_err(failed)?;
+    staging::private_dir(work).map_err(failed)?;
     let lock = staging::private_file(&work.join("lock"), false).map_err(failed)?;
     lock.try_lock()
         .map_err(|_| failed(invalid("another apply holds the staging directory")))?;
-    let record = rt
-        .block_on(prepare(&plugin, &s, &work, mode, f.switch("resume")))
+    let (record, copied, reused) = rt
+        .block_on(prepare(plugin, s, work, mode, f.switch("resume")))
         .map_err(failed)?;
     let hash = record["sha256"]
         .as_str()
@@ -320,8 +415,9 @@ fn apply(
         create["tenant"] = tenant.into();
     }
     let path = work.join("prepared/root.ext4");
-    let mut result = json!({"artifact":record,"path":path,"actions":[{"command":"vm-import push","resume":true,"name":disk_name},{"verb":"service_create","arguments":create}]});
-    if dry {
+    let copy = json!({"started_at":copied.at(),"age_seconds":copied.age(),"reused":reused});
+    let mut result = json!({"artifact":record,"copy":copy,"path":path,"actions":[{"command":"vm-import push","resume":true,"name":disk_name},{"verb":"service_create","arguments":create}]});
+    if f.switch("dry-run") {
         return Ok(result);
     }
     let peer = f.required("peer")?;

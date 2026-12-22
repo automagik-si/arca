@@ -46,24 +46,32 @@ SSH checks that the mounted data fits the single-root import before copying.
 It accepts mounts that hold no other data: tmpfs, nsfs, snaps, bind mounts of
 an ext or XFS root, and container layers (overlay) whose directories are all on
 the root filesystem. It refuses any other mount and names it, for example a
-second disk, NFS, FUSE or a Docker volume on its own disk.
+second disk, NFS, FUSE or a Docker volume on its own disk. It also refuses a
+btrfs root, because rsync skips nested subvolumes, and a machine whose LXD or
+Docker snap has storage of its own, because the mount table does not show it.
 
 It takes two rsync passes over the root filesystem with numeric owners,
 hardlinks, ACLs, xattrs and sparse files preserved. It leaves out `/proc`,
-`/sys`, `/dev`, `/run`, `/tmp` and a separate `/boot`, with anything mounted
-below them, and builds ext4 offline.
+`/sys`, `/dev`, `/run`, `/tmp` and separate disks at `/boot` and `/boot/efi`,
+and builds ext4 offline. It refuses a disk, NFS or FUSE below `/dev`, `/run`,
+`/tmp` or `/boot`, except the FUSE mounts of a login session in `/run/user`.
 
-Before the final `apply`, stop every service on the source that writes data, and
-leave the machine and SSH running. For Docker, run
-`systemctl stop docker.socket docker containerd`. This stops the containers too,
-unless `live-restore` is on. In that case stop the containers first. The plugin
-stops nothing and takes no snapshot. Its second pass follows the first at once,
-so files that change during it, such as a database in `/var/lib/docker/volumes`,
-can arrive damaged without an error.
+For the last copy, in this order:
 
-A later apply of the same source can reuse an earlier copy, also with a new
-plan. To copy again, first remove the import directory of the earlier apply.
-A rehearsal and a cutover have separate directories.
+1. Run `inspect` and `plan` while everything on the source still runs, just
+   before you stop it. Docker unmounts a volume that has its own disk when the
+   last container that uses it stops. Arca does not see that disk then.
+2. Stop every service on the source that writes data, and leave the machine and
+   SSH running. For Docker, run
+   `systemctl stop docker.socket docker containerd`. This stops the containers
+   too, unless `live-restore` is on. In that case stop the containers first.
+3. Run `apply` with `--source-fenced`.
+
+The plugin stops nothing and takes no snapshot. Its second pass follows the
+first at once, so files that change during it, such as a database in
+`/var/lib/docker/volumes`, can arrive damaged without an error. A disk that
+appears at `/tmp`, `/boot` or `/boot/efi` after the plan was made needs a new
+plan. Container mounts may come and go.
 
 The image tools are e2fsprogs and sfdisk, plus qemu-img for qcow2. No pass
 mounts a guest disk on the host.
@@ -83,7 +91,14 @@ pass `--source-fenced` to apply. The operator attests that the source will
 stay fenced while the imported identity can be active.
 
 Apply re-inspects with the pinned executable and compares the canonical plan.
-Use `--resume` after an interruption or a dry-run. The private staging area is
+Without `--resume` it copies the source again and removes the earlier copy of
+this plan once the source has answered. With `--resume` a rehearsal continues
+with the earlier copy and says how old it is. `--resume` with `--source-fenced`
+is refused when there is an earlier copy: Arca cannot tell whether the source
+was stopped before it. If the upload of a last copy fails, run apply again
+without `--resume`. `copy` in the result says when the copy was begun
+(`started_at`), its age, and whether an earlier apply made it (`reused`). An
+apply that fails prints its folder. The private staging area is
 under `$XDG_STATE_HOME/arca/import` (default `~/.local/state/arca/import`).
 The returned path identifies the normalized image. Preserve its enclosing
 import directory for retries. Once finished, the operator can remove that
