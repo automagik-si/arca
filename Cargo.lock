@@ -101,6 +101,7 @@ dependencies = [
  "arca-approval",
  "arca-cx",
  "arca-fc-agent",
+ "arca-git",
  "arca-gpu-fabric",
  "arca-hostnet",
  "arca-import",
