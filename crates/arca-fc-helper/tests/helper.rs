@@ -404,6 +404,25 @@ fn write_stub(path: &Path, script: &str) {
     assert!(status.success(), "the stub {} is written", path.display());
 }
 
+/// The release script, the installer and Arca's start read this line. It is not Arca's own (`Automagik Arca ...`): Arca's
+/// updater replaces the programs that say that one, and it must never take this file for one of them.
+#[test]
+fn it_says_its_version_without_its_settings_and_not_as_arca_says_its_own() {
+    let lab = Lab::user();
+    fs::remove_file(&lab.settings).expect("remove the settings");
+    let output = lab.helper(&["--version"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("arca-fc-helper {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        lab.helper(&["--version", "list"]).status.code(),
+        Some(2),
+        "it is a whole command line, not a flag"
+    );
+}
+
 #[test]
 fn arguments_outside_the_command_set_are_refused_before_anything() {
     let lab = Lab::user();

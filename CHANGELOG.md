@@ -4,6 +4,19 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **A release now has the root helper of Firecracker microVMs**, `arca-fc-helper-<version>-linux-x86_64`, with its checksum in
+  `SHA256SUMS`. Until now you had to build it yourself, and hosts kept an old one after an upgrade. On a host that has the
+  helper, download the `install.sh` of the release you are going to and type `sudo sh install.sh --fc-helper`, then upgrade
+  Arca. It checks the file, keeps the old helper as `arca-fc-helper.previous`, and prints the command that goes back. No
+  microVM stops.
+  - **The helper goes first, then Arca, while no runner job is running.** With the older helper, the runner pools of a newer
+    Arca may take no job.
+  - It does not put an older helper over a newer one unless you name the version, and it refuses a folder that others than
+    root may write.
+  - Nothing else replaces the helper: neither Arca's updater nor a normal run of `install.sh`.
+  - Arca says in its log at start, and `install.sh` after an upgrade, when the helper is not the release's.
+  - `arca-fc-helper --version` says which release it is from.
+  [Install or update the root helper](docs/RUNNERS.md#install-or-update-the-root-helper) has the details.
 - **`service_status` and `service_list` say why a GPU service did not start, or that its removal did not finish**, as
   `stoppedBecause`. Before, both looked like a service that somebody had stopped. The reason has the exit code or signal, and
   not what the program wrote: that is in `service_logs`. The answers of a create, a start and a restart no longer have the

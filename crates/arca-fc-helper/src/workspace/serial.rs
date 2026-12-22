@@ -45,7 +45,7 @@ pub(crate) fn output(settings: &Settings, id: &str, uid: u32) -> Result<Stdio, S
         let (input, output) = UnixStream::pair()?;
         let fd = |s: UnixStream| Stdio::from(std::os::fd::OwnedFd::from(s));
         // The jailer and the capture process both outlive this short-lived helper.
-        let _child = Process::new(std::env::current_exe()?)
+        let _child = Process::new(crate::own_program()?)
             .arg("capture-console")
             .stdin(fd(input))
             .stdout(log)

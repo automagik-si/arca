@@ -7590,7 +7590,8 @@ ends Stop with an error, with no SIGKILL. The response identifies the fallback a
 Stop succeeds after the VM has exited, the jail is removed and the data disk is unmapped. Restart uses the
 same shutdown before starting the workspace again.
 
-`arca-fc-helper` is installed separately from Arca. The Arca self-updater leaves the helper in place, and the
+`arca-fc-helper` is installed separately from Arca: root replaces it with the release's own, as
+[RUNNERS.md](RUNNERS.md#install-or-update-the-root-helper) says. The Arca self-updater leaves the helper in place, and the
 fallback recognizes the same timeout response from older helpers.
 
 ### Recovering a Firecracker workspace when Arca starts
@@ -9276,7 +9277,8 @@ by Incus itself (`boot.autostart` is `false`), so a host that comes back up star
 A node can serve OCI apps and functions with or without Incus. Set `workloads.listen`
 to the router's HTTP socket address and configure `workloads.app`,
 `workloads.function`, or both. These pools use the same helper as runner pools
-and each has a separate name, UID range and private subnet. For example:
+and each has a separate name, UID range and private subnet.
+[Install or update the root helper](RUNNERS.md#install-or-update-the-root-helper) says how root installs it. For example:
 
 ```json
 {
@@ -9461,7 +9463,7 @@ What it is, and what it is not:
 | a CDI spec, as JSON | `/run/cdi/nvidia.json` |
 | the CDI hook of the NVIDIA container toolkit | `/usr/bin/nvidia-cdi-hook` |
 | `crun` **1.31 or newer**, better 1.32 | `/usr/bin/crun` |
-| `arca-fc-helper` of this release or newer | as for the Firecracker pools |
+| `arca-fc-helper` of this release or newer | as for the Firecracker pools: [install or update it](RUNNERS.md#install-or-update-the-root-helper) |
 | root's setting `"gpuServices": true` | `/etc/arca/firecracker.json` |
 | `gpuServices` in the node's config, below | such as `/etc/arca/node.json` |
 

@@ -12,6 +12,9 @@
 # SHA-256 pinned below, and unpacked under the tools directory. Nothing is installed system-wide.
 #
 #   scripts/build-portable.sh
+#   scripts/build-portable.sh --fc-helper            the root helper instead (arca-fc-helper): a static x86_64 program,
+#                                                    built with cargo alone for the musl target, which rustup must
+#                                                    have. It must need no library, and the path check is the same
 #   scripts/build-portable.sh --check-paths <file>   only the check for build-machine paths, on a file, against the
 #                                                    same directories as a build; builds nothing
 #
@@ -21,7 +24,8 @@
 #
 # Prints the zig that built the binary, the binary's path, its SHA-256 and the highest GLIBC
 # symbol version it needs. Exits non-zero when that version is above the ceiling, when no
-# such version can be read, or when any step fails.
+# such version can be read, or when any step fails. With --fc-helper it prints the helper's path
+# and its SHA-256.
 #
 # The binary carries no path of the build machine: cargo's home (its registry sources and git
 # checkouts), the toolchain's own directory and this checkout are compiled under fixed names
@@ -133,6 +137,25 @@ check_paths() {
     fail "the binary still names a path of the build machine"
 }
 
+# rustc writes the path of each source file it compiled into the binary's panic messages. The
+# places those files come from are given fixed names, so the binary does not name the build
+# machine's directories: the toolchain's own directory (where the standard library's sources are
+# when that component is installed), cargo's home (its registry sources and its git checkouts) and
+# this checkout. Flags the caller already set are kept; they go in CARGO_ENCODED_RUSTFLAGS, whose
+# separator lets a path hold a space. Call build_dirs first.
+fixed_names() {
+    local sep=$'\x1f' inherited from
+    if [ -z "${CARGO_ENCODED_RUSTFLAGS-}" ] && [ -n "${RUSTFLAGS-}" ]; then
+        read -r -a inherited <<<"$RUSTFLAGS"
+        CARGO_ENCODED_RUSTFLAGS="$(IFS="$sep" && printf '%s' "${inherited[*]}")"
+    fi
+    for from in "$sysroot=/rustc/sysroot" "$cargo_home=/cargo" "$repo=/arca"; do
+        CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$sep}--remap-path-prefix=$from"
+    done
+    export CARGO_ENCODED_RUSTFLAGS
+    unset RUSTFLAGS
+}
+
 if [ "${1-}" = "--check-paths" ]; then
     [ "$#" -eq 2 ] && [ -f "$2" ] || fail "usage: scripts/build-portable.sh --check-paths <file>"
     for tool in cargo rustc; do
@@ -144,7 +167,32 @@ if [ "${1-}" = "--check-paths" ]; then
     echo "build-portable: $2 names no path of the build machine"
     exit 0
 fi
-[ "$#" -eq 0 ] || fail "usage: scripts/build-portable.sh [--check-paths <file>]"
+if [ "${1-}" = "--fc-helper" ]; then
+    [ "$#" -eq 1 ] || fail "usage: scripts/build-portable.sh --fc-helper"
+    [ "$(uname -s) $machine" = "Linux x86_64" ] ||
+        fail "the root helper is built on x86_64 Linux only (found $(uname -s) $machine)"
+    for tool in cargo rustc sha256sum objdump; do
+        command -v "$tool" >/dev/null || fail "$tool is not on PATH"
+    done
+    [ ! -d "$tools" ] || tools="$(CDPATH= cd -- "$tools" && pwd)"
+    cd "$repo"
+    build_dirs
+    fixed_names
+    cargo build --release --locked -p arca-fc-helper --bin arca-fc-helper --target x86_64-unknown-linux-musl
+    helper="$target_dir/x86_64-unknown-linux-musl/release/arca-fc-helper"
+    [ -x "$helper" ] || fail "the build did not produce $helper"
+    check_paths "$helper"
+    # Static: it asks for no program interpreter and no library, so it starts whatever libc the host has.
+    headers="$(objdump -p "$helper")" || fail "objdump could not read $helper"
+    [[ "$headers" == *"Program Header:"* ]] || fail "objdump lists no program header of $helper"
+    if grep -E '^ *(INTERP|NEEDED) ' <<<"$headers" >&2; then
+        fail "the root helper is not static"
+    fi
+    echo "helper:    $helper"
+    echo "sha256:    $(sha256sum "$helper" | cut -d ' ' -f 1)"
+    exit 0
+fi
+[ "$#" -eq 0 ] || fail "usage: scripts/build-portable.sh [--fc-helper | --check-paths <file>]"
 
 [ "$(uname -s)" = "Linux" ] && [ -n "$RUST_TARGET" ] ||
     fail "this script builds on x86_64 or aarch64 Linux only (found $(uname -s) $machine)"
@@ -198,28 +246,9 @@ zig_version="$("$CARGO_ZIGBUILD_ZIG_COMMAND" version)"
 [ "$zig_version" = "$ZIG_VERSION" ] ||
     fail "$CARGO_ZIGBUILD_ZIG_COMMAND is zig $zig_version, not the pinned $ZIG_VERSION"
 
-# rustc writes the path of each source file it compiled into the binary's panic messages. The
-# places those files come from are given fixed names, so the binary does not name the build
-# machine's directories: the toolchain's own directory (where the standard library's sources are
-# when that component is installed), cargo's home (its registry sources and its git checkouts) and
-# this checkout. Flags the caller already set are kept; they go in CARGO_ENCODED_RUSTFLAGS, whose
-# separator lets a path hold a space.
 cd "$repo"
 build_dirs
-sep=$'\x1f'
-if [ -z "${CARGO_ENCODED_RUSTFLAGS-}" ] && [ -n "${RUSTFLAGS-}" ]; then
-    read -r -a inherited <<<"$RUSTFLAGS"
-    CARGO_ENCODED_RUSTFLAGS="$(IFS="$sep" && printf '%s' "${inherited[*]}")"
-fi
-# remap <directory> <name>: sources under <directory> are compiled as if they were under <name>.
-remap() {
-    CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$sep}--remap-path-prefix=$1=$2"
-}
-remap "$sysroot" /rustc/sysroot
-remap "$cargo_home" /cargo
-remap "$repo" /arca
-export CARGO_ENCODED_RUSTFLAGS
-unset RUSTFLAGS
+fixed_names
 
 "$zigbuild_dir/cargo-zigbuild" zigbuild --release --locked -p arca --bin arca --target "$RUST_TARGET.$GLIBC_CEILING"
 
