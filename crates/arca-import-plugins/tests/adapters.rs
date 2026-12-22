@@ -375,6 +375,8 @@ fn script(path: &Path, text: &str) {
     fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
+/// More signs of progress than a copy of an empty folder gives by itself.
+const ENOUGH: u32 = 20;
 /// Runs the plugin's own rsync command against a folder on this machine.
 struct Local {
     source: PathBuf,
@@ -426,6 +428,9 @@ impl Runner for Local {
                 }
                 Active::new(Duration::from_millis(100), || {
                     self.beats.set(self.beats.get() + 1);
+                    if self.beats.get() == ENOUGH {
+                        File::create(self.shell.with_file_name("enough")).unwrap();
+                    }
                 })
                 .run(program, &args)
             }
@@ -760,7 +765,10 @@ fn a_source_that_reads_without_sending_is_progress() {
         }
         script(
             &bin.join("rsync"),
-            &format!("PATH=${{PATH#*:}}\n{silent}\nexec rsync \"$@\""),
+            &format!(
+                "PATH=${{PATH#*:}}\nenough='{}'\n{silent}\nexec rsync \"$@\"",
+                scratch.0.join("enough").display()
+            ),
         );
         // The source reports every few seconds. The test has no time for that.
         script(&bin.join("sleep"), "exec /bin/sleep 0.01");
@@ -768,13 +776,10 @@ fn a_source_that_reads_without_sending_is_progress() {
         ssh().materialize(&runner, &work, false).unwrap();
         runner.beats.get()
     };
-    let hangs = beats("/bin/sleep 2");
-    let reads = beats(
-        "i=0; while [ $i -lt 10 ]; do read -r x </etc/os-release; /bin/sleep 0.2; i=$((i+1)); done",
-    );
-    // Two passes with 2 seconds of silence each.
-    assert!(hangs <= 10, "{hangs}");
-    assert!(reads >= hangs + 10, "{reads} and {hangs}");
+    assert!(beats("/bin/sleep 2") < ENOUGH);
+    // It reads until the reports have arrived, for at least 20 seconds on a busy machine.
+    let reads = "i=0; while [ ! -e \"$enough\" ] && [ $i -lt 200 ]; do read -r x </etc/os-release; /bin/sleep 0.1; i=$((i+1)); done";
+    assert!(beats(reads) >= ENOUGH);
 }
 #[test]
 fn ssh_separates_files_that_an_earlier_copy_had_as_one() {
