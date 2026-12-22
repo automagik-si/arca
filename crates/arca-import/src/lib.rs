@@ -284,6 +284,38 @@ pub struct Receipt {
 pub struct Evidence {
     pub ok: bool,
 }
+/// Optional `data` of a plugin's error: the mounts whose data the import would miss.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refusal {
+    pub uncopied_mounts: Vec<String>,
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SHOWN: usize = 8;
+        f.write_str("the source has filesystems that the import does not copy: ")?;
+        for (n, mount) in self.uncopied_mounts.iter().take(SHOWN).enumerate() {
+            // The source chose this text. Keep it short and free of terminal controls.
+            let mount: String = mount.chars().take(256).collect();
+            write!(
+                f,
+                "{}{}",
+                if n > 0 { ", " } else { "" },
+                mount.escape_debug()
+            )?;
+        }
+        match self.uncopied_mounts.len().saturating_sub(SHOWN) {
+            0 => Ok(()),
+            more => write!(f, " and {more} more"),
+        }
+    }
+}
+impl std::error::Error for Refusal {}
+impl From<Refusal> for io::Error {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(io::ErrorKind::InvalidData, refusal)
+    }
+}
 pub fn methods_ok(methods: &[String]) -> bool {
     methods.len() == METHODS.len()
         && methods.iter().map(String::as_str).collect::<BTreeSet<_>>()

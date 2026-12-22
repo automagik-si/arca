@@ -43,9 +43,28 @@ rsync receiver needs permissions to preserve their owners, ACLs and xattrs.
 ```
 
 SSH checks that the mounted data fits the single-root import before copying.
+It accepts mounts that hold no other data: tmpfs, nsfs, snaps, bind mounts of
+an ext or XFS root, and container layers (overlay) whose directories are all on
+the root filesystem. It refuses any other mount and names it, for example a
+second disk, NFS, FUSE or a Docker volume on its own disk.
+
 It takes two rsync passes over the root filesystem with numeric owners,
-hardlinks, ACLs, xattrs and sparse files preserved. It omits pseudo-filesystems
-and builds ext4 offline. Quiesce applications for a consistent final copy.
+hardlinks, ACLs, xattrs and sparse files preserved. It leaves out `/proc`,
+`/sys`, `/dev`, `/run`, `/tmp` and a separate `/boot`, with anything mounted
+below them, and builds ext4 offline.
+
+Before the final `apply`, stop every service on the source that writes data, and
+leave the machine and SSH running. For Docker, run
+`systemctl stop docker.socket docker containerd`. This stops the containers too,
+unless `live-restore` is on. In that case stop the containers first. The plugin
+stops nothing and takes no snapshot. Its second pass follows the first at once,
+so files that change during it, such as a database in `/var/lib/docker/volumes`,
+can arrive damaged without an error.
+
+A later apply of the same source can reuse an earlier copy, also with a new
+plan. To copy again, first remove the import directory of the earlier apply.
+A rehearsal and a cutover have separate directories.
+
 The image tools are e2fsprogs and sfdisk, plus qemu-img for qcow2. No pass
 mounts a guest disk on the host.
 
@@ -85,7 +104,9 @@ following symlinks. It checks ownership, modes and the digest, and executes a
 sealed snapshot of the verified bytes. Its environment contains a fixed system
 PATH and the C locale. Send one UTF-8 JSON-RPC 2.0 message per line. Echo the
 integer request ID. Frames including the newline are limited to 2 MiB. Send
-protocol data on stdout. Diagnostics and raw error payloads are discarded.
+protocol data on stdout. Diagnostics and raw error payloads are discarded. One
+error detail is shown to the operator: `"data":{"uncopied_mounts":["/data (ext4)"]}`
+lists the filesystems that the import would miss.
 
 | Method | Parameters | Result |
 | --- | --- | --- |

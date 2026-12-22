@@ -1,5 +1,5 @@
 //! Newline-delimited arca.import/v1 calls.
-use crate::{FRAME, discovery::Verified, invalid};
+use crate::{FRAME, Refusal, discovery::Verified, invalid};
 use arca_plugin_host::rpc::{self, Policy, Reply};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -24,9 +24,13 @@ impl Session {
     ) -> io::Result<T> {
         match self.0.call(method, params, deadline(method)).await? {
             Reply::Result(value) => Ok(value),
-            Reply::Error { .. } => Err(invalid(
-                "plugin refused request or returned an invalid response",
-            )),
+            Reply::Error { data, .. } => Err(data
+                .and_then(|data| serde_json::from_value::<Refusal>(data).ok())
+                .filter(|refusal| !refusal.uncopied_mounts.is_empty())
+                .map_or_else(
+                    || invalid("plugin refused request or returned an invalid response"),
+                    Into::into,
+                )),
         }
     }
 }

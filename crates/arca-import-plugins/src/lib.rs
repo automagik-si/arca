@@ -256,10 +256,15 @@ pub fn serve<A: Adapter + serde::de::DeserializeOwned>(name: &str) -> io::Result
             Err(invalid("invalid request"))
         };
         // No command output, source descriptor, or arbitrary error string crosses the wire.
+        // A refusal names the mounts it is about.
         let reply = match result {
             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-            Err(_) => {
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"source operation failed"}})
+            Err(e) => {
+                let mut error = json!({"code":-32000,"message":"source operation failed"});
+                if let Some(refusal) = e.get_ref().and_then(|e| e.downcast_ref::<wire::Refusal>()) {
+                    error["data"] = serde_json::to_value(refusal)?;
+                }
+                json!({"jsonrpc":"2.0","id":id,"error":error})
             }
         };
         let bytes = serde_json::to_vec(&reply)?;
