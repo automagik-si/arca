@@ -3,7 +3,7 @@
 
 use super::workload_handlers::{INCUS_CREATE_ONLY, base, caller_allowed, gate, put};
 use super::*;
-use crate::gpu_services::{GpuServices, Ready, Started, Turn, Why};
+use crate::gpu_services::{GpuServices, Ready, Started, Turn, not_started};
 use crate::service::{self, Runtime, ServiceConfig, TemplateContent};
 
 /// What every owner's card and every status of a GPU service says.
@@ -173,13 +173,7 @@ fn missing_secrets(cfg: &NodeConfig, record: &ServiceConfig) -> Vec<String> {
         .collect()
 }
 
-/// Whether the caller may read the service's log, and so the lines of it that a reason holds.
-fn reads_logs(record: &ServiceConfig, caller: &Caller) -> bool {
-    caller_allowed("service_logs", &json!({"name": record.name}), caller).is_ok()
-}
-
-/// How a service is. `logs` is whether the reader may read its log.
-fn view(node: &GpuServices, record: &ServiceConfig, logs: bool) -> Value {
+fn view(node: &GpuServices, record: &ServiceConfig) -> Value {
     let seen = node.seen(record);
     let mut view = service::view(record, None);
     view["state"] = json!(seen.state);
@@ -197,13 +191,13 @@ fn view(node: &GpuServices, record: &ServiceConfig, logs: bool) -> Value {
         "coldStartOnly": true,
     });
     if let Some(why) = seen.why {
-        view["stoppedBecause"] = json!(why.told(logs));
+        view["stoppedBecause"] = json!(why);
     }
     view
 }
 
-fn observed(node: &GpuServices, record: &ServiceConfig, caller: &Caller) -> Value {
-    let mut view = view(node, record, reads_logs(record, caller));
+fn observed(node: &GpuServices, record: &ServiceConfig) -> Value {
+    let mut view = view(node, record);
     view["id"] = json!(record.id);
     view["uuid"] = Value::Null;
     view["createdAt"] = json!(iso_utc(record.created));
@@ -324,7 +318,7 @@ pub(crate) fn power(
     let ready = node.prepare(&record).map_err(|why| {
         // A restart of one that runs changed nothing.
         if action == ActionKind::InstanceStart || node.runs(&record) == Ok(false) {
-            node.start_failed(&record, why.clone().into());
+            node.start_failed(&record, &why);
         }
         service_refused(why)
     })?;
@@ -336,9 +330,7 @@ pub(crate) fn power(
         })?;
     }
     let started = launch(kernel, &node, &mut turn, &mut record, &ready, now)?;
-    // Whoever reads the answer of an approved restart, and the journal that keeps it, may not be one who reads logs.
-    let logs = action == ActionKind::InstanceStart && reads_logs(&record, caller);
-    let started = started.map_err(|why| service_refused(why.told(logs)))?;
+    let started = started.map_err(service_refused)?;
     Ok(Some(answer(&record, true, started_words(&started))))
 }
 
@@ -352,7 +344,7 @@ fn launch(
     record: &mut ServiceConfig,
     ready: &Ready,
     now: u64,
-) -> Result<Result<Started, Why>, CallError> {
+) -> Result<Result<Started, String>, CallError> {
     let meant_to_run = std::mem::replace(&mut record.start, true);
     // Until this is over, whatever ends it early leaves something to look at.
     turn.unsettled = true;
@@ -360,12 +352,12 @@ fn launch(
     let started = node.launch(record, ready);
     match &started {
         Ok(_) => node.forget_why(record),
-        Err(why) => node.start_failed(record, why.clone()),
+        Err(why) => node.start_failed(record, why),
     }
     match started {
-        Err(why) if meant_to_run => Ok(Err(
-            why.and("It is still meant to run: Arca tries again by itself until instance_stop")
-        )),
+        Err(why) if meant_to_run => Ok(Err(format!(
+            "{why}. It is still meant to run: Arca tries again by itself until instance_stop"
+        ))),
         Err(why) => {
             record.start = false;
             save(kernel, record, now)?;
@@ -437,7 +429,7 @@ impl ServiceHandler {
             rows.extend(
                 records(&entries)
                     .iter()
-                    .map(|record| observed(&node, record, caller)),
+                    .map(|record| observed(&node, record)),
             );
             rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             return Ok(Some(answer));
@@ -450,7 +442,7 @@ impl ServiceHandler {
             service_refused("this service needs the node's GPU services, which gpuServices in its config sets up")
         })?;
         let answer = match self.verb {
-            "service_status" => observed(&node, &seen, caller),
+            "service_status" => observed(&node, &seen),
             "service_logs" => {
                 let lines = args["lines"].as_u64().unwrap_or(50).min(1000) as u32;
                 let text = node.logs(&seen, lines).map_err(service_refused)?;
@@ -577,15 +569,14 @@ impl ServiceHandler {
             let started = match node.prepare(&record) {
                 Ok(ready) => launch(&self.kernel, node, &mut turn, &mut record, &ready, now)?,
                 Err(why) => {
-                    node.start_failed(&record, why.clone().into());
-                    Err(why.into())
+                    node.start_failed(&record, &why);
+                    Err(why)
                 }
             };
-            // The answer goes to whoever used the approval, who may not be one who reads logs.
-            started.err().map(|why| why.not_started().told(false))
+            started.err().map(|why| not_started(&why))
         };
         drop(turn);
-        let mut view = view(node, &record, false);
+        let mut view = view(node, &record);
         if let Some(why) = stopped_because {
             view["stoppedBecause"] = json!(why.chars().take(4096).collect::<String>());
         }

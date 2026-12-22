@@ -137,78 +137,17 @@ fn failure(unit: &Status) -> String {
 /// The most characters of a reason that a status shows.
 const WHY_MAX: usize = 4096;
 
-/// Why a start or a removal failed. The program's own last lines are apart: only who may read its log gets them.
-#[derive(Debug, Clone)]
-pub(crate) struct Why {
-    said: String,
-    lines: Option<String>,
+/// What the owner reads of a start that failed.
+pub(crate) fn not_started(why: &str) -> String {
+    format!("it did not start: {why}")
 }
 
-impl From<String> for Why {
-    fn from(said: String) -> Self {
-        Self { said, lines: None }
-    }
-}
-
-/// All of it, for Arca's own log.
-impl std::fmt::Display for Why {
-    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        to.write_str(&self.said)?;
-        match &self.lines {
-            Some(lines) => write!(to, ". Its last lines: {lines}"),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Why {
-    /// What the owner reads of a start that failed.
-    pub(crate) fn not_started(self) -> Self {
-        Self {
-            said: format!("it did not start: {}", self.said),
-            ..self
-        }
-    }
-
-    /// What the owner reads of a removal that did not finish. The approval is spent, so nothing goes on by itself.
-    fn removal(why: Option<&str>) -> Self {
-        // Whatever the reason's length, what to do about it is not cut away.
-        let why =
-            why.map(|why| format!(" ({})", why.chars().take(WHY_MAX - 200).collect::<String>()));
-        let why = why.unwrap_or_default();
-        format!("its removal did not finish{why}: approve service_remove again").into()
-    }
-
-    /// The same, with one more sentence before the program's lines.
-    pub(crate) fn and(self, more: &str) -> Self {
-        Self {
-            said: format!("{}. {more}", self.said),
-            ..self
-        }
-    }
-
-    /// What an answer says of it, with the program's lines if its reader may read the log (`logs`). The last line is the
-    /// one that matters, so long ones lose their beginning.
-    pub(crate) fn told(&self, logs: bool) -> String {
-        let said = self.said.chars().take(WHY_MAX);
-        match &self.lines {
-            None => said.collect(),
-            Some(_) if !logs => format!("{}. Its log says more: see service_logs", self.said),
-            Some(lines) => {
-                let mut told = format!("{}. Its last lines: ", self.said);
-                let room = WHY_MAX.saturating_sub(told.chars().count());
-                let cut = lines.chars().count().saturating_sub(room);
-                told.extend(lines.chars().skip(cut));
-                told
-            }
-        }
-    }
-}
-
-/// What the last start or removal of a service left when it failed.
-struct Failure {
-    removal: bool,
-    why: Why,
+/// What the owner reads of a removal that did not finish. The approval is spent, so nothing goes on by itself.
+fn removal_failed(why: Option<&str>) -> String {
+    // Whatever the reason's length, what to do about it is not cut away.
+    let why = why.map(|why| why.chars().take(WHY_MAX - 200).collect::<String>());
+    let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
+    format!("its removal did not finish{why}: approve service_remove again")
 }
 
 /// What a service is doing, in the words its status shows.
@@ -217,7 +156,7 @@ pub(crate) struct Seen {
     pub note: Option<String>,
     pub cards: Vec<Card>,
     /// Why it does not run or is still there, when a start or a removal of it failed.
-    pub why: Option<Why>,
+    pub why: Option<String>,
 }
 
 /// A start that did not fail.
@@ -427,7 +366,7 @@ pub(crate) struct GpuServices {
     /// Told when a change is over.
     changed: Condvar,
     /// Why a service does not run, or is still there, since its last start or removal failed.
-    failed: Mutex<BTreeMap<String, Failure>>,
+    failed: Mutex<BTreeMap<String, String>>,
     /// Held by the one image that is being fetched: each may take a third of what the disk can spare.
     fetching: Mutex<()>,
     /// Whether something may not be as recorded, so that it has to be looked at again.
@@ -583,22 +522,23 @@ impl GpuServices {
 
     /// Keeps why a start failed, for the status and Arca's log: whoever asked may have stopped waiting long before it
     /// ended.
-    pub(crate) fn start_failed(&self, config: &ServiceConfig, why: Why) {
-        let why = why.not_started();
+    pub(crate) fn start_failed(&self, config: &ServiceConfig, why: &str) {
+        let why = not_started(why);
         eprintln!("arca: GPU service {}: {why}", config.name);
-        self.keep_why(config, false, why);
+        self.keep_why(config, &why);
     }
 
     /// The same for a removal.
     pub(crate) fn removal_failed(&self, config: &ServiceConfig, why: &str) {
-        let why = Why::removal(Some(why));
+        let why = removal_failed(Some(why));
         eprintln!("arca: GPU service {}: {why}", config.name);
-        self.keep_why(config, true, why);
+        self.keep_why(config, &why);
     }
 
-    fn keep_why(&self, config: &ServiceConfig, removal: bool, why: Why) {
+    fn keep_why(&self, config: &ServiceConfig, why: &str) {
+        let why = why.chars().take(WHY_MAX).collect();
         let mut failed = self.failed.lock().expect("GPU service failures");
-        failed.insert(config.entry_id(), Failure { removal, why });
+        failed.insert(config.entry_id(), why);
     }
 
     /// Forgets what an earlier start or removal left.
@@ -609,7 +549,7 @@ impl GpuServices {
 
     /// Why a service is as it is, when nobody changes it now. A failed start is told of one that does not run (`rests`).
     /// A removal that did not finish is told whatever the program does, also while the node tries to stop it.
-    fn why(&self, config: &ServiceConfig, rests: bool) -> Option<Why> {
+    fn why(&self, config: &ServiceConfig, rests: bool) -> Option<String> {
         let changing = self.changing.lock().expect("GPU service turns");
         let change = changing.get(&config.entry_id());
         if change.is_some_and(|change| !(config.removing && change.settling)) {
@@ -617,12 +557,9 @@ impl GpuServices {
         }
         drop(changing);
         let failed = self.failed.lock().expect("GPU service failures");
-        let kept = failed
-            .get(&config.entry_id())
-            .filter(|kept| kept.removal == config.removing)
-            .map(|kept| kept.why.clone());
+        let kept = failed.get(&config.entry_id()).cloned();
         if config.removing {
-            kept.or_else(|| Some(Why::removal(None)))
+            kept.or_else(|| Some(removal_failed(None)))
         } else {
             kept.filter(|_| rests)
         }
@@ -1018,8 +955,8 @@ impl GpuServices {
     }
 
     /// Starts a service that is ready and stopped, whose turn the caller holds, and waits until it answers. A service
-    /// whose program ends is stopped again and its last lines are beside the reason.
-    pub(crate) fn launch(&self, config: &ServiceConfig, ready: &Ready) -> Result<Started, Why> {
+    /// whose program ends is stopped again.
+    pub(crate) fn launch(&self, config: &ServiceConfig, ready: &Ready) -> Result<Started, String> {
         self.go_on(config)?;
         self.busy_with(config, "its program is being started");
         let (pool, name) = self.named(config)?;
@@ -1054,25 +991,21 @@ impl GpuServices {
     }
 
     /// Starts a service that does not run and is recorded as one that should.
-    fn start(&self, config: &ServiceConfig) -> Result<Started, Why> {
+    fn start(&self, config: &ServiceConfig) -> Result<Started, String> {
         self.could_start(Self::asked(config)?.nvidia)?;
         let ready = self.prepare(config)?;
         self.launch(config, &ready)
     }
 
-    fn wait(&self, config: &ServiceConfig) -> Result<Started, Why> {
+    fn wait(&self, config: &ServiceConfig) -> Result<Started, String> {
         let until = Instant::now() + self.edges.boot;
         loop {
             std::thread::sleep(self.edges.pace);
             self.go_on(config)?;
             let unit = self.status(config)?;
             if unit.state != UnitState::Running || unit.restarts > 0 {
-                let lines = self.logs(config, 20).unwrap_or_default();
-                let lines = self.redacted(config, &lines).trim_end().to_string();
-                return Err(Why {
-                    said: failure(&unit),
-                    lines: Some(lines).filter(|lines| !lines.is_empty()),
-                });
+                // Not what the program wrote: the reason also reaches who may not read its log.
+                return Err(format!("{}: see service_logs", failure(&unit)));
             }
             if self.answers(config) {
                 return Ok(Started::Healthy);
@@ -1293,7 +1226,7 @@ impl GpuServices {
                 match (live(&unit), record.start && !record.removing) {
                     (true, wished) if !wished || ending => self.stop(record).inspect_err(|why| {
                         if record.removing {
-                            self.keep_why(record, true, Why::removal(Some(why)));
+                            self.keep_why(record, &removal_failed(Some(why)));
                         }
                     }),
                     (false, true) if !off => match self.start(record) {
@@ -1302,8 +1235,8 @@ impl GpuServices {
                             Ok(())
                         }
                         Err(why) => {
-                            self.keep_why(record, false, why.clone().not_started());
-                            Err(why.to_string())
+                            self.keep_why(record, &not_started(&why));
+                            Err(why)
                         }
                     },
                     (true, true) if unit.state == UnitState::Running => {

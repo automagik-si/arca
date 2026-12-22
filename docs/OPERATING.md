@@ -9619,9 +9619,8 @@ memory limit. A key a GPU service cannot honour is refused, not ignored.
 `service_create`, `service_status`, `service_logs`, `service_secret_set`, `service_remove`, `service_list`,
 `instance_start`, `instance_stop` and `instance_restart` work as for other services. A start waits three minutes for the
 health check. A program that still loads after that is left running and its state is `starting`. A program that ends is
-stopped, and the reason has its exit code or signal, and its last lines without its secrets. Only a caller who may use
-`service_logs` gets the lines. The answer of an approved action has none: ask `service_status` or `service_logs`. A stop
-asks the program to end and kills it after 30 seconds.
+stopped, and the refusal has its exit code or signal. What it wrote is in `service_logs`, without its secrets. A stop asks
+the program to end and kills it after 30 seconds.
 
 A start is refused, with every reason, when the node has no card, no CDI spec, no hook or no usable `crun`, or when the
 cards are taken. While root's setting is off, that is the only reason it gives. If `nvidia-smi` cannot say who uses the

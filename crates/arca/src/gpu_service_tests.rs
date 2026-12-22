@@ -592,17 +592,12 @@ impl Rig {
     }
 
     /// What the status gives as the reason, which the list gives as well.
-    fn why_as(&self, caller: &Caller) -> Option<String> {
-        let status = self.call_as(caller, "service_status", json!({"name": "llm"}));
-        let status = status.unwrap();
-        let list = self.call_as(caller, "service_list", json!({})).unwrap();
+    fn why(&self) -> Option<String> {
+        let status = self.call("service_status", json!({"name": "llm"})).unwrap();
+        let list = self.call("service_list", json!({})).unwrap();
         let listed = &list["services"][0]["stoppedBecause"];
         assert_eq!(listed, &status["stoppedBecause"]);
         status["stoppedBecause"].as_str().map(String::from)
-    }
-
-    fn why(&self) -> Option<String> {
-        self.why_as(&operator())
     }
 
     /// The one unit there is becomes `state`, or is gone.
@@ -984,7 +979,8 @@ async fn a_program_that_ends_is_stopped_and_its_last_words_are_told_without_secr
         message.contains("ended with 3") && message.contains("service_logs"),
         "{message}"
     );
-    let words = rig.why().unwrap();
+    let logs = rig.call("service_logs", json!({"name": "llm"})).unwrap();
+    let words = logs["lines"].to_string();
     assert!(words.contains("no model for"), "{words}");
     assert!(!message.contains(TOKEN) && !words.contains(TOKEN));
     assert_eq!(
@@ -1218,57 +1214,123 @@ async fn a_removal_that_fails_at_its_last_steps_is_not_hidden_by_an_old_start() 
     assert!(rig.records().is_empty());
 }
 
-/// A reason holds lines of the program's log only for a caller who may ask for the log itself.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reason_has_the_last_log_lines_only_for_who_may_read_the_log() {
-    const LAST: &str = "RuntimeError: CUDA out of memory";
+/// What a program wrote is for `service_logs` alone. A linked node asks with a token of its own, so its answer reaches
+/// callers this node does not know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_answer_but_the_log_has_what_the_program_wrote() {
+    use arca_mcp::{Server, TokenStore, mint_with_tools, serve_unix};
+    use std::io::{Read as _, Write as _};
+    const MARK: &str = "RuntimeError: CUDA out of memory";
     let rig = rig();
     rig.template(&plain("llm", 'c'));
     rig.put("becomes", "failed");
-    rig.put("log", &format!("{}\n{LAST}\n", "x".repeat(6000)));
-    let without = |said: &str| {
-        assert!(
-            said.contains("its program ended with 3")
-                && said.contains("service_logs")
-                && !said.contains("xxx")
-                && !said.contains(LAST),
-            "{said}"
-        );
-    };
-    let mut limited = operator();
-    let tools = ["service_status", "service_list", "instance_start"];
-    limited.tools = Some(tools.map(String::from).into());
-    let mut viewer = operator();
-    viewer.scope = Scope::Viewer;
-
-    // Whoever reads the answer of an approved action, or the journal, may not be one who reads logs.
+    rig.put("log", &format!("{MARK}\n"));
+    let why = "it did not start: its program ended with 3: see service_logs";
     let created = rig
         .approved("service_create", json!({"name": "llm", "template": "llm"}))
         .unwrap();
-    without(created["stoppedBecause"].as_str().unwrap());
-    without(&refusal(rig.approved("instance_restart", start_args())));
-    without(&refusal(rig.call_as(
-        &limited,
-        "instance_start",
-        start_args(),
-    )));
-    without(&rig.why_as(&limited).unwrap());
-
-    // The last line is the one that matters, so a long log loses its beginning.
-    for caller in [operator(), viewer] {
-        let said = rig.why_as(&caller).unwrap();
-        assert!(
-            said.starts_with("it did not start: its program ended with 3. Its last lines: x")
-                && said.ends_with(LAST),
-            "{said}"
-        );
-        assert_eq!(said.chars().count(), 4096);
+    assert_eq!(created["stoppedBecause"], why);
+    assert_eq!(rig.why().as_deref(), Some(why));
+    for refused in [
+        rig.call("instance_start", start_args()),
+        rig.approved("instance_restart", start_args()),
+    ] {
+        let refused = refusal(refused);
+        assert!(refused.contains("ended with 3"), "{refused}");
+        assert!(!refused.contains(MARK), "{refused}");
     }
-    assert!(refusal(rig.call("instance_start", start_args())).ends_with(LAST));
+
+    // Two doors to the node: its own, and that of a node it is linked to, whose token may read the log.
+    let private = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    let at = rig.scratch.0.join("doors");
+    private(&at);
+    let write = |name: &str, text: &str, mode: u32| {
+        let path = at.join(name);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+    let mint = |tools: &[&str]| {
+        let tools: Vec<_> = tools.iter().map(|tool| tool.to_string()).collect();
+        mint_with_tools(Scope::Viewer, Some(&tools))
+    };
+    let (link, link_hash) = mint(&["service_list", "service_status", "service_logs"]);
+    let (asks, asks_hash) = mint(&["service_list", "service_status"]);
+    let door = |name: &str| {
+        private(&at.join(name));
+        write(&format!("{name}/link.hash"), &link_hash, 0o400);
+        write(&format!("{name}/asks.hash"), &asks_hash, 0o400);
+        let tokens = TokenStore::load(&at.join(name)).unwrap();
+        let mut server = Server::new(arca_api::verbs(), tokens);
+        for (verb, handler) in &rig.handlers {
+            if ["service_list", "service_status", "service_logs"].contains(verb) {
+                server = server.handle(*verb, handler.clone());
+            }
+        }
+        server
+    };
+    let (near, far) = (at.join("near.sock"), at.join("far.sock"));
+    let linked = crate::linked::LinkedNodes {
+        hosts: vec![crate::config::LinkedHost {
+            name: "beta".into(),
+            socket: far.clone(),
+            token_file: write("link.secret", &format!("{link}\n"), 0o600),
+            incus_socket: None,
+            ceph: None,
+        }],
+    };
+    for (door, socket) in [
+        (door("far").router(), far.clone()),
+        (
+            door("near").linked_nodes(Arc::new(linked)).router(),
+            near.clone(),
+        ),
+    ] {
+        tokio::spawn(async move { serve_unix(door, &socket).await });
+    }
+    wait_for(|| near.exists() && far.exists());
+    let ask = |socket: &Path, token: &str, verb: &str, args: Value| {
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": verb, "arguments": args}})
+        .to_string();
+        tokio::task::block_in_place(|| {
+            let mut door = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            door.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(
+                door,
+                "POST /mcp HTTP/1.1\r\nHost: arca\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut answer = String::new();
+            door.read_to_string(&mut answer).unwrap();
+            answer
+        })
+    };
+    for (socket, verb, args) in [
+        (&far, "service_status", json!({"name": "llm"})),
+        (&far, "service_list", json!({})),
+        (
+            &near,
+            "service_status",
+            json!({"name": "llm", "node": "beta"}),
+        ),
+        (&near, "service_list", json!({"node": "beta"})),
+    ] {
+        for token in [&asks, &link] {
+            let answer = ask(socket, token, verb, args.clone());
+            assert!(answer.contains(why) && !answer.contains(MARK), "{answer}");
+        }
+    }
+    // The mark is there to be found.
+    let args = json!({"name": "llm", "node": "beta"});
+    assert!(ask(&near, &link, "service_logs", args.clone()).contains(MARK));
+    assert!(ask(&near, &asks, "service_logs", args).starts_with("HTTP/1.1 403"));
 
     rig.put("result", "signal");
     rig.call("instance_start", start_args()).unwrap_err();
-    let said = rig.why_as(&limited).unwrap();
+    let said = rig.why().unwrap();
     assert!(said.contains("signal 3 ended its program"), "{said}");
 }
 
@@ -1469,7 +1531,6 @@ async fn an_approved_stop_or_removal_ends_a_fetch_a_copy_and_a_start() {
     let ready = tokio::task::block_in_place(|| rig.node.prepare(&record)).unwrap();
     rig.node.cancel_of(&record).cancel();
     let ended = tokio::task::block_in_place(|| rig.node.launch(&record, &ready).err().unwrap());
-    let ended = ended.to_string();
     assert!(ended.contains("ended it"), "{ended}");
     assert!(!rig.asked().contains(&"gpu start".to_string()));
     drop(turn);
