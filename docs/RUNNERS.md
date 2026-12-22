@@ -678,7 +678,7 @@ on this launcher are measured after the merge, on a node with the GitHub connect
 
 ### Install or update the root helper
 
-Every release has the helper as `arca-fc-helper-<version>-linux-x86_64`, one static program, with its checksum in
+A release has the helper as `arca-fc-helper-<version>-linux-x86_64`, one static program, with its checksum in
 `SHA256SUMS`. There is none for aarch64, where Arca runs no Firecracker. Only root installs it, and only when asked:
 Arca's updater and a normal run of `install.sh` leave it alone. So after an upgrade of Arca, do this on each host that has
 the helper:
@@ -713,7 +713,7 @@ alone: `/etc/arca/firecracker.json` and the sudo rule for Arca's user are yours 
 
 At its start, Arca writes a line in its log for each helper of its config that is of an older release, with this command. An
 upgrade with `install.sh` says so too. A helper that is older may still do all that is asked of it; the line says only that it
-is not this release's. A release whose `SHA256SUMS` does not list the helper has none to download (0.151.0 and older): build it
+is not this release's. A release whose `SHA256SUMS` does not list the helper is from before this, and has none to download: build it
 at that release's tag with `cargo build --release --locked --target x86_64-unknown-linux-musl -p arca-fc-helper`.
 
 ## Size, budget and warm runners

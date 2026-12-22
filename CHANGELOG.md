@@ -4,6 +4,15 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **A release now has the root helper of Firecracker microVMs**, `arca-fc-helper-<version>-linux-x86_64`, with its checksum in
+  `SHA256SUMS`. Until now you had to build it yourself, and hosts kept an old one after an upgrade. On a host that has the
+  helper, download the `install.sh` of the release you run and type `sudo sh install.sh --fc-helper`. It checks the file, keeps
+  the old helper as `arca-fc-helper.previous`, and prints the command that goes back. No microVM stops.
+  - Nothing else replaces the helper: neither Arca's updater nor a normal run of `install.sh`.
+  - Arca says in its log at start, and `install.sh` after an upgrade, when the helper is not the release's.
+  - `arca-fc-helper --version` says which release it is from.
+  [Install or update the root helper](docs/RUNNERS.md#install-or-update-the-root-helper) has the details.
+
 ## 0.152.0 (2026-12-22)
 
 - **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
@@ -28,14 +37,6 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - Install the new `arca`, the new plugin and its manifest, and make a new plan. Make it while everything on the source still
   runs: Docker unmounts a volume that has its own disk when it stops, and Arca does not see the disk then.
   [Import a Linux VM](docs/IMPORT-PLUGINS.md) has the steps.
-- **A release now has the root helper of Firecracker microVMs**, `arca-fc-helper-<version>-linux-x86_64`, with its checksum in
-  `SHA256SUMS`. Until now you had to build it yourself, and hosts kept an old one after an upgrade. On a host that has the
-  helper, download the `install.sh` of the release you run and type `sudo sh install.sh --fc-helper`. It checks the file, keeps
-  the old helper as `arca-fc-helper.previous`, and prints the command that goes back. No microVM stops.
-  - Nothing else replaces the helper: neither Arca's updater nor a normal run of `install.sh`.
-  - Arca says in its log at start, and `install.sh` after an upgrade, when the helper is not the release's.
-  - `arca-fc-helper --version` says which release it is from.
-  [Install or update the root helper](docs/RUNNERS.md#install-or-update-the-root-helper) has the details.
 
 - fix(import): copy Docker machines over SSH, and never deliver an old copy (#615)
 
