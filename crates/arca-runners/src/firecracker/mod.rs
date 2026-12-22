@@ -9,7 +9,7 @@ use arca_fc_agent::Start;
 use arca_mvm_engine::{Engine, PoolSettings};
 
 pub use arca_mvm_engine::{
-    BOOT_ARGS, BOOT_WAIT, GUEST_CID, MACHINE_ENDED, READY_WAIT, SNAPSHOT_WAIT, Waits, api,
+    BOOT_ARGS, BOOT_WAIT, GUEST_CID, MACHINE_ENDED, Place, READY_WAIT, SNAPSHOT_WAIT, Waits, api,
     boot_digest, cold_boot, cold_boot_with, helper, with_log,
 };
 
@@ -38,6 +38,19 @@ impl FirecrackerLauncher {
         classes: &[(u32, u64)],
         waits: Waits,
     ) -> Result<Self, LaunchError> {
+        Self::with_kept(helper, pool, config, classes, waits, &[])
+    }
+
+    /// As [`Self::with_waits`], but the jails in `kept`, those of the jobs an earlier run of the daemon left, go on
+    /// running, each in its slot. Every other jail of the pool is ended ([`Engine::with_kept`]).
+    pub fn with_kept(
+        helper: Box<dyn helper::Helper>,
+        pool: &str,
+        config: &FirecrackerConfig,
+        classes: &[(u32, u64)],
+        waits: Waits,
+        kept: &[(String, Place)],
+    ) -> Result<Self, LaunchError> {
         let settings = PoolSettings {
             uid_range: config.uid_range,
             kernel: &config.kernel,
@@ -45,7 +58,7 @@ impl FirecrackerLauncher {
             subnet: &config.subnet,
             dns: &config.dns,
         };
-        Engine::with_waits(helper, pool, &settings, classes, waits).map(Self)
+        Engine::with_kept(helper, pool, &settings, classes, waits, kept).map(Self)
     }
 
     pub fn wait_classes(&self, timeout: Duration) -> bool {
@@ -57,6 +70,7 @@ impl FirecrackerLauncher {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl Launcher for FirecrackerLauncher {
     fn kind(&self) -> Option<&'static str> {
         Some("firecracker")
@@ -110,6 +124,18 @@ impl Launcher for FirecrackerLauncher {
 
     fn existing(&self) -> Result<Vec<String>, LaunchError> {
         self.0.existing()
+    }
+
+    fn place(&self, name: &str) -> Option<Place> {
+        self.0.place(name)
+    }
+
+    fn memory_used_mib(&self, name: &str) -> Option<u64> {
+        self.0.memory_used_mib(name)
+    }
+
+    fn disk_free_mib(&self) -> Option<u64> {
+        self.0.store_free_mib()
     }
 }
 

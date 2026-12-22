@@ -12,6 +12,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use crate::launcher::{LaunchError, Launcher, MachineSpec, RunnerStart};
+use crate::launcher::{LaunchError, Launcher, MachineSpec, Place, RunnerStart};
 use crate::secret::Secret;
 use crate::time::{format_rfc3339, now_ms};
 
@@ -1177,6 +1178,7 @@ struct FakeMachine {
     runner: Option<String>,
     ready_reads: u32,
     exit: Option<i64>,
+    slot: u32,
 }
 
 #[derive(Debug, Default)]
@@ -1194,6 +1196,12 @@ struct Machines {
     refuse_with: Option<i64>,
     destroyed_while_registered: Vec<String>,
     unready: BTreeSet<(u32, u64)>,
+    no_take_up: bool,
+    records: Option<PathBuf>,
+    records_at_start: Vec<(String, Option<String>)>,
+    watch_at_once: bool,
+    watches: u64,
+    place_delay: Duration,
 }
 
 /// The fake launcher. Its machines run the fake GitHub's jobs.
@@ -1258,6 +1266,41 @@ impl FakeLauncher {
     /// would refuse: it never comes online and exits at once with `code`. `None` ends it.
     pub fn refuse_configurations(&self, code: Option<i64>) {
         self.lock().refuse_with = code;
+    }
+
+    /// Answers [`Launcher::place`] with none, as a launcher that cannot take machines up does.
+    pub fn cannot_take_up(&self) {
+        self.lock().no_take_up = true;
+    }
+
+    /// Each [`Launcher::place`] from now on takes this long, as on a busy host.
+    pub fn slow_places(&self, delay: Duration) {
+        self.lock().place_delay = delay;
+    }
+
+    /// From now on, each runner start first reads the machine's record in the pool folder `dir`.
+    pub fn read_records_in(&self, dir: PathBuf) {
+        self.lock().records = Some(dir);
+    }
+
+    /// Each runner start since [`Self::read_records_in`]: the machine, and its record's text as it was then.
+    pub fn records_at_start(&self) -> Vec<(String, Option<String>)> {
+        self.lock().records_at_start.clone()
+    }
+
+    /// A machine that is gone with no destroy, as after a reboot of the host.
+    pub fn lose_machine(&self, name: &str) {
+        self.lock().live.remove(name);
+    }
+
+    /// Reads of a runner answer at once, as a guest that never got a start does.
+    pub fn answer_watches_at_once(&self) {
+        self.lock().watch_at_once = true;
+    }
+
+    /// How many times a runner was read.
+    pub fn watches(&self) -> u64 {
+        self.lock().watches
     }
 
     /// The machines destroyed while GitHub still listed their runner.
@@ -1342,10 +1385,12 @@ impl Launcher for FakeLauncher {
         } else {
             BTreeSet::new()
         };
+        let slot = u32::try_from(machines.created.len()).unwrap_or(u32::MAX);
         machines.live.insert(
             spec.name.clone(),
             FakeMachine {
                 disk,
+                slot,
                 ..FakeMachine::default()
             },
         );
@@ -1373,6 +1418,11 @@ impl Launcher for FakeLauncher {
     ) -> Result<(), LaunchError> {
         {
             let mut machines = self.lock();
+            if let Some(dir) = &machines.records {
+                let file = dir.join("machines").join(format!("{name}.json"));
+                let record = std::fs::read_to_string(file).ok();
+                machines.records_at_start.push((name.to_string(), record));
+            }
             let refuse = machines.refuse_with;
             let machine = machines
                 .live
@@ -1397,6 +1447,7 @@ impl Launcher for FakeLauncher {
         let until = Instant::now() + wait.min(Duration::from_millis(200));
         {
             let mut machines = self.lock();
+            machines.watches += 1;
             if machines.fail_watches > 0 {
                 machines.fail_watches -= 1;
                 return Err(LaunchError("the fake read failed".to_string()));
@@ -1409,7 +1460,7 @@ impl Launcher for FakeLauncher {
             if let Some(code) = self.step(name) {
                 return Ok(Some(code));
             }
-            if Instant::now() >= until {
+            if self.lock().watch_at_once || Instant::now() >= until {
                 return Ok(None);
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1449,5 +1500,16 @@ impl Launcher for FakeLauncher {
 
     fn existing(&self) -> Result<Vec<String>, LaunchError> {
         Ok(self.lock().live.keys().cloned().collect())
+    }
+
+    fn place(&self, name: &str) -> Option<Place> {
+        let delay = self.lock().place_delay;
+        std::thread::sleep(delay);
+        let machines = self.lock();
+        let machine = machines.live.get(name)?;
+        (!machines.no_take_up).then(|| Place {
+            slot: machine.slot,
+            root: PathBuf::from("/srv/acme/machines").join(name).join("root"),
+        })
     }
 }

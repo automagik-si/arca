@@ -2,7 +2,8 @@
 //!
 //! It finds or makes the class's scale set, opens a message session, hands the session's statistics to the pool, then
 //! polls the queue: each message's offered jobs are acquired first (so GitHub assigns them as early as possible), the
-//! message is handed to the pool, and only then acknowledged. An expired queue token refreshes the session. Any other
+//! message is handed to the pool, the jobs it says started are put on their machines' records, and only then is it
+//! acknowledged. An expired queue token refreshes the session. Any other
 //! failure closes the session and starts over after a pause that grows with each failure; a credential failure is put on
 //! the sign-in board, which Arca's alerts read.
 //!
@@ -184,6 +185,8 @@ async fn poll<A: Access, L: Launcher>(
                         }
                     }
                     pool.message(class, &message);
+                    // On disk before GitHub is told the message was taken: it is not sent again.
+                    pool.keep_jobs(&message).await;
                     match client.delete_message(session, message.message_id).await {
                         Err(ApiError::QueueTokenExpired) => {
                             refresh(pool, scale_set, session).await?;
