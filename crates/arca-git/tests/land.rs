@@ -488,6 +488,14 @@ fn a_check_is_shut_in() {
         ("run", "! ls /run/user".to_owned()),
         ("usr", "! touch /usr/x".to_owned()),
         (
+            "private tmp",
+            "test \"$(stat -c %a /tmp)\" = 700".to_owned(),
+        ),
+        (
+            "cgroups",
+            "! ls -A /sys/fs/cgroup | grep -vx cgroup.controllers".to_owned(),
+        ),
+        (
             "gitdir",
             "! touch .git/x && ! git config core.fsmonitor evil".to_owned(),
         ),

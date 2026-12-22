@@ -4247,7 +4247,13 @@ mod tests {
         );
         // This host's own lists read.
         let here = SystemLists::read(Path::new("/proc"), Path::new("/sys")).expect("readable");
-        assert!(here.mountinfo.contains(" / / "), "the root mount is listed");
+        // The fifth field is where it is mounted. The fourth, what of the filesystem, is not `/` in a container.
+        assert!(
+            here.mountinfo
+                .lines()
+                .any(|mount| mount.split(' ').nth(4) == Some("/")),
+            "the root mount is listed"
+        );
     }
 
     #[test]

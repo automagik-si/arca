@@ -13,6 +13,7 @@ use crate::wire::CheckResult;
 use crate::{Error, Result, internal, sha256};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -109,7 +110,8 @@ impl Gate<'_> {
         if tmp.exists() {
             fs::remove_dir_all(&tmp)?;
         }
-        fs::create_dir_all(&tmp)?;
+        // Whatever the Lander's umask: programs under test refuse a folder that others may write.
+        fs::DirBuilder::new().mode(0o700).create(&tmp)?;
         // Beside its final name: the work folder may be on another disk.
         let running = self.logs.join("running");
         let mut log = File::options()
@@ -192,6 +194,9 @@ impl Gate<'_> {
             ]);
         }
         cmd.args(["--proc", "/proc", "--dev", "/dev"]);
+        // This one file says that the host has cgroup v2. The tree itself, which names the host's services, stays out.
+        let cgroup2 = "/sys/fs/cgroup/cgroup.controllers";
+        cmd.args(["--ro-bind-try", cgroup2, cgroup2]);
         cmd.arg("--bind").arg(&tree).arg("/src");
         cmd.arg("--ro-bind").arg(tree.join(".git")).arg("/src/.git");
         cmd.arg("--bind").arg(self.work.join("cache")).arg("/cache");
