@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use reqwest::{
-    Client, Method, Request, Response, StatusCode,
+    Client, ClientBuilder, Method, Request, Response, StatusCode,
     header::{AUTHORIZATION, CONTENT_RANGE, HeaderValue},
 };
 use serde::{
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fmt,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +26,16 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Mutex, time::Instant};
+
+/// The transport rules of every client: no redirects, no environment proxy.
+pub(crate) fn http_client(connect: Duration) -> ClientBuilder {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .http1_only()
+        .connect_timeout(connect)
+}
 
 #[derive(Default)]
 pub(crate) struct InspectionBudget {
@@ -181,16 +192,18 @@ fn marker_prefix(slot: &Slot) -> String {
     format!("fabric-{}-", slot.instance_id)
 }
 
-// Only the exact form that the gateway writes is a marker. Its generation is never zero.
-fn marker_generation(slot: &Slot, description: &str) -> Option<u64> {
-    let suffix = description.strip_prefix(&marker_prefix(slot))?;
+/// The generation in the marker of a create. Only the exact form that the gateway writes
+/// is a marker, and its generation is never zero.
+pub(crate) fn marker_generation(prefix: &str, description: &str) -> Option<u64> {
+    let suffix = description.strip_prefix(prefix)?;
     let generation = suffix.parse::<u64>().ok().filter(|g| *g > 0)?;
     (generation.to_string() == suffix).then_some(generation)
 }
 
 fn create_marker(slot: &Slot, generation: u64) -> Result<String> {
-    let marker = format!("{}{generation}", marker_prefix(slot));
-    match marker_generation(slot, &marker) {
+    let prefix = marker_prefix(slot);
+    let marker = format!("{prefix}{generation}");
+    match marker_generation(&prefix, &marker) {
         Some(_) => Ok(marker),
         None => Err("refused an invalid Verda create marker"),
     }
@@ -248,13 +261,13 @@ const MAX_GENERATION: u64 = u64::MAX / 2;
 pub(crate) type Admit<'a> = &'a (dyn Fn() -> bool + Sync);
 
 /// The bearer of one control request, with the client that renews it.
-struct Access {
+pub(crate) struct Access {
     bearer: String,
     client: Option<OauthCredentials>,
 }
 
 impl Access {
-    fn appears_in(&self, text: &str) -> bool {
+    pub fn appears_in(&self, text: &str) -> bool {
         let client = self.client.iter();
         let secrets = client.flat_map(|c| [&c.client_id, &c.client_secret]);
         secrets.chain([&self.bearer]).any(|s| text.contains(s))
@@ -281,35 +294,36 @@ fn set_bearer(request: &mut Request, bearer: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct Provider {
+/// One account at a provider's control plane, reached with either kind of credential.
+pub(crate) struct Control {
     http: Client,
-    active: AtomicBool,
-    destroyed: AtomicBool,
-    budget: Arc<Mutex<InspectionBudget>>,
-    target_budget: Mutex<InspectionBudget>,
+    base: String,
+    token_file: Option<PathBuf>,
+    oauth_credentials_file: Option<PathBuf>,
     // Held during a renewal, so that concurrent calls share it.
     session: Mutex<Option<Session>>,
-    // Whether Verda answered the latest create with 401.
-    unauthorized: AtomicBool,
 }
 
-impl Provider {
-    pub fn new(http: Client, slot: &Slot, budget: Arc<Mutex<InspectionBudget>>) -> Self {
+impl Control {
+    pub fn new(
+        http: Client,
+        base: String,
+        token_file: Option<PathBuf>,
+        oauth_credentials_file: Option<PathBuf>,
+    ) -> Self {
         Self {
             http,
-            budget,
-            target_budget: Mutex::default(),
-            destroyed: AtomicBool::new(false),
-            active: AtomicBool::new(slot.mock_running || slot.provider == Kind::Owned),
+            base,
+            token_file,
+            oauth_credentials_file,
             session: Mutex::default(),
-            unauthorized: AtomicBool::new(false),
         }
     }
 
     /// The current credential, renewed when it is due or was `rejected`.
-    async fn access(&self, slot: &Slot, rejected: Option<&str>) -> Result<Access> {
-        let Some(path) = &slot.oauth_credentials_file else {
-            let path = slot.token_file.as_ref().ok_or("missing token file")?;
+    async fn access(&self, rejected: Option<&str>) -> Result<Access> {
+        let Some(path) = &self.oauth_credentials_file else {
+            let path = self.token_file.as_ref().ok_or("missing token file")?;
             return Ok(Access {
                 bearer: token(path)?,
                 client: None,
@@ -328,7 +342,7 @@ impl Provider {
         }
         *session = None;
         let client = oauth_credentials(path)?;
-        let (bearer, renew_at) = self.renew(slot, &client).await?;
+        let (bearer, renew_at) = self.renew(&client).await?;
         *session = Some(Session {
             bearer: bearer.clone(),
             client: client.clone(),
@@ -340,7 +354,7 @@ impl Provider {
         })
     }
 
-    async fn renew(&self, slot: &Slot, client: &OauthCredentials) -> Result<(String, Instant)> {
+    async fn renew(&self, client: &OauthCredentials) -> Result<(String, Instant)> {
         #[derive(Deserialize)]
         struct Grant {
             access_token: String,
@@ -349,7 +363,7 @@ impl Provider {
         let requested = Instant::now();
         let grant: Grant = self
             .http
-            .post(format!("{}/oauth2/token", slot.api_base()?))
+            .post(format!("{}/oauth2/token", self.base))
             .json(&json!({"grant_type":"client_credentials",
                 "client_id":client.client_id, "client_secret":client.client_secret}))
             .send()
@@ -370,15 +384,12 @@ impl Provider {
 
     async fn authorize(
         &self,
-        slot: &Slot,
         method: Method,
         path: &str,
         body: Option<Value>,
     ) -> Result<Authorized> {
-        let access = self.access(slot, None).await?;
-        let mut request = self
-            .http
-            .request(method, format!("{}{path}", slot.api_base()?));
+        let access = self.access(None).await?;
+        let mut request = self.http.request(method, format!("{}{path}", self.base));
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -388,16 +399,16 @@ impl Provider {
     }
 
     /// Submit a request. A 401 means that the provider did not act on it, so an OAuth2
-    /// slot renews its token and repeats the request once. It never repeats a create,
-    /// because that needs a fresh list first. See `create` for its renewal.
-    async fn execute(&self, slot: &Slot, call: Authorized) -> (reqwest::Result<Response>, Access) {
+    /// client renews its token and repeats the request once. It never repeats a create,
+    /// because that needs a fresh list first. See `Provider::create` for its renewal.
+    async fn execute(&self, call: Authorized) -> (reqwest::Result<Response>, Access) {
         let Authorized { request, access } = call;
         let repeats = access.client.is_some() && request.method() != Method::POST;
         let repeat = repeats.then(|| request.try_clone()).flatten();
         let response = self.http.execute(request).await;
         if let Some(mut repeat) = repeat
             && matches!(&response, Ok(r) if r.status() == StatusCode::UNAUTHORIZED)
-            && let Ok(renewed) = self.access(slot, Some(&access.bearer)).await
+            && let Ok(renewed) = self.access(Some(&access.bearer)).await
             && set_bearer(&mut repeat, &renewed.bearer).is_ok()
         {
             return (self.http.execute(repeat).await, renewed);
@@ -405,27 +416,85 @@ impl Provider {
         (response, access)
     }
 
-    async fn read(&self, slot: &Slot, path: &str) -> Result<Response> {
-        let call = self.authorize(slot, Method::GET, path, None).await?;
-        let (response, _) = self.execute(slot, call).await;
-        response.map_err(|_| "provider unavailable")
+    async fn read(&self, path: &str) -> Result<(Response, Access)> {
+        let call = self.authorize(Method::GET, path, None).await?;
+        let (response, access) = self.execute(call).await;
+        Ok((response.map_err(|_| "provider unavailable")?, access))
+    }
+
+    /// Read every Verda machine of this account, and the credential that listed them.
+    pub async fn verda_list(&self) -> std::result::Result<(Response, Access), InspectError> {
+        let (response, access) = self.read("/instances").await?;
+        let response = inspect_response(response)?;
+        // Any other answer may leave out a machine.
+        if response.status() != StatusCode::OK || response.headers().contains_key(CONTENT_RANGE) {
+            return Err("incomplete active compute list".into());
+        }
+        Ok((response, access))
+    }
+
+    /// Submit a request that must go out, however long its token renewal takes. Returns
+    /// whether the provider acknowledged it.
+    async fn acknowledged(&self, call: Authorized) -> bool {
+        let response = self.execute(call).await.0;
+        response.is_ok_and(|r| r.status().is_success() && r.status() != StatusCode::MULTI_STATUS)
+    }
+
+    /// Delete one Verda machine with its OS volume. Returns whether Verda acknowledged it.
+    pub async fn verda_delete(&self, id: &str) -> bool {
+        let body = Some(delete_request(id));
+        match self.authorize(Method::PUT, "/instances", body).await {
+            Ok(call) => self.acknowledged(call).await,
+            Err(_) => false,
+        }
     }
 
     /// Send a request that can start paid compute.
     async fn submit_start(
         &self,
-        slot: &Slot,
         method: Method,
         path: &str,
         body: Value,
         admit: Admit<'_>,
     ) -> Result<(reqwest::Result<Response>, Access)> {
-        let call = self.authorize(slot, method, path, Some(body)).await?;
+        let call = self.authorize(method, path, Some(body)).await?;
         if !admit() {
             return Err("provider start no longer wanted");
         }
-        Ok(self.execute(slot, call).await)
+        Ok(self.execute(call).await)
     }
+}
+
+pub(crate) struct Provider {
+    control: Control,
+    active: AtomicBool,
+    destroyed: AtomicBool,
+    budget: Arc<Mutex<InspectionBudget>>,
+    target_budget: Mutex<InspectionBudget>,
+    // Whether Verda answered the latest create with 401.
+    unauthorized: AtomicBool,
+}
+
+impl Provider {
+    pub fn new(http: Client, slot: &Slot, budget: Arc<Mutex<InspectionBudget>>) -> Result<Self> {
+        let (token, oauth) = (&slot.token_file, &slot.oauth_credentials_file);
+        Ok(Self {
+            control: Control::new(http, slot.api_base()?, token.clone(), oauth.clone()),
+            budget,
+            target_budget: Mutex::default(),
+            destroyed: AtomicBool::new(false),
+            active: AtomicBool::new(slot.mock_running || slot.provider == Kind::Owned),
+            unauthorized: AtomicBool::new(false),
+        })
+    }
+}
+
+/// Whether Verda lists a machine that it deleted or evicted, or a spot machine that it
+/// never placed. Such a machine holds no compute and no OS volume.
+pub(crate) fn verda_ended(status: &str, is_spot: Option<bool>, contract: Option<&str>) -> bool {
+    let is = |s: &str| status.eq_ignore_ascii_case(s);
+    let maybe_spot = is_spot != Some(false) && contract.is_none_or(|c| c == "SPOT");
+    is("discontinued") || is("notfound") || (maybe_spot && is("no_capacity"))
 }
 
 #[derive(Deserialize)]
@@ -438,13 +507,8 @@ struct VerdaRecord {
 }
 
 impl VerdaRecord {
-    // Verda can keep listing a machine that it deleted or evicted, and a spot machine
-    // that it never placed. Such a machine holds no compute and no OS volume.
     fn ended(&self) -> bool {
-        let is = |status: &str| self.status.eq_ignore_ascii_case(status);
-        let maybe_spot =
-            self.is_spot != Some(false) && self.contract.as_ref().is_none_or(|c| c == "SPOT");
-        is("discontinued") || is("notfound") || (maybe_spot && is("no_capacity"))
+        verda_ended(&self.status, self.is_spot, self.contract.as_deref())
     }
 
     fn spot(&self) -> bool {
@@ -461,7 +525,7 @@ impl VerdaRecord {
     /// Whether this machine may come from a create without an answer. Anybody can write
     /// its description, so this proves only that it may cost money.
     fn claims(&self, slot: &Slot, create: &Create) -> bool {
-        let generation = |d: &String| marker_generation(slot, d);
+        let generation = |d: &String| marker_generation(&marker_prefix(slot), d);
         self.description.as_ref().and_then(generation) == Some(create.generation)
             || create.doubtful.as_ref() == Some(&self.id)
     }
@@ -549,7 +613,7 @@ impl Provider {
         match slot.provider {
             Kind::Vast => {
                 let path = format!("/instances/{}/", slot.instance_id);
-                let response = self.read(slot, &path).await?;
+                let (response, _) = self.control.read(&path).await?;
                 // Only interpret absence as deletion after a targeted DELETE.
                 let destroyed = self.destroyed.load(Ordering::Acquire);
                 let status = response.status();
@@ -577,13 +641,7 @@ impl Provider {
                 info.storage_cost = v.hourly_storage_rate();
             }
             Kind::Verda => {
-                let response = inspect_response(self.read(slot, "/instances").await?)?;
-                // Any other answer may leave out a machine.
-                if response.status() != StatusCode::OK
-                    || response.headers().contains_key(CONTENT_RANGE)
-                {
-                    return Err("incomplete active compute list".into());
-                }
+                let (response, _) = self.control.verda_list().await?;
                 let records: Vec<VerdaRecord> = response
                     .json()
                     .await
@@ -613,7 +671,9 @@ impl Provider {
                 }
                 fleet.generation = records
                     .iter()
-                    .filter_map(|r| marker_generation(slot, r.description.as_ref()?))
+                    .filter_map(|r| {
+                        marker_generation(&marker_prefix(slot), r.description.as_ref()?)
+                    })
                     .filter(|g| *g <= MAX_GENERATION)
                     .max()
                     .unwrap_or_default();
@@ -693,7 +753,7 @@ impl Provider {
             Kind::Vast => {
                 let path = format!("/instances/{}/", slot.instance_id);
                 let body = json!({"state":"running"});
-                let sent = self.submit_start(slot, Method::PUT, &path, body, admit);
+                let sent = self.control.submit_start(Method::PUT, &path, body, admit);
                 return start_outcome(&sent.await?.0);
             }
             // A machine lives from its create to its deletion. See `create`.
@@ -736,7 +796,9 @@ impl Provider {
         if let Some((field, script)) = d.startup_script()? {
             body[field] = json!(script);
         }
-        let sent = self.submit_start(slot, Method::POST, "/instances", body, admit);
+        let sent = self
+            .control
+            .submit_start(Method::POST, "/instances", body, admit);
         let (response, access) = sent.await?;
         let Ok(response) = response else {
             return Ok(CreateOutcome::Unresolved);
@@ -755,7 +817,7 @@ impl Provider {
             }
             StatusCode::UNAUTHORIZED if access.client.is_some() && !repeated => {
                 // If this fails, the next read tries again and reports it.
-                let _ = self.access(slot, Some(&access.bearer)).await;
+                let _ = self.control.access(Some(&access.bearer)).await;
                 CreateOutcome::Expired
             }
             StatusCode::UNAUTHORIZED
@@ -774,13 +836,13 @@ impl Provider {
             Kind::Mock | Kind::CloudRun => return Ok(None),
             Kind::Owned => return Err("owned floor cannot be destroyed"),
         };
-        self.authorize(slot, method, &path, body).await.map(Some)
+        self.control.authorize(method, &path, body).await.map(Some)
     }
 
     /// Returns whether the provider acknowledged the request.
-    pub async fn submit_destroy(&self, slot: &Slot, request: Option<Authorized>) -> bool {
+    pub async fn submit_destroy(&self, request: Option<Authorized>) -> bool {
         // Keep inspecting until deletion is confirmed, even after a lost acknowledgement.
-        let acknowledged = self.submit_stop(slot, request).await;
+        let acknowledged = self.submit_stop(request).await;
         self.destroyed.store(true, Ordering::Release);
         acknowledged
     }
@@ -792,18 +854,16 @@ impl Provider {
             Kind::Mock | Kind::CloudRun => return Ok(None),
             Kind::Owned => return Err("owned floor cannot be stopped"),
         };
-        self.authorize(slot, Method::PUT, &path, Some(body))
+        self.control
+            .authorize(Method::PUT, &path, Some(body))
             .await
             .map(Some)
     }
 
     /// Returns whether the provider acknowledged the request.
-    pub async fn submit_stop(&self, slot: &Slot, request: Option<Authorized>) -> bool {
-        // A deletion stays authorized, however long its token renewal takes.
+    pub async fn submit_stop(&self, request: Option<Authorized>) -> bool {
         if let Some(request) = request {
-            let response = self.execute(slot, request).await.0;
-            response
-                .is_ok_and(|r| r.status().is_success() && r.status() != StatusCode::MULTI_STATUS)
+            self.control.acknowledged(request).await
         } else {
             self.active.store(false, Ordering::Release);
             true

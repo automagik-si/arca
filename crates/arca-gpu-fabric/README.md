@@ -59,9 +59,51 @@ Content-Type: application/json
 {"error":"starting, try again in 9 minutes"}
 ```
 
-`Retry-After` is the rest of `policy.bootGraceS` in seconds, counted from the first request that needed the machine. Once that time is over, the gateway stops promising a machine. It keeps metering and tracking whatever it may have started, and only a new request starts another wake. Set `bootGraceS` to the time that the machine needs to boot and load the model. Set `idleStopS` long enough for the caller to come back. If the budget is spent, the placement policy forbids the slot or nothing serves the model, the gateway starts no machine and never sends this message.
+`Retry-After` is the rest of `policy.bootGraceS` in seconds, counted from the first request that needed the machine. Once that time is over, the gateway stops promising a machine. It keeps metering and tracking whatever it may have started, and only a new request starts another wake. Set `bootGraceS` to the time that the machine needs to boot and load the model. Set `idleStopS` long enough for the caller to come back. If the budget is spent, the placement policy forbids the slot or nothing serves the model, the gateway starts no machine and answers with a plain 503 instead.
 
 On the default listener, declare the floor's `model`. A floor without one may serve any model, so it receives every request while a burst slot wakes. A floor that declares another model never receives a request for a burst model. If no burst slot is ready or waking, the caller gets a plain 503. Requests for the floor's own model do not keep a burst slot awake, unless that slot declares the same model or none.
+
+## Several models on one machine
+
+A static slot takes either `model` or `models`, a list of up to 16 names. Use `models` when one machine serves, for example, chat and speech behind one endpoint:
+
+```json
+"tier0": {
+  "provider": "owned",
+  "endpoint": "http://127.0.0.1:8000",
+  "model": "small-chat",
+  "fallbackRewrites": { "large-chat": "small-chat" },
+  "textOnly": true
+},
+"tier1": {
+  "provider": "verda",
+  "endpoint": "https://burst.example.com",
+  "models": ["large-chat", "voice"]
+}
+```
+
+The slot is ready only when `/v1/models` lists every declared model. It has one idle timer, so a request for any of its models keeps the machine for all of them. With `canary` set to true, the first declared model must answer chat completions.
+
+### Fallback to the floor
+
+`fallbackRewrites` on `tier0` names the floor model that answers for another model while no rental can. In this example:
+
+| Request | While `tier1` is not ready | Wakes `tier1` |
+| --- | --- | --- |
+| `small-chat` | the floor | never |
+| `large-chat`, text | the floor, as `small-chat` | yes |
+| `large-chat` with an image | [cold-start response](#cold-starts) | yes |
+| `voice` | [cold-start response](#cold-starts) | yes |
+
+- The gateway changes only `model` in the request body, for plain and streamed requests. The reply names the floor model.
+- Once `tier1` is ready, requests go there with their original model name.
+- The floor also takes over a text request that fails on `tier1` with 502, 503, 529, a transport error or a response header timeout. This covers the time until the gateway notices an eviction.
+- If the budget is spent, the floor keeps answering text, and nothing wakes.
+- A rewritten request wakes the rental but does not count as activity on it afterwards.
+- `textOnly` tells the gateway that the floor cannot see images. It then sends the floor an image only for a model that no burst slot declares. The gateway finds images in `messages`, `input` and `prompt`. It does not look for audio or video parts.
+- Audio requests never fall back.
+- Each target must be a model that `tier0` declares.
+- `GET /v1/models` lists `large-chat` only while `tier1` is ready.
 
 ## Registered slots
 
@@ -224,6 +266,46 @@ This example keeps the paid slot off until a request names `chat-large`. After 1
   }
 }
 ```
+
+### Watchdog
+
+The gateway deletes its own machines. If its host dies, they keep running and billing. Run the watchdog on another host to delete them:
+
+```sh
+arca gpu-fabric watchdog-check --config watchdog.json
+arca gpu-fabric watchdog --config watchdog.json --once
+```
+
+```json
+{
+  "fabricStatusUrl": "http://gateway.internal:8090/_arca/fabric/status",
+  "statePath": "watchdog-state",
+  "oauthCredentialsFile": "verda-client.json",
+  "markerPrefix": "fabric-00000000-0000-4000-8000-000000000001-"
+}
+```
+
+Each pass asks the gateway for its status and Verda for its machines. It then deletes a machine for one of three reasons:
+
+| Reason | Condition |
+| --- | --- |
+| `fabric_silent` | the gateway has not answered for `fabricSilenceS` (default 900) |
+| `max_age` | the machine is at least `maxAgeS` old (default 14400) |
+| `duplicate` | a newer machine of the same slot is running |
+
+The watchdog only touches a machine whose description is exactly `markerPrefix` and a generation number, as the gateway writes it. The prefix is `fabric-<instanceId>-`, with the full `instanceId` of the Verda slot. Run one watchdog for each Verda slot. It ignores every other machine and never deletes a volume by itself.
+
+- `watchdog` runs a pass every `pollIntervalS` (default 60). With `--once`, it runs one pass and exits, for use in a timer. `watchdog-check` only validates the configuration.
+- Each pass prints a JSON summary. `problems` lists what the pass could not do, and the next pass tries again. A `--once` run with problems exits with code 3.
+- `statePath` keeps the time of the last answer between runs, in a file with mode `0600`. Time in which the watchdog did not run counts as silence, so run it at least once a minute. If the gateway never answered, the silence starts at the first pass.
+- Every deletion is permanent and includes the OS volume of the machine, because a Verda slot never keeps a disk. `deletePermanently` accepts only `true`, the default.
+- It trusts only a complete instance list with status 200, as the gateway does. After any other answer, the pass deletes nothing and reports a problem.
+- `duplicate` keeps the newest machine, even if the gateway uses an older one.
+- It cannot tell that a [create got no usable answer](#when-a-create-gets-no-usable-answer). The machine of such a create goes at `maxAgeS`, or when the gateway falls silent. The slot still waits for an operator.
+- Set `maxAgeS` above the `leaseTtlS` of the slot. Otherwise the watchdog deletes machines that the gateway still uses.
+- Credentials follow the rules for [burst providers](#burst-providers). `apiBase` is optional.
+
+The gateway serves its status only on a loopback listener. Forward that single path to the watchdog over a private network. Do not forward the whole listener, because it also accepts slot registrations.
 
 ### Probes and soft sleep
 

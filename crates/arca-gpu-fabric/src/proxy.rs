@@ -1,11 +1,11 @@
 use crate::{
     Config, Result,
-    scaler::{Fabric, Lease, Registration, RegistryError},
+    scaler::{Ask, Fabric, Lease, Registration, RegistryError},
 };
 use arca_provider::compute_profile::ComputeProfile;
 use axum::{
     Extension, Json, Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, Method, StatusCode, header},
     middleware::{Next, from_fn},
@@ -145,6 +145,24 @@ fn audio_model(headers: &HeaderMap, body: &[u8]) -> Option<String> {
     form_model(boundary, body)
 }
 
+/// Whether this message, or anything inside it, is an image input. Chat completions name
+/// the part `image_url` and responses `input_image`; servers also take `image` and others.
+fn holds_image(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().any(holds_image),
+        Value::Object(part) => {
+            part.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind == "input_image" || kind.starts_with("image"))
+                || ["image_url", "input_image"]
+                    .iter()
+                    .any(|key| part.get(*key).is_some_and(|v| !v.is_null()))
+                || part.values().any(holds_image)
+        }
+        _ => false,
+    }
+}
+
 fn inference(path: &str) -> bool {
     matches!(
         path,
@@ -258,15 +276,25 @@ async fn gateway(
         || (!audio
             && (bytes.len().div_ceil(4) as u64).saturating_add(completion)
                 > f.cfg.policy.tier0_max_context as u64);
+    let ask = Ask {
+        model: requested.as_deref(),
+        heavy,
+        // Only these fields carry content. A tool schema may name an image field too.
+        image: input.as_ref().is_some_and(|v| {
+            let content = ["messages", "input", "prompt"];
+            content.iter().filter_map(|key| v.get(key)).any(holds_image)
+        }),
+        audio,
+    };
     let uri = parts.uri.path_and_query().expect("inference path").as_str();
     let headers = end_to_end(parts.headers);
     let policy = &f.cfg.policy;
     let mut excluded = HashSet::new();
     let mut last_failure = None;
-    // Only a pinned listener has a placement policy under which replay is safe.
+    // Replay is safe only under the placement policy of a pinned listener, or onto the
+    // floor that the operator named as the fallback for this model.
     for _ in 0..policy.max_pre_first_byte_attempts {
-        let Some(mut lease) = f.route_for_profile(profile, requested.as_deref(), heavy, &excluded)
-        else {
+        let Some(mut lease) = f.route_request(profile, &ask, &excluded) else {
             if let Some(seconds) = f.starting(profile, requested.as_deref(), &excluded) {
                 return cold_start(seconds);
             }
@@ -289,11 +317,19 @@ async fn gateway(
                 _ => {}
             }
         }
+        let (mut headers, mut body) = (headers.clone(), bytes.clone());
+        if let Some((model, input)) = lease.rewrite_model.as_ref().zip(input.as_ref()) {
+            let mut input = input.clone();
+            input["model"] = json!(model);
+            body = Bytes::from(input.to_string());
+            headers.remove(header::CONTENT_LENGTH);
+        }
+        let replays = profile.is_some() || (lease.burst.is_some() && f.covers(&ask));
         let request = f
             .upstream
             .post(format!("{}{uri}", lease.endpoint().trim_end_matches('/')))
-            .headers(headers.clone())
-            .body(bytes.clone())
+            .headers(headers)
+            .body(body)
             .send();
         let failure = match tokio::time::timeout(
             Duration::from_secs(policy.response_header_timeout_s.into()),
@@ -302,7 +338,7 @@ async fn gateway(
         .await
         {
             Ok(Ok(response))
-                if profile.is_some() && matches!(response.status().as_u16(), 529 | 503 | 502) =>
+                if replays && matches!(response.status().as_u16(), 529 | 503 | 502) =>
             {
                 response.status()
             }
@@ -315,10 +351,12 @@ async fn gateway(
             Ok(Err(_)) => StatusCode::BAD_GATEWAY,
             Err(_) => StatusCode::GATEWAY_TIMEOUT,
         };
-        if profile.is_none() {
+        if !replays {
             return failure.into_response();
         }
-        lease.record_response(true);
+        if profile.is_some() {
+            lease.record_response(true);
+        }
         excluded.insert(lease.id());
         last_failure = Some(failure);
     }

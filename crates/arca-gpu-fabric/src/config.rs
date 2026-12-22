@@ -10,14 +10,17 @@ use reqwest::Url;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, File},
     io::Read,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::MetadataExt,
+    os::{fd::OwnedFd, unix::fs::MetadataExt},
     path::{Component, Path, PathBuf},
 };
 
 const MAX_CREDENTIAL: usize = 8192;
+const MAX_MODELS: usize = 16;
 // The longest startup script that Verda accepts.
 const MAX_SCRIPT: usize = 65536;
 
@@ -162,7 +165,16 @@ pub(crate) struct Slot {
     pub token_file: Option<PathBuf>,
     pub oauth_credentials_file: Option<PathBuf>,
     pub deployment: Option<Deployment>,
+    // Either one model, or every model that the slot serves. See `declared_models`.
     pub model: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    // Floor only: the floor model that answers for a burst model until a rental can.
+    #[serde(default)]
+    pub fallback_rewrites: BTreeMap<String, String>,
+    // Floor only: it never answers for another model when the request holds an image.
+    #[serde(default)]
+    pub text_only: bool,
     pub heartbeat_url: Option<String>,
     pub dev_sleep_url: Option<String>,
     #[serde(default)]
@@ -369,15 +381,19 @@ pub(crate) enum FileUse {
     JournalAppend,
 }
 
-pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> {
+const PRIVATE_FLAGS: OFlags = OFlags::NOFOLLOW
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+/// Open the directory of a private file without following a symlink, and name the file.
+pub(crate) fn private_parent(path: &Path) -> Result<(OwnedFd, &OsStr)> {
     let parent = path.parent().ok_or("private file requires a filename")?;
     let name = path.file_name().ok_or("private file requires a filename")?;
-    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     #[cfg(target_os = "linux")]
     let access = OFlags::PATH;
     #[cfg(not(target_os = "linux"))]
     let access = OFlags::RDONLY;
-    let dir_flags = flags | OFlags::DIRECTORY | access;
+    let dir_flags = PRIVATE_FLAGS | OFlags::DIRECTORY | access;
     let mut dir =
         openat(CWD, ".", dir_flags, Mode::empty()).map_err(|_| "cannot open working directory")?;
     for component in parent.components() {
@@ -387,12 +403,17 @@ pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> 
         dir = openat(&dir, component.as_os_str(), dir_flags, Mode::empty())
             .map_err(|_| "cannot open private file parent")?;
     }
+    Ok((dir, name))
+}
+
+pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> {
+    let (dir, name) = private_parent(path)?;
     let access = match usage {
         FileUse::Credential | FileUse::Script => OFlags::RDONLY,
         FileUse::JournalCheck => OFlags::RDWR,
         FileUse::JournalAppend => OFlags::RDWR | OFlags::APPEND | OFlags::CREATE,
     };
-    let f = match openat(&dir, name, flags | access, Mode::RUSR | Mode::WUSR) {
+    let f = match openat(&dir, name, PRIVATE_FLAGS | access, Mode::RUSR | Mode::WUSR) {
         Ok(fd) => File::from(fd),
         Err(rustix::io::Errno::NOENT) if matches!(usage, FileUse::JournalCheck) => return Ok(None),
         Err(_) => return Err("cannot open private file"),
@@ -572,6 +593,39 @@ impl Slot {
             .to_owned())
     }
 
+    /// Every model that the operator declared for this slot. None means any model.
+    pub fn declared_models(&self) -> Vec<&str> {
+        let models = self.model.iter().chain(&self.models);
+        models.map(String::as_str).collect()
+    }
+    pub fn declares(&self, model: &str) -> bool {
+        self.declared_models().contains(&model)
+    }
+
+    fn validate_models(&self, floor: bool) -> Result<()> {
+        let declared = self.declared_models();
+        if self.model.is_some() && !self.models.is_empty() {
+            return Err("set only one of model and models");
+        }
+        if declared.len() > MAX_MODELS
+            || declared.iter().any(|m| m.trim().is_empty())
+            || declared.iter().collect::<BTreeSet<_>>().len() != declared.len()
+        {
+            return Err("models requires at most 16 distinct names");
+        }
+        if !floor && (self.text_only || !self.fallback_rewrites.is_empty()) {
+            return Err("fallbackRewrites and textOnly require tier0");
+        }
+        if self
+            .fallback_rewrites
+            .iter()
+            .any(|(from, to)| from.trim().is_empty() || self.declares(from) || !self.declares(to))
+        {
+            return Err("fallbackRewrites must map other models to a declared tier0 model");
+        }
+        Ok(())
+    }
+
     /// Every configured secret, for checks that no public field repeats one.
     fn secrets(&self) -> Result<Vec<String>> {
         let mut secrets = Vec::new();
@@ -597,6 +651,7 @@ impl Slot {
                 .map_err(PlacementError::message)?;
         }
         endpoint(&self.endpoint, false, false)?;
+        self.validate_models(floor)?;
         if let Some(raw) = &self.dev_sleep_url {
             endpoint(raw, true, false)?;
         }
