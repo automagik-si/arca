@@ -1035,7 +1035,8 @@ fn boot_local(
     let result = match rootfs {
         Some(rootfs) => install_cold_images(settings, &root, kernel, rootfs)
             .and_then(|()| disk.attach(&root.join(DATA_DISK), uid, settings.gid)),
-        None => link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))
+        None => shipped(settings, kernel)
+            .and_then(|kernel| link_or_clone(&kernel, &root.join(KERNEL)))
             .and_then(|()| disk.attach(&root.join(ROOT_DISK), uid, settings.gid)),
     }
     .and_then(|()| launch_with_console(settings, &root, id, net, uid, mib));
@@ -1256,8 +1257,9 @@ fn install_cold_images(
     kernel: &str,
     rootfs: &str,
 ) -> Result<(), String> {
-    link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
-    snapshot::link_read_only(&settings.images.join(rootfs), &root.join(ROOT_DISK))
+    let (kernel, rootfs) = (shipped(settings, kernel)?, shipped(settings, rootfs)?);
+    link_or_clone(&kernel, &root.join(KERNEL))?;
+    snapshot::link_read_only(&rootfs, &root.join(ROOT_DISK))
 }
 
 fn launch(

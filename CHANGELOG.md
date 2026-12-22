@@ -4,6 +4,12 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **Check your Firecracker image folder before this update.** The root helper now takes a kernel, a root file or a scratch disk
+  template only when the file is root's and nobody else may write it. With any other file, runner jobs, workspaces, imported VMs
+  and apps that use it do not start, and the error names the file. `ls -lL` in the `images` folder of
+  `/etc/arca/firecracker.json` shows owners and modes. `sudo chown root:root <file>` and `sudo chmod 0444 <file>` put one right.
+- The helper no longer accepts an app image that Arca stored as a guest's kernel or root file.
+
 ## 0.148.0 (2026-12-19)
 
 - chore(toolchain): upgrade Rust to 1.100.1 and adopt Cargo 1.100 lints (#606)

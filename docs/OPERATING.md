@@ -9243,7 +9243,8 @@ and each has a separate name, UID range and private subnet. For example:
 ```
 
 Place the kernel, supervisor ext4 and blank ext4 scratch template in the
-helper's images directory. Build the supervisor with
+helper's images directory. They must be root's, and nobody else may write them:
+`sudo install -o root -g root -m 0444 <file> <images>/`. Build the supervisor with
 `ARCA_WORKLOAD_ROOTFS=1 images/firecracker/rootfs.sh SOURCE workload.ext4 AGENT`
 and systemd 254 or newer. The node builds unprivileged OCI filesystems under
 `stateDir/workload-images`. The helper publishes the read-only backing file
