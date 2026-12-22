@@ -9475,10 +9475,13 @@ format from the file's extension: `nvidia-ctk cdi generate --output=/run/cdi/nvi
     "subnet": "10.219.0.0/28",
     "uidRange": 22,
     "dns": ["1.1.1.1"],
-    "helper": ["sudo", "-n", "arca-fc-helper"]
-  }
+    "helper": ["sudo", "-n", "/usr/local/sbin/arca-fc-helper"]
+  },
+  "kernel": { "projects": [], "droiddProjects": [] }
 }
 ```
+
+A node without Incus still has to name `kernel`, with the empty lists above: Arca does not start without it.
 
 The name, the subnet (a `/28`, so four services) and the UID range belong to this pool alone. A service reaches public
 IPv4 addresses for DNS and HTTPS only. The host reaches the service at its own address, which `service_status` shows,
@@ -9486,21 +9489,35 @@ and nothing else does.
 
 ### On a Linux machine with a shell
 
-A release has no `arca-fc-helper` to download. Build it from the tag of the Arca that runs. These are the steps the real
-card was tried with, as root, for an Arca that runs as the user `arca`:
+[RUNNERS.md](RUNNERS.md) describes the root helper, and says how to install and update it if your release has
+`arca-fc-helper` among its files. If it has none, build it in a checkout of Arca at the tag of the Arca that runs, such
+as v0.151.0, and install it as root:
 
 ```sh
-# In a checkout of Arca at the tag of the release, such as v0.151.0:
-cargo build --release --target x86_64-unknown-linux-musl -p arca-fc-helper
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --locked --target x86_64-unknown-linux-musl -p arca-fc-helper
 install -m 0755 target/x86_64-unknown-linux-musl/release/arca-fc-helper /usr/local/sbin/
+```
+
+Then, as root, for an Arca that runs as the user `arca`:
+
+```sh
 install -d -m 0755 /etc/arca /srv/arca /srv/arca/jails /srv/arca/store /srv/arca/images
-echo 'arca ALL=(root) NOPASSWD: /usr/local/sbin/arca-fc-helper' > /etc/sudoers.d/arca
-chmod 0440 /etc/sudoers.d/arca
+cat > /etc/sudoers.d/arca-fc-helper <<'END'
+Defaults!/usr/local/sbin/arca-fc-helper secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+arca ALL=(root) NOPASSWD: /usr/local/sbin/arca-fc-helper
+END
+chmod 0440 /etc/sudoers.d/arca-fc-helper
+visudo -c   # every file must be "parsed OK"
 nvidia-ctk cdi generate --output=/run/cdi/nvidia.json   # again after every boot and every change of the driver
 ```
 
+The `secure_path` line fixes where the helper finds the programs it runs as root. Keep it, also where the system sets one
+already. If another file has a rule for the helper, put both lines there instead. The node's config names the helper with
+its folder, as above, so that `sudo` does not have to look for it.
+
 `/etc/arca/firecracker.json`, with the number of the group `arca` as `gid`. The two programs need not be installed on a
-machine that runs only GPU services. Nothing else may use the 4,194,304 user IDs from `uidBase` on:
+machine that runs only GPU services. Nothing else may use the 4,194,561 user IDs from `uidBase` on:
 
 ```json
 {
@@ -9515,8 +9532,7 @@ machine that runs only GPU services. Nothing else may use the 4,194,304 user IDs
 }
 ```
 
-The node's config has no `incus`. Beside `gpuServices` it needs `"kernel": {"projects": [], "droiddProjects": []}`: a
-node with neither only looks and changes nothing.
+The node's config has no `incus`. It has `gpuServices` and `kernel` as [above](#what-the-node-needs).
 
 ### Root's setting
 
@@ -9583,16 +9599,19 @@ memory limit. A key a GPU service cannot honour is refused, not ignored.
 `service_create`, `service_status`, `service_logs`, `service_secret_set`, `service_remove`, `service_list`,
 `instance_start`, `instance_stop` and `instance_restart` work as for other services. A start waits three minutes for the
 health check. A program that still loads after that is left running and its state is `starting`. A program that ends is
-stopped, and the refusal carries its last lines without its secrets. A stop asks the program to end and kills it after
-30 seconds.
+stopped, and the reason has its exit code or signal, and its last lines without its secrets. Only a caller who may use
+`service_logs` gets the lines. The answer of an approved action has none: ask `service_status` or `service_logs`. A stop
+asks the program to end and kills it after 30 seconds.
 
 A start is refused, with every reason, when the node has no card, no CDI spec, no hook or no usable `crun`, or when the
 cards are taken. While root's setting is off, that is the only reason it gives. If `nvidia-smi` cannot say who uses the
 cards, the start is refused too. A refusal before the create leaves the owner's approval usable.
 
 **When a start or a removal fails, `service_status` says why in `stoppedBecause`**, and so does Arca's log. The fetch of
-a large image takes longer than many clients wait for an answer. The reason is kept until the next good start, a stop,
-or a restart of Arca. A removal that did not finish is not tried again by itself: approve `service_remove` once more.
+a large image takes longer than many clients wait for an answer. The reason of a start is kept until the next good
+start, a stop, or a restart of Arca. A removal that did not finish is told until it is done, also after a restart of
+Arca and while the program still runs. The node goes on trying to stop the program, but it does not finish the removal by
+itself: approve `service_remove` once more.
 
 The registry is asked once for each pinned digest. The node keeps the image until the last service that holds it is
 removed, so a stop, a start or a restart works with the registry down. The helper copies the image only if its size and

@@ -456,6 +456,12 @@ fn post(
     stream
         .read_to_end(&mut reply)
         .map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut if body["method"] != "tools/call" => {
+                Failure::Runtime(format!(
+                    "the node did not answer for {} s. The call was not sent, so nothing was started",
+                    timeout.as_secs()
+                ))
+            }
             ErrorKind::WouldBlock | ErrorKind::TimedOut => Failure::Runtime(format!(
                 "the node took the call and has not answered for {} s. It may still be working on it: look at what the call was about before you make it again",
                 timeout.as_secs()
@@ -511,10 +517,10 @@ mod tests {
         }
     }
 
-    /// A node that is still busy with the call is not one that is not running.
-    #[test]
-    fn a_call_that_outlasts_the_wait_is_not_called_unanswered() {
-        let dir = std::env::temp_dir().join(format!("arca-call-{}", std::process::id()));
+    /// What a request to a node that takes it and never answers says.
+    fn unanswered(method: &str) -> String {
+        let id = format!("arca-call-{}-{}", std::process::id(), method.len());
+        let dir = std::env::temp_dir().join(id);
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("arca.sock");
         let node = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -524,12 +530,25 @@ mod tests {
             peer: false,
         };
         let wait = Duration::from_millis(50);
-        let failure = post(&socket, None, "arca_x", &json!({}), &addressed, wait).unwrap_err();
+        let body = json!({"method": method});
+        let failure = post(&socket, None, "arca_x", &body, &addressed, wait).unwrap_err();
         drop(node);
         std::fs::remove_dir_all(&dir).unwrap();
         let Failure::Runtime(said) = failure else {
             panic!("{failure:?}")
         };
+        said
+    }
+
+    /// A node that is still busy with the call is not one that is not running.
+    #[test]
+    fn only_a_call_that_was_sent_may_still_be_worked_on() {
+        let said = unanswered("initialize");
+        assert!(
+            said.contains("nothing was started") && !said.contains("took the call"),
+            "{said}"
+        );
+        let said = unanswered("tools/call");
         assert!(
             said.contains("may still be working on it") && !said.contains("does not answer"),
             "{said}"

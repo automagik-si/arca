@@ -43,7 +43,10 @@ fn helper(at: &Path, command: &Command, input: Input) -> Result<String, String> 
         let mut status = json!({"name": name, "state": state, "restarts": 0,
             "cards": [serde_json::from_str::<Value>(&read("card")).unwrap()]});
         if state == "failed" {
-            status["result"] = json!("exit-code");
+            status["result"] = json!(match read("result") {
+                result if result.is_empty() => "exit-code".into(),
+                result => result,
+            });
             status["exit"] = json!(3);
         }
         status
@@ -87,7 +90,10 @@ fn helper(at: &Path, command: &Command, input: Input) -> Result<String, String> 
             refused("stop")?;
             let _ = fs::remove_file(unit(name));
         }
-        GpuCommand::State { name, .. } => return Ok(status(name).to_string()),
+        GpuCommand::State { name, .. } => {
+            refused("state")?;
+            return Ok(status(name).to_string());
+        }
         GpuCommand::List { .. } => {
             let units = fs::read_dir(at.join("units")).unwrap();
             let names = units.map(|unit| unit.unwrap().file_name().into_string().unwrap());
@@ -320,9 +326,14 @@ fn open_with(scratch: Scratch, real: Option<&[String]>) -> Rig {
     let edges = Edges {
         helper: {
             let (slow, at) = (dir.join("fc/copy-slow"), Mutex::new(dir.join("fc")));
+            let stopping = dir.join("fc/stop-slow");
             Arc::new(move |_, command, input| {
                 // Others are answered meanwhile.
                 while matches!(&input, Input::File(_, cancel) if slow.exists() && !cancel.is_cancelled())
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                while matches!(command, Command::Gpu(GpuCommand::Stop { .. })) && stopping.exists()
                 {
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -578,6 +589,31 @@ impl Rig {
         self.call("instance_start", start_args()).unwrap();
         self.asked();
         self.records().remove(0)
+    }
+
+    /// What the status gives as the reason, which the list gives as well.
+    fn why_as(&self, caller: &Caller) -> Option<String> {
+        let status = self.call_as(caller, "service_status", json!({"name": "llm"}));
+        let status = status.unwrap();
+        let list = self.call_as(caller, "service_list", json!({})).unwrap();
+        let listed = &list["services"][0]["stoppedBecause"];
+        assert_eq!(listed, &status["stoppedBecause"]);
+        status["stoppedBecause"].as_str().map(String::from)
+    }
+
+    fn why(&self) -> Option<String> {
+        self.why_as(&operator())
+    }
+
+    /// The one unit there is becomes `state`, or is gone.
+    fn unit_becomes(&self, state: Option<&str>) {
+        for unit in fs::read_dir(self.scratch.0.join("fc/units")).unwrap() {
+            let unit = unit.unwrap().path();
+            match state {
+                Some(state) => fs::write(unit, state).unwrap(),
+                None => fs::remove_file(unit).unwrap(),
+            }
+        }
     }
 
     fn settle(&self) -> Vec<(String, String)> {
@@ -945,10 +981,12 @@ async fn a_program_that_ends_is_stopped_and_its_last_words_are_told_without_secr
     rig.put("log", &format!("no model for {TOKEN}\n"));
     let message = refusal(rig.approved("instance_restart", project));
     assert!(
-        message.contains("ended with 3") && message.contains("no model for"),
+        message.contains("ended with 3") && message.contains("service_logs"),
         "{message}"
     );
-    assert!(!message.contains(TOKEN));
+    let words = rig.why().unwrap();
+    assert!(words.contains("no model for"), "{words}");
+    assert!(!message.contains(TOKEN) && !words.contains(TOKEN));
     assert_eq!(
         rig.asked(),
         [
@@ -1003,62 +1041,285 @@ async fn a_first_start_that_fails_is_not_tried_again() {
 
 /// Whoever asked may have given up long before a fetch of a large image ends, so the answer alone does not tell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_status_says_why_a_start_or_a_removal_failed() {
-    let why = |rig: &Rig| {
-        let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
-        let list = rig.call("service_list", json!({})).unwrap();
-        assert_eq!(
-            list["services"][0]["stoppedBecause"],
-            status["stoppedBecause"]
-        );
-        status["stoppedBecause"].as_str().map(String::from)
-    };
+async fn the_status_says_why_a_start_failed() {
     let rig = rig();
     rig.template(&plain("llm", 'c'));
     rig.put("image-large", "x");
-    let created = rig
-        .approved("service_create", json!({"name": "llm", "template": "llm"}))
-        .unwrap();
-    let large = created["stoppedBecause"].as_str().unwrap();
-    assert!(
-        large.starts_with("it did not start: the OCI layers exceed the byte limit"),
-        "{large}"
-    );
-    assert_eq!(why(&rig).as_deref(), Some(large));
+    let create = json!({"name": "llm", "template": "llm"});
+    let created = rig.approved("service_create", create.clone()).unwrap();
+    let large = "it did not start: the OCI layers exceed the byte limit";
+    let told = created["stoppedBecause"].as_str().unwrap();
+    assert!(told.starts_with(large), "{told}");
+    let too_large = || rig.why().is_some_and(|why| why.starts_with(large));
+    assert!(too_large());
+    rig.approved("instance_stop", start_args()).unwrap();
+    assert_eq!(rig.why(), None);
 
-    // One that runs has none, and neither has one that the owner stopped.
+    // A start and a restart that fail before anything starts.
+    rig.call("instance_start", start_args()).unwrap_err();
+    assert!(too_large());
+    rig.approved("instance_stop", start_args()).unwrap();
+    rig.approved("instance_restart", start_args()).unwrap_err();
+    assert!(too_large());
+
+    // A good start forgets it, also for when the program ends later.
     fs::remove_file(rig.scratch.0.join("fc/image-large")).unwrap();
     rig.call("instance_start", start_args()).unwrap();
-    assert_eq!(why(&rig), None);
-    rig.approved("instance_stop", start_args()).unwrap();
-    assert_eq!(why(&rig), None);
+    assert_eq!(rig.why(), None);
+    rig.unit_becomes(Some("failed"));
+    assert_eq!(rig.why(), None);
 
     // Nobody asked for the node's own tries.
-    rig.call("instance_start", start_args()).unwrap();
-    for unit in fs::read_dir(rig.scratch.0.join("fc/units")).unwrap() {
-        fs::remove_file(unit.unwrap().path()).unwrap();
-    }
+    rig.unit_becomes(None);
     rig.put("refuse-start", "the data volume is in use");
     assert_eq!(rig.settle().len(), 1);
-    assert!(why(&rig).unwrap().contains("the data volume is in use"));
+    assert!(rig.why().unwrap().contains("the data volume is in use"));
     rig.put("refuse-start", "");
     assert!(rig.settle().is_empty());
-    assert_eq!(why(&rig), None);
+    rig.unit_becomes(Some("failed"));
+    assert_eq!(rig.why(), None);
 
-    let removal = json!({"name": "llm"});
-    rig.put("refuse-volume-remove", "the volume backs a loop device");
-    assert!(refusal(rig.approved("service_remove", removal.clone())).contains("loop device"));
-    let left = why(&rig).unwrap();
+    // A restart that is refused before it stops anything leaves nothing to tell.
+    rig.unit_becomes(Some("running"));
+    for image in rig.kept_images() {
+        fs::remove_file(rig.scratch.0.join("gpu-images").join(image)).unwrap();
+    }
+    rig.put("registry-down", "x");
+    let refused = refusal(rig.approved("instance_restart", start_args()));
     assert!(
-        left.contains("its removal did not finish") && left.contains("loop device"),
-        "{left}"
+        refused.contains("the registry does not answer"),
+        "{refused}"
     );
+    rig.unit_becomes(Some("failed"));
+    assert_eq!(rig.why(), None);
+
+    // The next service of the name has nothing to do with the last one.
+    rig.unit_becomes(None);
+    assert_eq!(rig.settle().len(), 1);
+    assert!(rig.why().unwrap().contains("the registry does not answer"));
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap();
+    let mut stopped = create;
+    stopped["start"] = json!(false);
+    rig.approved("service_create", stopped).unwrap();
+    assert_eq!(rig.why(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_comes_up_after_its_start_failed_leaves_no_old_reason() {
+    let rig = rig();
+    rig.running();
+    rig.unit_becomes(None);
+    rig.put("becomes", "failed");
+    rig.put("refuse-stop", "the unit does not end");
+    assert_eq!(rig.settle().len(), 1);
+    assert!(rig.why().unwrap().contains("ended with 3"));
+    rig.unit_becomes(Some("running"));
+    assert_eq!(rig.why(), None);
+    assert!(rig.settle().is_empty());
+    rig.unit_becomes(Some("failed"));
+    assert_eq!(rig.why(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_says_that_a_removal_did_not_finish_whatever_the_program_does() {
+    let removal = json!({"name": "llm"});
+    let unfinished = |rig: &Rig, state: &str, why: &str| {
+        let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
+        assert_eq!(status["state"], state);
+        let said = rig.why().unwrap_or_default();
+        assert!(
+            said.contains("its removal did not finish")
+                && said.contains(why)
+                && said.ends_with("approve service_remove again"),
+            "{said}"
+        );
+    };
+    let rig = rig();
+    rig.running();
+    rig.put("refuse-stop", "the unit does not end");
+    let refused = refusal(rig.approved("service_remove", removal.clone()));
+    assert!(refused.contains("does not end"), "{refused}");
+    unfinished(&rig, "running", "the unit does not end");
+    rig.put("refuse-state", "systemd does not answer");
+    unfinished(&rig, "unknown", "the unit does not end");
+    rig.put("refuse-state", "");
+
     // The reason goes with an Arca that ends. That there is something left to do does not.
     let rig = rig.reopen();
-    assert!(why(&rig).unwrap().contains("its removal did not finish"));
+    unfinished(&rig, "running", "");
+    // However long the reason is, what to do about it is in the answer.
+    rig.put(
+        "refuse-stop",
+        &format!("the unit still runs {}", "x".repeat(5000)),
+    );
+    assert_eq!(rig.settle().len(), 1);
+    unfinished(&rig, "running", "the unit still runs");
+    rig.put("refuse-stop", "");
+
+    // It is told while the node itself tries to stop the program, and not while a removal is under way.
+    let handle = tokio::runtime::Handle::current();
+    let changing = || {
+        let record = rig.records().remove(0);
+        rig.node.turn(&record).is_err()
+    };
+    rig.put("stop-slow", "x");
+    std::thread::scope(|scope| {
+        let settled = scope.spawn(|| rig.node.settle().unwrap());
+        wait_for(changing);
+        unfinished(&rig, "running", "the unit still runs");
+        fs::remove_file(rig.scratch.0.join("fc/stop-slow")).unwrap();
+        assert!(settled.join().unwrap().is_empty());
+    });
+    unfinished(&rig, "stopped", "");
+    rig.put("stop-slow", "x");
+    rig.put("refuse-volume-remove", "the volume backs a loop device");
+    std::thread::scope(|scope| {
+        let removed = scope.spawn(|| {
+            let _node = handle.enter();
+            rig.approved("service_remove", removal.clone())
+        });
+        wait_for(changing);
+        assert_eq!(rig.why(), None);
+        fs::remove_file(rig.scratch.0.join("fc/stop-slow")).unwrap();
+        assert!(refusal(removed.join().unwrap()).contains("loop device"));
+    });
+    unfinished(&rig, "stopped", "loop device");
     rig.put("refuse-volume-remove", "");
     rig.approved("service_remove", removal).unwrap();
     assert!(rig.records().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_that_fails_at_its_last_steps_is_not_hidden_by_an_old_start() {
+    let rig = rig();
+    rig.template(&plain("llm", 'c'));
+    rig.put("image-large", "x");
+    rig.approved("service_create", json!({"name": "llm", "template": "llm"}))
+        .unwrap();
+    assert!(rig.why().unwrap().contains("exceed the byte limit"));
+    // Not a folder, so it cannot be removed as one.
+    let secrets = rig.scratch.0.join("secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    let secrets = secrets.join(rig.records()[0].entry_id());
+    fs::write(&secrets, "").unwrap();
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap_err();
+    let left = rig.why().unwrap();
+    assert!(
+        left.contains("its removal did not finish (the service's secrets could not be removed)"),
+        "{left}"
+    );
+    let rig = rig.reopen();
+    assert!(rig.why().unwrap().contains("its removal did not finish"));
+    fs::remove_file(&secrets).unwrap();
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap();
+    assert!(rig.records().is_empty());
+}
+
+/// A reason holds lines of the program's log only for a caller who may ask for the log itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reason_has_the_last_log_lines_only_for_who_may_read_the_log() {
+    const LAST: &str = "RuntimeError: CUDA out of memory";
+    let rig = rig();
+    rig.template(&plain("llm", 'c'));
+    rig.put("becomes", "failed");
+    rig.put("log", &format!("{}\n{LAST}\n", "x".repeat(6000)));
+    let without = |said: &str| {
+        assert!(
+            said.contains("its program ended with 3")
+                && said.contains("service_logs")
+                && !said.contains("xxx")
+                && !said.contains(LAST),
+            "{said}"
+        );
+    };
+    let mut limited = operator();
+    let tools = ["service_status", "service_list", "instance_start"];
+    limited.tools = Some(tools.map(String::from).into());
+    let mut viewer = operator();
+    viewer.scope = Scope::Viewer;
+
+    // Whoever reads the answer of an approved action, or the journal, may not be one who reads logs.
+    let created = rig
+        .approved("service_create", json!({"name": "llm", "template": "llm"}))
+        .unwrap();
+    without(created["stoppedBecause"].as_str().unwrap());
+    without(&refusal(rig.approved("instance_restart", start_args())));
+    without(&refusal(rig.call_as(
+        &limited,
+        "instance_start",
+        start_args(),
+    )));
+    without(&rig.why_as(&limited).unwrap());
+
+    // The last line is the one that matters, so a long log loses its beginning.
+    for caller in [operator(), viewer] {
+        let said = rig.why_as(&caller).unwrap();
+        assert!(
+            said.starts_with("it did not start: its program ended with 3. Its last lines: x")
+                && said.ends_with(LAST),
+            "{said}"
+        );
+        assert_eq!(said.chars().count(), 4096);
+    }
+    assert!(refusal(rig.call("instance_start", start_args())).ends_with(LAST));
+
+    rig.put("result", "signal");
+    rig.call("instance_start", start_args()).unwrap_err();
+    let said = rig.why_as(&limited).unwrap();
+    assert!(said.contains("signal 3 ended its program"), "{said}");
+}
+
+/// The examples of the guide are what the node and the root helper read.
+#[test]
+fn the_guides_examples_are_taken() {
+    let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/OPERATING.md");
+    let guide = fs::read_to_string(guide).unwrap();
+    let section = guide
+        .split("\n## ")
+        .find(|part| part.starts_with("GPU services\n"));
+    let examples: Vec<Value> = section
+        .unwrap()
+        .split("```json\n")
+        .skip(1)
+        .map(|part| serde_json::from_str(part.split("```").next().unwrap()).unwrap())
+        .collect();
+    let with = |key: &str| {
+        let found = examples.iter().find(|example| example.get(key).is_some());
+        found
+            .unwrap_or_else(|| panic!("no example with {key}"))
+            .clone()
+    };
+
+    let settings = serde_json::from_value::<arca_mvm_engine::helper::Settings>(with("uidBase"));
+    assert!(settings.unwrap().gpu_services);
+
+    let mut config = node_config(Path::new("/var/lib/arca"));
+    config["kernel"] = with("kernel")["kernel"].clone();
+    config["gpuServices"] = with("kernel")["gpuServices"].clone();
+    let read = serde_json::from_value::<NodeConfig>(config.clone()).unwrap();
+    read.gpu_services.as_ref().unwrap().check(&read).unwrap();
+    config.as_object_mut().unwrap().remove("kernel");
+    let refused = serde_json::from_value::<NodeConfig>(config).err().unwrap();
+    assert!(
+        refused.to_string().contains("missing field `kernel`"),
+        "{refused}"
+    );
+
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("arca-gpu-{}", &fresh_nonce().unwrap()[..12])));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch.0)
+        .unwrap();
+    let mut template = with("ociGpu");
+    template["digest"] = json!(DIGEST);
+    fs::write(scratch.0.join("llm.json"), template.to_string()).unwrap();
+    service::load_template_content(&scratch.0, "llm")
+        .map_err(|error| error.message)
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1208,6 +1469,7 @@ async fn an_approved_stop_or_removal_ends_a_fetch_a_copy_and_a_start() {
     let ready = tokio::task::block_in_place(|| rig.node.prepare(&record)).unwrap();
     rig.node.cancel_of(&record).cancel();
     let ended = tokio::task::block_in_place(|| rig.node.launch(&record, &ready).err().unwrap());
+    let ended = ended.to_string();
     assert!(ended.contains("ended it"), "{ended}");
     assert!(!rig.asked().contains(&"gpu start".to_string()));
     drop(turn);

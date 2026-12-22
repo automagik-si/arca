@@ -8052,7 +8052,7 @@ fn service_observation_schema() -> Value {
         }
     });
     view["properties"]["stoppedBecause"] = json!({
-        "description": "Only for a GPU service (runtime oci-gpu) that does not run, or whose removal did not finish: why, when its last start or removal failed. It never shows a secret. Kept until the next good start, a stop or a restart of Arca.",
+        "description": "Only for a GPU service (runtime oci-gpu) that does not run, or whose removal did not finish: why, when its last start or removal failed. It never shows a secret of the service, and it has the last lines of the program only for a caller who may use service_logs. A failed start is told until the next good start, a stop or a restart of Arca, and an unfinished removal until it is done.",
         "maxLength": 4096,
         "type": "string"
     });
