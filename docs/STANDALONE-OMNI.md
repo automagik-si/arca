@@ -12,8 +12,11 @@ service. Firecracker apps have no links, so that template cannot run here.
   functions") with `publicEgress: true`: WhatsApp is reached over the internet, on port 443.
 - An Arca release that starts apps by itself (`autostart` for Firecracker apps). An older one leaves Omni off after
   each restart of Arca, until someone runs `instance_start`.
-- 2 CPUs, 4 GiB of memory, and disk. The volume may grow to 100 GiB and takes only what is used. **Its size cannot be
-  changed later**, and Omni deletes no media by itself, so set `data.size` for the years ahead before you create it.
+- The app pool's workload rootfs from the same release or a later one. The agent in an older rootfs signals Omni, NATS and
+  PostgreSQL at the same time when it stops them.
+- 2 CPUs, 4 GiB of memory, and disk. The volume may grow to 500 GiB. The host gives it only what is used, about 1 GiB at
+  first and 8 GiB more for the file system's own tables over time, so keep an eye on the host's free space. **Its size cannot
+  be changed later**, and Omni deletes no media by itself, so set `data.size` for the years ahead before you create it.
 - The published image's digest, from the job summary of the `arca-omni-app image` workflow on `dev`.
 
 `arca call` below needs a `doctor` token: add `--token-file <file>`. A call to `action_propose` puts a card on Arca's
@@ -66,9 +69,14 @@ omni auth login --api-url http://omni.localhost:8088 --api-key-stdin < omni.key
 omni claim
 ```
 
-Without the CLI: `arca call service_logs --args '{"name":"omni","lines":200}'` right after a start has the line `This Omni
-has no owner yet`, with a path. Open that path at Omni's address. Whoever opens it first owns the Omni, so claim it before you
-make it public.
+Without the CLI, the key does the same:
+
+```sh
+curl --fail -X POST -H @<(printf 'x-api-key: %s' "$(cat omni.key)") http://omni.localhost:8088/api/v2/owner/claim
+```
+
+Omni also logs a link that makes whoever opens it first the owner. Anyone with a `viewer` token can read `service_logs`, so
+the image leaves the link's token out of the log.
 
 **Automagik ID.** Nobody can own or sign in to an Omni with an Automagik ID yet, and Arca has no such sign-in for a service
 either. Omni can only link the whole install to an account, for the Automagik model gateway: `omni pair`, after the claim.
@@ -93,12 +101,17 @@ of the app pool, and the volume that `service_status` shows under `data`:
 
 ```sh
 arca call action_propose --args '{"action":"instance_stop","args":{"project":"<project>","instance":"<instance>"}}'
-# Approve the card, then, once service_status says it is stopped:
+# Approve the card, then wait until nothing uses the volume:
+until arca call service_status --args '{"name":"omni"}' | jq -e '.state == "stopped"'; do sleep 2; done
 sudo cp --sparse=always "<store>/.workload-data/$POOL/<volume>" /path/to/backup/omni.ext4
 arca call instance_start --args '{"project":"<project>","instance":"<instance>"}'
 ```
 
-To restore, stop it, copy the file back over the volume, which keeps the volume's owner and mode, and start it:
+**Wait for `stopped`, and for nothing else.** While the state is `stopping`, Omni may still write to the volume, and a copy
+made then can be broken. If it stays `stopping` for more than a minute, the stop failed: approve `instance_stop` again.
+
+To restore, stop it and wait in the same way. Copy the file back over the volume, which keeps the volume's owner and mode, and
+start it:
 
 ```sh
 sudo cp --sparse=always /path/to/backup/omni.ext4 "<store>/.workload-data/$POOL/<volume>"
@@ -129,7 +142,11 @@ arca call action_propose --args '{"action":"service_remove","args":{"name":"omni
   requests is noticed at the next request, so point an uptime check at `/api/v2/info`.
 - On a disk that is very busy, Omni can start without some of its listeners, and then misses messages or logins while it looks
   healthy. Its log says `NatsError: TIMEOUT` right after the start. Restart it once the disk is calm.
-- A power cut can lose the events of the last 10 seconds that Omni had not yet stored in its database.
+- When Arca stops or restarts, it first stops Omni cleanly, which takes up to 25 seconds more. After a power cut, or when Arca
+  crashes or is killed, the guest ends without a stop. That can lose the events of the last 10 seconds that Omni had not yet
+  stored in its database.
+- Before Arca starts Omni by itself, it checks that the host has 4 GiB of memory free, and tries again later when it has not.
 - Each start asks the registry for the image's manifest. Without internet Omni stays off, and Arca keeps trying, at most five
   minutes apart.
-- `instance_stop` keeps it off, also after a restart, until `instance_start`.
+- `instance_stop` keeps it off, also after a restart, until `instance_start`. Omni has 10 seconds to stop, after the 10
+  seconds that open connections have.

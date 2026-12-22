@@ -8,7 +8,7 @@
   "entrypoint": ["/usr/local/bin/arca-omni-app"],
   "ports": [8882],
   "health": { "port": 8882, "httpPath": "/api/v2/info" },
-  "data": { "path": "/data", "uid": 1000, "gid": 1000, "size": "100GiB" },
+  "data": { "path": "/data", "uid": 1000, "gid": 1000, "size": "500GiB" },
   "limits": { "cpu": "2", "memory": "4GiB" },
   "autostart": true,
   "secrets": ["OMNI_API_KEY"],

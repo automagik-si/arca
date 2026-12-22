@@ -14,18 +14,46 @@ use arca_fc_agent::{AppStart, FunctionStart, Request, Response};
 use arca_mvm_engine::api::WorkloadRole;
 use arca_mvm_engine::helper::{ExecHelper, Subnet, pool_tag};
 use arca_mvm_engine::image::{BuiltImage, ImageConfig, Platform};
-use arca_mvm_engine::workload::{Instance, OrphanToken, Pool, Resources, Settings, remaining};
+use arca_mvm_engine::workload::{
+    Instance, OrphanToken, Pool, Resources, Settings, Until, remaining,
+};
 use arca_router::{Activator, Operation, RouteEntry, Router, ServiceBackend};
 use axum::body::{Body, Bytes};
 use serde::Deserialize;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use crate::config::NodeConfig;
 use crate::kernel::Kernel;
 use crate::service::{self, Runtime, ServiceConfig};
 
 const CONTROL: Duration = Duration::from_secs(15);
+
+/// How long each part of a stop may take. A part never takes time from the next one.
+#[derive(Clone, Copy)]
+pub(crate) struct Grace {
+    /// Open requests and streams end by themselves, or are cut.
+    pub(crate) streams: Duration,
+    /// The guest's app stops by itself for 10 seconds (`TimeoutStopSec` in `arca_fc_agent`) and is killed after them.
+    /// The rest is for writing its volume out.
+    guest: Duration,
+    /// The helper ends the VM.
+    end: Duration,
+}
+
+pub(crate) const STOP: Grace = Grace {
+    streams: Duration::from_secs(10),
+    guest: Duration::from_secs(15),
+    end: Duration::from_secs(10),
+};
+
+impl Grace {
+    pub(crate) fn whole(self) -> Duration {
+        self.streams + self.guest + self.end
+    }
+}
+
 pub(crate) const APP_IDLE: Duration = Duration::from_secs(30);
 /// How often [`Workloads::keep_apps`] looks for an app that should run and does not, and its first wait after a start
 /// that failed. Each further failure doubles the wait, up to [`KEEP_MAX`].
@@ -232,8 +260,9 @@ pub(crate) struct Workloads {
     live: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Live>>>>,
     // Independent of the guest I/O mutex, which End may hold past the caller's deadline.
     stops: Mutex<BTreeMap<String, StopState>>,
-    // An entry represents a running app. Readers never take the guest I/O lock.
-    observed_apps: Arc<Mutex<BTreeMap<String, std::net::Ipv4Addr>>>,
+    // An app without an entry has no guest, and nothing uses its volume. Readers never take the guest I/O lock.
+    observed_apps: Arc<Mutex<BTreeMap<String, Guest>>>,
+    keeper: Keeper,
     registered: Mutex<BTreeSet<String>>,
     /// Apps whose routes stay off whatever their record says: an update of the app is under way, or one could not
     /// confirm the record its rollback wrote, so the kernel may hold one that would wake an image that did not come up.
@@ -244,6 +273,115 @@ pub(crate) struct Workloads {
     listen: SocketAddr,
     pub(crate) router: Router,
     images: ImageSource,
+}
+
+/// The VM of an app, from before it is made until it is gone.
+#[derive(Clone, Copy, PartialEq)]
+enum Guest {
+    Starting,
+    Running(Ipv4Addr),
+    /// Told to stop, or left behind by a teardown that failed.
+    Stopping,
+}
+
+/// Marks an app's guest as starting. Dropped, it takes the mark back, unless there is a guest to speak for.
+struct GuestMark {
+    observed: Arc<Mutex<BTreeMap<String, Guest>>>,
+    id: String,
+    guest: Option<Guest>,
+}
+
+impl GuestMark {
+    fn new(node: &Workloads, id: &str) -> Self {
+        let observed = node.observed_apps.clone();
+        observed
+            .lock()
+            .expect("observed app lock")
+            .insert(id.into(), Guest::Starting);
+        Self {
+            observed,
+            id: id.into(),
+            guest: None,
+        }
+    }
+}
+
+impl Drop for GuestMark {
+    fn drop(&mut self) {
+        let Ok(mut observed) = self.observed.lock() else {
+            return;
+        };
+        match self.guest {
+            Some(guest) => observed.insert(self.id.clone(), guest),
+            None => observed.remove(&self.id),
+        };
+    }
+}
+
+/// What [`Workloads::keep_apps`] shares with the calls that must not wait for it.
+#[derive(Default)]
+struct Keeper {
+    apps: Mutex<BTreeMap<String, KeptApp>>,
+    /// The keeper's blocking work: its starts, and its reads of the kernel.
+    tasks: TaskTracker,
+    /// Arca itself is stopping: only a call already under way may still start an app.
+    closing: CancellationToken,
+    /// In a test, the host's free memory in MiB. Without it, a test does not depend on its host's.
+    #[cfg(test)]
+    free_memory: Mutex<Option<u64>>,
+}
+
+#[derive(Default)]
+struct KeptApp {
+    holds: usize,
+    start: CancellationToken,
+}
+
+impl Keeper {
+    /// What the next start of the app runs under, or nothing while the app is held.
+    fn start_of(&self, id: &str) -> Option<CancellationToken> {
+        let mut apps = self.apps.lock().expect("kept app lock");
+        let app = apps.entry(id.into()).or_default();
+        if app.holds != 0 {
+            return None;
+        }
+        app.start = self.closing.child_token();
+        Some(app.start.clone())
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)]
+    fn free_memory(&self) -> Option<u64> {
+        host_free_memory()
+    }
+
+    #[cfg(test)]
+    fn free_memory(&self) -> Option<u64> {
+        *self.free_memory.lock().expect("test memory lock")
+    }
+}
+
+/// What the host can give to new processes without swapping, in MiB, when that can be read.
+fn host_free_memory() -> Option<u64> {
+    arca_metrics::read_memory(Path::new("/proc"))
+        .available_bytes
+        .map(|bytes| bytes >> 20)
+}
+
+/// While this lives, the keeper does not start the app. See [`Workloads::hold`].
+pub(crate) struct Hold {
+    node: Arc<Workloads>,
+    id: String,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Ok(mut apps) = self.node.keeper.apps.lock()
+            && let Some(app) = apps.get_mut(&self.id)
+        {
+            app.holds -= 1;
+        }
+    }
 }
 
 enum StopState {
@@ -278,10 +416,32 @@ enum Wake {
 
 /// The starts [`Workloads::keep_apps`] makes of one app.
 struct KeptStart {
-    running: Option<tokio::task::JoinHandle<Result<IpAddr, String>>>,
+    running: Option<Running>,
     /// No start before this, and the wait the next failure sets.
     not_before: tokio::time::Instant,
     wait: Duration,
+}
+
+struct Running {
+    task: tokio::task::JoinHandle<Result<IpAddr, String>>,
+    cancel: CancellationToken,
+    /// What the guest may use, in MiB. The host counts it only once the guest does use it.
+    memory: u64,
+}
+
+impl KeptStart {
+    fn failed(&mut self, id: &str, error: &str) {
+        eprintln!(
+            "arca: workloads: app {id} should run and could not be started: {error}. The next try is in {} seconds",
+            self.wait.as_secs()
+        );
+        self.not_before = tokio::time::Instant::now() + self.wait;
+        self.wait = next_wait(self.wait);
+    }
+}
+
+fn next_wait(wait: Duration) -> Duration {
+    (wait * 2).min(KEEP_MAX)
 }
 
 struct Activate(Weak<Workloads>);
@@ -400,6 +560,7 @@ impl Workloads {
             live: Mutex::default(),
             stops: Mutex::default(),
             observed_apps: Arc::default(),
+            keeper: Keeper::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
             ingress_streams: Mutex::default(),
@@ -433,6 +594,7 @@ impl Workloads {
             live: Mutex::default(),
             stops: Mutex::default(),
             observed_apps: Arc::default(),
+            keeper: Keeper::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
             ingress_streams: Mutex::default(),
@@ -449,6 +611,7 @@ impl Workloads {
         app: Arc<Pool>,
         images: ImageSource,
         state: PathBuf,
+        listen: SocketAddr,
     ) -> Arc<Self> {
         let node = Arc::new_cyclic(|weak| Self {
             kernel: Arc::downgrade(kernel),
@@ -459,10 +622,11 @@ impl Workloads {
             live: Mutex::default(),
             stops: Mutex::default(),
             observed_apps: Arc::default(),
+            keeper: Keeper::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
             ingress_streams: Mutex::default(),
-            listen: "127.0.0.1:8088".parse().expect("test listen address"),
+            listen,
             router: Router::new(Arc::new(Activate(weak.clone()))),
             images,
         });
@@ -721,15 +885,20 @@ impl Workloads {
                 reaper.reap().await;
             }
         };
+        // A task of its own: the caller accepts every listener's connections in the task that polls this.
+        let node = self.clone();
+        let _keeper = AbortOnDropHandle::new(tokio::spawn(async move { node.keep_apps().await }));
         tokio::select! {
             outcome = self.router.serve(listener) => outcome,
             () = sweep => unreachable!("reaper runs with the listener"),
-            () = self.keep_apps() => unreachable!("the keeper runs with the listener"),
         }
     }
 
     /// The apps that run without a request: the template sets `autostart`, and the owner has not stopped them. An app
     /// being removed is left out, and so is one whose routes an update keeps off, since its image may not come up.
+    ///
+    /// So is an app moved from Incus ([`ServiceConfig::made_for_incus`]). Its `autostart` was asked of Incus, and as a
+    /// Firecracker app it has only ever run on request, so an update of Arca does not start it by itself.
     fn always_on(&self) -> BTreeMap<String, ServiceConfig> {
         let Some(kernel) = self.kernel.upgrade() else {
             return BTreeMap::new();
@@ -746,6 +915,7 @@ impl Workloads {
                     && service.autostart
                     && service.start
                     && !service.removing
+                    && !service.made_for_incus()
                     && !self.is_suppressed(id)
             })
             .collect()
@@ -754,46 +924,132 @@ impl Workloads {
     /// Starts and pins each app of [`Workloads::always_on`] that does not run pinned. A start of Arca ends every guest,
     /// and an app that fails to answer a request is retired: nothing else brings either back. An app that is starting
     /// or stopping, whoever asked for it, is looked at again on the next pass.
+    ///
+    /// A call may hold the kernel for minutes, so only blocking threads wait for it here.
     pub(crate) async fn keep_apps(self: &Arc<Self>) {
         let mut starts: BTreeMap<String, KeptStart> = BTreeMap::new();
         let mut passes = tokio::time::interval(KEEP);
+        passes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             passes.tick().await;
-            let wanted = self.always_on();
+            let node = self.clone();
+            let read = move || (node.always_on(), node.keeper.free_memory());
+            let Ok((wanted, free)) = self.keeper.tasks.spawn_blocking(read).await else {
+                continue;
+            };
             starts.retain(|id, _| wanted.contains_key(id));
             for (id, config) in wanted {
-                let now = tokio::time::Instant::now();
+                let promised: u64 = starts
+                    .values()
+                    .filter_map(|start| start.running.as_ref())
+                    .map(|running| running.memory)
+                    .sum();
                 let start = starts.entry(id.clone()).or_insert_with(|| KeptStart {
                     running: None,
-                    not_before: now,
+                    not_before: tokio::time::Instant::now(),
                     wait: KEEP,
                 });
-                if let Some(ended) = start.running.take_if(|start| start.is_finished()) {
-                    match ended.await.unwrap_or_else(|error| Err(error.to_string())) {
+                if let Some(ended) = start.running.take_if(|start| start.task.is_finished()) {
+                    match ended
+                        .task
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                    {
                         Ok(_) => start.wait = KEEP,
-                        Err(error) => {
-                            eprintln!(
-                                "arca: workloads: app {id} should run and could not be started: {error}. The next try is in {} seconds",
-                                start.wait.as_secs()
-                            );
-                            start.not_before = now + start.wait;
-                            start.wait = (start.wait * 2).min(KEEP_MAX);
-                        }
+                        Err(_) if ended.cancel.is_cancelled() => {}
+                        Err(error) => start.failed(&id, &error),
                     }
                 }
                 let down = self
                     .live(&id)
                     .try_lock()
                     .is_ok_and(|state| state.app.is_none() || !state.pinned);
-                if down && start.running.is_none() && start.not_before <= now {
-                    let node = self.clone();
-                    start.running = Some(tokio::spawn(async move {
-                        let budget = Budget::explicit(EXPLICIT_BOOT);
-                        node.wake_app(config, budget, Wake::Kept, None, None).await
-                    }));
+                if !down
+                    || start.running.is_some()
+                    || start.not_before > tokio::time::Instant::now()
+                {
+                    continue;
                 }
+                let memory = resources(&config).memory_mib;
+                if self.app_address(&id).is_none()
+                    && let Some(free) = free
+                    && free < promised + memory
+                {
+                    start.failed(
+                        &id,
+                        &format!(
+                            "it may use {memory} MiB of memory, and the host has {} MiB free",
+                            free.saturating_sub(promised)
+                        ),
+                    );
+                    continue;
+                }
+                let Some(cancel) = self.keeper.start_of(&id) else {
+                    continue;
+                };
+                let (node, token) = (self.clone(), cancel.clone());
+                let task = self.keeper.tasks.spawn_blocking(move || {
+                    let budget = Budget::explicit(EXPLICIT_BOOT);
+                    let woken = node.wake_app(config, budget, Wake::Kept, None, Some(&token));
+                    node.handle.block_on(woken)
+                });
+                start.running = Some(Running {
+                    task,
+                    cancel,
+                    memory,
+                });
             }
         }
+    }
+
+    /// Cancels the start the keeper is making of the app, if it is making one, and lets it make no other until the
+    /// answer is dropped. The keeper alone would try for minutes, and a call that needs the app would wait for it.
+    pub(crate) fn hold(self: &Arc<Self>, id: &str) -> Hold {
+        let mut apps = self.keeper.apps.lock().expect("kept app lock");
+        let app = apps.entry(id.into()).or_default();
+        app.holds += 1;
+        app.start.cancel();
+        Hold {
+            node: self.clone(),
+            id: id.into(),
+        }
+    }
+
+    /// Stops every running app as a stop of it would, for the end of Arca itself: its next start ends each guest it
+    /// finds at once. Open streams are cut, and the records are left as they are, so what ran comes back as it did.
+    pub(crate) async fn shutdown(self: &Arc<Self>) {
+        let grace = Grace {
+            streams: Duration::ZERO,
+            ..STOP
+        };
+        self.keeper.closing.cancel();
+        self.keeper.tasks.close();
+        let stop_guests = async || {
+            let guests: Vec<String> = self
+                .observed_apps
+                .lock()
+                .expect("observed app lock")
+                .iter()
+                .filter(|(_, guest)| **guest != Guest::Starting)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut stops = tokio::task::JoinSet::new();
+            for id in guests {
+                let node = self.clone();
+                stops.spawn(async move {
+                    if let Err(error) = node.join_stop(&id, grace).await {
+                        eprintln!("arca: workloads: app {id} did not stop with Arca: {error}");
+                    }
+                });
+            }
+            while stops.join_next().await.is_some() {}
+        };
+        let _ = tokio::time::timeout(grace.whole(), async {
+            tokio::join!(stop_guests(), self.keeper.tasks.wait());
+            // A start that got its app up just before it was cancelled.
+            stop_guests().await;
+        })
+        .await;
     }
 
     fn record(&self, id: &str) -> Result<ServiceConfig, String> {
@@ -882,6 +1138,12 @@ impl Workloads {
         let id = config.entry_id();
         let pinned = wake != Wake::Request;
         self.check_stop(&id, false)?;
+        // An explicit start is part of a call that answers for what it leaves, so it is never cancelled here.
+        let cancel = cancel.cloned().unwrap_or_default();
+        let cancelled = {
+            let (cancel, closing) = (cancel.clone(), self.keeper.closing.clone());
+            move || cancel.is_cancelled() || (wake != Wake::Explicit && closing.is_cancelled())
+        };
         let live = self.live(&id);
         let mut state = live.lock_owned().await;
         // The keeper may have waited for the lock while an update moved the record.
@@ -899,7 +1161,7 @@ impl Workloads {
                 if current.id != stable_id
                     || !current.start
                     || self.is_suppressed(&id)
-                    || cancel.is_some_and(CancellationToken::is_cancelled)
+                    || cancelled()
                 {
                     return Err("the Firecracker app is stopped or draining".to_string());
                 }
@@ -917,7 +1179,7 @@ impl Workloads {
             return Ok(ip.into());
         }
         // A run an earlier boot left behind is ended first: a new boot never takes another slot while one is left.
-        self.end_orphans(&mut state)
+        self.end_orphans(&id, &mut state)
             .await
             .map_err(|why| format!("{why}, so the app is not started"))?;
         let spec = config
@@ -926,8 +1188,16 @@ impl Workloads {
             .ok_or("the app has no approved workload settings")?;
         let (image, oci) = match prepared {
             Some(prepared) => prepared,
-            None => self.image(&spec.image, budget.image()).await?,
+            None => tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err("the Firecracker app is stopped or draining".into());
+                }
+                image = self.image(&spec.image, budget.image()) => image?,
+            },
         };
+        // Before the record is read again: whoever stops the app after that sees that a guest may be on its way.
+        let mut mark = GuestMark::new(self, &id);
         admitted()?;
         // The boot's countdown starts once the image is ready.
         let deadline = budget.boot();
@@ -947,6 +1217,7 @@ impl Workloads {
         let resources = resources(&config);
         // The blocking task is awaited by the router's activation task, which
         // outlives a client whose activation deadline passes.
+        let stop = cancelled.clone();
         let slot = tokio::task::spawn_blocking(move || {
             let instance = pool
                 .activate(
@@ -954,7 +1225,10 @@ impl Workloads {
                     WorkloadRole::App,
                     resources,
                     size.map(|bytes| (volume_name.as_str(), bytes)),
-                    deadline,
+                    Until {
+                        deadline,
+                        cancelled: &stop,
+                    },
                 )
                 .map_err(|err| (err.error.0, err.orphan))?;
             let started = (|| {
@@ -966,7 +1240,8 @@ impl Workloads {
                     let (answer, _) = instance
                         .call(&Request::Health {}, deadline)
                         .map_err(|err| err.0)?;
-                    if answer.ready == Some(true) {
+                    // A cancelled start is retired below as any app is, so its app gets its time to stop.
+                    if answer.ready == Some(true) || stop() {
                         return Ok(());
                     }
                     std::thread::sleep(
@@ -990,6 +1265,7 @@ impl Workloads {
         let slot = match slot {
             Ok(slot) => slot,
             Err((err, orphan)) => {
+                mark.guest = orphan.map(|_| Guest::Stopping);
                 state.orphans.extend(orphan);
                 return Err(err);
             }
@@ -997,15 +1273,14 @@ impl Workloads {
         let ip = slot.address();
         state.app = Some(slot);
         if let Err(refusal) = admitted() {
+            mark.guest = Some(Guest::Stopping);
+            drop(mark);
             state.retiring = true;
-            self.retire_app(&id, state, Instant::now() + CONTROL)
-                .await?;
+            self.retire_app(&id, state, STOP.guest).await?;
             return Err(refusal);
         }
-        self.observed_apps
-            .lock()
-            .expect("observed app lock")
-            .insert(id, ip);
+        mark.guest = Some(Guest::Running(ip));
+        drop(mark);
         state.pinned |= pinned;
         state.leases = usize::from(!pinned);
         Ok(ip.into())
@@ -1021,7 +1296,7 @@ impl Workloads {
             state.pinned = false;
         }
         state.retiring |= !route || failed;
-        self.retire_app(id, state, Instant::now() + CONTROL).await
+        self.retire_app(id, state, STOP.guest).await
     }
 
     async fn release_ingress_app(&self, id: &str) -> Result<(), String> {
@@ -1029,7 +1304,7 @@ impl Workloads {
         let mut state = live.clone().lock_owned().await;
         state.leases = state.leases.saturating_sub(1);
         if state.retiring {
-            return self.retire_app(id, state, Instant::now() + CONTROL).await;
+            return self.retire_app(id, state, STOP.guest).await;
         }
         if state.leases != 0 || state.pinned {
             return Ok(());
@@ -1048,7 +1323,7 @@ impl Workloads {
             if tokio::time::Instant::now() >= until {
                 state.ingress_idle_until = None;
                 if state.leases == 0 && !state.pinned {
-                    return self.retire_app(id, state, Instant::now() + CONTROL).await;
+                    return self.retire_app(id, state, STOP.guest).await;
                 }
                 return Ok(());
             }
@@ -1059,7 +1334,7 @@ impl Workloads {
         &self,
         id: &str,
         mut state: tokio::sync::OwnedMutexGuard<Live>,
-        drain_until: Instant,
+        guest: Duration,
     ) -> Result<(), String> {
         if state.stopping || state.leases != 0 || (state.pinned && !state.retiring) {
             return Ok(());
@@ -1074,12 +1349,18 @@ impl Workloads {
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             if let Some(app) = state.app.as_ref() {
-                observed.lock().expect("observed app lock").remove(&id);
-                if let Err(error) = app.call(&Request::Drain {}, drain_until) {
+                observed
+                    .lock()
+                    .expect("observed app lock")
+                    .insert(id.clone(), Guest::Stopping);
+                if let Err(error) = app.call(&Request::Drain {}, Instant::now() + guest) {
                     eprintln!("arca: workloads: app {id} drain failed before teardown: {error}");
                 }
                 pool.release(app).map_err(|error| error.0)?;
                 state.app = None;
+                if state.orphans.is_empty() {
+                    observed.lock().expect("observed app lock").remove(&id);
+                }
             }
             state.retiring = false;
             Ok(())
@@ -1135,35 +1416,37 @@ impl Workloads {
     }
 
     pub(crate) fn stop_app(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        self.handle.block_on(self.stop_app_after(id, CONTROL))
+        self.handle.block_on(self.stop_app_after(id, STOP))
     }
 
     /// The update still holds the service claim. Its rollback can join the stop it timed out on.
     pub(crate) fn stop_app_for_rollback(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        self.handle.block_on(self.join_stop(id, STOP))
+    }
+
+    /// Stops the app, or waits for the stop of it that is under way.
+    async fn join_stop(self: &Arc<Self>, id: &str, grace: Grace) -> Result<(), String> {
         let pending = match self.stops.lock().expect("app stops lock").get(id) {
             Some(StopState::Running(done)) => Some(done.clone()),
             _ => None,
         };
         let Some(mut done) = pending else {
-            return self.stop_app(id);
+            return self.stop_app_after(id, grace).await;
         };
-        self.handle.block_on(async {
-            tokio::time::timeout(CONTROL, done.changed())
-                .await
-                .map_err(|_| {
-                    "the app was still busy when its rollback stop deadline expired".to_string()
-                })?
-                .map_err(|_| "the app stop ended without a result".to_string())?;
-            done.borrow().clone()
-        })
+        tokio::time::timeout(grace.whole(), done.changed())
+            .await
+            .map_err(|_| {
+                "the app was still busy when its second stop deadline expired".to_string()
+            })?
+            .map_err(|_| "the app stop ended without a result".to_string())?;
+        done.borrow().clone()
     }
 
     /// Stops the app's instance, then ends every run failed boots of it left orphaned: an app is stopped only once all
     /// are torn down.
-    async fn stop_app_after(self: &Arc<Self>, id: &str, grace: Duration) -> Result<(), String> {
-        let until = tokio::time::Instant::now() + grace;
-        // Reserve the last third for cancelling streams, guest Drain and helper End.
-        let force_at = until - grace / 3;
+    async fn stop_app_after(self: &Arc<Self>, id: &str, grace: Grace) -> Result<(), String> {
+        let force_at = tokio::time::Instant::now() + grace.streams;
+        let until = force_at + grace.guest + grace.end;
         let (finished, done) = tokio::sync::watch::channel(Ok(()));
         {
             let mut stops = self.stops.lock().expect("app stops lock");
@@ -1172,10 +1455,12 @@ impl Workloads {
             }
             stops.insert(id.into(), StopState::Running(done));
         }
+        let hold = self.hold(id);
         let live = self.live(id);
         let node = self.clone();
         let app_id = id.to_owned();
         let mut stop = self.handle.spawn(async move {
+            let _hold = hold;
             let mut state = live.clone().lock_owned().await;
             state.pinned = false;
             state.retiring = true;
@@ -1191,10 +1476,8 @@ impl Workloads {
                 }
             }
             state.stopping = false;
-            // Split the forced teardown window between guest shutdown and helper End.
-            let drain_until = (until - grace / 6).into_std();
-            let stopped = node.retire_app(&app_id, state, drain_until).await;
-            let orphans = node.end_orphans(&mut *live.lock().await).await;
+            let stopped = node.retire_app(&app_id, state, grace.guest).await;
+            let orphans = node.end_orphans(&app_id, &mut *live.lock().await).await;
             let result = stopped.and(orphans);
             let mut stops = node.stops.lock().expect("app stops lock");
             if let Err(error) = &result {
@@ -1218,7 +1501,7 @@ impl Workloads {
 
     /// Ends each run in `state.orphans`. A run ended is dropped from it, and so is one already ended by a later
     /// activation's cleanup; one whose end fails again is kept, and the answer says so.
-    async fn end_orphans(&self, state: &mut Live) -> Result<(), String> {
+    async fn end_orphans(&self, id: &str, state: &mut Live) -> Result<(), String> {
         if state.orphans.is_empty() {
             return Ok(());
         }
@@ -1237,6 +1520,12 @@ impl Workloads {
         .await
         .map_err(|err| err.to_string())?;
         state.orphans = left;
+        if state.orphans.is_empty() && state.app.is_none() {
+            self.observed_apps
+                .lock()
+                .expect("observed app lock")
+                .remove(id);
+        }
         match failed {
             None => Ok(()),
             Some(error) => Err(format!(
@@ -1245,12 +1534,34 @@ impl Workloads {
         }
     }
 
-    pub(crate) fn app_address(&self, id: &str) -> Option<std::net::Ipv4Addr> {
+    fn guest(&self, id: &str) -> Option<Guest> {
         self.observed_apps
             .lock()
             .expect("observed app lock")
             .get(id)
             .copied()
+    }
+
+    pub(crate) fn app_address(&self, id: &str) -> Option<std::net::Ipv4Addr> {
+        match self.guest(id) {
+            Some(Guest::Running(address)) => Some(address),
+            _ => None,
+        }
+    }
+
+    /// The app's state as its views show it. `stopped` and `idle` promise that no guest is left to use its volume, so
+    /// a stop that is under way or that failed is `stopping`. `config` is read before this is called.
+    pub(crate) fn app_state(&self, config: &ServiceConfig) -> &'static str {
+        let id = config.entry_id();
+        let stopping = self.stops.lock().expect("app stops lock").contains_key(&id);
+        match self.guest(&id) {
+            _ if stopping => "stopping",
+            Some(Guest::Stopping) => "stopping",
+            Some(Guest::Starting) => "starting",
+            Some(Guest::Running(_)) => "running",
+            None if config.start => "idle",
+            None => "stopped",
+        }
     }
 
     pub(crate) fn ingress_app_address(&self, id: &str) -> Option<std::net::Ipv4Addr> {
@@ -1361,7 +1672,9 @@ impl Workloads {
     ) -> Result<(Response, Option<Vec<u8>>), String> {
         let app = self.live(id);
         self.handle.block_on(async move {
-            let state = app.lock_owned().await;
+            let state = tokio::time::timeout(CONTROL, app.lock_owned())
+                .await
+                .map_err(|_| "the app is starting or stopping. Try again once it runs")?;
             tokio::task::spawn_blocking(move || {
                 let instance = state
                     .app
@@ -1423,7 +1736,13 @@ impl Workloads {
                 return Err("function was cancelled".into());
             }
             let vm = pool
-                .activate(&image, WorkloadRole::Function, resources, None, deadline)
+                .activate(
+                    &image,
+                    WorkloadRole::Function,
+                    resources,
+                    None,
+                    deadline.into(),
+                )
                 .map_err(|err| err.error.0)?;
             let result = execute_function(
                 &vm, settings, payload, deadline, seconds, &cancelled, started,
@@ -1999,7 +2318,7 @@ mod tests {
                     WorkloadRole::App,
                     Resources::new(1, 128),
                     None,
-                    Instant::now() + Duration::from_secs(5),
+                    (Instant::now() + Duration::from_secs(5)).into(),
                 )
             })
             .await
@@ -2010,13 +2329,19 @@ mod tests {
         (pool, helper, instance)
     }
 
-    #[tokio::test]
-    async fn stop_app_releases_the_vm_and_interrupts_a_stream_after_grace() {
+    /// The app `service-workit`, running, with one stream open to it that ends only when the router drops it.
+    async fn open_stream(
+        state: &Path,
+    ) -> (
+        Arc<Workloads>,
+        Arc<FakeHelper>,
+        Body,
+        tokio::task::JoinHandle<()>,
+    ) {
         use axum::body::HttpBody;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let state = std::env::temp_dir().join(format!("arca-stop-app-{}", std::process::id()));
-        let (pool, helper, instance) = running_app_fixture(&state).await;
+        let (pool, helper, instance) = running_app_fixture(state).await;
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = backend.local_addr().unwrap();
         let stream = tokio::spawn(async move {
@@ -2027,7 +2352,7 @@ mod tests {
             // Keep the upstream open until the router drops its socket.
             assert_eq!(connection.read(&mut request).await.unwrap(), 0);
         });
-        let node = streaming_node(&state, pool, address);
+        let node = streaming_node(state, pool, address);
         *node.live("service-workit").lock().await = Live {
             app: Some(instance),
             leases: 1,
@@ -2064,7 +2389,21 @@ mod tests {
             .unwrap();
         assert_eq!(frame.into_data().unwrap(), "hello");
         assert!(node.router.unregister(&route.id));
-        let grace = Duration::from_millis(30);
+        (node, helper, body, stream)
+    }
+
+    #[tokio::test]
+    async fn stop_app_releases_the_vm_and_interrupts_a_stream_after_grace() {
+        use axum::body::HttpBody;
+
+        let state = std::env::temp_dir().join(format!("arca-stop-app-{}", std::process::id()));
+        let (node, helper, mut body, stream) = open_stream(&state).await;
+        let part = Duration::from_millis(10);
+        let grace = Grace {
+            streams: part,
+            guest: part,
+            end: part,
+        };
         let (_reached, resume) = helper.gate("end");
         let started = Instant::now();
         let error = tokio::time::timeout(
@@ -2075,7 +2414,7 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert!(error.contains("stop deadline"));
-        assert!(started.elapsed() >= grace);
+        assert!(started.elapsed() >= Duration::from_millis(30));
         drop(resume);
         tokio::time::timeout(Duration::from_secs(2), async {
             while node.live("service-workit").lock().await.app.is_some() {
@@ -2103,6 +2442,33 @@ mod tests {
         std::fs::remove_dir_all(state).unwrap();
     }
 
+    #[tokio::test]
+    async fn an_app_with_an_open_stream_has_its_whole_time_to_stop() {
+        let state = std::env::temp_dir().join(format!("arca-stop-time-{}", std::process::id()));
+        let (node, helper, body, stream) = open_stream(&state).await;
+        let (draining, stopped) = helper.pause_app_drain();
+        let stop = tokio::spawn({
+            let node = node.clone();
+            async move { node.stop_app_after("service-workit", GRACE).await }
+        });
+        tokio::task::spawn_blocking(move || draining.recv().unwrap())
+            .await
+            .unwrap();
+        // The app takes most of its own time, which the stream before it has not shortened.
+        tokio::time::sleep(GRACE.guest * 3 / 4).await;
+        assert_eq!(
+            helper.jails().len(),
+            1,
+            "the guest ended before its app had stopped"
+        );
+        drop(stopped);
+        stop.await.unwrap().unwrap();
+        assert!(helper.jails().is_empty());
+        drop(body);
+        stream.await.unwrap();
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
     fn streaming_node(state: &Path, pool: Arc<Pool>, address: SocketAddr) -> Arc<Workloads> {
         Arc::new_cyclic(|node| Workloads {
             kernel: Weak::new(),
@@ -2113,6 +2479,7 @@ mod tests {
             live: Mutex::default(),
             stops: Mutex::default(),
             observed_apps: Arc::default(),
+            keeper: Keeper::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
             ingress_streams: Mutex::default(),
@@ -2136,7 +2503,7 @@ mod tests {
         guard.app = Some(instance);
 
         // An expired deadline makes the agent call fail before any guest I/O.
-        node.retire_app(id, guard, Instant::now()).await.unwrap();
+        node.retire_app(id, guard, Duration::ZERO).await.unwrap();
 
         let guard = live.lock().await;
         assert!(guard.app.is_none());
@@ -2201,6 +2568,7 @@ mod tests {
             live: Mutex::default(),
             stops: Mutex::default(),
             observed_apps: Arc::default(),
+            keeper: Keeper::default(),
             registered: Mutex::default(),
             suppressed: Mutex::default(),
             ingress_streams: Mutex::default(),
@@ -2224,7 +2592,7 @@ mod tests {
         node.observed_apps
             .lock()
             .unwrap()
-            .insert(id.clone(), address);
+            .insert(id.clone(), Guest::Running(address));
         let caller = Caller {
             token_id: "doctor".into(),
             scope: Scope::Doctor,
@@ -2355,7 +2723,13 @@ mod tests {
                 })
             })
         };
-        let node = Workloads::with_test_pool(&kernel, pool, images, state.clone());
+        let node = Workloads::with_test_pool(
+            &kernel,
+            pool,
+            images,
+            state.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+        );
         let content = service::load_template_content(&templates(), "workit").unwrap();
         let mut config = template_record(&content);
         config.project = arca_netproject::PROJECT.into();
@@ -2436,6 +2810,13 @@ mod tests {
         std::fs::remove_dir_all(state).unwrap();
     }
 
+    /// Short parts of a stop, each long enough to tell from the others.
+    const GRACE: Grace = Grace {
+        streams: Duration::from_millis(100),
+        guest: Duration::from_secs(2),
+        end: Duration::from_secs(2),
+    };
+
     /// Waits, for at most ten seconds, until `done` holds.
     async fn until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2445,104 +2826,127 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_node_keeps_only_the_apps_that_should_always_run() {
-        use crate::{
-            desired_store::EntryChange,
-            handlers::{NoIncusProvider, service_entry},
-        };
-        use arca_approval::{
-            ApprovalRefusal, ApprovalVerifier, FileNonces, OwnerKeys, PasskeyVerifier,
-            SshSigVerifier,
-        };
-        use arca_kernel::identity::NodeKey;
-        use arca_reconcile::PluginSet;
+    /// A node with a kernel, the real activator and a fake helper. Its registry is up, and holds each fetch while `held`
+    /// is locked.
+    struct KeeperRig {
+        state: PathBuf,
+        helper: Arc<FakeHelper>,
+        kernel: Arc<Mutex<Kernel>>,
+        node: Arc<Workloads>,
+        online: Arc<AtomicBool>,
+        held: Arc<tokio::sync::Mutex<()>>,
+        /// Each fetch asked for: when, and of which image.
+        fetches: Arc<Mutex<Vec<(Instant, String)>>>,
+    }
 
-        // Short: the fake helper's sockets live under it.
-        let state = std::env::temp_dir().join(format!("arca-kp-{}", std::process::id()));
-        std::fs::create_dir_all(&state).unwrap();
-        let helper = Arc::new(FakeHelper::new(&state.join("fc")));
-        let mut settings = pool_settings("10.218.0.0/24");
-        settings.max_instances = 8;
-        let pool = Pool::new("apps".into(), settings, WorkloadRole::App, helper.clone()).unwrap();
-        let mut plugins = PluginSet::new();
-        plugins.add::<service::Service>().unwrap();
-        let kernel = Arc::new(Mutex::new(
-            Kernel::open(
-                &state,
-                NodeKey::load_or_create(&state.join("key")).unwrap(),
-                plugins,
-                ApprovalVerifier::new(
-                    "node".into(),
-                    OwnerKeys::new(
-                        SshSigVerifier::new(vec![]),
-                        PasskeyVerifier::refusing(ApprovalRefusal::NoVerifier),
+    impl Drop for KeeperRig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.state);
+        }
+    }
+
+    impl KeeperRig {
+        /// `tag` is short: the fake helper's sockets live under the state directory.
+        fn new(tag: &str) -> Self {
+            use crate::handlers::NoIncusProvider;
+            use arca_approval::{
+                ApprovalRefusal, ApprovalVerifier, FileNonces, OwnerKeys, PasskeyVerifier,
+                SshSigVerifier,
+            };
+            use arca_kernel::identity::NodeKey;
+            use arca_reconcile::PluginSet;
+
+            let state = std::env::temp_dir().join(format!("arca-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(state.join("built")).unwrap();
+            let helper = Arc::new(FakeHelper::new(&state.join("fc")));
+            let mut settings = pool_settings("10.218.0.0/24");
+            settings.max_instances = 8;
+            let pool =
+                Pool::new("apps".into(), settings, WorkloadRole::App, helper.clone()).unwrap();
+            let mut plugins = PluginSet::new();
+            plugins.add::<service::Service>().unwrap();
+            let kernel = Arc::new(Mutex::new(
+                Kernel::open(
+                    &state,
+                    NodeKey::load_or_create(&state.join("key")).unwrap(),
+                    plugins,
+                    ApprovalVerifier::new(
+                        "node".into(),
+                        OwnerKeys::new(
+                            SshSigVerifier::new(vec![]),
+                            PasskeyVerifier::refusing(ApprovalRefusal::NoVerifier),
+                        ),
+                        FileNonces::open(&state.join("nonces")).unwrap(),
                     ),
-                    FileNonces::open(&state.join("nonces")).unwrap(),
-                ),
-                "node".into(),
-                None,
-                |_| Ok(Box::new(NoIncusProvider)),
-                0,
-            )
-            .unwrap(),
-        ));
-        // A registry that is down until `online`, and that then holds each fetch while `held` is locked.
-        let online = Arc::new(AtomicBool::new(false));
-        let held = Arc::new(tokio::sync::Mutex::new(()));
-        let tries = Arc::new(Mutex::new(Vec::new()));
-        let images: ImageSource = {
-            let (online, held, tries) = (online.clone(), held.clone(), tries.clone());
-            let store = state.join("built");
-            std::fs::create_dir_all(&store).unwrap();
-            Arc::new(move |reference: String, _, _| {
-                let (online, held, tries) = (online.clone(), held.clone(), tries.clone());
-                let hex = reference.rsplit_once("@sha256:").unwrap().1;
-                let path = store.join(format!("{hex}.v1.erofs"));
-                Box::pin(async move {
-                    tries.lock().unwrap().push(Instant::now());
-                    if !online.load(Ordering::Acquire) {
-                        return Err("the registry does not answer".to_string());
-                    }
-                    let _held = held.lock().await;
-                    std::fs::write(&path, "").unwrap();
-                    Ok((
-                        BuiltImage {
-                            path,
-                            format: ImageFormat::Erofs,
-                        },
-                        ImageConfig::default(),
-                    ))
+                    "node".into(),
+                    None,
+                    |_| Ok(Box::new(NoIncusProvider)),
+                    0,
+                )
+                .unwrap(),
+            ));
+            let online = Arc::new(AtomicBool::new(true));
+            let held = Arc::new(tokio::sync::Mutex::new(()));
+            let fetches = Arc::new(Mutex::new(Vec::new()));
+            let images: ImageSource = {
+                let (online, held, fetches) = (online.clone(), held.clone(), fetches.clone());
+                let store = state.join("built");
+                Arc::new(move |reference: String, _, _| {
+                    let (online, held) = (online.clone(), held.clone());
+                    let hex = reference.rsplit_once("@sha256:").unwrap().1;
+                    let path = store.join(format!("{hex}.v1.erofs"));
+                    fetches.lock().unwrap().push((Instant::now(), reference));
+                    Box::pin(async move {
+                        if !online.load(Ordering::Acquire) {
+                            return Err("the registry does not answer".to_string());
+                        }
+                        let _held = held.lock().await;
+                        std::fs::write(&path, "").unwrap();
+                        Ok((
+                            BuiltImage {
+                                path,
+                                format: ImageFormat::Erofs,
+                            },
+                            ImageConfig::default(),
+                        ))
+                    })
                 })
-            })
-        };
-        let node = Arc::new_cyclic(|weak| Workloads {
-            kernel: Arc::downgrade(&kernel),
-            handle: Handle::current(),
-            app: Some(Arc::new(pool)),
-            function: None,
-            state: state.clone(),
-            live: Mutex::default(),
-            stops: Mutex::default(),
-            observed_apps: Arc::default(),
-            registered: Mutex::default(),
-            suppressed: Mutex::default(),
-            ingress_streams: Mutex::default(),
-            listen: "127.0.0.1:0".parse().unwrap(),
-            router: Router::new(Arc::new(Activate(weak.clone()))),
-            images,
-        });
-        let content = service::load_template_content(&templates(), "workit").unwrap();
-        let put = |config: &ServiceConfig| {
+            };
+            let node = Workloads::with_test_pool(
+                &kernel,
+                Arc::new(pool),
+                images,
+                state.clone(),
+                "127.0.0.1:0".parse().unwrap(),
+            );
+            Self {
+                state,
+                helper,
+                kernel,
+                node,
+                online,
+                held,
+                fetches,
+            }
+        }
+
+        fn put(&self, config: &ServiceConfig) {
+            use crate::{desired_store::EntryChange, handlers::service_entry};
             let entry = service_entry(
                 &config.entry_id(),
                 "arca.service",
                 serde_json::to_value(config).unwrap(),
             );
-            let mut kernel = kernel.lock().unwrap();
-            kernel.propose(vec![EntryChange::Put(entry)], 0).unwrap();
-        };
-        let app = |name: &str, change: fn(&mut ServiceConfig)| {
+            self.kernel
+                .lock()
+                .unwrap()
+                .propose(vec![EntryChange::Put(entry)], 0)
+                .unwrap();
+        }
+
+        /// The record of an app that Arca was told to keep running, as `change` leaves it.
+        fn app(&self, name: &str, change: impl FnOnce(&mut ServiceConfig)) -> ServiceConfig {
+            let content = service::load_template_content(&templates(), "workit").unwrap();
             let mut config = template_record(&content);
             config.name = name.into();
             config.instance = name.into();
@@ -2550,92 +2954,370 @@ mod tests {
             config.id = Some(service::fresh_id().unwrap());
             config.autostart = true;
             config.start = true;
+            // As a created Firecracker app is recorded.
+            config.pool.clear();
             let spec = config.workload_app.as_mut().unwrap();
             spec.secrets.clear();
             spec.optional_secrets.clear();
             change(&mut config);
-            put(&config);
+            self.put(&config);
             config
-        };
-        let mut kept = app("kept", |_| {});
+        }
+
+        fn serve(&self) -> tokio::task::JoinHandle<std::io::Result<()>> {
+            let node = self.node.clone();
+            tokio::spawn(async move { node.serve().await })
+        }
+
+        fn fetched(&self) -> usize {
+            self.fetches.lock().unwrap().len()
+        }
+
+        fn runs(&self, config: &ServiceConfig) -> bool {
+            self.node.app_address(&config.entry_id()).is_some()
+        }
+
+        async fn pinned(&self, config: &ServiceConfig) -> bool {
+            self.node.live(&config.entry_id()).lock().await.pinned
+        }
+
+        /// Stops the app as `instance_stop` does.
+        async fn stop(&self, config: &mut ServiceConfig, grace: Grace) -> Result<(), String> {
+            config.start = false;
+            self.put(config);
+            self.node.stop_app_after(&config.entry_id(), grace).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_node_keeps_only_the_apps_that_should_always_run() {
+        let rig = KeeperRig::new("kp");
+        rig.online.store(false, Ordering::Release);
+        let mut kept = rig.app("kept", |_| {});
         let left_alone = [
-            app("stopped", |config| config.start = false),
-            app("on-request", |config| config.autostart = false),
-            app("removing", |config| {
-                config.start = false;
-                config.removing = true;
-            }),
-            app("updating", |_| {}),
+            rig.app("stopped", |config| config.start = false),
+            rig.app("on-request", |config| config.autostart = false),
+            rig.app("removing", |config| config.removing = true),
+            rig.app("updating", |_| {}),
+            // As an app that a runtime change moved here: its record still names its Incus instance's pool.
+            rig.app("moved", |config| config.pool = "incus".into()),
         ];
-        node.suppress_routes(&left_alone[3].entry_id()).unwrap();
-        let id = kept.entry_id();
+        rig.node.suppress_routes(&left_alone[3].entry_id()).unwrap();
         // A start of any other app would be refused too, but only after a try that the log reports as a failure.
-        assert_eq!(node.always_on().into_keys().collect::<Vec<_>>(), [&*id]);
+        assert_eq!(
+            rig.node.always_on().into_keys().collect::<Vec<_>>(),
+            [kept.entry_id()]
+        );
 
         // The node's own listener runs the keeper. A start that fails is tried again, each time after a longer wait.
-        let served = tokio::spawn({
-            let node = node.clone();
-            async move { node.serve().await }
-        });
-        until("five tries", || tries.lock().unwrap().len() >= 5).await;
+        let served = rig.serve();
+        until("five tries", || rig.fetched() >= 5).await;
         {
-            let tries = tries.lock().unwrap();
+            let fetches = rig.fetches.lock().unwrap();
             for (at, wait) in [KEEP, KEEP * 2, KEEP * 4, KEEP * 8].iter().enumerate() {
                 assert!(
-                    tries[at + 1] - tries[at] >= *wait,
+                    fetches[at + 1].0 - fetches[at].0 >= *wait,
                     "try {} came early",
                     at + 1
                 );
             }
         }
-        assert!(node.app_address(&id).is_none());
-        online.store(true, Ordering::Release);
-        until("the app runs", || node.app_address(&id).is_some()).await;
-        assert!(node.live(&id).lock().await.pinned);
+        assert!(!rig.runs(&kept));
+        rig.online.store(true, Ordering::Release);
+        until("the app runs", || rig.runs(&kept)).await;
+        assert!(rig.pinned(&kept).await);
 
         // An app that fails to answer a request is retired, and comes back.
         let budget = Budget::Shared(Instant::now() + Duration::from_secs(5));
-        node.wake_app(kept.clone(), budget, Wake::Request, None, None)
+        rig.node
+            .wake_app(kept.clone(), budget, Wake::Request, None, None)
             .await
             .unwrap();
-        node.release_app(&id, true, true).await.unwrap();
+        rig.node
+            .release_app(&kept.entry_id(), true, true)
+            .await
+            .unwrap();
         until("the app is back", || {
-            helper.app_starts().len() == 2 && node.app_address(&id).is_some()
+            rig.helper.app_starts().len() == 2 && rig.runs(&kept)
         })
         .await;
 
         // An app its owner stops stays stopped.
-        let stop = async |config: &mut ServiceConfig| {
-            config.start = false;
-            put(config);
-            node.stop_app_after(&config.entry_id(), CONTROL).await
-        };
-        stop(&mut kept).await.unwrap();
+        rig.stop(&mut kept, STOP).await.unwrap();
         tokio::time::sleep(KEEP * 10).await;
-        assert!(node.app_address(&id).is_none());
-        assert_eq!(helper.app_starts().len(), 2);
-
-        // A stop that comes while the keeper starts the app wins, whatever the start had already done.
-        let fetching = held.clone().lock_owned().await;
-        let tried = tries.lock().unwrap().len();
-        kept.start = true;
-        put(&kept);
-        until("the keeper's fetch", || tries.lock().unwrap().len() > tried).await;
-        kept.start = false;
-        put(&kept);
-        drop(fetching);
-        node.stop_app_after(&id, CONTROL).await.unwrap();
-        tokio::time::sleep(KEEP * 10).await;
-        assert!(node.app_address(&id).is_none());
-        assert_eq!(helper.app_starts().len(), 2);
-        assert!(helper.jails().is_empty());
+        assert!(!rig.runs(&kept));
+        assert_eq!(rig.helper.app_starts().len(), 2);
+        assert!(rig.helper.jails().is_empty());
 
         // None of the others ever started.
-        for config in &left_alone {
-            assert!(node.app_address(&config.entry_id()).is_none());
-        }
+        assert!(left_alone.iter().all(|config| !rig.runs(config)));
         served.abort();
-        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    /// As in `cmd_serve`, one task accepts the connections of every listener. With one worker, anything that waits for the
+    /// kernel outside a blocking thread stops it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_listeners_answer_while_a_call_holds_the_kernel() {
+        use std::io::Read;
+        use tokio::io::AsyncWriteExt;
+        let rig = KeeperRig::new("kl");
+        let kept = rig.app("kept", |_| {});
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = other.local_addr().unwrap();
+        let listeners = tokio::spawn({
+            let node = rig.node.clone();
+            async move {
+                tokio::select! {
+                    ended = node.serve() => ended,
+                    () = async {
+                        loop {
+                            let (mut client, _) = other.accept().await.unwrap();
+                            client.write_all(b"ok").await.unwrap();
+                        }
+                    } => unreachable!("the other listener has no end"),
+                }
+            }
+        });
+        // On a plain thread, with plain sockets: a runtime that has stopped would stop its own timers too.
+        let answered = tokio::task::spawn_blocking({
+            let kernel = rig.kernel.clone();
+            move || {
+                let _kernel = kernel.lock().unwrap();
+                // Long enough for the keeper to want the kernel, and for its start of the app to want it too.
+                std::thread::sleep(KEEP * 5);
+                (0..3).all(|_| {
+                    let mut answer = String::new();
+                    let mut client = std::net::TcpStream::connect(address).unwrap();
+                    client
+                        .set_read_timeout(Some(Duration::from_millis(500)))
+                        .unwrap();
+                    client.read_to_string(&mut answer).is_ok() && answer == "ok"
+                })
+            }
+        })
+        .await
+        .unwrap();
+        assert!(answered, "a held kernel stopped the other listener");
+        until("the app runs", || rig.runs(&kept)).await;
+        listeners.abort();
+    }
+
+    #[test]
+    fn a_failing_start_is_tried_less_and_less_often_and_at_least_every_five_minutes() {
+        let mut waits = vec![KEEP];
+        while waits.last() != Some(&KEEP_MAX) {
+            assert!(waits.len() < 30, "the wait never reaches its cap");
+            let next = next_wait(*waits.last().unwrap());
+            assert!(next == *waits.last().unwrap() * 2 || next == Duration::from_secs(300));
+            waits.push(next);
+        }
+        assert_eq!(next_wait(KEEP_MAX), KEEP_MAX);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_keeper_starts_what_the_record_says_once_and_pins_what_already_runs() {
+        let rig = KeeperRig::new("kr");
+        let mut app = rig.app("moving", |_| {});
+        let id = app.entry_id();
+        let live = rig.node.live(&id);
+
+        // The keeper waits for the app's lock with the record it read, and an update moves the record meanwhile.
+        let busy = live.clone().lock_owned().await;
+        let cancel = rig.node.keeper.start_of(&id).unwrap();
+        let start = tokio::spawn({
+            let (node, seen) = (rig.node.clone(), app.clone());
+            async move {
+                let budget = Budget::explicit(EXPLICIT_BOOT);
+                node.wake_app(seen, budget, Wake::Kept, None, Some(&cancel))
+                    .await
+            }
+        });
+        tokio::time::sleep(KEEP * 2).await;
+        let image = &mut app.workload_app.as_mut().unwrap().image;
+        *image = format!(
+            "{}@sha256:{}",
+            image.split_once('@').unwrap().0,
+            "b".repeat(64)
+        );
+        let moved = image.clone();
+        rig.put(&app);
+        drop(busy);
+        start.await.unwrap().unwrap();
+        assert_eq!(rig.fetches.lock().unwrap().pop().unwrap().1, moved);
+        rig.stop(&mut app, GRACE).await.unwrap();
+
+        // One start at a time, however many passes its image takes.
+        let fetching = rig.held.clone().lock_owned().await;
+        app.start = true;
+        rig.put(&app);
+        let node = rig.node.clone();
+        let (delayed, delaying) = tokio::sync::oneshot::channel();
+        let tasks = tokio::task::spawn_blocking(move || {
+            // A start reads this before it takes the app's lock.
+            let _stops = node.stops.lock().unwrap();
+            delayed.send(()).unwrap();
+            std::thread::sleep(KEEP * 10);
+            node.keeper.tasks.len()
+        });
+        delaying.await.unwrap();
+        let served = rig.serve();
+        // The start, and at times the keeper's read.
+        assert!(
+            tasks.await.unwrap() <= 2,
+            "more than one start is under way"
+        );
+        until("the keeper's fetch", || rig.fetched() == 1).await;
+        tokio::time::sleep(KEEP * 10).await;
+        assert_eq!(rig.fetched(), 1);
+        assert_eq!(rig.node.app_state(&app), "idle", "it has no guest yet");
+        drop(fetching);
+        until("the app runs", || rig.runs(&app)).await;
+
+        // An app that a request woke would be retired once idle: the keeper takes it over as it runs.
+        live.lock().await.pinned = false;
+        let boots = rig.helper.app_starts().len();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !rig.pinned(&app).await {
+            assert!(Instant::now() < deadline, "the running app is not pinned");
+            tokio::time::sleep(KEEP).await;
+        }
+        assert_eq!(rig.helper.app_starts().len(), boots);
+        served.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_keeper_does_not_start_more_than_the_host_has_memory_for() {
+        assert!(host_free_memory().unwrap() > 0);
+        let rig = KeeperRig::new("km");
+        let need = resources(&rig.app("one", |config| config.start = false)).memory_mib;
+        let free = |mib| *rig.node.keeper.free_memory.lock().unwrap() = Some(mib);
+        // Room for one of the two: the one being started counts, although its guest uses nothing yet.
+        free(2 * need - 1);
+        let fetching = rig.held.clone().lock_owned().await;
+        let apps = [rig.app("first", |_| {}), rig.app("second", |_| {})];
+        let served = rig.serve();
+        until("the first start", || rig.fetched() == 1).await;
+        tokio::time::sleep(KEEP * 10).await;
+        assert_eq!(rig.fetched(), 1);
+        free(need - 1);
+        drop(fetching);
+        until("one app runs", || apps.iter().any(|app| rig.runs(app))).await;
+        tokio::time::sleep(KEEP * 10).await;
+        assert!(!apps.iter().all(|app| rig.runs(app)));
+        // It is not given up: it starts once there is room.
+        free(need);
+        until("both run", || apps.iter().all(|app| rig.runs(app))).await;
+        served.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn arca_stops_its_guests_cleanly_before_it_ends() {
+        let rig = KeeperRig::new("ks");
+        let served = rig.serve();
+        let kept = rig.app("kept", |_| {});
+        let woken = rig.app("woken", |config| config.autostart = false);
+        until("the kept app runs", || rig.runs(&kept)).await;
+        let wake = async || {
+            let budget = Budget::Shared(Instant::now() + Duration::from_secs(5));
+            rig.node
+                .wake_app(woken.clone(), budget, Wake::Request, None, None)
+                .await
+        };
+        wake().await.unwrap();
+        // Its response has ended.
+        rig.node.live(&woken.entry_id()).lock().await.leases = 0;
+        // And one the keeper is still fetching.
+        let fetching = rig.held.clone().lock_owned().await;
+        let slow = rig.app("slow", |_| {});
+        until("the third fetch", || rig.fetched() == 3).await;
+        served.abort();
+
+        let (draining, drained) = rig.helper.pause_app_drain();
+        let ending = tokio::spawn({
+            let node = rig.node.clone();
+            async move { node.shutdown().await }
+        });
+        tokio::task::spawn_blocking(move || draining.recv().unwrap())
+            .await
+            .unwrap();
+        assert!(!rig.helper.jails().is_empty(), "a guest is asked first");
+        assert!(!ending.is_finished());
+        drop(drained);
+        ending.await.unwrap();
+        assert!(rig.helper.jails().is_empty());
+        assert_eq!(rig.node.keeper.tasks.len(), 0);
+        // Neither the keeper nor a request brings one back, and each record still asks for its app.
+        drop(fetching);
+        assert!(wake().await.is_err());
+        tokio::time::sleep(KEEP * 10).await;
+        for app in [&kept, &woken, &slow] {
+            assert!(!rig.runs(app));
+            assert!(rig.node.record(&app.entry_id()).unwrap().start);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_cancels_the_start_the_keeper_makes() {
+        let rig = KeeperRig::new("kc");
+        let served = rig.serve();
+
+        // None is made while another call holds the app, and one is made once the call lets go.
+        let held = "service-held";
+        let hold = rig.node.hold(held);
+        let mut app = rig.app("held", |_| {});
+        assert_eq!(app.entry_id(), held);
+        tokio::time::sleep(KEEP * 10).await;
+        assert_eq!(rig.fetched(), 0);
+        drop(hold);
+        until("the app runs", || rig.runs(&app)).await;
+        rig.stop(&mut app, GRACE).await.unwrap();
+
+        // While the image is fetched, which would go on for minutes.
+        let fetching = rig.held.clone().lock_owned().await;
+        let mut slow = rig.app("slow", |_| {});
+        until("the keeper's fetch", || rig.fetched() == 2).await;
+        rig.stop(&mut slow, GRACE).await.unwrap();
+        drop(fetching);
+
+        // While the guest is up and its app is not healthy yet: the app is let to stop before its guest ends.
+        rig.helper.app_unready(true);
+        let mut unwell = rig.app("unwell", |_| {});
+        until("the guest's app", || rig.helper.app_starts().len() == 2).await;
+        let (draining, _go) = rig.helper.pause_app_drain();
+        let drained = std::thread::spawn(move || draining.recv().is_ok());
+        drop(_go);
+        rig.stop(&mut unwell, GRACE).await.unwrap();
+        assert!(rig.helper.jails().is_empty());
+        assert!(drained.join().unwrap(), "the app was not told to stop");
+
+        rig.helper.app_unready(false);
+        tokio::time::sleep(KEEP * 10).await;
+        assert!(!rig.runs(&slow) && !rig.runs(&unwell));
+        assert_eq!(rig.helper.app_starts().len(), 2);
+        served.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn arca_waits_for_the_guest_of_a_start_it_cancels_as_it_ends() {
+        let rig = KeeperRig::new("kw");
+        rig.helper.app_unready(true);
+        let served = rig.serve();
+        rig.app("starting", |_| {});
+        until("the guest's app", || rig.helper.app_starts().len() == 1).await;
+        served.abort();
+        let (draining, drained) = rig.helper.pause_app_drain();
+        let ending = tokio::spawn({
+            let node = rig.node.clone();
+            async move { node.shutdown().await }
+        });
+        tokio::task::spawn_blocking(move || draining.recv().unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(KEEP * 5).await;
+        assert!(!ending.is_finished(), "the guest is still being stopped");
+        drop(drained);
+        ending.await.unwrap();
+        assert!(rig.helper.jails().is_empty());
     }
 
     #[test]

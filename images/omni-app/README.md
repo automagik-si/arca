@@ -18,8 +18,11 @@ make a key of its own and print it.
 
 - **When a service ends,** the entrypoint stops all three and starts them again, after 1 second, then 2, up to 60. Nothing
   else in the guest would: Arca starts the entrypoint once.
-- **A stop** ends Omni, then NATS, then PostgreSQL, inside the guest's 10 seconds. After a power cut PostgreSQL repairs
-  itself from its log, and events of the last 10 seconds that Omni had not yet stored are lost.
+- **A stop** ends Omni, then NATS, then PostgreSQL, inside the guest's 10 seconds. The guest must signal the entrypoint
+  alone (`KillMode=mixed` in `crates/arca-fc-agent`), and the smoke test stops the image as that file says. After a power
+  cut PostgreSQL repairs itself from its log, and events of the last 10 seconds that Omni had not yet stored are lost.
+- **The log** says when Omni has no owner, without the token of the link that makes its reader the owner: every viewer of
+  Arca can read the log.
 - **Updates** come as a new image. Omni changes its database at the first start of a new version, and an older version may
   not read it. Omni's own update check is off, and so are its error reports to its makers (set `SENTRY_DSN` to have them).
 
@@ -34,5 +37,5 @@ docker build -t arca-omni-app images/omni-app
 images/omni-app/smoke-test.sh arca-omni-app
 ```
 
-The workflow `arca-omni-app-image.yml` runs it on each pull request that changes this directory. On `dev` it also publishes
+The workflow `arca-omni-app-image.yml` runs it on each pull request that changes this directory or the guest agent's stop. On `dev` it also publishes
 the image by commit, signs it, and writes its digest in the job summary.

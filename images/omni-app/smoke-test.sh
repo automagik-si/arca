@@ -13,6 +13,9 @@ image=$1
 engine=${CONTAINER_ENGINE:-docker}
 workdir=$(mktemp -d)
 container=
+# How the guest's systemd stops an app: `mixed` signals the entrypoint alone, and systemd's default every process.
+kill_mode=$(sed -n 's/^ *"KillMode=\([a-z-]*\)"\.into(),$/\1/p' \
+    "$(dirname "$0")/../../crates/arca-fc-agent/src/workload.rs")
 
 fail() {
     printf 'Smoke test: %s\n' "$1" >&2
@@ -46,7 +49,6 @@ cleanup() {
     trap '' INT TERM
     if [ -n "$container" ]; then
         if [ "$status" -ne 0 ] && clean_logs; then
-            # The claim link in the log is worth nothing: this Omni goes away now.
             tail -n 80 "$workdir/logs" >&2
         fi
         "$engine" rm -f "$container" > /dev/null || status=1
@@ -68,6 +70,23 @@ create() {
         --mount "type=bind,src=$workdir/data,dst=/data" \
         --mount "type=bind,src=$1,dst=/run/arca-secrets,readonly" \
         --publish 127.0.0.1::8882 "$image"
+}
+
+# Stops the container as the guest stops its app. `docker stop` alone would hide an app that needs every service to end at
+# its own time, since it signals the entrypoint only, whatever the guest does.
+guest_stop() {
+    if [ "${kill_mode:-control-group}" != mixed ]; then
+        "$engine" exec "$container" bash -c 'kill -TERM 1 && kill -TERM -1' || :
+    fi
+    "$engine" stop --signal TERM --time 10 "$container" > /dev/null
+    [ "$("$engine" inspect -f '{{.State.ExitCode}}' "$container")" = 0 ] || fail 'The stop was not clean.'
+}
+
+# The line of the log's last $1, or 0.
+last_line() {
+    local lines
+    lines=$(grep -Fn "$1" "$workdir/logs") || lines=0:
+    tail -n 1 <<< "$lines" | cut -d: -f1
 }
 
 running() { [ "$("$engine" inspect -f '{{.State.Running}}' "$container")" = true ]; }
@@ -176,14 +195,13 @@ awk '
 request 401 /api/v2/settings/server.public_url
 request 200 /api/v2/settings/server.public_url --request PUT --header "x-api-key: $api_key" \
     --header 'Content-Type: application/json' --data '{"value":"https://omni.example.com"}'
-# The claim link in the log makes its reader the owner, once.
+# The log says that nobody owns this Omni, and gives its reader no way to. The key does.
 clean_logs || fail 'The logs could not be read, or they hold a secret.'
-claim=$(grep -Eo '/api/login/claim\?token=[A-Za-z0-9_-]+' "$workdir/logs" | tail -n 1)
-[ -n "$claim" ] || fail 'The log has no claim link.'
-request 200 "${claim%%\?*}"
-request 404 /api/v2/login/claim/token --request POST --header 'x-omni-claim-token: wrong'
-request 201 /api/v2/login/claim/token --request POST --header "x-omni-claim-token: ${claim##*=}"
-request 404 /api/v2/login/claim/token --request POST --header "x-omni-claim-token: ${claim##*=}"
+grep -Fq 'This Omni has no owner yet' "$workdir/logs" || fail 'The log does not say that Omni has no owner.'
+if grep -Eq 'claim[^ ]*token=' "$workdir/logs"; then fail 'The log holds the claim link.'; fi
+request 401 /api/v2/owner/claim --request POST
+request 200 /api/v2/owner/claim --request POST --header "x-api-key: $api_key"
+jq -e '.data.claimed == true' "$workdir/response" > /dev/null || fail 'The key did not claim the Omni.'
 check_kept 'First start'
 
 # 3. A service that ends comes back, and so do the others.
@@ -192,9 +210,14 @@ crash PostgreSQL 'postgres -D'
 crash NATS 'nats-server --config'
 crash Omni 'bun /app/dist/server/index.js'
 
-# 4. A stop finishes inside the guest's 10 seconds, and PostgreSQL closes its files.
-"$engine" stop --signal TERM --time 10 "$container" > /dev/null
-[ "$("$engine" inspect -f '{{.State.ExitCode}}' "$container")" = 0 ] || fail 'The stop was not clean.'
+# 4. A stop finishes inside the guest's 10 seconds: Omni first, then NATS, then PostgreSQL, which closes its files.
+guest_stop
+clean_logs || fail 'The logs could not be read, or they hold a secret.'
+omni_ended=$(last_line 'Graceful shutdown complete') nats_told=$(last_line 'Initiating Shutdown...')
+postgres_told=$(last_line 'received fast shutdown request')
+[ "$omni_ended" -gt 0 ] || fail 'Omni did not finish its shutdown.'
+[ "$nats_told" -gt "$omni_ended" ] || fail 'NATS was stopped before Omni had finished.'
+[ "$postgres_told" -gt "$nats_told" ] || fail 'PostgreSQL was stopped before NATS had finished.'
 state=$("$engine" run --rm --pull=never --read-only --network none --user 1000:1000 \
     --mount "type=bind,src=$workdir/data,dst=/data,readonly" --env LC_ALL=C \
     --entrypoint /usr/lib/postgresql/18/bin/pg_controldata "$image" /data/postgres) ||
@@ -209,7 +232,7 @@ start 'Start after a power cut' 55000
 check_kept 'Start after a power cut'
 
 # 6. The update path: another container on the same volume.
-"$engine" stop --signal TERM --time 10 "$container" > /dev/null
+guest_stop
 clean_logs || fail 'The logs could not be read, or they hold a secret.'
 "$engine" rm -f "$container" > /dev/null
 container=

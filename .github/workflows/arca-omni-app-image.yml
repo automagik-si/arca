@@ -5,11 +5,15 @@ on:
     branches: [dev]
     paths:
       - images/omni-app/**
+      # The smoke test stops the image as this agent does.
+      - crates/arca-fc-agent/src/workload.rs
       - .github/workflows/arca-omni-app-image.yml
   push:
     branches: [dev]
     paths:
       - images/omni-app/**
+      # The smoke test stops the image as this agent does.
+      - crates/arca-fc-agent/src/workload.rs
       - .github/workflows/arca-omni-app-image.yml
   workflow_dispatch:
 

@@ -115,7 +115,13 @@ pg_ready() { pg_isready -q -h "$pg_host" -p "$pg_port" -U omni -d postgres -t 1;
 # shellcheck disable=SC2317,SC2329 # wait_for calls it.
 nats_ready() { (exec 3<> "/dev/tcp/127.0.0.1/$nats_port") 2>/dev/null; }
 
+# Omni logs a link that makes whoever opens it the owner, and Arca shows this log to every viewer.
+withhold_claim() {
+    sed -u -E 's#(/api/login/claim)\?token=[A-Za-z0-9_-]+#\1 (link withheld: every viewer of Arca can read this log)#g'
+}
+
 start_all() {
+    local log
     # jit: the image has no LLVM.
     postgres -D "$pgdata" -c "listen_addresses=$pg_host" -c "port=$pg_port" -c "unix_socket_directories=$run" \
         -c unix_socket_permissions=0700 -c shared_buffers=256MB -c max_connections=100 -c jit=off &
@@ -130,8 +136,11 @@ start_all() {
         createdb -h "$run" -p "$pg_port" -U omni omni || return 1
     fi
     [ -z "$stopping" ] || return 1
-    bun /app/dist/server/index.js &
+    # The filter is no part of the job: $! is Omni itself.
+    exec {log}> >(withhold_claim)
+    bun /app/dist/server/index.js >&"$log" 2>&1 &
     api_pid=$!
+    exec {log}>&-
 }
 
 if [ ! -d "$data" ] || [ ! -w "$data" ]; then

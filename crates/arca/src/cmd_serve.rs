@@ -1293,6 +1293,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             result = http_listener => result,
             () = stop => Ok(()),
         };
+        if let Some(workloads) = &workloads {
+            workloads.shutdown().await;
+        }
         resume_link.abort();
         let _ = resume_link.await;
         local.shutdown_link().await;

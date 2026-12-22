@@ -7043,8 +7043,11 @@ pub fn service_view_schema() -> Value {
             "state": {
                 "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd \
                     did not create, which it leaves alone. For a recorded program: recorded in service_list, where \
-                    nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
-                "enum": ["creating", "running", "idle", "stopped", "failed", "unknown", "recorded", "up", "down"],
+                    nothing is asked of it; up or down in service_status, by one TCP connect to its address. For a \
+                    Firecracker app: starting, running and stopping while it has a microVM; idle: it has none and \
+                    starts on the next request; stopped: it has none, nothing uses its data volume, and it stays so \
+                    until instance_start.",
+                "enum": ["creating", "starting", "running", "stopping", "idle", "stopped", "failed", "unknown", "recorded", "up", "down"],
                 "type": "string"
             },
             "template": {
