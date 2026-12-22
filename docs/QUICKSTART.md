@@ -114,7 +114,7 @@ arca --version
 The first two lines ask GitHub which release is the newest; a pre-release is never the answer. To install another
 release, set `v` yourself to a version from the releases page, for example `v=0.8.0`. `sha256sum` must answer
 `arca-<version>-linux-<x86_64 or aarch64>: OK`: stop unless it prints that. The release has one binary for each of
-the two. `--ignore-missing` is there because `SHA256SUMS` also lists the release's `install.sh`, which this step does
+the two. `--ignore-missing` is there because `SHA256SUMS` also lists the release's other files, which this step does
 not download. `arca --version` prints `Automagik Arca <version> (<commit>, x86_64-unknown-linux-gnu)`
 (`aarch64-unknown-linux-gnu` on an ARM host); if the shell does not find `arca`, put `~/.local/bin` on your `PATH`.
 

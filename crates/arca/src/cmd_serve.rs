@@ -297,6 +297,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     if kernel_mode && (cfg.workloads.is_some() || cfg.gpu_services.is_some()) {
         crate::runners::remove_gone_pools(&cfg).map_err(Failure::Runtime)?;
     }
+    if kernel_mode {
+        crate::runners::say_older_helpers(&cfg);
+    }
     // What runs needs no template, so a node whose templates cannot be written still starts.
     if let Err(error) = crate::cmd_templates::offer(&cfg) {
         eprintln!(
