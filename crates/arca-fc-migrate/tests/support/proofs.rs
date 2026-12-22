@@ -1,6 +1,9 @@
 //! Real signatures and in-memory records for the engine's tests. The durable
 //! records belong to the privileged helper, which tests them itself.
-use arca_fc_migrate::{host::HostFacts, v2_core::*};
+use arca_fc_migrate::{
+    host::{HostFacts, Tsc},
+    v2_core::*,
+};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use std::{
     collections::HashMap,
@@ -48,8 +51,14 @@ impl Clock for Now {
     }
 }
 
+/// Both ends of these tests run on one machine.
+pub const TSC: Tsc = Tsc {
+    khz: 2_000_000,
+    scaling: false,
+};
+
 pub fn host() -> HostFacts {
-    HostFacts::read("1.18.0").unwrap()
+    HostFacts::read("1.18.0", TSC).unwrap()
 }
 
 #[derive(Clone, Default)]

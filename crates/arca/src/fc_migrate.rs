@@ -115,22 +115,42 @@ async fn receive(
 
 pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
     let usage = || {
-        Failure::Usage("fc-migrate expects prepare SOURCE_PEER WORKSPACE_ID --network JSON [--rootfs IMAGE], send TARGET_PEER WORKSPACE_ID [--no-precopy], settle TARGET_PEER WORKSPACE_ID, or finish WORKSPACE_ID".into())
+        Failure::Usage("fc-migrate expects prepare SOURCE_PEER WORKSPACE_ID --network JSON [--rootfs IMAGE], send TARGET_PEER WORKSPACE_ID [--no-precopy], settle TARGET_PEER WORKSPACE_ID, status WORKSPACE_ID, or finish WORKSPACE_ID".into())
     };
     let (action, peer, id, flags) = match args {
-        [action, id, flags @ ..] if action == "finish" => (action.as_str(), None, id, flags),
+        [action, id, flags @ ..] if ["finish", "status"].contains(&action.as_str()) => {
+            (action.as_str(), None, id, flags)
+        }
         [action, peer, id, flags @ ..] => (action.as_str(), Some(peer), id, flags),
         _ => return Err(usage()),
     };
-    validate_id(id).map_err(Failure::Usage)?;
+    validate_id(id).map_err(|_| {
+        Failure::Usage(
+            "expected the ID of a workspace or an imported machine, svc_ and 32 hex digits; runner jobs and CX sessions cannot move".into(),
+        )
+    })?;
     let flags = match action {
         "prepare" => crate::parse_flags(flags, &["config", "network", "rootfs"], &[])?,
         "send" => crate::parse_flags(flags, &["config"], &["no-precopy"])?,
-        "settle" | "finish" => crate::parse_flags(flags, &["config"], &[])?,
+        "settle" | "finish" | "status" => crate::parse_flags(flags, &["config"], &[])?,
         _ => return Err(usage()),
     };
-    let (_, cfg) = crate::load_node_config_to(&flags, Does::Acts)?;
+    let does = match action {
+        "status" => Does::Reads,
+        "finish" => Does::Removes,
+        _ => Does::Acts,
+    };
+    let (_, cfg) = crate::load_node_config_to(&flags, does)?;
     let helper = helper(&cfg)?;
+    if action == "status" {
+        // Without the lifecycle lock, so that it also answers during a move.
+        let text = ExecHelper::new(helper.to_vec())
+            .and_then(|helper| {
+                helper.run(&Command::Workspace(WorkspaceCommand::HotStatus(id.clone())))
+            })
+            .map_err(runtime_error)?;
+        return serde_json::from_str(&text).map_err(runtime_error);
+    }
     let _lock = crate::workspace::lock_lifecycle(&cfg.state_dir, id)
         .map_err(|error| runtime_error(refusal(&error)))?;
     let run = |command| {
@@ -164,14 +184,20 @@ pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
         _ => WorkspaceCommand::HotSettle { id, peer: peer_id },
     };
 
-    let (socket, reply) =
-        raw_import::dial(&cfg.state_dir, peer, MIGRATE_ALPN).map_err(runtime_error)?;
-    if !reply.buffer().is_empty() {
-        return Err(Failure::Runtime(
-            "unexpected data before migration request".into(),
-        ));
-    }
-    drop(reply);
+    let socket = match raw_import::dial(&cfg.state_dir, peer, MIGRATE_ALPN) {
+        Ok((_, reply)) if !reply.buffer().is_empty() => {
+            return Err(Failure::Runtime(
+                "unexpected data before migration request".into(),
+            ));
+        }
+        Ok((socket, _)) => socket,
+        // What is already decided needs no answer. The helper knows whether
+        // it is, and says so when it needs the other host.
+        Err(_) if action == "settle" => std::os::unix::net::UnixStream::pair()
+            .map(|(closed, _)| closed)
+            .map_err(runtime_error)?,
+        Err(error) => return Err(runtime_error(error)),
+    };
     socket.set_nonblocking(true).map_err(runtime_error)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

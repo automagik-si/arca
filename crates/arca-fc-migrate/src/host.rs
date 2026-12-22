@@ -7,6 +7,19 @@ use std::{collections::BTreeSet, fs, time::SystemTime};
 /// Certificates carry an absolute deadline, so both clocks must agree.
 pub const MAX_CLOCK_SKEW_S: u64 = 30;
 
+/// The CPU's time-stamp counter, as KVM reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tsc {
+    pub khz: u32,
+    /// KVM can run a guest's counter at another speed than the host's.
+    pub scaling: bool,
+}
+
+/// Firecracker leaves the counter alone below this difference, which two
+/// equal CPUs can show because each kernel measures its own.
+const TSC_TOLERANCE_PPM: u64 = 250;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostFacts {
@@ -22,12 +35,13 @@ pub struct HostFacts {
     /// The kernel keeps time with the CPU's counter. Only then does KVM save
     /// the real time in a snapshot, which steps the guest's clock on load.
     pub tsc_clock: bool,
+    tsc: Tsc,
     pub clock_unix_s: u64,
 }
 
 impl HostFacts {
     /// `firecracker` is the version the guest runs on, or would run on.
-    pub fn read(firecracker: &str) -> Result<Self, String> {
+    pub fn read(firecracker: &str, tsc: Tsc) -> Result<Self, String> {
         let text =
             |path: &str| fs::read_to_string(path).map_err(|error| format!("{path}: {error}"));
         Self::parse(
@@ -35,6 +49,7 @@ impl HostFacts {
             &text("/proc/sys/kernel/osrelease")?,
             &text("/sys/devices/system/clocksource/clocksource0/current_clocksource")?,
             firecracker,
+            tsc,
             unix_now(),
         )
     }
@@ -44,6 +59,7 @@ impl HostFacts {
         release: &str,
         clocksource: &str,
         firecracker: &str,
+        tsc: Tsc,
         now: u64,
     ) -> Result<Self, String> {
         let cpu = |key: &str| {
@@ -70,6 +86,7 @@ impl HostFacts {
             kernel: kernel.join("."),
             firecracker: firecracker.into(),
             tsc_clock: clocksource.trim() == "tsc",
+            tsc,
             clock_unix_s: now,
         })
     }
@@ -107,6 +124,12 @@ impl HostFacts {
                 source.cpu_name, self.cpu_name
             ));
         }
+        let (here, there) = (u64::from(self.tsc.khz), u64::from(source.tsc.khz));
+        if !self.tsc.scaling && here.abs_diff(there) * 1_000_000 > there * TSC_TOLERANCE_PPM {
+            return Err(format!(
+                "the CPU counters differ, {there} kHz at the source and {here} at the target, and the target's CPU cannot adapt; the guest's clock would run at the wrong speed"
+            ));
+        }
         let have: BTreeSet<_> = self.cpu_flags.split_whitespace().collect();
         let missing: Vec<_> = source
             .cpu_flags
@@ -137,8 +160,13 @@ mod tests {
 
     const CPU: &str = "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 33\nmodel name\t: Example 1\nflags\t\t: fpu sse avx2\n\nprocessor\t: 1\nvendor_id\t: other\n";
 
+    const TSC: Tsc = Tsc {
+        khz: 2_000_000,
+        scaling: false,
+    };
+
     fn facts(cpu: &str, release: &str, firecracker: &str, now: u64) -> HostFacts {
-        HostFacts::parse(cpu, release, "tsc\n", firecracker, now).unwrap()
+        HostFacts::parse(cpu, release, "tsc\n", firecracker, TSC, now).unwrap()
     }
 
     #[test]
@@ -171,12 +199,33 @@ mod tests {
             let error = here.accept(&source).unwrap_err();
             assert!(error.contains(why), "{error}");
         }
-        let parse = |cpu, release, clock| HostFacts::parse(cpu, release, clock, "1.18.0", now);
+        let parse = |cpu, release, clock| HostFacts::parse(cpu, release, clock, "1.18.0", TSC, now);
         assert!(parse("processor : 0\n", "6.12.1", "tsc").is_err());
         assert!(parse(CPU, "6", "tsc").is_err());
         // A host in a VM keeps time another way. Its guests move all the same.
         let nested = parse(CPU, "6.12.1", "kvm-clock\n").unwrap();
         assert!(here.tsc_clock && !nested.tsc_clock);
         here.accept(&nested).unwrap();
+    }
+
+    #[test]
+    fn a_counter_of_another_speed_needs_a_cpu_that_adapts() {
+        let with = |khz, scaling| HostFacts {
+            tsc: Tsc { khz, scaling },
+            ..facts(CPU, "6.12.1", "1.18.0", EARLIEST_UNIX_S)
+        };
+        let source = with(2_000_000, false);
+        // Each kernel measures its own counter, so equal CPUs differ a little.
+        for near in [1_999_500, 2_000_500] {
+            with(near, false).accept(&source).unwrap();
+        }
+        for far in [1_999_499, 2_000_501, 3_000_000] {
+            let error = with(far, false).accept(&source).unwrap_err();
+            assert!(
+                error.contains(&format!("and {far} at the target")),
+                "{error}"
+            );
+            with(far, true).accept(&source).unwrap();
+        }
     }
 }

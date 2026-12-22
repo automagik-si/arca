@@ -28,6 +28,8 @@ pub enum WorkspaceCommand {
     },
     /// Remove the stopped copy that a finished move left on the source.
     HotFinish(String),
+    /// Say what this host holds of a moved guest and what to do next.
+    HotStatus(String),
     HotSend {
         id: String,
         peer: String,
@@ -191,6 +193,7 @@ impl WorkspaceCommand {
                 peer: (*peer).into(),
             },
             ["hot-finish", name] => Self::HotFinish(id(name)?),
+            ["hot-status", name] => Self::HotStatus(id(name)?),
             ["hot-send", name, peer, precopy @ ..]
                 if migration::valid_peer(peer) && matches!(precopy, [] | ["no-precopy"]) =>
             {
@@ -322,6 +325,7 @@ impl WorkspaceCommand {
             Self::ExportDisk(id) => args("export-disk", id),
             Self::HotSettle { id, peer } => vec!["hot-settle".into(), id.clone(), peer.clone()],
             Self::HotFinish(id) => args("hot-finish", id),
+            Self::HotStatus(id) => args("hot-status", id),
             Self::HotSend { id, peer, precopy } => {
                 let mut words = vec!["hot-send".into(), id.clone(), peer.clone()];
                 if !precopy {
@@ -1470,6 +1474,7 @@ pub fn execute(
         WorkspaceCommand::HotFinish(id) => {
             migration::finish(settings, cgroups, id, Path::new(local::SYS_BLOCK))
         }
+        WorkspaceCommand::HotStatus(id) => migration::status(settings, cgroups, id),
         WorkspaceCommand::HotSend { id, peer, precopy } => {
             migration::send(settings, cgroups, id, peer, *precopy)
         }

@@ -251,7 +251,7 @@ async fn cli_forwards_fast_export_refusals() {
 #[tokio::test]
 async fn fc_migrate_cli_relays_a_verified_refusal_through_paired_link() {
     use arca_fc_migrate::{
-        host::HostFacts,
+        host::{HostFacts, Tsc},
         hot_snapshot::{Failure as MigrationFailure, Request, SourceState},
         transport::{FramedStream, MigrateFrame, MigrationStream},
         v2_core::{KeyId, MigrationId},
@@ -274,7 +274,7 @@ async fn fc_migrate_cli_relays_a_verified_refusal_through_paired_link() {
         encode(
             MigrateFrame::HotStart { request: Request {
                 workspace: ID.try_into().unwrap(), migration_id: MigrationId([1; 16]),
-                source_key: KeyId([2; 32]), host: HostFacts::read("1.18.0").unwrap(),
+                source_key: KeyId([2; 32]), host: HostFacts::read("1.18.0", Tsc { khz: 2_000_000, scaling: false }).unwrap(),
                 guest_address: None, gateway_mac: None, rootfs_sha256: None, disk_used_bytes: 0,
                 memory_mib: 512, precopy_disk: true, precopy_memory: false,
             }},
@@ -321,13 +321,14 @@ async fn fc_migrate_cli_relays_a_verified_refusal_through_paired_link() {
 }
 
 #[test]
-fn fc_migrate_finish_is_local_and_the_attested_resume_is_gone() {
+fn fc_migrate_finish_and_status_are_local_and_the_attested_resume_is_gone() {
     let scratch = Scratch::new();
     let config = scratch.0.join("config.json");
     let helper = json!([
         "sh",
         "-ec",
-        r#"test "$2" = workspace && test "$3" = hot-finish && test "$4" = "$1""#,
+        r#"test "$2" = workspace && test "$4" = "$1"
+           case "$3" in hot-finish) ;; hot-status) echo '{"next":"finish"}';; *) exit 1;; esac"#,
         "fixture",
         ID
     ]);
@@ -342,8 +343,10 @@ fn fc_migrate_finish_is_local_and_the_attested_resume_is_gone() {
         crate::run(&args)
     };
     assert_eq!(run(&["finish", ID]).unwrap().unwrap()["finished"], true);
+    assert_eq!(run(&["status", ID]).unwrap().unwrap()["next"], "finish");
     for words in [
         &["finish"][..],
+        &["status"],
         &["settle", ID],
         &["resolve", ID, "--resume-source"],
     ] {
@@ -354,4 +357,73 @@ fn fc_migrate_finish_is_local_and_the_attested_resume_is_gone() {
         run(&["settle", "nobody", ID]),
         Err(Failure::Config(_))
     ));
+}
+
+#[tokio::test]
+async fn fc_migrate_settles_what_needs_no_answer_while_the_other_host_is_down() {
+    use arca_fc_migrate::{
+        handover::Settled,
+        hot_snapshot::SourceState,
+        transport::{FramedStream, MigrateFrame, MigrationStream},
+    };
+    timeout(Duration::from_secs(30), async {
+        let scratch = Scratch::new();
+        let source = State::new(scratch.0.join("source")).unwrap();
+        let target = State::new(scratch.0.join("target")).unwrap();
+        let cfg = exporter(target.dir(), json!(["false"]));
+        let (target_link, source_link) = pair(target, source.clone(), &cfg).await;
+        target_link.shutdown().await;
+        source_link.shutdown().await;
+
+        let result = scratch.0.join("result");
+        let mut stream = FramedStream::new(tokio::io::join(tokio::io::empty(), Vec::new()));
+        let settled = Settled {
+            moved: false,
+            source_state: SourceState::Running,
+            cleanup_error: None,
+        };
+        stream
+            .send(MigrateFrame::SettleResult {
+                result: Ok(settled),
+            })
+            .await
+            .unwrap();
+        fs::write(&result, stream.into_inner().into_inner().1).unwrap();
+        // The helper sees the end of the stream at once, and only it decides.
+        let helper = json!([
+            "sh",
+            "-ec",
+            r#"case "$3" in
+               hot-settle) test "$(wc -c)" = 0; cat "$1";;
+               hot-send) exit 1;;
+               esac"#,
+            "fixture",
+            result
+        ]);
+        let mut config = exporter_config(source.dir(), helper);
+        config.as_object_mut().unwrap().remove("incus");
+        config["kernel"]["projects"] = json!([]);
+        let path = scratch.0.join("source.json");
+        fs::write(&path, config.to_string()).unwrap();
+        let run = |verb: &str| {
+            let words = [
+                "fc-migrate",
+                verb,
+                PEER,
+                ID,
+                "--config",
+                path.to_str().unwrap(),
+            ]
+            .map(str::to_owned);
+            tokio::task::spawn_blocking(move || crate::run(&words))
+        };
+        let settled = run("settle").await.unwrap().unwrap().unwrap();
+        assert_eq!(settled["source_state"], "running");
+        assert!(matches!(
+            run("send").await.unwrap(),
+            Err(Failure::Runtime(_))
+        ));
+    })
+    .await
+    .unwrap();
 }

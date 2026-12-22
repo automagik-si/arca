@@ -259,9 +259,9 @@ fn abort_admitted(
     finish_aborted(ledger, vm, auth, tuple)
 }
 
-/// Give up an admission before its window ends, or finish the interrupted
-/// cleanup of an abort. Safe even after Ready was sent: an Activate needs the
-/// workspace lock and the Admitted entry, and this durably replaces the entry.
+/// Give up an admission at any time, or finish the interrupted cleanup of an
+/// abort. Safe even after Ready was sent: an Activate needs the workspace lock
+/// and the Admitted entry, and this durably replaces the entry.
 pub fn withdraw_admission(
     ledger: &mut impl TargetLedger,
     vm: &mut impl VmControl,
@@ -281,38 +281,13 @@ pub fn withdraw_admission(
     })
 }
 
-/// Abort an expired admission, or finish its interrupted cleanup.
-pub fn expire_admitted(
-    ledger: &mut impl TargetLedger,
-    vm: &mut impl VmControl,
-    auth: &impl ProofAuthority,
-    clock: &impl Clock,
-    id: &MigrationId,
-) -> Result<Certificate, CoreError> {
-    let tuple = *ledger.get(id)?.ok_or(CoreError::InvalidTransition)?.tuple();
-    if tuple.migration_id != *id {
-        return Err(CoreError::InvalidTransition);
-    }
-    locked(ledger, tuple.workspace_id, |ledger| {
-        match matching(ledger, &tuple)? {
-            Some(LedgerEntry::Admitted(_)) => {
-                if clock.now_unix_s() <= tuple.not_after_unix_s
-                    && tuple.not_after_unix_s > ledger.floor()?
-                {
-                    return Err(CoreError::Busy);
-                }
-                abort_admitted(ledger, vm, auth, tuple)
-            }
-            Some(LedgerEntry::Aborted(_)) => finish_aborted(ledger, vm, auth, tuple),
-            _ => Err(CoreError::InvalidTransition),
-        }
-    })
-}
-
 /// Release a fence left by an interrupted admission before the ledger CAS.
-pub fn expire_orphan_fence(
+/// `unused` is the caller's proof that nothing was published under it. Without
+/// that the ledger may have lost an entry, and the fence stays for its window.
+pub fn release_orphan_fence(
     ledger: &mut impl TargetLedger,
     ws: WorkspaceId,
+    unused: bool,
 ) -> Result<(), CoreError> {
     locked(ledger, ws, |ledger| {
         let fence = ledger
@@ -324,7 +299,7 @@ pub fn expire_orphan_fence(
         {
             return Err(CoreError::InvalidTransition);
         }
-        if fence.not_after_unix_s > ledger.floor()? {
+        if !unused && fence.not_after_unix_s > ledger.floor()? {
             return Err(CoreError::Busy);
         }
         Ok(ledger.clear_dest_fence(&ws, fence)?)
@@ -397,10 +372,12 @@ pub fn activate(
 }
 
 /// Settle an attempt that committed without a known outcome, from the VM's
-/// observed state.
+/// observed state. A loaded VM that nobody resumed goes on first: after the
+/// commit this host alone may run it, and a boot from the disk would lose its
+/// memory.
 pub fn recover_committed(
     ledger: &mut impl TargetLedger,
-    vm: &impl VmControl,
+    vm: &mut impl VmControl,
     auth: &impl ProofAuthority,
     migration_id: &MigrationId,
 ) -> Result<Certificate, CoreError> {
@@ -414,6 +391,9 @@ pub fn recover_committed(
             return Err(CoreError::InvalidTransition);
         }
         require_fence(ledger, &tuple)?;
+        if vm.state() == Ok(VmState::Paused) {
+            let _ = vm.resume();
+        }
         resolve_commit(ledger, auth, entry, vm)
     })
 }

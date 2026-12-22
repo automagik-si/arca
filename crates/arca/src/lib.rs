@@ -149,6 +149,7 @@ const USAGE: &str = concat!("usage: arca <command>
   fc-migrate prepare <source-peer> <workspace-id> --network <json> [--rootfs <image>] [--config <file>]
   fc-migrate send <target-peer> <workspace-id> [--no-precopy] [--config <file>]
   fc-migrate settle <target-peer> <workspace-id> [--config <file>]
+  fc-migrate status <workspace-id> [--config <file>]
   fc-migrate finish <workspace-id> [--config <file>]
   vm-import push <peer> <local-path> --name <name> [--resume] [--config <file>]
   vm-import pull <peer> <workspace-id> <output-path> [--resume] [--config <file>]

@@ -208,7 +208,7 @@ fn transient_observation_failure_preserves_committed_until_recovery() {
     assert_eq!(s.transfer(), Err(CoreError::Vm(VmError::Unavailable)));
     let id = s.tuple.migration_id;
     assert_eq!(
-        recover_committed(&mut s.target, &s.dest, &s.auth, &id),
+        recover_committed(&mut s.target, &mut s.dest, &s.auth, &id),
         Err(CoreError::Vm(VmError::Unavailable))
     );
     assert_eq!(s.entry(), Some(LedgerEntry::Committed(s.tuple)));
@@ -216,7 +216,7 @@ fn transient_observation_failure_preserves_committed_until_recovery() {
     assert_eq!(s.auth.signatures.get(), 2);
     s.dest.fail_state = false;
     assert_eq!(
-        recover_committed(&mut s.target, &s.dest, &s.auth, &id)
+        recover_committed(&mut s.target, &mut s.dest, &s.auth, &id)
             .unwrap()
             .kind,
         CertKind::Resumed
@@ -237,7 +237,7 @@ fn recovery_after_resume_retries_each_write_and_replays_only_ledger_outcome() {
         assert!(s.fenced());
         s.target.writes.fail_at = Some(k);
         let id = s.tuple.migration_id;
-        let result = recover_committed(&mut s.target, &s.dest, &s.auth, &id);
+        let result = recover_committed(&mut s.target, &mut s.dest, &s.auth, &id);
         if k < 7 {
             assert_eq!(result, Err(CoreError::Store(StoreError::Unavailable)));
             assert!(s.fenced());
@@ -246,7 +246,7 @@ fn recovery_after_resume_retries_each_write_and_replays_only_ledger_outcome() {
         }
         if k == 5 {
             assert_eq!(s.entry(), Some(LedgerEntry::Committed(s.tuple)));
-            recover_committed(&mut s.target, &s.dest, &s.auth, &id).unwrap();
+            recover_committed(&mut s.target, &mut s.dest, &s.auth, &id).unwrap();
         }
         s.dest.fail_state = true;
         assert!(matches!(s.query(), Ok(QueryReply::Resumed(_))));
@@ -258,7 +258,7 @@ fn recovery_after_resume_retries_each_write_and_replays_only_ledger_outcome() {
 }
 
 #[test]
-fn failed_uncertain_write_recovers_without_second_resume() {
+fn a_failed_uncertain_write_leaves_the_commit_and_recovers() {
     let mut s = Scenario::new();
     s.dest.fail_resume = true;
     s.target.writes.fail_at = Some(4);
@@ -266,15 +266,16 @@ fn failed_uncertain_write_recovers_without_second_resume() {
     assert_eq!(s.entry(), Some(LedgerEntry::Committed(s.tuple)));
     let id = s.tuple.migration_id;
     s.target.writes.fail_at = Some(5);
-    assert!(recover_committed(&mut s.target, &s.dest, &s.auth, &id).is_err());
+    assert!(recover_committed(&mut s.target, &mut s.dest, &s.auth, &id).is_err());
     assert_eq!(s.entry(), Some(LedgerEntry::Committed(s.tuple)));
     s.dest.state = VmState::Stopped;
     assert_eq!(
-        recover_committed(&mut s.target, &s.dest, &s.auth, &id),
+        recover_committed(&mut s.target, &mut s.dest, &s.auth, &id),
         Err(CoreError::Uncertain)
     );
     assert_eq!(s.entry(), Some(LedgerEntry::Uncertain(s.tuple)));
-    assert_eq!(s.dest.resumes, 1);
+    // Once at the switch and once more when the move was settled.
+    assert_eq!(s.dest.resumes, 2);
     assert!(s.fenced());
     s.invariants();
 }
@@ -469,7 +470,10 @@ fn an_idle_target_recovers_its_floor_and_its_orphan_fence() {
             init_or_restore_floor(&mut s.target, &s.clock),
             Err(CoreError::ImplausibleClock)
         );
-        assert_eq!(expire_orphan_fence(&mut s.target, ws), Err(CoreError::Busy));
+        assert_eq!(
+            release_orphan_fence(&mut s.target, ws, false),
+            Err(CoreError::Busy)
+        );
     }
     // An attested time is still held to the range a clock can have, and never moves the floor back.
     for bad in [0, T0 - 1, u64::MAX, idle_from - 1] {
@@ -485,7 +489,7 @@ fn an_idle_target_recovers_its_floor_and_its_orphan_fence() {
         Err(CoreError::Store(StoreError::Unavailable))
     );
     assert_eq!(repair_floor(&mut s.target, s.clock.0), Ok(s.clock.0));
-    expire_orphan_fence(&mut s.target, ws).unwrap();
+    release_orphan_fence(&mut s.target, ws, false).unwrap();
     assert!(!s.fenced());
     // The ordinary calls work again, and so does the workspace.
     s.clock.0 += 1;
@@ -624,44 +628,26 @@ fn admission_and_issuance_enforce_shared_window_and_distinct_keys() {
 }
 
 #[test]
-fn expiry_recovers_source_failure_and_preserves_live_admissions() {
-    for use_floor in [false, true] {
-        let mut s = Scenario::new();
-        s.source.writes.fail_at = Some(1);
-        assert_eq!(s.start(), Err(CoreError::Store(StoreError::Unavailable)));
-        let id = s.tuple.migration_id;
-        assert!(s.fenced());
-        assert_eq!(s.entry(), Some(LedgerEntry::Admitted(s.tuple)));
-        s.clock.0 = s.tuple.not_after_unix_s;
-        assert_eq!(
-            expire_admitted(&mut s.target, &mut s.dest, &s.auth, &s.clock, &id),
-            Err(CoreError::Busy)
-        );
-        if use_floor {
-            gc_aborted(&mut s.target, &s.clock).unwrap();
-            s.clock.0 -= 1;
-        } else {
-            s.clock.0 += 1;
-        }
-        assert_eq!(
-            expire_orphan_fence(&mut s.target, s.tuple.workspace_id),
-            Err(CoreError::InvalidTransition)
-        );
-        assert_eq!(
-            expire_admitted(&mut s.target, &mut s.dest, &s.auth, &s.clock, &id)
-                .unwrap()
-                .kind,
-            CertKind::Aborted
-        );
-        assert_eq!(s.entry(), Some(LedgerEntry::Aborted(s.tuple)));
-        assert!(!s.fenced());
-        assert_eq!(s.origin.state, VmState::Running);
-        s.invariants();
-    }
+fn an_admission_is_not_an_orphan_fence_and_can_be_withdrawn() {
+    let mut s = Scenario::new();
+    s.source.writes.fail_at = Some(1);
+    assert_eq!(s.start(), Err(CoreError::Store(StoreError::Unavailable)));
+    assert!(s.fenced());
+    assert_eq!(
+        release_orphan_fence(&mut s.target, s.tuple.workspace_id, true),
+        Err(CoreError::InvalidTransition)
+    );
+    let id = s.tuple.migration_id;
+    let abort = withdraw_admission(&mut s.target, &mut s.dest, &s.auth, &id).unwrap();
+    assert_eq!(abort.kind, CertKind::Aborted);
+    assert_eq!(s.entry(), Some(LedgerEntry::Aborted(s.tuple)));
+    assert!(!s.fenced());
+    assert_eq!(s.origin.state, VmState::Running);
+    s.invariants();
 }
 
 #[test]
-fn orphan_expiry_requires_floor_and_workspace_lock() {
+fn an_orphan_fence_needs_the_lock_and_a_proof_or_the_end_of_its_window() {
     let mut s = Scenario::new();
     s.target.writes.fail_at = Some(2);
     assert!(s.start().is_err());
@@ -672,19 +658,30 @@ fn orphan_expiry_requires_floor_and_workspace_lock() {
         Some(DestFence::from(&s.tuple))
     );
     s.clock.0 = s.tuple.not_after_unix_s;
-    assert_eq!(expire_orphan_fence(&mut s.target, ws), Err(CoreError::Busy));
+    assert_eq!(
+        release_orphan_fence(&mut s.target, ws, false),
+        Err(CoreError::Busy)
+    );
     gc_aborted(&mut s.target, &s.clock).unwrap();
     assert!(s.target.try_lock_workspace(&ws).unwrap());
-    assert_eq!(expire_orphan_fence(&mut s.target, ws), Err(CoreError::Busy));
+    assert_eq!(
+        release_orphan_fence(&mut s.target, ws, false),
+        Err(CoreError::Busy)
+    );
     s.target.unlock_workspace(&ws);
-    expire_orphan_fence(&mut s.target, ws).unwrap();
+    let fence = s.target.dest_fence(&ws).unwrap().unwrap();
+    release_orphan_fence(&mut s.target, ws, false).unwrap();
+    assert!(!s.fenced());
+    s.target.floor = 0;
+    s.target.set_dest_fence(&ws, fence).unwrap();
+    release_orphan_fence(&mut s.target, ws, true).unwrap();
     assert!(!s.fenced());
     assert_eq!(s.auth.signatures.get(), 0);
     s.invariants();
 }
 
 #[test]
-fn expiry_after_paused_load_retries_interrupted_abort_cleanup() {
+fn a_load_that_outlives_the_window_is_withdrawn_and_never_resumed() {
     let mut s = Scenario::new();
     let cert = s.start().unwrap();
     let clock = TickingClock::from(s.tuple.not_after_unix_s);
@@ -699,13 +696,13 @@ fn expiry_after_paused_load_retries_interrupted_abort_cleanup() {
     for offset in [1, 2] {
         s.target.writes.fail_at = Some(s.target.writes.count + offset);
         assert_eq!(
-            expire_admitted(&mut s.target, &mut s.dest, &s.auth, &clock, &id),
+            withdraw_admission(&mut s.target, &mut s.dest, &s.auth, &id),
             Err(CoreError::Store(StoreError::Unavailable))
         );
         assert!(s.fenced());
         s.invariants();
     }
-    let abort = expire_admitted(&mut s.target, &mut s.dest, &s.auth, &clock, &id).unwrap();
+    let abort = withdraw_admission(&mut s.target, &mut s.dest, &s.auth, &id).unwrap();
     assert_eq!(abort.kind, CertKind::Aborted);
     assert_eq!(s.dest.state, VmState::Stopped);
     assert_eq!(s.dest.resumes, 0);
@@ -760,7 +757,7 @@ fn an_uncertain_commit_settles_once_the_guest_runs_here() {
     let id = s.tuple.migration_id;
     let writes = s.target.writes.count;
     assert_eq!(
-        recover_committed(&mut s.target, &s.dest, &s.auth, &id),
+        recover_committed(&mut s.target, &mut s.dest, &s.auth, &id),
         Err(CoreError::Uncertain)
     );
     assert_eq!(s.target.writes.count, writes);
@@ -768,12 +765,28 @@ fn an_uncertain_commit_settles_once_the_guest_runs_here() {
     assert_eq!(s.dest.stops, 0);
     // The host lost power, and the guest was booted from its disk.
     s.dest.state = VmState::Running;
-    let resumed = recover_committed(&mut s.target, &s.dest, &s.auth, &id).unwrap();
+    let resumed = recover_committed(&mut s.target, &mut s.dest, &s.auth, &id).unwrap();
     assert_eq!(resumed.kind, CertKind::Resumed);
     assert!(!s.fenced());
     let retired = apply_resumed(&mut s.source, &mut s.origin, &s.auth, &resumed).unwrap();
     retired.stop.unwrap();
     assert_eq!(s.origin.state, VmState::Stopped);
+}
+
+#[test]
+fn a_committed_guest_that_is_still_paused_goes_on_when_the_move_is_settled() {
+    // The target's helper was killed between the commit and the resume.
+    let mut s = Scenario::new();
+    s.dest.fail_resume = true;
+    assert_eq!(s.transfer(), Err(CoreError::Uncertain));
+    assert_eq!(s.dest.state, VmState::Paused);
+    s.dest.fail_resume = false;
+    let id = s.tuple.migration_id;
+    let resumed = recover_committed(&mut s.target, &mut s.dest, &s.auth, &id).unwrap();
+    assert_eq!(resumed.kind, CertKind::Resumed);
+    assert_eq!(s.dest.state, VmState::Running);
+    assert!(!s.fenced());
+    s.invariants();
 }
 
 #[test]

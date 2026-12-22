@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use support::proofs::{Keys, Ledger, Mark, Now, workspace};
+use support::proofs::{Keys, Ledger, Mark, Now, TSC, workspace};
 
 const DISK: &str = "rootfs.ext4";
 const MARKER: &str = "HOT:before-cutover:3127";
@@ -282,7 +282,7 @@ async fn migrate(inject_failure: bool) -> Option<Receipt> {
                 network_overrides: Vec::new(),
                 clock_realtime: request.host.tsc_clock,
             };
-            HostFacts::read("1.18.0")
+            HostFacts::read("1.18.0", TSC)
                 .unwrap()
                 .accept(&request.host)
                 .unwrap();
@@ -326,7 +326,7 @@ async fn migrate(inject_failure: bool) -> Option<Receipt> {
             disk: &disk,
             workspace: workspace(),
             migration_id: MigrationId([4; 16]),
-            host: HostFacts::read(&version).unwrap(),
+            host: HostFacts::read(&version, TSC).unwrap(),
             guest_address: None,
             gateway_mac: None,
             rootfs_sha256: None,

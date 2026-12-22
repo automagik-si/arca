@@ -27,6 +27,8 @@ pub mod gpu;
 mod loop_status;
 pub mod raw_image;
 mod shipped;
+#[allow(unsafe_code)]
+mod tsc;
 mod workload;
 pub mod workspace;
 pub use workload::{WORKLOAD_DATA_DISK, WorkloadData, WorkloadImage, WorkloadImageFormat};

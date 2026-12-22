@@ -225,13 +225,16 @@ pub async fn settle(
         }
         Some(_) => {
             let cert = build_query_outcome(store, auth).map_err(display)?;
-            send(
-                stream,
-                REPLY_TIMEOUT,
-                MigrateFrame::Proof { cert, note: None },
-            )
-            .await?;
-            let cert = match next(stream, REPLY_TIMEOUT).await? {
+            let query = MigrateFrame::Proof { cert, note: None };
+            let answer = async {
+                send(stream, REPLY_TIMEOUT, query).await?;
+                next(stream, REPLY_TIMEOUT).await
+            }
+            .await
+            .map_err(|error| {
+                format!("the other host did not answer ({error}); bring it back, then settle the move again")
+            })?;
+            let cert = match answer {
                 MigrateFrame::Proof { cert, .. } => cert,
                 MigrateFrame::NoProof { reason } => return Err(reason.to_string()),
                 MigrateFrame::Failed { message, .. } => return Err(message),

@@ -6,13 +6,14 @@ use super::records::{Keys, Ledger, MarkFile, arrival_owns_disk};
 use super::*;
 use arca_fc_migrate::{
     handover::{self, Arrival, Guest, Signer},
-    host::{HostFacts, unix_now},
+    host::{HostFacts, Tsc, unix_now},
     hot_snapshot::{self, Firecracker, MEMORY_FILE, Request, STATE_FILE, SourceState},
     transport::{FramedStream, MigrateFrame, MigrationStream, NoProof},
     v2_core::{
         Certificate, Clock, CoreError, Digest32, LedgerEntry, MigrationId, SourceMark, SourceStore,
-        StoreError, TargetLedger, VmControl, VmError, VmState, WorkspaceId, expire_admitted,
-        expire_orphan_fence, gc_aborted, init_or_restore_floor, is_disk_deletable, repair_floor,
+        StoreError, TargetLedger, VmControl, VmError, VmState, WorkspaceId, gc_aborted,
+        init_or_restore_floor, is_disk_deletable, release_orphan_fence, repair_floor,
+        withdraw_admission,
     },
 };
 use rustix::fs::{Mode, OFlags};
@@ -123,6 +124,8 @@ pub(super) fn require_bootable(owner: &DiskOwnership) -> Result<(), String> {
     require_unfenced(owner)
 }
 
+const IN_PROGRESS: &str = "workspace migration in progress";
+
 // Under the shard, hand exclusion for this ID to a dedicated flock. Every
 // ownership admission probes it without waiting. Never reacquire the shard
 // under a jail or disk lock, even to change a marker or roll back a transfer.
@@ -130,9 +133,7 @@ pub(super) fn check_transfer(marker: &Path) -> Result<(), String> {
     let path = marker.with_extension("transfer");
     if !absent(&path)? {
         let previous = read_file(&path)?;
-        previous
-            .try_lock()
-            .map_err(|_| "workspace migration in progress")?;
+        previous.try_lock().map_err(|_| IN_PROGRESS)?;
         // Also reaps the lock file left by a crashed helper.
         fs::remove_file(path).map_err(err)?;
     }
@@ -197,6 +198,112 @@ pub(super) fn finish(
     remove_local(&owner, || local::remove(settings, id, sys_block))?;
     serial::remove(settings, id)?;
     Ok(String::new())
+}
+
+/// What an operator does next on this host about a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Next {
+    Nothing,
+    Wait,
+    /// Start the guest on this host, from its disk.
+    Start,
+    /// Settle on this host, which gave the guest away or tried to.
+    Settle,
+    SettleOnSource,
+    Finish,
+}
+
+/// Say what this host's records allow, and what to do. Changes nothing.
+pub(super) fn status(settings: &Settings, cgroups: &Path, id: &str) -> Result<String, String> {
+    let guest = HostVm::new(settings, cgroups, id).state();
+    let (next, message) = match DiskOwnership::lock(settings, id) {
+        Err(error) if error == IN_PROGRESS => (
+            Next::Wait,
+            "a move of this guest is running; ask again when it has ended",
+        ),
+        Err(error) => return Err(error),
+        Ok(owner) => decide(settings, id, &owner, guest)?,
+    };
+    let guest = match guest {
+        Ok(VmState::Running) => "running",
+        Ok(VmState::Paused) => "paused",
+        Ok(VmState::Stopped) => "stopped",
+        Err(_) => "unknown",
+    };
+    Ok(json!({"guest": guest, "next": next, "message": message}).to_string())
+}
+
+fn decide(
+    settings: &Settings,
+    id: &str,
+    owner: &DiskOwnership,
+    guest: Result<VmState, VmError>,
+) -> Result<(Next, &'static str), String> {
+    let mark = MarkFile::open(&owner.marker)?.load();
+    let stopped = guest == Ok(VmState::Stopped);
+    let running = guest == Ok(VmState::Running);
+    Ok(match mark.map_err(CoreError::from).map_err(err)? {
+        Some(SourceMark::Activated(_) | SourceMark::Quarantined { .. }) => (
+            Next::Settle,
+            "the other host was allowed to start the guest and its answer is missing; bring that host back if it is down, then settle the move here, and start the guest nowhere before that",
+        ),
+        Some(SourceMark::RollbackVerified(_)) => (
+            Next::Settle,
+            "the other host gave the guest back; settle the move here to finish that",
+        ),
+        Some(SourceMark::Retired(_)) if stopped => (
+            Next::Finish,
+            "the guest belongs to the other host; look at it there, then finish the move here, which deletes the old copy",
+        ),
+        Some(SourceMark::Retired(_)) => (
+            Next::Settle,
+            "the guest belongs to the other host; settle the move here to stop the old copy",
+        ),
+        None => match arrival_owns_disk(&owner.marker)? {
+            Some(true) if stopped => (
+                Next::Start,
+                "this host owns the guest and it does not run; start it here from its disk, then settle the move on the source",
+            ),
+            Some(true) => (
+                Next::SettleOnSource,
+                "this host owns the guest; settle the move on the source, which still waits for the answer",
+            ),
+            Some(false) => (
+                Next::Nothing,
+                "a move to this host did not finish and the guest is not here; the source says whether to settle it, and a new move clears what is left",
+            ),
+            None if guest == Ok(VmState::Paused) => (
+                Next::Settle,
+                "the guest is paused and was not given away; settle the move here to resume it",
+            ),
+            None if running => (Next::Nothing, "the guest runs here and no move is open"),
+            None if stopped && !absent(&disk_path(settings, id))? => (
+                Next::Start,
+                "the guest is stopped, no move is open, and it may start here",
+            ),
+            None if stopped => (Next::Nothing, "this host has no local disk of the guest"),
+            None => (
+                Next::Wait,
+                "Firecracker does not say whether the guest runs; ask again",
+            ),
+        },
+    })
+}
+
+#[cfg(not(test))]
+fn tsc() -> Result<Tsc, String> {
+    crate::tsc::read().map_err(|error| format!("cannot read the CPU counter's speed: {error}"))
+}
+
+/// The machine that runs the tests need not have KVM.
+#[cfg(test)]
+#[allow(clippy::unnecessary_wraps)]
+fn tsc() -> Result<Tsc, String> {
+    Ok(crate::tsc::read().unwrap_or(Tsc {
+        khz: 2_000_000,
+        scaling: false,
+    }))
 }
 
 struct SystemClock;
@@ -424,6 +531,35 @@ fn require_no_gpu(settings: &Settings, host: &gpu::Host, id: &str) -> Result<(),
     Ok(())
 }
 
+/// Refuse every guest whose disk is not a local file that this helper moves. Like the rule before it, this only reads.
+fn require_local_guest(settings: &Settings, owner: &DiskOwnership, id: &str) -> Result<(), String> {
+    if owner.owner()?.is_some() {
+        return Err(format!(
+            "the disk of {id} is a network block device (Ceph RBD or DRBD); only a guest whose disk is a local file can move while it runs"
+        ));
+    }
+    if !absent(&settings.jail(&name(id)))? {
+        return Ok(());
+    }
+    let volumes = settings.store.join(".workload-data");
+    match fs::read_dir(&volumes) {
+        Ok(pools) => {
+            for pool in pools {
+                if !absent(&pool.map_err(err)?.path().join(format!("{id}.ext4")))? {
+                    return Err(format!(
+                        "{id} runs from a container image and cannot move while it runs"
+                    ));
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", volumes.display())),
+    }
+    Err(format!(
+        "no workspace or imported machine {id} runs here; apps from a container image, runner jobs and CX sessions cannot move while they run"
+    ))
+}
+
 async fn send_running(
     settings: &Settings,
     cgroups: &Path,
@@ -436,8 +572,9 @@ async fn send_running(
     require_no_gpu(settings, &gpu::Host::current(), id)?;
     let owner = DiskOwnership::lock_with(settings, id, true)?;
     require_unfenced(&owner)?;
-    if owner.owner()?.is_some() || !local::private_dir(&local::directory(settings))? {
-        return Err("only a workspace with a local disk can move while it runs".into());
+    require_local_guest(settings, &owner, id)?;
+    if !local::private_dir(&local::directory(settings))? {
+        return Err("this host has no folder for local disks".into());
     }
     let transfer = Transfer::begin(owner)?;
     let _jail_lock = lock_guest(settings, id)?.ok_or("the workspace is not running")?;
@@ -455,7 +592,7 @@ async fn send_running(
         disk: &disk,
         workspace,
         migration_id: MigrationId(attempt),
-        host: HostFacts::read(&guest.api.version()?)?,
+        host: HostFacts::read(&guest.api.version()?, tsc()?)?,
         guest_address: Some(current_address(&jail)?),
         gateway_mac: tap_address(id),
         rootfs_sha256,
@@ -603,8 +740,10 @@ fn refresh_floor(ledger: &mut impl TargetLedger, peer_clock: Option<u64>) -> Res
     }
 }
 
-/// Undo what an interrupted attempt left here, if its time is over and it did
-/// not take the guest. Never touches a disk that this host owns.
+/// Undo what an interrupted attempt left here, if it did not take the guest.
+/// The caller holds the workspace's lock, so the attempt's own helper is gone
+/// and nothing can activate it any more. Never touches a disk that this host
+/// owns.
 fn clear_stale(
     settings: &Settings,
     cgroups: &Path,
@@ -619,14 +758,22 @@ fn clear_stale(
     if let Some(fence) = ledger.dest_fence(&workspace).map_err(store)? {
         vm.arriving = true;
         match ledger.get(&fence.migration_id).map_err(store)? {
-            None => expire_orphan_fence(ledger, workspace),
+            None => {
+                let unused = absent(&disk_path(settings, id))?;
+                release_orphan_fence(ledger, workspace, unused)
+            }
             Some(LedgerEntry::Admitted(_) | LedgerEntry::Aborted(_)) => {
-                expire_admitted(ledger, &mut vm, keys, &SystemClock, &fence.migration_id)
-                    .map(|_| ())
+                withdraw_admission(ledger, &mut vm, keys, &fence.migration_id).map(|_| ())
             }
             Some(_) => Err(CoreError::Fenced),
         }
-        .map_err(|error| format!("an earlier move to this host is not over: {error}"))?;
+        .map_err(|error| match error {
+            CoreError::Busy => format!(
+                "an earlier move to this host is not over; try again in {} seconds",
+                fence.not_after_unix_s.saturating_sub(unix_now()) + 1
+            ),
+            error => format!("an earlier move to this host is not over: {error}"),
+        })?;
     }
     // A copy interrupted before admission leaves a jail that never had a guest.
     let never_ran = !absent(&marker.with_extension("incoming"))?
@@ -756,7 +903,7 @@ async fn accept(
         .split_whitespace()
         .find(|word| word.starts_with('v'))
         .ok_or("cannot read this host's Firecracker version")?;
-    HostFacts::read(version)?.accept(&request.host)?;
+    HostFacts::read(version, tsc()?)?.accept(&request.host)?;
     local::ensure_directory(settings)?;
     require_room(settings, &request)?;
     require_free_address(admission.network.address)?;
@@ -1016,9 +1163,7 @@ mod tests {
     use super::*;
     use arca_fc_migrate::{
         transport::TransportError,
-        v2_core::{
-            AttemptTuple, CertKind, DestFence, KeyId, QuarantineReason, admit, withdraw_admission,
-        },
+        v2_core::{AttemptTuple, CertKind, DestFence, KeyId, QuarantineReason, admit},
     };
     use std::{
         io::{BufRead as _, BufReader, Read as _},
@@ -1061,7 +1206,7 @@ mod tests {
             workspace: workspace(),
             migration_id: MigrationId([5; 16]),
             source_key: KeyId([6; 32]),
-            host: HostFacts::read("1.18.0").unwrap(),
+            host: HostFacts::read("1.18.0", tsc().unwrap()).unwrap(),
             guest_address: Some(network().address),
             gateway_mac: None,
             rootfs_sha256: None,
@@ -1221,11 +1366,9 @@ mod tests {
         })
     }
 
-    const RESUMES: &[(&str, &str)] = &[
-        ("GET / ", r#"{"state":"Paused"}"#),
-        ("PATCH /vm ", ""),
-        ("GET / ", r#"{"state":"Running"}"#),
-    ];
+    const RUNNING: (&str, &str) = ("GET / ", r#"{"state":"Running"}"#);
+    const PAUSED: (&str, &str) = ("GET / ", r#"{"state":"Paused"}"#);
+    const RESUMES: &[(&str, &str)] = &[PAUSED, ("PATCH /vm ", ""), RUNNING];
 
     #[test]
     fn only_an_empty_group_proves_that_a_silent_guest_is_dead() {
@@ -1282,6 +1425,7 @@ mod tests {
                 peer: peer(),
             },
             WorkspaceCommand::HotFinish(id()),
+            WorkspaceCommand::HotStatus(id()),
         ] {
             let command = Command::Workspace(command);
             assert_eq!(Command::parse(&command.args()).unwrap(), command);
@@ -1294,6 +1438,7 @@ mod tests {
             &["hot-receive", ID, "bad"],
             &["hot-settle", ID, "bad"],
             &["hot-finish", "bad"],
+            &["hot-status", "bad"],
         ] {
             assert!(WorkspaceCommand::parse(words).is_err(), "{words:?}");
         }
@@ -1349,11 +1494,6 @@ mod tests {
     fn assert_fenced(settings: &Settings) {
         let boot = boot_local(settings, ID, "kernel", None, &network(), None);
         assert!(boot.unwrap_err().contains("fenced"));
-        let again = prepare(settings, &settings.store, ID, &peer(), &network(), None).unwrap_err();
-        assert!(
-            again.contains("fenced") || again.contains("not over"),
-            "{again}"
-        );
         let mut output = vec![];
         export_disk(settings, &settings.store, ID, &mut io::empty(), &mut output).unwrap();
         let reply: serde_json::Value = raw_image::read_frame(&mut output.as_slice()).unwrap();
@@ -1373,6 +1513,10 @@ mod tests {
         let tuple = source.activated(&target);
         assert_fenced(&source.0);
         assert_fenced(&target.0);
+        let ready = |host: &Fixture| {
+            prepare(&host.0, &host.0.store, ID, &peer(), &network(), None).unwrap_err()
+        };
+        assert!(ready(&source).contains("fenced"));
         // An owned disk may boot on the target after a power loss there, and
         // nothing else may use it before the move is settled.
         let (_, mut ledger) = target.records();
@@ -1383,6 +1527,7 @@ mod tests {
                 LedgerEntry::Committed(tuple),
             )
             .unwrap();
+        assert!(ready(&target).contains("not over"));
         let owner = DiskOwnership::lock(&target.0, ID).unwrap();
         require_bootable(&owner).unwrap();
         assert!(require_unfenced(&owner).is_err());
@@ -1410,6 +1555,82 @@ mod tests {
             require_unfenced(&DiskOwnership::lock(&host.0, ID).unwrap()).unwrap();
         }
         assert!(source.settle(&target).unwrap_err().contains("no move"));
+    }
+
+    #[test]
+    fn the_status_names_the_one_host_that_may_start_the_guest() {
+        let (source, target) = (Fixture::new(), Fixture::new());
+        let status = |host: &Fixture| {
+            let text = status(&host.0, &host.0.store, ID).unwrap();
+            let status: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_ne!(status["message"], "");
+            format!("{} {}", status["guest"], status["next"]).replace('"', "")
+        };
+        assert_eq!(status(&source), "stopped nothing");
+        // Dead on both hosts all the time, so that a start is the only way on.
+        source.guest();
+        assert_eq!(status(&source), "stopped start");
+        let transfer = Transfer::begin(DiskOwnership::lock(&source.0, ID).unwrap()).unwrap();
+        assert_eq!(status(&source), "stopped wait");
+        drop(transfer);
+
+        let tuple = source.activated(&target);
+        target.guest();
+        assert_eq!(status(&source), "stopped settle");
+        assert_eq!(status(&target), "stopped nothing");
+        let (_, mut ledger) = target.records();
+        let id = tuple.migration_id;
+        let mut entry = LedgerEntry::Admitted(tuple);
+        for next in [LedgerEntry::Committed(tuple), LedgerEntry::Uncertain(tuple)] {
+            ledger.cas(&id, Some(&entry), next).unwrap();
+            entry = next;
+            assert_eq!(status(&source), "stopped settle");
+            assert_eq!(status(&target), "stopped start");
+        }
+        let root = target.0.jail(&name(ID)).join("root");
+        let server = api(&root, &[RUNNING, RUNNING, RUNNING]);
+        assert_eq!(status(&target), "running settle_on_source");
+        assert!(source.settle(&target).unwrap().moved);
+        server.join().unwrap();
+        assert_eq!(status(&source), "stopped finish");
+        // The target lost power after the move ended. The guest is its own now.
+        assert_eq!(status(&target), "stopped start");
+
+        let returned = Fixture::new();
+        let root = returned.guest();
+        returned
+            .mark()
+            .cas(None, Some(SourceMark::RollbackVerified(tuple)))
+            .unwrap();
+        assert_eq!(status(&returned), "stopped settle");
+        returned
+            .mark()
+            .cas(Some(&SourceMark::RollbackVerified(tuple)), None)
+            .unwrap();
+        let server = api(&root, &[PAUSED, RUNNING]);
+        assert_eq!(status(&returned), "paused settle");
+        assert_eq!(status(&returned), "running nothing");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_guest_that_was_never_resumed_goes_on_at_the_target() {
+        let (source, target) = (Fixture::new(), Fixture::new());
+        source.guest();
+        source.group("populated 0\n");
+        let tuple = source.activated(&target);
+        let (_, mut ledger) = target.records();
+        ledger
+            .cas(
+                &tuple.migration_id,
+                Some(&LedgerEntry::Admitted(tuple)),
+                LedgerEntry::Committed(tuple),
+            )
+            .unwrap();
+        let server = api(&target.guest(), RESUMES);
+        assert!(source.settle(&target).unwrap().moved);
+        server.join().unwrap();
+        require_unfenced(&DiskOwnership::lock(&target.0, ID).unwrap()).unwrap();
     }
 
     #[test]
@@ -1465,7 +1686,7 @@ mod tests {
             source.mark().load(),
             Ok(Some(SourceMark::Activated(_)))
         ));
-        let server = api(&target.guest(), &[("GET / ", r#"{"state":"Running"}"#)]);
+        let server = api(&target.guest(), &[RUNNING, RUNNING]);
         let settled = source.settle(&target).unwrap();
         server.join().unwrap();
         assert!(settled.moved && settled.source_state == SourceState::Stopped);
@@ -1533,7 +1754,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_attempt_clears_only_what_an_expired_one_left() {
+    fn a_new_attempt_clears_what_an_interrupted_one_left() {
         let (source, target) = (Fixture::new(), Fixture::new());
         let settings = &target.0;
         let ready = || prepare(settings, &settings.store, ID, &peer(), &network(), None);
@@ -1544,25 +1765,33 @@ mod tests {
         fs::write(stage_path(settings, ID), "part").unwrap();
         ready().unwrap();
         assert!(!root.exists() && absent(&stage_path(settings, ID)).unwrap());
-        // The helper died after admission. The window protects the attempt.
+        // The helper died after admission. Its lock is gone, so nobody can
+        // activate the attempt any more, and the source gets the guest back.
         let tuple = source.activated(&target);
         target.guest();
-        assert!(ready().unwrap_err().contains("not over"));
-        assert!(disk_path(settings, ID).is_file());
-        let (_, mut ledger) = target.records();
-        ledger.advance_floor(tuple.not_after_unix_s).unwrap();
         ready().unwrap();
         assert!(absent(&disk_path(settings, ID)).unwrap());
+        let (_, mut ledger) = target.records();
         assert_eq!(
             ledger.get(&tuple.migration_id),
             Ok(Some(LedgerEntry::Aborted(tuple)))
         );
-        // A crash between the fence and its ledger entry.
+        source.guest();
+        source.group("populated 0\n");
+        assert!(!source.settle(&target).unwrap().moved);
+        // A crash between the fence and its ledger entry published no disk.
         let orphan = DestFence {
             migration_id: MigrationId([9; 16]),
-            not_after_unix_s: tuple.not_after_unix_s,
+            not_after_unix_s: unix_now() + 100,
         };
         ledger.set_dest_fence(&workspace(), orphan).unwrap();
+        ready().unwrap();
+        // With a disk, the ledger may have lost an entry that owns it.
+        ledger.set_dest_fence(&workspace(), orphan).unwrap();
+        fs::write(disk_path(settings, ID), "disk").unwrap();
+        let error = ready().unwrap_err();
+        assert!(error.contains("try again in"), "{error}");
+        fs::remove_file(disk_path(settings, ID)).unwrap();
         ready().unwrap();
         // A jail without an authorization belongs to someone else.
         fs::remove_file(target.marker().with_extension("incoming")).unwrap();
@@ -1685,6 +1914,54 @@ mod tests {
             assert!(error.contains("uses a GPU of this host"), "{error}");
             assert!(!stream.checked);
             require_no_gpu(settings, &host, NEIGHBOUR).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_guest_that_cannot_move_is_refused_with_its_reason() {
+        let volumes = |settings: &Settings| {
+            let apps = settings.store.join(".workload-data/apps");
+            fs::create_dir_all(&apps).unwrap();
+            apps.join(format!("{ID}.ext4"))
+        };
+        type Setup<'a> = &'a dyn Fn(&Fixture);
+        let cases: [(Setup, &str); 4] = [
+            (
+                &|host| {
+                    host.guest();
+                    let owner = DiskOwnership::lock(&host.0, ID).unwrap();
+                    owner.set(DiskOwner::Helper).unwrap();
+                },
+                "network block device",
+            ),
+            (
+                &|host| {
+                    host.guest();
+                    let owner = DiskOwnership::lock(&host.0, ID).unwrap();
+                    owner.set(DiskOwner::Backend).unwrap();
+                },
+                "network block device",
+            ),
+            (
+                &|host| fs::write(volumes(&host.0), "").unwrap(),
+                "runs from a container image",
+            ),
+            (&|_| (), "CX sessions"),
+        ];
+        for (setup, reason) in cases {
+            let fixture = Fixture::new();
+            let settings = &fixture.0;
+            setup(&fixture);
+            // A stream that panics on the first frame.
+            let mut stream = Probe {
+                settings,
+                checked: false,
+            };
+            let peer = peer();
+            let sent = send_running(settings, &settings.store, ID, &peer, true, &mut stream);
+            let error = run(sent).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(!stream.checked && fixture.mark().load().unwrap().is_none());
         }
     }
 

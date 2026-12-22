@@ -648,7 +648,7 @@ fn a_source_without_a_mark_acknowledges_an_abort_once_the_window_closed() {
             assert!(s.start().is_err());
             s.clock.0 = s.tuple.not_after_unix_s + 1;
             let id = s.tuple.migration_id;
-            expire_admitted(&mut s.target, &mut s.dest, &s.auth, &s.clock, &id).unwrap()
+            withdraw_admission(&mut s.target, &mut s.dest, &s.auth, &id).unwrap()
         };
         assert_eq!(s.source.mark, None);
         s.clock.0 = s.tuple.not_after_unix_s;
