@@ -456,6 +456,7 @@ mod tests {
             uid_base: 1000,
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             gid: rustix::process::getegid().as_raw(),
         }
     }

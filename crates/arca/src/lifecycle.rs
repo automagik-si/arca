@@ -1442,6 +1442,15 @@ impl ToolHandler for LifecycleHandler {
         let Some(lifecycle) = &self.lifecycle else {
             return Err(disabled());
         };
+        if let Some(answer) = crate::handlers::gpu_service_handlers::power(
+            &self.kernel,
+            self.action,
+            &args,
+            caller,
+            (self.clock)(),
+        )? {
+            return Ok(answer);
+        }
         if let Some(answer) = crate::handlers::workload_handlers::power(
             &self.kernel,
             self.action,

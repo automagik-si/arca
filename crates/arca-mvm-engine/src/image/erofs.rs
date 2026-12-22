@@ -2,13 +2,14 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 use rustix::fs::{FlockOperation, flock};
 
-use super::flatten::Archive;
+use super::flatten::{Archive, Limits};
 use super::pull::{self, LayerSource, Platform};
-use super::{BuiltImage, ImageBuilder, ImageFormat};
+use super::{BuiltImage, Cancel, ImageBuilder, ImageFormat};
 use crate::LaunchError;
 
 // Bump when changes to the archive or mkfs flags require rebuilding cached images.
@@ -22,6 +23,9 @@ pub struct FilesystemBuilder {
     pub prefer_erofs: bool,
     pub mkfs_erofs: PathBuf,
     pub mksquashfs: PathBuf,
+    pub limits: Limits,
+    /// Ends the build within a moment. A source ends its own reads.
+    pub cancel: Cancel,
 }
 
 impl Default for FilesystemBuilder {
@@ -30,6 +34,8 @@ impl Default for FilesystemBuilder {
             prefer_erofs: true,
             mkfs_erofs: "mkfs.erofs".into(),
             mksquashfs: "mksquashfs".into(),
+            limits: Limits::default(),
+            cancel: Cancel::default(),
         }
     }
 }
@@ -59,6 +65,22 @@ impl Drop for Staging {
 }
 
 impl FilesystemBuilder {
+    /// Runs an image tool, and kills it when the build is cancelled.
+    fn run(&self, tool: &mut Command) -> io::Result<ExitStatus> {
+        let mut tool = tool.spawn()?;
+        loop {
+            if let Some(status) = tool.try_wait()? {
+                return Ok(status);
+            }
+            if let Err(cancelled) = self.cancel.check() {
+                let _ = tool.kill();
+                tool.wait()?;
+                return Err(cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn mkfs(
         &self,
         archive: &Archive<'_>,
@@ -67,18 +89,19 @@ impl FilesystemBuilder {
     ) -> Result<ImageFormat, LaunchError> {
         if self.prefer_erofs {
             archive
-                .write_tar(tar, ImageFormat::Erofs)
+                .write_tar(tar, ImageFormat::Erofs, &self.cancel)
                 .map_err(io_error)?;
-            match Command::new(&self.mkfs_erofs)
-                // The merged tar has already applied whiteouts. Disable
-                // inline file tails so the guest kernel can enable S_DAX.
-                .args(["--tar=f", "-Enoinline_data", "-T", "0", "-U", UUID])
+            let mut tool = Command::new(&self.mkfs_erofs);
+            // The merged tar has already applied whiteouts. Disable
+            // inline file tails so the guest kernel can enable S_DAX.
+            tool.args(["--tar=f", "-Enoinline_data", "-T", "0", "-U", UUID])
                 .arg(output)
                 .arg(tar)
                 .stdin(Stdio::null())
-                .env_remove("SOURCE_DATE_EPOCH")
-                .status()
-            {
+                // It names every file it adds: a large image would fill Arca's log.
+                .stdout(Stdio::null())
+                .env_remove("SOURCE_DATE_EPOCH");
+            match self.run(&mut tool) {
                 Ok(status) if status.success() => return Ok(ImageFormat::Erofs),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Ok(status) => return Err(io_error(format!("mkfs.erofs exited with {status}"))),
@@ -88,10 +111,10 @@ impl FilesystemBuilder {
         // SquashFS 4.6.1 resolves tar owner names against the build host and
         // lacks -numeric-owner. Supply only numeric IDs for every version.
         archive
-            .write_tar(tar, ImageFormat::Squashfs)
+            .write_tar(tar, ImageFormat::Squashfs, &self.cancel)
             .map_err(io_error)?;
-        let status = Command::new(&self.mksquashfs)
-            .arg("-")
+        let mut tool = Command::new(&self.mksquashfs);
+        tool.arg("-")
             .arg(output)
             .args([
                 "-tar",
@@ -117,9 +140,8 @@ impl FilesystemBuilder {
                 "-no-progress",
             ])
             .stdin(File::open(tar).map_err(io_error)?)
-            .env_remove("SOURCE_DATE_EPOCH")
-            .status()
-            .map_err(io_error)?;
+            .env_remove("SOURCE_DATE_EPOCH");
+        let status = self.run(&mut tool).map_err(io_error)?;
         if status.success() {
             Ok(ImageFormat::Squashfs)
         } else {
@@ -168,10 +190,16 @@ impl ImageBuilder for FilesystemBuilder {
             }
         }
         let staging = Staging::new(images_dir)?;
-        let layers = pull::layers(source, &descriptors, &staging.0)?;
+        let layers = pull::layers(
+            source,
+            &descriptors,
+            &staging.0,
+            self.limits.bytes,
+            &self.cancel,
+        )?;
         let tar = staging.0.join("root.tar");
         let output = staging.0.join("image");
-        let archive = Archive::read(&layers).map_err(io_error)?;
+        let archive = Archive::with_limits(&layers, self.limits).map_err(io_error)?;
         let format = self.mkfs(&archive, &tar, &output)?;
         let path = name(format);
         let metadata = fs::symlink_metadata(&output).map_err(io_error)?;

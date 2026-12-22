@@ -1,0 +1,15 @@
+{
+  "name": "gpu-look",
+  "description": "Shows what a GPU service sees of this node, one card at a time: the first proof of a node with NVIDIA cards. It serves nothing. Read it with service_logs.",
+  "kind": "oci",
+  "runtime": "oci-gpu",
+  "ociGpu": { "nvidia": 1, "uid": 1000, "gid": 1000, "shmSize": "64MiB" },
+  "image": "nvcr.io/nvidia/cuda",
+  "digest": "sha256:c87e78933f4c16e3272123bf2f75537306596d0fbaa395a29696a22786e5ee0e",
+  "entrypoint": ["/bin/bash", "-c", { "file": "gpu-look.sh" }],
+  "env": { "ASK": "{{secret:ASK}}" },
+  "secrets": ["ASK"],
+  "optionalSecrets": ["ASK"],
+  "data": { "path": "/data", "size": "1GiB" },
+  "limits": { "cpu": "2", "memory": "2GiB" }
+}

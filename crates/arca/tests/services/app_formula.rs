@@ -483,7 +483,7 @@ fn every_shipped_template_reads_as_before_with_no_formula() {
         assert!(!text.contains("appUpdate"), "{name}");
         read.push(name.to_string());
     }
-    assert_eq!(read.len(), 21);
+    assert_eq!(read.len(), 24);
     assert!(read.iter().any(|name| name == "alex"), "{read:?}");
     assert!(read.iter().any(|name| name == "workit"), "{read:?}");
     assert!(read.iter().any(|name| name == "nats-cluster"), "{read:?}");

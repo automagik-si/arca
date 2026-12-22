@@ -286,7 +286,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 "tenant": "abcdefgh", "deploy": "d1", "start": false,
                 "settings": { "url": "https://git.example/example-org" },
                 "kernelAccess": { "port": 7461 },
-                "privatePort": { "address": "198.51.100.7", "port": 7422 },
+                "privatePort": { "address": "198.51.100.7", "port": 7422 }, "gpus": 2,
                 "destinations": [{ "address": "10.20.30.40", "port": 443 }],
                 // What the node fills in from the template when the proposal is made: a machine's own system
                 // image, which has no digest here, with the version it runs, and the template's content.
@@ -1164,6 +1164,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                 (_, "templateDigest") => "Template content",
                 (ActionKind::ServiceCreate, "registry") => "Registry",
                 (ActionKind::ServiceCreate, "digest") => "Digest",
+                (ActionKind::ServiceCreate, "gpus") => "NVIDIA cards",
                 (ActionKind::ServiceCreate, "rawLxc") => arca::action_proposal::RAW_LXC_LABEL,
                 _ => panic!("{action:?} field {field} has no owner label"),
             };
@@ -1213,6 +1214,11 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                     access.as_str()
                 }
                 Value::Bool(start) => arca::action_proposal::start_words(*start),
+                cards if field == "gpus" => {
+                    access = arca::action_proposal::gpus_words(cards);
+                    assert!(access.starts_with("2 whole cards, held while the service runs."));
+                    access.as_str()
+                }
                 stated @ Value::Array(_) => {
                     access = arca::action_proposal::destinations_words(stated);
                     assert_eq!(

@@ -89,17 +89,20 @@ pub(super) fn bind_app_create(
     Ok(Some(args))
 }
 
+/// The `service_create` options that only Incus gives a meaning.
+pub(super) const INCUS_CREATE_ONLY: [&str; 8] = [
+    "registry",
+    "bridge",
+    "mac",
+    "kernelAccess",
+    "privatePort",
+    "destinations",
+    "settings",
+    "rawLxc",
+];
+
 fn bind_app(args: &Value, content: &TemplateContent) -> Result<Value, CallError> {
-    for key in [
-        "registry",
-        "bridge",
-        "mac",
-        "kernelAccess",
-        "privatePort",
-        "destinations",
-        "settings",
-        "rawLxc",
-    ] {
+    for key in INCUS_CREATE_ONLY {
         if args.get(key).is_some() {
             return Err(CallError::Invalid(format!(
                 "{key} is unavailable for a Firecracker app"
@@ -456,7 +459,7 @@ fn put_faults(faults: &[(u32, bool)]) {
     PUT_FAULTS.with(|armed| armed.borrow_mut().extend(faults));
 }
 
-fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), CallError> {
+pub(super) fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), CallError> {
     #[cfg(test)]
     let fault = PUT_FAULTS.with(|armed| {
         let mut armed = armed.borrow_mut();
@@ -765,7 +768,7 @@ fn bound_to(args: &Value, cfg: &ServiceConfig, image: &str) -> Result<(), String
     Ok(())
 }
 
-fn base(name: &str, template: &str, now: u64) -> Result<ServiceConfig, CallError> {
+pub(super) fn base(name: &str, template: &str, now: u64) -> Result<ServiceConfig, CallError> {
     serde_json::from_value(json!({
         "id": service::fresh_id().map_err(|_| internal())?,
         "runtime": "firecracker",
@@ -8957,6 +8960,10 @@ mod tests {
         }
         let named = json!({"tenant":TENANT_A,"name":"linux"});
         let power = json!({"tenant":TENANT_A,"service":"linux"});
+        // An import is made from no template, so it does not matter that Arca chose this node's.
+        let templates = rig.cfg.state_dir.join("templates");
+        fs::create_dir_all(&templates).unwrap();
+        fs::write(templates.join(".offered-by-arca"), "").unwrap();
         let made = rig.result("service_create", args.clone(), &who);
         assert_eq!(made["state"], "running");
         let mut too_large = args.clone();

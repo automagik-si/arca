@@ -95,6 +95,7 @@ impl RouteRecovery {
 /// action proposals an owner may approve with a passkey.
 pub struct Kernel {
     pub(crate) workloads: Option<Arc<crate::workloads::Workloads>>,
+    pub(crate) gpu_services: Option<Arc<crate::gpu_services::GpuServices>>,
     http_routes: Option<crate::http_ingress::Routes>,
     /// Standalone route transactions whose signed state or workspace firewall was not confirmed.
     pub(crate) unresolved_routes: std::collections::BTreeMap<PendingRoute, RouteRecovery>,
@@ -312,6 +313,7 @@ impl Kernel {
         );
         Ok(Kernel {
             workloads: None,
+            gpu_services: None,
             http_routes: None,
             unresolved_routes,
             state_dir: state_dir.to_path_buf(),
@@ -880,24 +882,32 @@ impl Kernel {
     /// arguments may still carry the grant under `approval`; that key is not part of the digest. A call whose arguments
     /// need the owner's passkey ([`ActionKind::needs_passkey`]) consumes only a grant the passkey armed.
     pub fn consume_action_grant(&mut self, action: &str, args: &Value, token: &str) -> bool {
-        let mut bare = args.clone();
-        if let Some(object) = bare.as_object_mut() {
-            object.remove("approval");
-        }
-        let Some(digest) = action_args_digest(action, &bare) else {
-            return false;
-        };
-        let passkey = ActionKind::from_name(action).is_some_and(|kind| kind.needs_passkey(&bare));
-        let Some(index) = self.action_grants.iter().position(|grant| {
-            grant.token == token
-                && grant.action == action
-                && grant.args_digest == digest
-                && (grant.passkey || !passkey)
-        }) else {
+        let Some(index) = self.action_grant(action, args, token) else {
             return false;
         };
         self.action_grants.remove(index);
         true
+    }
+
+    /// Whether [`Kernel::consume_action_grant`] would take this grant now. For a call that has long work to do before it
+    /// changes anything: it does none without an approval, and spends none on work that fails.
+    pub(crate) fn holds_action_grant(&self, action: &str, args: &Value, token: &str) -> bool {
+        self.action_grant(action, args, token).is_some()
+    }
+
+    fn action_grant(&self, action: &str, args: &Value, token: &str) -> Option<usize> {
+        let mut bare = args.clone();
+        if let Some(object) = bare.as_object_mut() {
+            object.remove("approval");
+        }
+        let digest = action_args_digest(action, &bare)?;
+        let passkey = ActionKind::from_name(action).is_some_and(|kind| kind.needs_passkey(&bare));
+        self.action_grants.iter().position(|grant| {
+            grant.token == token
+                && grant.action == action
+                && grant.args_digest == digest
+                && (grant.passkey || !passkey)
+        })
     }
 
     /// Arms a one-shot grant for `action` with `args` as an approval would, saying whether the owner's passkey approved

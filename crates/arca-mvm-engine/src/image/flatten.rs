@@ -6,19 +6,21 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use super::ImageFormat;
 use super::tar::{self, Entry, OwnerNames, invalid};
+use super::{Cancel, ImageFormat, Watched};
 
-pub(super) const MAX_TAR_BYTES: u64 = 4 << 30;
+const MAX_TAR_BYTES: u64 = 4 << 30;
 const MAX_ENTRIES: usize = 250_000;
 const MAX_METADATA_BYTES: usize = 64 << 20;
 const MAX_PATH: usize = 4096;
 
-#[derive(Clone, Copy)]
-struct Limits {
-    bytes: u64,
-    entries: usize,
-    metadata: usize,
+/// What an image may make its builder read, write and hold in memory. The bytes are those of its unpacked layers, and
+/// again those of the merged archive; a build has both on disk, with the image it makes from them.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub bytes: u64,
+    pub entries: usize,
+    pub metadata: usize,
 }
 
 impl Default for Limits {
@@ -301,11 +303,7 @@ pub(super) struct Archive<'a> {
 }
 
 impl<'a> Archive<'a> {
-    pub fn read(layers: &'a [PathBuf]) -> io::Result<Self> {
-        Self::with_limits(layers, Limits::default())
-    }
-
-    fn with_limits(layers: &'a [PathBuf], limits: Limits) -> io::Result<Self> {
+    pub fn with_limits(layers: &'a [PathBuf], limits: Limits) -> io::Result<Self> {
         let mut tree = Tree::from([(
             Vec::new(),
             Rc::new(Node {
@@ -330,8 +328,9 @@ impl<'a> Archive<'a> {
         })
     }
 
-    pub fn write_tar(&self, path: &Path, format: ImageFormat) -> io::Result<()> {
-        self.write(BufWriter::new(File::create(path)?), format)
+    pub fn write_tar(&self, path: &Path, format: ImageFormat, cancel: &Cancel) -> io::Result<()> {
+        let output = Watched(File::create(path)?, cancel.clone());
+        self.write(BufWriter::new(output), format)
     }
 
     fn write(&self, output: impl Write, format: ImageFormat) -> io::Result<()> {

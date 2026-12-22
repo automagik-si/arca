@@ -392,6 +392,12 @@ pub(crate) fn firecracker_pools(cfg: &NodeConfig) -> impl Iterator<Item = (&str,
                 .flat_map(|cfg| cfg.app.iter().chain(&cfg.function))
                 .map(|pool| (pool.name.as_str(), pool.settings.helper.as_slice())),
         )
+        // Its services would be stopped as a gone pool's if it were not named.
+        .chain(
+            cfg.gpu_services
+                .iter()
+                .map(|pool| (pool.name.as_str(), pool.helper.as_slice())),
+        )
 }
 
 /// Remembers how to reach the helper even after the last Firecracker pool is removed.

@@ -2103,6 +2103,11 @@ impl ToolHandler for ActionPropose {
                         .node
                         .as_ref()
                         .is_some_and(|node| node.workloads.is_some()) => {}
+                ActionKind::ServiceCreate | ActionKind::ServiceRemove
+                    if self
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.gpu_services.is_some()) => {}
                 // An update of a Firecracker workload goes on to `check_proposal`, which refuses a function and what
                 // only an Incus container takes; an update of anything else needs Incus.
                 ActionKind::ServiceUpdate | ActionKind::ServiceReconfigure
@@ -2117,8 +2122,7 @@ impl ToolHandler for ActionPropose {
                         .is_some() => {}
                 action
                     if action.is_lifecycle()
-                        && workload_handlers::power_target(&*lock(&self.kernel)?, &payload)
-                            .is_some() => {}
+                        && runs_without_incus(&*lock(&self.kernel)?, &payload) => {}
                 action if action.is_lifecycle() => {
                     self.lifecycle
                         .as_deref()
@@ -2243,14 +2247,16 @@ impl ToolHandler for ActionPropose {
                 .prepare(&payload, self.postgres_image.as_deref())
                 .map_err(CallError::Invalid)?;
             let entries = lock(&self.kernel)?.entries().to_vec();
-            enrich_service_create(
+            let bound = enrich_service_create(
                 node,
                 &entries,
                 &payload,
                 &mut card_fact,
                 &mut card_uses,
                 now,
-            )?
+            )?;
+            gpu_service_handlers::allowed(&self.kernel, &bound)?;
+            bound
         } else if let (ActionKind::ReachConnect, Some(node)) = (action, &self.node) {
             action.prepare(&payload, None).map_err(CallError::Invalid)?;
             let kernel = lock(&self.kernel)?;
@@ -2443,9 +2449,7 @@ impl ToolHandler for ActionPropose {
         if let Some(storage) = storage {
             crate::storage::check_proposal(storage, action, &payload, now)?;
         }
-        if action.is_lifecycle()
-            && workload_handlers::power_target(&*lock(&self.kernel)?, &payload).is_none()
-        {
+        if action.is_lifecycle() && !runs_without_incus(&*lock(&self.kernel)?, &payload) {
             // The kernel's lock is held for the lookup only: the instance read takes it again.
             let project = {
                 let kernel = lock(&self.kernel)?;
@@ -3709,6 +3713,12 @@ const APPROVED_CALLER: &str = arca_mcp::auth::APPROVED_ACTION_ID;
 
 /// What an action approved in the terminal runs under, followed by the admin token's id: `terminal-approval:admin-1`.
 pub const TERMINAL_CALLER: &str = "terminal-approval:";
+
+/// Whether a power action names a service that Arca itself starts and stops: a Firecracker app or a GPU service.
+fn runs_without_incus(kernel: &Kernel, args: &Value) -> bool {
+    workload_handlers::power_target(kernel, args).is_some()
+        || gpu_service_handlers::power_target(kernel, args).is_some()
+}
 
 /// The kernel's write gate, shared by the service, database and tenant handlers and by the front pass.
 fn write_gate(kernel: &Mutex<Kernel>) -> Arc<Mutex<()>> {
@@ -5249,10 +5259,14 @@ fn enrich_service_create(
     card_uses: &mut Option<String>,
     now: u64,
 ) -> Result<Value, CallError> {
+    crate::cmd_templates::chosen_by_the_owner(cfg, payload)?;
     if workspace_services::is_create(cfg, payload) {
         let (bound, _, _) = workspace_services::prepare_create(cfg, entries, payload, now)?;
         let scope = tenants::tenant_arg(cfg, &bound, entries)?;
         tenants::joinable_deploy(cfg, scope.as_ref(), &bound, APPROVED_CALLER, now)?;
+        return Ok(bound);
+    }
+    if let Some(bound) = gpu_service_handlers::bind_create(cfg, entries, payload, card_uses, now)? {
         return Ok(bound);
     }
     if let Some(bound) = workload_handlers::bind_app_create(cfg, entries, payload, now)? {
@@ -7102,6 +7116,8 @@ mod service_reach;
 #[path = "service_routes.rs"]
 mod service_routes;
 pub(crate) use service_routes::recover_standalone_routes;
+#[path = "gpu_service_handlers.rs"]
+pub(crate) mod gpu_service_handlers;
 #[path = "workload_handlers.rs"]
 pub(crate) mod workload_handlers;
 #[path = "workspace_services.rs"]
@@ -7404,7 +7420,7 @@ struct ServiceHandler {
 /// A refusal in plain words, under the plain code `refused`. A refusal for want of room is never this one, and neither
 /// is one for asking too often: those are [`CallError::capacity`] and [`CallError::rate`], whose codes a caller can act
 /// on without reading the sentence (docs/OPERATING.md, "Refusals for want of room and for asking too often").
-fn service_refused(message: impl Into<String>) -> CallError {
+pub(crate) fn service_refused(message: impl Into<String>) -> CallError {
     CallError::Refused {
         code: "refused".into(),
         message: message.into(),
@@ -9253,6 +9269,12 @@ impl ToolHandler for ServiceHandler {
                 ));
             }
         }
+        if self.verb == "service_create" {
+            crate::cmd_templates::chosen_by_the_owner(&self.cfg, &args)?;
+        }
+        if let Some(answer) = self.gpu_call(&args, caller)? {
+            return Ok(answer);
+        }
         if let Some(answer) = self.workspace_call(&args, caller)? {
             return Ok(answer);
         }
@@ -9307,6 +9329,9 @@ impl ToolHandler for ServiceHandler {
         }
         if let Some(refusal) = service_external::recorded_refusal(&self.cfg, self.verb, &args) {
             return Err(refusal);
+        }
+        if let Some(answer) = self.gpu_call(&args, caller)? {
+            return Ok(answer);
         }
         if let Some(answer) = self.workspace_call(&args, caller)? {
             return Ok(answer);
@@ -9829,7 +9854,7 @@ impl ServiceHandler {
                     if config.function.is_some() {
                         continue;
                     }
-                    if !config.runtime.is_incus() {
+                    if config.runtime == crate::service::Runtime::Firecracker {
                         let workloads = lock(&self.kernel)?.workloads.clone();
                         if let Some(workloads) = workloads {
                             views.push(workload_handlers::app_view(&workloads, config));
