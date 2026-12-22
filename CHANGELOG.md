@@ -4,6 +4,31 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
+  been stopped halfway could deliver its days-old copy as the last one, with a new plan and without an error. After a dry run
+  Arca even told you to use `--resume`, which did the same. Now:
+  - without `--resume`, Arca first checks that the source answers, then deletes the earlier image and makes a new one. The SSH
+    plugin keeps the files it already has, transfers what differs, and then compares the checksum of every file;
+  - `--resume` says how old the copy is, and is refused with `--source-fenced`, because Arca cannot tell whether the source was
+    already stopped then. If the upload of a last copy fails, run apply again without `--resume`;
+  - the result has `copy` with `started_at`, `age_seconds` and `reused`, and a failed apply names its folder;
+  - `plan`, `apply` and the error about `--source-fenced` say what to stop on the source before the last copy.
+- A copy may take longer than an hour. It is now stopped after 60 minutes in which no data moves, instead of 60 minutes in
+  all. `arca import apply --max-silence <minutes>` allows more. Give it 600 when you repeat a copy of more than about 180 GB:
+  the source can then compare files for over an hour without a sign.
+- When files disappear on the source during the copy, as they do on a machine that runs, a rehearsal goes on and says so. A
+  last copy stops and says that something on the source still writes.
+- `arca-import-ssh-linux` now copies a machine that runs Docker or has snaps. It took their mounts for more data disks and
+  refused. It still refuses a second disk or partition, NFS, FUSE and a Docker volume on its own disk, and the error now names
+  them: `the source has filesystems that the import does not copy: /data (ext4)`.
+- The plugin now also refuses a btrfs root, disks, NFS and FUSE below `/run`, `/tmp`, `/dev` or `/boot`, and a machine whose LXD
+  or Docker snap has storage of its own. It accepted the first two before and left their data out without a word.
+- Install the new `arca`, the new plugin and its manifest, and make a new plan. Make it while everything on the source still
+  runs: Docker unmounts a volume that has its own disk when it stops, and Arca does not see the disk then.
+  [Import a Linux VM](docs/IMPORT-PLUGINS.md) has the steps.
+
+## 0.151.0 (2026-12-22)
+
 - **A node that makes changes and has no templates directory gets one when this release starts,** with the shipped
   templates it can run. That is for Arca OS 2, where nobody can run `arca templates install`. A node that has the directory
   keeps it as it is. A template you edit or delete stays that way at later starts.
@@ -21,6 +46,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - `arca templates install` has three new templates for it: `gpu-look`, `gpu-look-all` and `gpu-llama`.
 - An app or function image whose packed layers are already over the 4 GiB limit is refused before the first layer is
   fetched.
+
+- feat(gpu): run the owner's NVIDIA services with crun on a node without Incus (#611)
 
 ## 0.150.0 (2026-12-22)
 

@@ -199,7 +199,7 @@ case $mode in
       # pool's own tests (crates/arca/tests/pools/runner_pool.rs) curl, jq and flock, and for the test of the Automagik
       # image's build script (crates/arca/tests/services.rs) python3, which that script reads its pins with, and for the
       # nats entrypoint (crates/arca/tests/services/nats.rs) busybox, whose `ash` is the shell of the nats image: that
-      # test fails in CI where it is missing, so it is never skipped.
+      # test fails in CI where it is missing, so it is never skipped. The tests of arca-import-ssh-linux copy with rsync.
       need ssh-keygen openssh-client
       need openssl openssl
       need curl curl
@@ -211,6 +211,7 @@ case $mode in
       need mkfifo coreutils
       need debugfs e2fsprogs
       need sfdisk fdisk
+      need rsync rsync
       need python3 python3
       need busybox busybox-static
     fi

@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+from guest import make_disk
 from peer import exercise_peer
 
 arca, plugin = sys.argv[1:]
@@ -24,20 +25,8 @@ with tempfile.TemporaryDirectory() as directory:
                     sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                     capabilities=["inspect", "plan", "extract", "verify", "rollback"])
     (plugins / "new-source.json").write_text(json.dumps(manifest))
-    tree = root / "tree"
-    units = tree / "usr/lib/systemd/system"
-    units.mkdir(parents=True)
-    for unit in ("multi-user.target", "systemd-networkd.service", "cloud-init.service", "tailscaled.service"):
-        (units / unit).touch()
-    # The architecture check reads the ELF machine ID inside the guest.
-    (units.parent / "systemd").write_bytes(b"\x7fELF\x02\x01" + bytes(12) + bytes((62,0)))
-    (tree / "etc").mkdir()
-    (tree / "etc/fstab").write_text("LABEL=source / ext4 defaults 0 1\nLABEL=UEFI /boot/efi vfat defaults 0 0\n")
     disk = root / "source.ext4"
-    with disk.open("wb") as stream:
-        stream.truncate(8 << 20)
-    subprocess.run(["mkfs.ext4","-q","-F","-E","root_owner=0:0","-d",tree,disk],check=True)
-    subprocess.run(["debugfs","-w","-R","feature needs_recovery",disk],check=True,capture_output=True)
+    make_disk(root / "tree", disk)
     def cli(*args, ok=True):
         proc = subprocess.run([arca, "import", *args, "--plugin-dir", plugins],
                               env=dict(os.environ, XDG_STATE_HOME=str(root/"state"), ARCA_IMPORT_TEST_SECRET="fixture"),
