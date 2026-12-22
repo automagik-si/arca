@@ -9,6 +9,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   signed receipt. A change to the checks themselves waits for a person. A hosting site can stay as a copy. It is not in the
   release files yet: build it from source. [What it does and does not protect against](docs/GIT.md).
 
+## 0.153.0 (2026-12-22)
+
+- fix(runners): close scale-set sessions cleanly on stop and stabilize snapshot key (#620)
+- chore(claude): disable commit and PR attribution trailers (#622)
+
 ## 0.152.0 (2026-12-22)
 
 - **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
