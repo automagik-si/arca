@@ -10311,6 +10311,10 @@ The target refuses before the guest is paused, and says why, when:
 - it lacks the memory or the disk space, or already uses the guest's address;
 - the source's key is not the one it saw first from that peer.
 
+A service or machine that uses a GPU of its host cannot move while it runs: what
+is on the card is in no snapshot. The source refuses it, with that reason,
+before it changes anything. Stop such a service and create it on the other host.
+
 A guest on Ceph RBD or DRBD storage cannot move this way. Open vsock
 connections end at the switch, so an exec session has to reconnect. A guest that
 an older release started pauses for longer, because none of its memory can be

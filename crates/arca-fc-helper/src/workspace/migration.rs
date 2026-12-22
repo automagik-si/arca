@@ -394,6 +394,31 @@ fn workspace_id(id: &str) -> Result<WorkspaceId, String> {
     id.try_into().map_err(|_| "invalid workspace ID".into())
 }
 
+/// Refuse a service or machine that uses a GPU of this host. What is on the card is in no snapshot, so the copy would
+/// start without it. This only reads, and comes before the move locks, marks or pauses anything.
+fn require_no_gpu(settings: &Settings, host: &gpu::Host, id: &str) -> Result<(), String> {
+    let devices = settings.jail(&name(id)).join("root/dev");
+    let mut uses_gpu = gpu::is_service(host, id)?;
+    match fs::read_dir(&devices) {
+        Ok(entries) => {
+            for entry in entries {
+                let device = entry.map_err(err)?.file_name();
+                let device = device.to_string_lossy();
+                uses_gpu |= device.starts_with("nvidia")
+                    || ["dri", "iommu", "kfd", "vfio"].contains(&device.as_ref());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", devices.display())),
+    }
+    if uses_gpu {
+        return Err(format!(
+            "{id} uses a GPU of this host and cannot move while it runs: what is on the card cannot be copied to another host"
+        ));
+    }
+    Ok(())
+}
+
 async fn send_running(
     settings: &Settings,
     cgroups: &Path,
@@ -403,6 +428,7 @@ async fn send_running(
     stream: &mut impl MigrationStream,
 ) -> Result<hot_snapshot::Outcome, String> {
     let workspace = workspace_id(id)?;
+    require_no_gpu(settings, &gpu::Host::current(), id)?;
     let owner = DiskOwnership::lock_with(settings, id, true)?;
     require_unfenced(&owner)?;
     if owner.owner()?.is_some() || !local::private_dir(&local::directory(settings))? {
@@ -1621,6 +1647,34 @@ mod tests {
         assert!(probe.checked && error.source_state == SourceState::Running);
         server.join().unwrap();
         require_unfenced(&DiskOwnership::lock(settings, ID).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_machine_with_a_gpu_of_the_host_is_refused_before_anything_changes() {
+        for device in ["nvidia0", "vfio", "dri"] {
+            let fixture = Fixture::new();
+            let settings = &fixture.0;
+            let devices = fixture.guest().join("dev");
+            fs::create_dir_all(devices.join("net")).unwrap();
+            for usual in ["kvm", "urandom", "userfaultfd"] {
+                fs::write(devices.join(usual), "").unwrap();
+            }
+            let host = gpu::Host::current();
+            require_no_gpu(settings, &host, ID).unwrap();
+            fs::write(devices.join(device), "").unwrap();
+
+            // A stream that panics on the first frame, and an API socket that nobody answers.
+            let mut stream = Probe {
+                settings,
+                checked: false,
+            };
+            let peer = peer();
+            let sent = send_running(settings, &settings.store, ID, &peer, true, &mut stream);
+            let error = run(sent).unwrap_err();
+            assert!(error.contains("uses a GPU of this host"), "{error}");
+            assert!(!stream.checked);
+            require_no_gpu(settings, &host, NEIGHBOUR).unwrap();
+        }
     }
 
     #[test]
