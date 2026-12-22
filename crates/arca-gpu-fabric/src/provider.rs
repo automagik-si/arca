@@ -1,11 +1,18 @@
 use crate::{
     Result,
-    config::{Kind, Slot, instance_id_valid, token},
+    config::{
+        Deployment, Disk, Kind, OauthCredentials, Slot, instance_id_valid, oauth_credentials,
+        token, valid_secret,
+    },
 };
-use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use reqwest::{
+    Client, Method, Request, Response, StatusCode,
+    header::{AUTHORIZATION, HeaderValue},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -90,6 +97,9 @@ pub(crate) struct Inspection {
     pub id: String,
     pub receipt_id: String,
     pub replacement_present: bool,
+    // The provider lists the machine of the latest create as ended. Unlike an absent
+    // record, this cannot be a create that is not visible yet.
+    pub create_ended: bool,
     pub rate: f64,
     pub gpu_util: Option<f64>,
     pub storage_cost: Option<f64>,
@@ -129,8 +139,62 @@ fn start_outcome(response: reqwest::Result<Response>) -> Result<StartOutcome> {
     }
 }
 
+fn deployment(slot: &Slot) -> Result<&Deployment> {
+    slot.deployment.as_ref().ok_or("missing Verda deployment")
+}
+
+fn create_prefix(slot: &Slot) -> String {
+    format!("fabric-{}-", slot.instance_id)
+}
+
 fn create_marker(slot: &Slot, generation: u64) -> String {
-    format!("fabric-{}-{generation}", slot.instance_id)
+    format!("{}{generation}", create_prefix(slot))
+}
+
+/// The bearer of one control request, and every secret to keep out of receipts.
+struct Access {
+    bearer: String,
+    client: Option<OauthCredentials>,
+}
+
+impl Access {
+    // Status and receipts repeat instance IDs, so replace one that holds a secret.
+    fn receipt_id(&self, id: &str) -> String {
+        let client = self.client.iter();
+        let secrets = client.flat_map(|c| [&c.client_id, &c.client_secret]);
+        if secrets.chain([&self.bearer]).any(|s| id.contains(s)) {
+            "burst-slot".to_owned()
+        } else {
+            id.to_owned()
+        }
+    }
+}
+
+struct Session {
+    bearer: String,
+    client: OauthCredentials,
+    renew_at: Instant,
+}
+
+/// A control request that already holds a credential.
+pub(crate) struct Authorized {
+    request: Request,
+    access: Access,
+}
+
+fn set_bearer(request: &mut Request, bearer: &str) -> Result<()> {
+    let mut value =
+        HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|_| "invalid access token")?;
+    value.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, value);
+    Ok(())
+}
+
+// Machines seen for this slot, and those that already existed at the latest create.
+#[derive(Default)]
+struct Creates {
+    seen: HashSet<String>,
+    latest: Option<(String, HashSet<String>)>,
 }
 
 pub(crate) struct Provider {
@@ -139,6 +203,9 @@ pub(crate) struct Provider {
     destroyed: AtomicBool,
     budget: Arc<Mutex<InspectionBudget>>,
     target_budget: Mutex<InspectionBudget>,
+    // Held during a renewal, so that concurrent calls share it.
+    session: Mutex<Option<Session>>,
+    creates: std::sync::Mutex<Creates>,
 }
 
 impl Provider {
@@ -149,36 +216,118 @@ impl Provider {
             target_budget: Mutex::default(),
             destroyed: AtomicBool::new(false),
             active: AtomicBool::new(slot.mock_running || slot.provider == Kind::Owned),
+            session: Mutex::default(),
+            creates: std::sync::Mutex::default(),
         }
     }
 
-    fn request(&self, slot: &Slot, method: reqwest::Method, path: &str) -> Result<RequestBuilder> {
-        let credential = token(slot.token_file.as_ref().ok_or("missing token file")?)?;
-        self.authenticated_request(slot, method, path, &credential)
+    /// The current credential, renewed when it is due or was `rejected`.
+    async fn access(&self, slot: &Slot, rejected: Option<&str>) -> Result<Access> {
+        let Some(path) = &slot.oauth_credentials_file else {
+            let path = slot.token_file.as_ref().ok_or("missing token file")?;
+            return Ok(Access {
+                bearer: token(path)?,
+                client: None,
+            });
+        };
+        let mut session = self.session.lock().await;
+        // Another call may have replaced the rejected token already.
+        if let Some(s) = session
+            .as_ref()
+            .filter(|s| Instant::now() < s.renew_at && rejected != Some(s.bearer.as_str()))
+        {
+            return Ok(Access {
+                bearer: s.bearer.clone(),
+                client: Some(s.client.clone()),
+            });
+        }
+        *session = None;
+        let client = oauth_credentials(path)?;
+        let (bearer, renew_at) = self.renew(slot, &client).await?;
+        *session = Some(Session {
+            bearer: bearer.clone(),
+            client: client.clone(),
+            renew_at,
+        });
+        Ok(Access {
+            bearer,
+            client: Some(client),
+        })
     }
 
-    fn authenticated_request(
-        &self,
-        slot: &Slot,
-        method: reqwest::Method,
-        path: &str,
-        credential: &str,
-    ) -> Result<RequestBuilder> {
-        let base = slot.api_base()?;
-        Ok(self
+    async fn renew(&self, slot: &Slot, client: &OauthCredentials) -> Result<(String, Instant)> {
+        #[derive(Deserialize)]
+        struct Grant {
+            access_token: String,
+            expires_in: u64,
+        }
+        let requested = Instant::now();
+        let grant: Grant = self
             .http
-            .request(method, format!("{base}{path}"))
-            .bearer_auth(credential))
+            .post(format!("{}/oauth2/token", slot.api_base()?))
+            .json(&json!({"grant_type":"client_credentials",
+                "client_id":client.client_id, "client_secret":client.client_secret}))
+            .send()
+            .await
+            .and_then(Response::error_for_status)
+            .map_err(|_| "cannot renew access token")?
+            .json()
+            .await
+            .map_err(|_| "invalid access token response")?;
+        if !valid_secret(&grant.access_token) {
+            return Err("invalid access token response");
+        }
+        // Renew before expiry. The cap only keeps the deadline representable.
+        let life = grant.expires_in - (grant.expires_in / 4).min(60);
+        let renew_at = requested + Duration::from_secs(life.min(365 * 86400));
+        Ok((grant.access_token, renew_at))
     }
 
-    async fn action(
+    async fn authorize(
         &self,
         slot: &Slot,
-        method: reqwest::Method,
+        method: Method,
         path: &str,
-        body: Value,
-    ) -> Result<()> {
-        let response = send(self.request(slot, method, path)?.json(&body)).await?;
+        body: Option<Value>,
+    ) -> Result<Authorized> {
+        let access = self.access(slot, None).await?;
+        let mut request = self
+            .http
+            .request(method, format!("{}{path}", slot.api_base()?));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let mut request = request.build().map_err(|_| "invalid provider request")?;
+        set_bearer(&mut request, &access.bearer)?;
+        Ok(Authorized { request, access })
+    }
+
+    /// Submit a request. A 401 means that the provider did not act on it, so an OAuth2
+    /// slot renews its token and repeats the request once.
+    async fn execute(&self, slot: &Slot, call: Authorized) -> (reqwest::Result<Response>, Access) {
+        let Authorized { request, access } = call;
+        let repeat = access.client.as_ref().and_then(|_| request.try_clone());
+        let response = self.http.execute(request).await;
+        if let Some(mut repeat) = repeat
+            && matches!(&response, Ok(r) if r.status() == StatusCode::UNAUTHORIZED)
+            && let Ok(renewed) = self.access(slot, Some(&access.bearer)).await
+            && set_bearer(&mut repeat, &renewed.bearer).is_ok()
+        {
+            return (self.http.execute(repeat).await, renewed);
+        }
+        (response, access)
+    }
+
+    async fn read(&self, slot: &Slot, path: &str) -> Result<(Response, Access)> {
+        let call = self.authorize(slot, Method::GET, path, None).await?;
+        let (response, access) = self.execute(slot, call).await;
+        Ok((response.map_err(|_| "provider unavailable")?, access))
+    }
+
+    async fn action(&self, slot: &Slot, method: Method, path: &str, body: Value) -> Result<()> {
+        let call = self.authorize(slot, method, path, Some(body)).await?;
+        let response = self.execute(slot, call).await.0;
+        let response = response.map_err(|_| "provider unavailable")?;
         if !response.status().is_success() || response.status() == StatusCode::MULTI_STATUS {
             return Err("provider action refused");
         }
@@ -186,8 +335,30 @@ impl Provider {
     }
 }
 
-async fn send(req: RequestBuilder) -> Result<Response> {
-    req.send().await.map_err(|_| "provider unavailable")
+#[derive(Deserialize)]
+struct VerdaRecord {
+    id: String,
+    os_volume_id: Option<String>,
+    status: String,
+    description: Option<String>,
+    is_spot: Option<bool>,
+    contract: Option<String>,
+}
+
+impl VerdaRecord {
+    // Verda can keep listing a machine that it deleted or evicted, and a spot machine
+    // that it never placed. Such a machine holds no compute and no OS volume.
+    fn ended(&self, spot: bool) -> bool {
+        let is = |status: &str| self.status.eq_ignore_ascii_case(status);
+        let spot = spot || self.is_spot == Some(true) || self.contract.as_deref() == Some("SPOT");
+        is("discontinued") || is("notfound") || (spot && is("no_capacity"))
+    }
+
+    fn created_by(&self, slot: &Slot) -> bool {
+        self.description
+            .as_ref()
+            .is_some_and(|d| d.starts_with(&create_prefix(slot)))
+    }
 }
 
 #[derive(Deserialize)]
@@ -266,18 +437,15 @@ impl Provider {
             id: slot.instance_id.clone(),
             receipt_id: slot.instance_id.clone(),
             replacement_present: false,
+            create_ended: false,
             rate: slot.dph_usd,
             gpu_util: None,
             storage_cost: None,
         };
         match slot.provider {
             Kind::Vast => {
-                let response = send(self.request(
-                    slot,
-                    reqwest::Method::GET,
-                    &format!("/instances/{}/", slot.instance_id),
-                )?)
-                .await?;
+                let path = format!("/instances/{}/", slot.instance_id);
+                let (response, _) = self.read(slot, &path).await?;
                 // Only interpret absence as deletion after a targeted DELETE.
                 let destroyed = self.destroyed.load(Ordering::Acquire);
                 let status = response.status();
@@ -305,49 +473,52 @@ impl Provider {
                 info.storage_cost = v.hourly_storage_rate();
             }
             Kind::Verda => {
-                // IDs change on redeploy. The retained OS volume identifies this slot across restarts.
-                let deploy = slot.deployment.as_ref().ok_or("missing Verda deployment")?;
-                let credential = token(slot.token_file.as_ref().ok_or("missing token file")?)?;
-                let response = send(self.authenticated_request(
-                    slot,
-                    reqwest::Method::GET,
-                    "/instances",
-                    &credential,
-                )?)
-                .await?;
-                #[derive(Deserialize)]
-                struct Instance {
-                    id: String,
-                    os_volume_id: Option<String>,
-                    status: String,
-                    description: Option<String>,
-                }
-                let records: Vec<Instance> = inspect_response(response)?
+                // IDs change on redeploy. The retained OS volume identifies this slot across
+                // restarts. Without one, the marker of its creates does.
+                let deploy = deployment(slot)?;
+                let disk = deploy.disk()?;
+                let (response, access) = self.read(slot, "/instances").await?;
+                let records: Vec<VerdaRecord> = inspect_response(response)?
                     .json()
                     .await
                     .map_err(|_| "invalid active compute list")?;
-                let matches_volume =
-                    |r: &Instance| r.os_volume_id.as_deref() == Some(&deploy.os_volume_id);
-                let mut found = records.iter().filter(|r| match target {
-                    Some(id) => r.id == id,
-                    None => r.id == slot.instance_id || matches_volume(r),
-                });
-                info.replacement_present = target
-                    .is_some_and(|id| records.iter().any(|r| r.id != id && matches_volume(r)));
-                let receipt_id = |id: &str| {
-                    if id.contains(&credential) {
-                        "burst-slot".to_owned()
-                    } else {
-                        id.to_owned()
-                    }
+                let matches_slot = |r: &VerdaRecord| match disk {
+                    Disk::Keep(volume) => r.os_volume_id.as_deref() == Some(volume),
+                    Disk::Ephemeral { .. } => r.created_by(slot),
                 };
+                let (ended, active): (Vec<_>, Vec<_>) =
+                    records.iter().partition(|r| r.ended(deploy.spot));
+                let mut found = active.iter().copied().filter(|r| match target {
+                    Some(id) => r.id == id,
+                    None => r.id == slot.instance_id || matches_slot(r),
+                });
+                info.replacement_present =
+                    target.is_some_and(|id| active.iter().any(|r| r.id != id && matches_slot(r)));
                 if let Some(target) = target {
-                    info.receipt_id = receipt_id(target);
+                    info.receipt_id = access.receipt_id(target);
+                }
+                // An ended machine may have lost its volume, so match its marker too.
+                let created = |r: &VerdaRecord, marker: &str| {
+                    r.description.as_deref().is_some_and(|d| d == marker)
+                };
+                {
+                    let mut creates = self.creates.lock().expect("create history");
+                    info.create_ended = creates.latest.as_ref().is_some_and(|(marker, before)| {
+                        ended
+                            .iter()
+                            .any(|r| created(r, marker) && !before.contains(&r.id))
+                    });
+                    let ours = |r: &&VerdaRecord| {
+                        r.id == slot.instance_id || matches_slot(r) || r.created_by(slot)
+                    };
+                    creates
+                        .seen
+                        .extend(records.iter().filter(ours).map(|r| r.id.clone()));
                 }
                 if let Some(r) = found.next() {
                     if !instance_id_valid(Kind::Verda, &r.id)
                         || found.next().is_some()
-                        || !matches_volume(r)
+                        || !matches_slot(r)
                         || create_generation.is_some_and(|g| {
                             r.description
                                 .as_ref()
@@ -357,7 +528,8 @@ impl Provider {
                         return Err("ambiguous Verda compute identity".into());
                     }
                     info.id = r.id.clone();
-                    info.receipt_id = receipt_id(&r.id);
+                    info.receipt_id = access.receipt_id(&r.id);
+                    info.create_ended = false;
                     info.status = ProviderStatus::parse(&r.status);
                     if info.status == ProviderStatus::Deleted {
                         info.status = ProviderStatus::Unknown;
@@ -436,26 +608,48 @@ impl Provider {
         match slot.provider {
             Kind::Vast => {
                 let path = format!("/instances/{}/", slot.instance_id);
-                let request = self
-                    .request(slot, reqwest::Method::PUT, &path)?
-                    .json(&json!({"state":"running"}))
-                    .build()
-                    .map_err(|_| "invalid start request")?;
-                return start_outcome(self.http.execute(request).await);
+                let body = json!({"state":"running"});
+                let call = self.authorize(slot, Method::PUT, &path, Some(body)).await?;
+                return start_outcome(self.execute(slot, call).await.0);
             }
             Kind::Verda if prior.status == ProviderStatus::Deleted => {
-                let d = slot.deployment.as_ref().ok_or("missing Verda deployment")?;
-                let request = self.request(slot, reqwest::Method::POST, "/instances")?.json(&json!({
+                let d = deployment(slot)?;
+                let marker = create_marker(slot, generation);
+                let mut body = json!({
                     "instance_type":d.instance_type, "hostname":d.hostname,
-                    "description":create_marker(slot, generation), "location_code":d.location_code,
-                    "image":d.os_volume_id, "ssh_key_ids":d.ssh_key_ids
-                })).build().map_err(|_| "invalid create request")?;
-                return start_outcome(self.http.execute(request).await);
+                    "description":marker, "location_code":d.location_code,
+                    "ssh_key_ids":d.ssh_key_ids
+                });
+                match d.disk()? {
+                    // `image` boots the retained OS volume. An `os_volume` field would ask
+                    // for a new one.
+                    Disk::Keep(volume) => body["image"] = json!(volume),
+                    Disk::Ephemeral { image, volume } => {
+                        body["image"] = json!(image);
+                        body["os_volume"] = json!({"name":volume.name, "size":volume.size,
+                            "on_spot_discontinue":volume.on_spot_discontinue});
+                    }
+                }
+                if let Some((field, script)) = d.startup_script()? {
+                    body[field] = json!(script);
+                }
+                if d.spot {
+                    body["is_spot"] = json!(true);
+                    body["contract"] = json!("SPOT");
+                }
+                let call = self
+                    .authorize(slot, Method::POST, "/instances", Some(body))
+                    .await?;
+                {
+                    let mut creates = self.creates.lock().expect("create history");
+                    creates.latest = Some((marker, creates.seen.clone()));
+                }
+                return start_outcome(self.execute(slot, call).await.0);
             }
             Kind::Verda => {
                 self.action(
                     slot,
-                    reqwest::Method::PUT,
+                    Method::PUT,
                     "/instances",
                     json!({"action":"start","id":prior.id}),
                 )
@@ -471,52 +665,54 @@ impl Provider {
         .map(|()| StartOutcome::Acknowledged)
     }
 
-    pub fn prepare_destroy(&self, slot: &Slot, id: &str) -> Result<Option<reqwest::Request>> {
-        let request = match slot.provider {
-            Kind::Vast => self.request(slot, reqwest::Method::DELETE, &format!("/instances/{id}/"))?,
-            Kind::Verda => self.request(slot, reqwest::Method::PUT, "/instances")?
-                .json(&json!({"action":"delete","id":id,"volume_ids":[],"delete_permanently":slot.deployment.is_none()})),
+    pub async fn prepare_destroy(&self, slot: &Slot, id: &str) -> Result<Option<Authorized>> {
+        let (method, path, body) = match slot.provider {
+            Kind::Vast => (Method::DELETE, format!("/instances/{id}/"), None),
+            Kind::Verda => (
+                Method::PUT,
+                "/instances".into(),
+                Some(delete_request(slot, id)?),
+            ),
             Kind::Mock | Kind::CloudRun => return Ok(None),
             Kind::Owned => return Err("owned floor cannot be destroyed"),
         };
-        request
-            .build()
-            .map(Some)
-            .map_err(|_| "invalid destroy request")
+        self.authorize(slot, method, &path, body).await.map(Some)
     }
 
-    pub async fn submit_destroy(&self, request: Option<reqwest::Request>) {
-        if let Some(request) = request {
-            // Keep inspecting until deletion is confirmed, even after a lost acknowledgement.
-            let _ = self.http.execute(request).await;
-        } else {
-            self.active.store(false, Ordering::Release);
-        }
+    pub async fn submit_destroy(&self, slot: &Slot, request: Option<Authorized>) {
+        // Keep inspecting until deletion is confirmed, even after a lost acknowledgement.
+        self.submit_stop(slot, request).await;
         self.destroyed.store(true, Ordering::Release);
     }
 
-    pub fn prepare_stop(&self, slot: &Slot, id: &str) -> Result<Option<reqwest::Request>> {
+    pub async fn prepare_stop(&self, slot: &Slot, id: &str) -> Result<Option<Authorized>> {
         let (path, body) = match slot.provider {
             Kind::Vast => (format!("/instances/{id}/"), json!({"state":"stopped"})),
-            Kind::Verda => (
-                "/instances".into(),
-                json!({"id":id,"action":"delete","volume_ids":[],"delete_permanently":false}),
-            ),
+            Kind::Verda => ("/instances".into(), delete_request(slot, id)?),
             Kind::Mock | Kind::CloudRun => return Ok(None),
             Kind::Owned => return Err("owned floor cannot be stopped"),
         };
-        self.request(slot, reqwest::Method::PUT, &path)?
-            .json(&body)
-            .build()
+        self.authorize(slot, Method::PUT, &path, Some(body))
+            .await
             .map(Some)
-            .map_err(|_| "invalid stop request")
     }
 
-    pub async fn submit_stop(&self, request: Option<reqwest::Request>) {
+    pub async fn submit_stop(&self, slot: &Slot, request: Option<Authorized>) {
         if let Some(request) = request {
-            let _ = self.http.execute(request).await;
+            let _ = self.execute(slot, request).await;
         } else {
             self.active.store(false, Ordering::Release);
         }
     }
+}
+
+fn delete_request(slot: &Slot, id: &str) -> Result<Value> {
+    Ok(match deployment(slot)?.disk()? {
+        // The explicit empty list keeps every volume. Verda deletes the OS volume without it.
+        Disk::Keep(_) => {
+            json!({"action":"delete","id":id,"volume_ids":[],"delete_permanently":false})
+        }
+        // Without `delete_permanently`, the OS volume stays in the trash and keeps billing.
+        Disk::Ephemeral { .. } => json!({"action":"delete","id":id,"delete_permanently":true}),
+    })
 }

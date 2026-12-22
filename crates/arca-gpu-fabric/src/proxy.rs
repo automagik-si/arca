@@ -33,6 +33,17 @@ fn refuse(status: StatusCode, reason: &str) -> Response {
     (status, Json(json!({"error": reason}))).into_response()
 }
 
+// A paid rental is booting for this request, so tell the caller when to come back.
+fn cold_start(retry_after_s: u64) -> Response {
+    let minutes = retry_after_s.div_ceil(60).max(1);
+    let reason = format!("starting, try again in {minutes} minutes");
+    let mut response = refuse(StatusCode::SERVICE_UNAVAILABLE, &reason);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, retry_after_s.max(1).into());
+    response
+}
+
 // The listener address is already loopback. Check the peer too, and refuse a
 // request when the server did not record one.
 async fn loopback_only(req: Request, next: Next) -> Response {
@@ -256,8 +267,14 @@ async fn gateway(
     for _ in 0..policy.max_pre_first_byte_attempts {
         let Some(mut lease) = f.route_for_profile(profile, requested.as_deref(), heavy, &excluded)
         else {
+            if let Some(seconds) = f.starting(profile, requested.as_deref(), &excluded) {
+                return cold_start(seconds);
+            }
             break;
         };
+        if let Some(seconds) = lease.starting {
+            return cold_start(seconds);
+        }
         if lease.floor() {
             match tokio::time::timeout(
                 Duration::from_millis(policy.wake_queue_ms),

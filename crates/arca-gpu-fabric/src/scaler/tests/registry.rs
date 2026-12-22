@@ -485,7 +485,9 @@ async fn static_burst_model_still_wakes_while_a_registered_slot_serves() {
     drop((held, queued));
     assert_eq!(f.status()["generation"], 0);
 
-    assert_eq!(chat(&url, "large").await.1, "floor");
+    // The floor does not declare this model, so the caller waits for the rental.
+    let refused = chat(&url, "large").await;
+    assert_eq!(refused, (StatusCode::SERVICE_UNAVAILABLE, String::new()));
     assert_eq!(f.status()["generation"], 1);
     register(&f, &slot("gpu-a", &gpu.url, &["large"]));
     sweep(&f).await;

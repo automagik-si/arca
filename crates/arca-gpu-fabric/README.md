@@ -35,7 +35,7 @@ Run `arca gpu-fabric check --config fabric.json` to validate the configuration, 
 }
 ```
 
-The floor admits inference while a rental starts. Set `X-Arca-Tier: 1` to request burst capacity explicitly. Use compatible serving models on both tiers. A request that names the floor's model stays on the floor if the burst slot declares a different `model`. New streams switch after readiness checks succeed. An open stream holds its backend while data arrives. Connections to a backend time out after two seconds. The proxy waits up to `policy.responseHeaderTimeoutS` (default 30 seconds) for response headers and up to `policy.streamInactivityS` (default 60 seconds) between chunks.
+The floor admits inference while a rental starts. Set `X-Arca-Tier: 1` to request burst capacity explicitly. Use compatible serving models on both tiers. A request that names the floor's model stays on the floor if the burst slot declares a different `model`. A request that the floor cannot serve gets a [cold-start response](#cold-starts) instead. New streams switch after readiness checks succeed. An open stream holds its backend while data arrives. Connections to a backend time out after two seconds. The proxy waits up to `policy.responseHeaderTimeoutS` (default 30 seconds) for response headers and up to `policy.streamInactivityS` (default 60 seconds) between chunks.
 
 Read `GET /_arca/fabric/status` on the loopback listener. To expose inference on another interface, set `adminListen` to a separate loopback socket address. Health, readiness, metrics and model-list requests are answered locally. The receipt journal requires mode `0600`. Startup repairs a trailing record that lacks its newline and restores the last 64 lifecycle receipts, the latest `spend_tick` per slot, spend and rental clocks under the journal lock. A corrupt complete record leaves the file untouched and blocks paid wakes. Check preflight rejects corrupt complete records, lines over 64 KiB and unreadable rental timestamps. During service, `journal.state` reports `opening`, `ready` or `degraded`, and recent receipts remain available in memory. Status exposes cumulative `journal.write_errors` and `journal.dropped_receipts` if persistence fails or its 64-record retry queue fills. A write that takes ten seconds, a failed write or a full queue degrades the journal until a later write syncs. The counters keep their totals after recovery. Rates estimate hourly **compute rental** in USD. Retained storage has its own charges.
 
@@ -46,6 +46,22 @@ Paid burst is disabled by default. Set `policy.dailyBudgetUsd` to a positive amo
 Both `leaseTtlS` and `stoppedDiskTtlS` default to 7200 seconds. Set either in `policy` or override it per slot. A lease can last at most 21600 seconds. Set `pinned` with a nonblank `pinReason` to retain a stopped disk and receive an alert instead of a budget-triggered deletion. Lease expiry still applies. During a forced drain, new traffic stays on the floor and existing streams have up to `drainGraceS` seconds to finish. Use `dryRun` to report these destruction decisions without issuing them.
 
 The standalone Rust `offer_gate` module screens candidate hosts before selection. It bounds warm and preferred-region choices against the cheapest eligible compute-plus-storage price. Set `preferredRegions` in priority order, optionally supply `fallbackRegions` and use `preferredRegionMaxPremiumPct` to change the default 15% premium. Zero permits only offers tied for the lowest price.
+
+## Cold starts
+
+The floor answers first whenever it is healthy and serves the model. If no ready backend can serve a request and a burst slot is waking for it, the gateway answers at once with `503 Service Unavailable`:
+
+```http
+HTTP/1.1 503 Service Unavailable
+Retry-After: 540
+Content-Type: application/json
+
+{"error":"starting, try again in 9 minutes"}
+```
+
+`Retry-After` is the rest of `policy.bootGraceS` in seconds, and at least 1. Set `bootGraceS` to the time that the machine needs to boot and load the model. Set `idleStopS` long enough for the caller to come back. If the budget is spent, the placement policy forbids the slot or nothing serves the model, the gateway starts no machine and never sends this message.
+
+On the default listener, declare the floor's `model`. A floor without one may serve any model, so it receives every request while a burst slot wakes.
 
 ## Registered slots
 
@@ -90,10 +106,91 @@ Profile requests try eligible slots in tier order. An upstream 529, 503, 502, tr
 ## Burst providers
 
 - `vast` requires a numeric `instanceId`, a positive hourly compute estimate in `dphUsd`, and `tokenFile`. The ledger uses the higher of the configured and observed rates for compute and stopped storage. The gateway starts and stops the existing instance, preserving its disk until destruction. If a start response is lost, the lease begins at once. It ends early only after at least three consecutive stopped readings spanning `policy.createReconcileS`, including after a restart. After destruction, configure a new instance ID before reuse. Set `fallback` to a second burst slot to retire a rental that stays in scheduling past the timeout.
-- `verda` requires a lowercase UUID for `instanceId`, a positive hourly compute estimate in `dphUsd`, and `deployment` with `instanceType`, `locationCode`, `hostname`, `osVolumeId` and optional `sshKeyIds`. The gateway deletes compute with an empty volume-deletion list. It checks active compute by retained OS volume and redeploys from that volume on the next wake. Set `endpoint` to an inference address that follows the replacement instance. If a create response is lost, the gateway reconciles the retained volume and generation marker. Another create requires at least three empty inspections spanning `policy.createReconcileS` (default 60 seconds).
+- `verda` requires a lowercase UUID for `instanceId`, a positive hourly compute estimate in `dphUsd`, and `deployment` with `instanceType`, `locationCode`, `hostname`, optional `sshKeyIds` and one [disk mode](#verda-disk-modes). The gateway deletes the machine at every stop and creates another on the next wake. Set `endpoint` to an inference address that follows the replacement instance. See [Verda spot machines](#verda-spot-machines) for interruptible compute. If a create response is lost, the gateway looks for a machine with the generation marker of that create. Another create requires at least three empty inspections spanning `policy.createReconcileS` (default 60 seconds).
 - `cloudRun` uses the service URL in `endpoint` and requires a positive hourly compute estimate in `dphUsd`. Configure the service for request-based billing with minimum instances zero. The gateway tracks demand, stops probing the idle service, and leaves physical replica scaling to Cloud Run.
 - `mock` models compute in process and uses the configured HTTP inference endpoint. Set `mockRunning` to true to exercise watchdog recovery after startup.
 
-Vast and Verda read their bearer credential from a regular file owned by the service user, mode `0600` or `0400`. Arrange renewal of Verda’s short-lived bearer token before expiry. Atomically replace the credential file with the renewed token and the same owner-only permissions. The gateway rereads it for every control request. Credential and journal paths must have symlink-free components. Use `apiBase` to point an adapter at an HTTP loopback test server or HTTPS control plane, including the provider's API version path.
+Vast and Verda read their credential from a regular file owned by the service user, mode `0600` or `0400`. Vast requires `tokenFile`, which holds a bearer token. Verda requires either `tokenFile` or `oauthCredentialsFile`, never both.
+
+- The gateway rereads `tokenFile` for every control request. Verda's bearer tokens are short-lived, so renew the token before it expires and replace the file atomically with the same owner-only permissions.
+- `oauthCredentialsFile` holds a Verda API client as `{"clientId": "...", "clientSecret": "..."}`. The gateway exchanges it for access tokens and keeps them in memory only. It renews a token 60 seconds before expiry, or after three quarters of a lifetime under four minutes. If Verda answers a control request with 401, the gateway renews the token and repeats the request once. It rereads the file at each renewal.
+
+Credential and journal paths must have symlink-free components. Use `apiBase` to point an adapter at an HTTP loopback test server or HTTPS control plane, including the provider's API version path.
+
+### Verda disk modes
+
+Each Verda slot takes exactly one disk mode.
+
+| | Keep the disk | No disk |
+| --- | --- | --- |
+| Configure | `osVolumeId` | `image` and `osVolume` |
+| A create boots | the existing OS volume | a new OS volume, made from the image |
+| An idle stop or forced deletion | detaches the volume | deletes the volume permanently |
+| A spot eviction | detaches the volume | deletes the volume permanently |
+| Storage cost while stopped | the volume | none |
+| The gateway finds its machine by | the volume | the description `fabric-<instanceId>-<generation>` |
+
+Keep the disk when you prepared the volume by hand. The ledger does not count its storage charge for Verda slots.
+
+Use no disk when a script can prepare the machine from an image:
+
+- `image` names an OS image, such as `24.04.cuda12.9-v100.docker`. Never put the ID of an existing volume here, because the gateway deletes the OS volume of every machine that it stops.
+- `osVolume` takes a `name` and a `size` in GB. `onSpotDiscontinue` defaults to `delete_permanently`, and a spot slot accepts no other value.
+- `startupScriptId` names a script stored at Verda. `startupScriptFile` is a local script instead. Set at most one. The file must be a regular file of at most 64 KiB that starts with `#!`, and its path must have no symlinks. The gateway reads it for every create and never records its content.
+
+To change the disk mode of a slot, stop its machine first. A no-disk slot adopts any running machine with its marker and later deletes that machine's OS volume.
+
+The gateway confirms that a machine is gone, but it does not list volumes. Verda performs the volume deletion as part of the same request.
+
+A retained volume serves one machine at a time, which also rules out a second machine for its slot. A no-disk slot has only the wait after a lost create response. If Verda lists the first machine later than `policy.createReconcileS` allows, two machines can run. The gateway then changes neither of them, and you must delete one by hand.
+
+### Verda spot machines
+
+Set `deployment.spot` to `true` to rent interruptible compute. Every create then asks for `is_spot: true` with the `SPOT` contract. If Verda refuses it or has no capacity, the gateway never rents an on-demand machine instead. It retries with a growing delay until the boot time runs out, then waits for new demand.
+
+When Verda evicts a machine, it may drop it from the instance list or keep it there as `discontinued`. The next reconcile, every `reconcileIntervalS`, ends the lease and returns the slot to `stopped`. The next request that needs the slot rents one replacement. If the create response is lost, the gateway looks for that machine before it creates another.
+
+This example keeps the paid slot off until a request names `chat-large`. After 15 idle minutes it deletes the machine with its disk, so an idle slot costs nothing:
+
+```json
+{
+  "listen": "127.0.0.1:8090",
+  "receiptsPath": "fabric-receipts.jsonl",
+  "tier0": {
+    "provider": "owned",
+    "endpoint": "http://127.0.0.1:8000",
+    "model": "chat"
+  },
+  "tier1": {
+    "provider": "verda",
+    "instanceId": "00000000-0000-4000-8000-000000000001",
+    "endpoint": "https://burst.example.com",
+    "model": "chat-large",
+    "dphUsd": 1.5,
+    "oauthCredentialsFile": "verda-client.json",
+    "deployment": {
+      "instanceType": "example-gpu-type",
+      "locationCode": "example-location",
+      "hostname": "burst",
+      "spot": true,
+      "image": "24.04.cuda12.9-v100.docker",
+      "osVolume": {
+        "name": "burst-os",
+        "size": 100,
+        "onSpotDiscontinue": "delete_permanently"
+      },
+      "startupScriptFile": "burst-startup.sh"
+    }
+  },
+  "policy": {
+    "dailyBudgetUsd": 6.0,
+    "weeklyBudgetUsd": 20.0,
+    "idleStopS": 900,
+    "bootGraceS": 600
+  }
+}
+```
+
+### Probes and soft sleep
 
 Add `heartbeatUrl` to require a second successful liveness probe. Set `policy.dryRun` to record zombie detections while leaving the affected rental running. For vLLM soft sleep, set `sleepModeEnabled` and `devSleepUrl` on the burst slot and `policy.softSleepIdleS` below `idleStopS`. The dev endpoint requires a loopback, RFC 1918 or CGNAT IP literal. Soft sleep retains the compute reservation until the provider confirms the hard stop.
