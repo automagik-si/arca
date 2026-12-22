@@ -23,7 +23,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
   `alex-serve land`, merges it, runs the repository's checks on the merged result in a sealed box, and moves the branch with a
   signed receipt. A change to the checks themselves waits for a person. A hosting site can stay as a copy. It is not in the
-  release files yet: build it from source. [What it does and does not protect against](docs/GIT.md).
+  release files yet: build it from source. A copy of somebody's repository can follow it: each update is merged,
+  tested with your own checks, and waits for your yes. [What it does and does not protect against](docs/GIT.md).
 
 - feat(git): add arca-git, which lands changes on a branch kept on your own machine (#625)
 

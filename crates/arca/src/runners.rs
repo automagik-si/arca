@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arca_alerts::eval::{RunnerSignInUse, Timed};
+use arca_alerts::eval::{RunnerQueueUse, RunnerSignInUse, Timed};
 use arca_runners::firecracker::FirecrackerLauncher;
 use arca_runners::firecracker::helper::{Command, ExecHelper, Helper as _};
 use arca_runners::incus::{IncusLauncher, NetworkPlan};
@@ -37,6 +37,25 @@ pub fn alert_input(board: Option<&SignInBoard>, now_ms: u64) -> Timed<Vec<Runner
                 .map(|(pool, state)| RunnerSignInUse {
                     pool,
                     reason: state.failing.map(|reason| reason.as_str().to_string()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Timed { at: now_ms, value }
+}
+
+/// The queue input of a tick: one row per class whose jobs have waited too long. No board, no rows.
+pub fn queue_input(board: Option<&SignInBoard>, now_ms: u64) -> Timed<Vec<RunnerQueueUse>> {
+    let value = board
+        .map(|board| {
+            board
+                .queue()
+                .over(now_ms)
+                .into_iter()
+                .map(|wait| RunnerQueueUse {
+                    pool: wait.pool,
+                    class: wait.class,
+                    limit: wait.limit,
                 })
                 .collect()
         })
@@ -915,5 +934,30 @@ mod tests {
         assert_eq!(input.value.len(), 2);
         assert_eq!(input.value[1].reason.as_deref(), Some("app-not-installed"));
         assert!(alert_input(None, 5).value.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_class_becomes_a_row_and_no_board_is_known_and_empty() {
+        let now = 10 * arca_runners::queue::QUEUE_WAIT_MS;
+        let none = Timed {
+            at: now,
+            value: Vec::new(),
+        };
+        assert_eq!(queue_input(None, now), none);
+        let board = SignInBoard::new();
+        assert_eq!(queue_input(Some(&board), now), none);
+        // A clone is what a pool holds: what it puts on the board reaches the ticker's.
+        board
+            .clone()
+            .queue()
+            .waiting("acme", "small", "budget-cpu", 0, now);
+        assert_eq!(
+            queue_input(Some(&board), now).value,
+            [RunnerQueueUse {
+                pool: "acme".to_string(),
+                class: "small".to_string(),
+                limit: "budget-cpu".to_string(),
+            }]
+        );
     }
 }

@@ -5839,7 +5839,7 @@ already as declared, so the owner is never asked for an action that cannot run o
 
 ## Alerts
 
-On every 5-second tick, `serve` reads the node, evaluates twelve rules, keeps the points in memory and writes any alert
+On every 5-second tick, `serve` reads the node, evaluates fourteen rules, keeps the points in memory and writes any alert
 events to `arca.db`; once a minute it writes the points' minute rollup there (see "The store"). The thresholds come from `alerts.json` in the state directory. Alerts never write anything to
 Incus or to the desired state.
 
@@ -5893,6 +5893,7 @@ default is `forS` 60 and `clearForS` 120, so a condition that lasts 59 seconds n
 | `host-network-drift` | 1 for each item of the host's declared forwarding and firewall that is not as declared, keyed by `item`, from the root part's status file (see "Host forwarding and the firewall") | 0 | 0 | critical |
 | `runner-signin` | 1 for each runner pool whose last exchange with GitHub failed for a credential reason (401 bad credentials, 404 App not installed, 403 forbidden, or no credential in the kernel), keyed by `pool` (see [`RUNNERS.md`](RUNNERS.md)) | 0 | 0 | critical |
 | `kernel-update-failed` | 1 while the kernel update's last settled run on this node ended `failed` (a release that did not verify), `rolled-back` (a unit that did not come back on it) or `held-back` (the newest release is one it rolled back), from `<stateDir>/kernel-update/state.json`; 0 when it never ran (see "Keeping Arca up to date: the kernel update") | 0 | 0 | warning |
+| `runner-queue` | 1 for each size class of a runner pool whose jobs have waited more than five minutes, keyed by `pool`, `class` and `limit`, what held them then (see "Reading a pool"); `forS` 15 | 0 | 0 | warning |
 
 A yes-or-no rule reads 1 when it is bad and 0 when it is fine, so its threshold of 0 fires on 1. The thresholds are a
 starting point. Tune them after a week of data.
@@ -8620,6 +8621,25 @@ first real job, and how to read a pool.
   machine that failed and why, a runner that could not be removed. A pool that could not start says so once.
 - **`alerts_list`.** `runner-signin` fires for a pool whose sign-in fails (bad credentials, App not installed,
   forbidden, no connection of that id); the reason is in the kernel's log line.
+- **`runner-queue`.** It fires for a size class whose jobs have waited more than five minutes for a runner, and resolves
+  when none waits. Its `limit` label is what held the class when the five minutes passed, and it stays the same until
+  the alert resolves, even if something else holds the jobs later. The limits, and what to do:
+
+  | `limit` | What holds the jobs | What to do |
+  |---------|---------------------|------------|
+  | `snapshot-not-ready` | the class's snapshot is not made yet, so none of its machines can be made | read the kernel's log for why the snapshot is not there |
+  | `class-max` | the class already has `max` runners | raise the class's `max`, if the pool and the host have room for more |
+  | `budget-cpu` | the pool's `budget` has no CPUs left for one more runner of the class | raise `budget.cpu`, or give the class fewer CPUs |
+  | `budget-memory` | the pool's `budget` has no memory left for one more runner of the class | raise `budget.memory`, or give the class less memory |
+  | `host-cpu` | the host has too few CPUs free for one more runner | move load off the host, or make the class smaller |
+  | `host-memory` | the host has too little memory free for one more runner | move load off the host, or make the class smaller |
+  | `host-disk` | the host has too little disk free for one more runner | free disk space on the host |
+  | `memory-pressure` | the host is under memory pressure | find what uses the memory (see `mem-psi-high`) and stop or move it |
+  | `host-unreadable` | the host's free resources could not be read | read the kernel's log for what could not be read |
+  | `draining` | the pool is draining and starts no new runner | wait for the drain to end |
+  | `other-class` | the free room goes to another class of the pool first | wait for that class, or raise the pool's `budget` |
+  | `backoff` | a machine of the class failed, and the class waits before the next try | read the kernel's log and the `note` in `jobs.jsonl`, and fix the image or the connection |
+
 - **`<stateDir>/runners/<pool>/jobs.jsonl`.** One line per machine: runner, class, repository, run and job, result,
   queue and assign times, `bootSeconds` (clone to runner start), `machineSeconds`, `runnerExit`, `logs` and `note`. A
   machine that never ran a job writes a line with the job fields empty. The note `the runner exited <code> before it
