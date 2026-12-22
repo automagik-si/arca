@@ -6863,7 +6863,31 @@ pub fn service_view_schema() -> Value {
     json!({
         "additionalProperties": false,
         "properties": {
-            "runtime": { "enum": ["incus", "firecracker"], "type": "string" },
+            "runtime": { "enum": ["incus", "firecracker", "oci-gpu"], "type": "string" },
+            "gpu": {
+                "additionalProperties": false,
+                "description": "Only for a GPU service (runtime oci-gpu), a container with NVIDIA cards on the host's own kernel and driver: what it was approved for and the whole cards it holds now. It starts cold: a stop or restart loads everything again, and there is no snapshot and no move.",
+                "properties": {
+                    "cards": {
+                        "description": "The cards it holds now; empty while it is stopped.",
+                        "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                                "model": { "maxLength": 128, "type": "string" },
+                                "pci": { "maxLength": 32, "type": "string" }
+                            },
+                            "required": ["pci", "model"],
+                            "type": "object"
+                        },
+                        "maxItems": 64,
+                        "type": "array"
+                    },
+                    "coldStartOnly": { "const": true, "type": "boolean" },
+                    "nvidia": gpus_schema()
+                },
+                "required": ["nvidia", "cards", "coldStartOnly"],
+                "type": "object"
+            },
             "note": {
                 "description": "Present when there is something to know about how this row was read: on a node that only looks, an instance of the service project that this node holds no record of is shown as it is and marked \"not recorded by this node\". On a Firecracker app that should always run and is idle: the memory it may use, when the host has less free, so Arca does not start it now.",
                 "maxLength": 200,
@@ -7046,7 +7070,8 @@ pub fn service_view_schema() -> Value {
                     nothing is asked of it; up or down in service_status, by one TCP connect to its address. For a \
                     Firecracker app: starting, running and stopping while it has a microVM; idle: it has none and \
                     starts on the next request; stopped: it has none, nothing uses its data volume, and it stays so \
-                    until instance_start.",
+                    until instance_start. For a GPU service: starting: its program runs and its \
+                     health check does not answer yet.",
                 "enum": ["creating", "starting", "running", "stopping", "idle", "stopped", "failed", "unknown", "recorded", "up", "down"],
                 "type": "string"
             },
@@ -7267,6 +7292,16 @@ fn service_name_schema(description: &'static str) -> Value {
     })
 }
 
+/// Whole NVIDIA cards: every one, or a number of them.
+fn gpus_schema() -> Value {
+    json!({
+        "anyOf": [
+            { "const": "all", "type": "string" },
+            { "maximum": 64, "minimum": 1, "type": "integer" }
+        ]
+    })
+}
+
 fn service_create_params() -> Value {
     with_registry(with_deploy(with_tenant(service_create_params_base())))
 }
@@ -7291,7 +7326,11 @@ fn service_create_params_base() -> Value {
     json!({
         "additionalProperties": false,
         "properties": {
-            "runtime": { "enum": ["incus", "firecracker"], "type": "string", "description": "Execution runtime selected by the owner approval." },
+            "runtime": { "enum": ["incus", "firecracker", "oci-gpu"], "type": "string", "description": "Execution runtime selected by the owner approval. oci-gpu, a container with NVIDIA cards on the host's own kernel, is what a template with ociGpu requires, on a node without Incus." },
+            "gpus": {
+                "description": "Filled in by the node when the create of a GPU service is proposed: how many whole NVIDIA cards the template asks for, or all. The owner's card shows it and the approval binds it. A caller leaves it out; one that states it must state the template's own.",
+                "anyOf": gpus_schema()["anyOf"]
+            },
             "name": service_name_schema("The service name (1-40 of a-z, 0-9 and inner \"-\", starting with a letter)."),
             "template": {
                 "description": "The template's name.",

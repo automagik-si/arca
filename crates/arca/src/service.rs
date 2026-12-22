@@ -12,6 +12,7 @@ use arca_kernel::{
     ownership::IncusKind,
     plugin::{Ctx, EffectOp, Manifest, Observe, Plugin, PluginError},
 };
+use arca_mvm_engine::helper::gpu::{IDS as GPU_IDS, spec::GpuCount};
 use arca_netproject::destination::Destination;
 use arca_netproject::{BRIDGE, PROFILE, PROJECT, create, manifest, name_ok, observed};
 use arca_providers::incus::SECRET_PREFIX;
@@ -563,6 +564,9 @@ pub enum Runtime {
     #[default]
     Incus,
     Firecracker,
+    /// A container with NVIDIA cards on the host's own kernel ([`crate::gpu_services`]): the owner's services only.
+    #[serde(rename = "oci-gpu")]
+    OciGpu,
 }
 
 impl Runtime {
@@ -596,6 +600,88 @@ pub struct WorkloadApp {
     pub env: BTreeMap<String, String>,
     pub secrets: Vec<String>,
     pub optional_secrets: Vec<String>,
+    /// The cards of a GPU service, absent from every other app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<GpuApp>,
+}
+
+/// What a template's `ociGpu` asks for: NVIDIA cards for a container on the host's own kernel.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GpuApp {
+    /// `"all"` or a number of whole cards.
+    pub nvidia: GpuCount,
+    /// The user and group the service runs as, inside its own user namespace.
+    pub uid: u32,
+    pub gid: u32,
+    /// The size of `/dev/shm`, taken from the memory limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_size: Option<String>,
+}
+
+impl GpuApp {
+    pub(crate) fn shm_bytes(&self) -> Option<u64> {
+        self.shm_size.as_deref().map_or(Some(1 << 30), |size| {
+            size_bytes(size).and_then(|bytes| u64::try_from(bytes).ok())
+        })
+    }
+}
+
+/// Why a template with `ociGpu`, or whose runtime is `oci-gpu`, is refused. A GPU service supports less than a container
+/// under Incus, and every key it does not honour is refused rather than left without effect.
+fn gpu_template_refusal(template: &Template) -> Option<String> {
+    let Some(gpu) = &template.oci_gpu else {
+        return Some("the runtime oci-gpu needs ociGpu".into());
+    };
+    if template.runtime != Runtime::OciGpu {
+        return Some("ociGpu needs the runtime oci-gpu".into());
+    }
+    if template.kind != "oci" || !image_by_digest(&template_image(template)) {
+        return Some("a GPU service runs an OCI image pinned by its digest".into());
+    }
+    let unsupported = [
+        ("firecracker", template.firecracker.is_some()),
+        ("ephemeralMounts", !template.ephemeral_mounts.is_empty()),
+        ("lan", template.lan.is_some()),
+        ("privatePort", template.private_port.is_some()),
+        ("rootSize", template.root_size.is_some()),
+        ("kernelAccess", template.kernel_access.is_some()),
+        ("rawLxc", !template.raw_lxc.is_empty()),
+        ("publishable", template.publishable),
+        ("provides", template.provides.is_some()),
+        ("droiddPort", template.droidd_port.is_some()),
+        ("edge", template.edge),
+        ("connector", template.connector.is_some()),
+        ("appUpdate", template.app_update.is_some()),
+        (
+            "limits other than cpu and memory",
+            template.limits.as_ref().is_some_and(Limits::has_io_limits),
+        ),
+    ];
+    if let Some((key, _)) = unsupported.iter().find(|(_, set)| *set) {
+        return Some(format!("{key}: not available for a GPU service"));
+    }
+    if gpu.uid >= GPU_IDS || gpu.gid >= GPU_IDS {
+        return Some(format!("ociGpu.uid and ociGpu.gid are below {GPU_IDS}"));
+    }
+    let limits = template.limits.as_ref();
+    let cpus = limits.and_then(|limits| limits.cpu.as_deref()?.parse::<u32>().ok());
+    let memory = limits.and_then(|limits| size_bytes(limits.memory.as_deref()?));
+    let (Some(1..=1024), Some(memory)) = (cpus, memory) else {
+        return Some("a GPU service states limits.cpu, a whole number, and limits.memory".into());
+    };
+    if gpu
+        .shm_bytes()
+        .is_none_or(|shm| shm == 0 || u128::from(shm) > memory)
+    {
+        return Some("ociGpu.shmSize is a size such as 8GiB, within limits.memory".into());
+    }
+    if template.data.as_ref().is_some_and(|data| {
+        data.uid.is_some_and(|uid| uid != gpu.uid) || data.gid.is_some_and(|gid| gid != gpu.gid)
+    }) {
+        return Some("data belongs to ociGpu.uid and ociGpu.gid".into());
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1601,6 +1687,32 @@ impl Plugin for Service {
                 ))
             };
         }
+        if cfg.runtime == Runtime::OciGpu {
+            // It shares the host's kernel and driver, so this holds whatever else the record says.
+            if cfg.tenant.is_some() {
+                return Err(PluginError::Config(
+                    "a GPU service is never for a tenant".into(),
+                ));
+            }
+            return if cfg.project == PROJECT
+                && cfg.instance == cfg.instance_name()
+                && cfg.entry_id() == ctx.entry().0
+                && service_name_ok(&cfg.name)
+                && cfg
+                    .workload_app
+                    .as_ref()
+                    .is_some_and(|app| app.gpu.is_some())
+                && cfg.workload_routes.is_empty()
+                && cfg.function.is_none()
+                && cfg.backend.is_none()
+                && cfg.vm.is_none()
+                && !cfg.adopted
+            {
+                Ok(())
+            } else {
+                Err(PluginError::Config("invalid GPU service record".into()))
+            };
+        }
         // An adopted instance is owned through its adopt entry. The service record never writes it.
         if cfg.adopted || cfg.backend.is_some() {
             return Ok(());
@@ -2015,6 +2127,9 @@ pub struct Template {
     pub runtime: Runtime,
     #[serde(default)]
     pub firecracker: Option<AppEngine>,
+    /// The cards of a template whose runtime is `oci-gpu`. No other runtime sets it.
+    #[serde(default)]
+    pub oci_gpu: Option<GpuApp>,
     pub image: String,
     #[serde(default)]
     pub digest: Option<String>,
@@ -2413,6 +2528,30 @@ impl TemplateContent {
             .firecracker
             .clone()
             .ok_or_else(|| TemplateError::refused("the template has no Firecracker variant"))?;
+        self.app(template, engine, None)
+    }
+
+    /// The approved settings of a GPU service.
+    pub fn gpu_app(&self, template: &Template) -> Result<WorkloadApp, TemplateError> {
+        let gpu = template
+            .oci_gpu
+            .clone()
+            .ok_or_else(|| TemplateError::refused("the template asks for no NVIDIA card"))?;
+        let engine = AppEngine {
+            role: AppRole::App,
+            uid: gpu.uid,
+            gid: gpu.gid,
+            exec: BTreeMap::new(),
+        };
+        self.app(template, engine, Some(gpu))
+    }
+
+    fn app(
+        &self,
+        template: &Template,
+        engine: AppEngine,
+        gpu: Option<GpuApp>,
+    ) -> Result<WorkloadApp, TemplateError> {
         let command = template
             .entrypoint
             .iter()
@@ -2436,6 +2575,7 @@ impl TemplateContent {
             env: template.env.clone(),
             secrets: template.secrets.clone(),
             optional_secrets: template.optional_secrets.clone(),
+            gpu,
         })
     }
 
@@ -2551,6 +2691,11 @@ pub const IMAGE_RUNNING: &str = " running ";
 
 fn validate_template(template: &Template, dir: &Path) -> Result<(), TemplateError> {
     let name = &template.name;
+    if (template.runtime == Runtime::OciGpu || template.oci_gpu.is_some())
+        && let Some(why) = gpu_template_refusal(template)
+    {
+        return Err(TemplateError::refused(format!("template {name}: {why}")));
+    }
     validate_mounts(
         template.runtime == Runtime::Firecracker && template.firecracker.is_some(),
         &template.ephemeral_mounts,

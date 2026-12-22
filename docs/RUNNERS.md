@@ -506,6 +506,7 @@ root filesystem. Push a raw unpartitioned ext4 image from a paired node with
 the command after an interruption sends the remaining bytes. The receiving helper
 checks the full SHA-256 and publishes the image in `<store>/.vm-imports`.
 Set `vmImportMaxBytes` in the helper settings to lower the default 512 GiB limit.
+`gpuServices` in the same file is for something else: see "GPU services" in [OPERATING.md](OPERATING.md).
 On the receiver, `arca vm-import list` lists published images and
 `arca vm-import remove linux.ext4` removes the import.
 

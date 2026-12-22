@@ -929,7 +929,7 @@ not create as `unknown` without touching them. A row's `ports` are the container
 listener on every interface; a row of a service with a private port also carries `privatePort`, its one host address and
 port (see "A service port on one host address"). A row carries `kernelAccess` only when the service's template declares it (see "A service that may talk to the
 kernel"). `service_logs` returns console lines as untrusted text with stored
-secrets redacted and a capped, truncated result. The thirteen shipped templates live in `templates/`, with their pinned
+secrets redacted and a capped, truncated result. The twenty-four shipped templates live in `templates/`, with their pinned
 images and vendored npm lockfile. Five of them, `workspace-vm`, `github-runner-pool`, `gitlab-runner-pool`,
 `gitlab-runner-pool-large` and `automagik-workspace`, are
 virtual machines (see "Bridged nodes and virtual machines", "Mixed nodes", "A pool of GitHub Actions runners", "A pool
@@ -990,12 +990,43 @@ pool that runs keeps the script it has.
 script its entrypoint or its first boot reads (`postgres-autopg.sh` for `postgres-autopg`, `nats.sh` for both `nats` and
 `nats-primary`, `nats-replica.sh` for `nats-replica`, `github-runner-pool.sh` for
 `github-runner-pool`, `gitlab-runner-pool.sh` for both `gitlab-runner-pool` and `gitlab-runner-pool-large`,
-`automagik-workspace.sh` for `automagik-workspace`), from the build itself, so no checkout is needed. An entrypoint's `{ "file": "<name>" }` names a plain file in the templates directory: letters, digits, dots,
+`automagik-workspace.sh` for `automagik-workspace`, `gpu-look.sh` for both `gpu-look` and `gpu-look-all`, `gpu-llama.sh`
+for `gpu-llama`), from the build itself, so no checkout is needed. An entrypoint's `{ "file": "<name>" }` names a plain file in the templates directory: letters, digits, dots,
 dashes and underscores, not starting with a dot, so no path. A template whose script is missing is refused by
 `service_create` with the file it looked for (`templates/<name>`). A template whose `image` is `local:<alias>`
 (`automagik`; `automagik-server` is an OCI image) needs that image in the service project's image store first:
 `service_create` refuses with the alias when the project's image listing answers and no image there carries it,
 before anything is created. A listing that cannot be read decides nothing, and the create goes on.
+
+#### Templates on a node without a shell
+
+Arca OS 2 has nobody to run `arca templates install`. So when a node that makes changes starts and has no templates
+directory, Arca makes one, with the shipped templates the node can run and their scripts. A template says what it needs:
+
+| In the template | The node needs |
+|-----------------|----------------|
+| no `runtime` | `incus` |
+| `firecracker` | `workloads.app` |
+| `"runtime": "oci-gpu"` | `gpuServices` |
+
+A template with no `runtime` but with `firecracker` needs either of the two.
+
+The file `.offered-by-arca` in the directory lists what Arca put there. While it is there, a later start adds the
+templates that are new in its release and brings the others up to date. It never overwrites one you edited, and it does
+not bring back one you deleted. A directory without that file is yours, also an empty one: no start writes to it.
+(`arca templates install`, which an update also runs on a node with a shell, does write every shipped template that is
+missing.)
+
+**A tenant cannot create from templates that Arca chose by itself.** A tenant's create needs no approval, so what a
+tenant can create from is for you to choose:
+
+- A node with `kernel.tenants` is offered only the GPU templates, which no tenant can ever use. For the others run `arca
+  templates install`.
+- While `.offered-by-arca` is there, every `service_create` in a tenant is refused, whatever put the template there.
+  This also covers a node that got its templates first and its tenants later. To let tenants create from every template
+  in the directory, delete the file.
+
+**On Arca OS 2 tenants cannot create from templates yet.** Both steps need a shell, and the owner has none there.
 
 #### Service disk and network limits
 
@@ -9356,6 +9387,283 @@ and routes, and approve `service_reconfigure` with `runtime: "firecracker"`.
 Approve the same action with `runtime: "incus"` to return to the retained
 Incus instance while it is available. Each runtime keeps its own volume.
 A newly created Firecracker app has no previous Incus instance.
+
+## GPU services
+
+On a node without Incus, a service can use the node's NVIDIA cards from a container. Arca OS 2 loads the driver and
+installs `crun`. The root helper, `arca-fc-helper gpu`, reads the driver's CDI spec, builds the container's OCI
+configuration, and runs it with `crun` in a systemd unit of its own.
+
+**No real card has run this yet.** The tests use a synthetic CDI spec, device files and stub programs. Arca's own verbs
+and the helper have also run in a disposable Debian 13 virtual machine with a real `crun`, systemd and NVIDIA's own hook
+program, but with a made-up driver. Until the [proof on a machine with cards](#proof-on-a-machine-with-cards) is done,
+treat it as unproven.
+
+**It is off until root and the node's config both turn it on.** See [Root's setting](#roots-setting).
+
+**If a node ran an earlier draft of this, remove each GPU service before you update.** The data volumes are in another
+folder now. A service that is kept starts with an empty volume, and its old one stays on the disk (in
+`.workload-data` in the engine's store) after the service is removed, too.
+
+What it is, and what it is not:
+
+- **The container shares the host's kernel and NVIDIA driver.** It is weaker isolation than a microVM. It is for the
+  owner's own services. A tenant is always refused, and every `service_create` needs the owner's approval, the same
+  class as `gpu_attach`. The card has an `NVIDIA cards` row that says so.
+- **Cold start only.** A stop or a restart loads the model again. There is no snapshot and no move to another node.
+- **Whole cards.** Two services never share a card. A card another program computes on is not taken.
+- `service_update`, `service_reconfigure`, routes and links are refused for these services for now. To change one,
+  remove it and create it again. **Removing it deletes its data volume.**
+- **An image may unpack to a third of what the disk of Arca's state has free** after 10 GiB are kept back, and never to
+  more than 40 GiB: its layers, the merged archive and the image made from them are on that disk at once. **On Arca OS 2
+  that is about 16 GiB**, because its state volume has 64 GiB, and less once an image is kept there: some 11 GiB beside
+  one of 16 GiB. Published servers measured in December 2026 unpack to 4 GiB (`llama.cpp`), 5 GiB (`ollama`), 16 GiB
+  (`vllm`) and 31 GiB (`sglang`). So `vllm` only just fits, as the first image, and `sglang` does not. An image whose
+  packed layers are already too large is refused before the first one is fetched. The refusal says how much fits. Keep
+  models on the data volume, which is on another disk.
+- The root helper keeps a second copy, on the disk where the data volumes and the microVMs' disks grow. It leaves 10 GiB
+  free there, and refuses the copy otherwise.
+- One image is fetched at a time, for up to two hours, and another service's fetch waits for it. Unpacking was measured
+  at about 30 MB/s. An approved `instance_stop` or `service_remove` ends a fetch or a start that is under way. Every
+  other change is refused meanwhile.
+- **A model reaches the volume in one way: the service downloads it itself, over HTTPS.** Point the server's download
+  folder at the volume, such as `--download-dir /data` or `"HF_HOME": "/data"`, and give a token as a secret. There is
+  no command to copy a file in, and a new volume starts empty.
+
+### What the node needs
+
+| Part | Where |
+|------|-------|
+| the NVIDIA driver, with its `uvm` module | `/proc/driver/nvidia`, `/dev/nvidiactl`, `/dev/nvidia-uvm` |
+| a CDI spec, as JSON | `/run/cdi/nvidia.json` |
+| the CDI hook of the NVIDIA container toolkit | `/usr/bin/nvidia-cdi-hook` |
+| `crun` **1.31 or newer**, better 1.32 | `/usr/bin/crun` |
+| `arca-fc-helper` of this release or newer | as for the Firecracker pools |
+| root's setting `"gpuServices": true` | `/etc/arca/firecracker.json` |
+| `gpuServices` in the node's config, below | such as `/etc/arca/node.json` |
+
+The version of `crun` matters, and Debian 13 ships 1.21, which the node refuses:
+
+- Before 1.31 an image can keep a root file system it may write to
+  ([CVE-2026-115521](https://github.com/containers/crun/security/advisories/GHSA-jj7h-4c3m-j6wf)). Before 1.30 there are
+  two smaller faults, CVE-2026-88264 and CVE-2026-88265, which need a container without a `/dev` of its own. These
+  services have one.
+- Before 1.26 the root is made read-only before the NVIDIA hooks run. They then cannot write the driver's links, so
+  every start fails ([containers/crun#1924](https://github.com/containers/crun/issues/1924),
+  [nvidia-container-toolkit#2131](https://github.com/NVIDIA/nvidia-container-toolkit/issues/2131)).
+- 1.32 fixes CVE-2026-133553 as well. It needs a copied-up mount on a shared volume, which these services do not use, so
+  1.31 is enough. Install 1.32 if you can choose.
+
+The helper asks `crun` for its version before every start of a unit, also when systemd starts it again. A `crun` that
+was replaced by an older one meanwhile runs nothing. A service that already runs is not stopped.
+
+The spec is JSON, because the program that reads it runs as root and already has a JSON parser. `nvidia-ctk` picks the
+format from the file's extension: `nvidia-ctk cdi generate --output=/run/cdi/nvidia.json`.
+
+```json
+{
+  "gpuServices": {
+    "name": "gpu",
+    "subnet": "10.219.0.0/28",
+    "uidRange": 22,
+    "dns": ["1.1.1.1"],
+    "helper": ["sudo", "-n", "arca-fc-helper"]
+  }
+}
+```
+
+The name, the subnet (a `/28`, so four services) and the UID range belong to this pool alone. A service reaches public
+IPv4 addresses for DNS and HTTPS only. The host reaches the service at its own address, which `service_status` shows,
+and nothing else does.
+
+### Root's setting
+
+Whether a machine runs GPU services at all is for root to say, not for Arca's own config. The root helper reads it from
+its settings file, and starts and prepares nothing without it:
+
+```json
+{ "gpuServices": true }
+```
+
+Add that key to the others in `/etc/arca/firecracker.json`. Arca needs no restart: a create works at once, and a service
+from before starts within ten minutes.
+
+**Install the `arca-fc-helper` of a release with GPU services before you add the key, and remove the key before you go
+back to an older helper.** An older one does not know the key. While it is in the file, also as `false`, that helper
+refuses every command that needs its settings, so no microVM can be started or stopped. If the node's config has
+`workloads` or `gpuServices`, **Arca itself does not start** at its next restart either.
+
+If the node's config has `gpuServices` and root's file does not, Arca starts as usual and runs no GPU service. A proposed
+`service_create` is refused before the owner is asked. That refusal, Arca's log and the `service_status` of a service
+that should run and does not all say the same: `root has not turned GPU services on for this machine:
+/etc/arca/firecracker.json needs "gpuServices": true`.
+
+To turn it off again, delete the key. From then on nothing starts, not even a service whose program ended. One that runs
+goes on and holds its cards until you stop it or remove it, which works as always, or until Arca starts again. At that
+start Arca stops them all, and tries again with those that do not stop. It keeps their volumes and the record that they
+should run, so they start by themselves once the key is back.
+
+**On Arca OS 2 the image decides.** The file comes with it, and the owner has no shell to change it. An image for
+machines with an NVIDIA card must ship all of this:
+
+- the driver with its `uvm` module, loaded before Arca starts
+- the CDI spec, written as JSON to `/run/cdi/nvidia.json` at every boot before Arca starts
+- `/usr/bin/nvidia-cdi-hook`, and `/usr/bin/crun` 1.31 or newer
+- `arca-fc-helper` of this release or newer
+- `"gpuServices": true` in its `/etc/arca/firecracker.json`
+
+An image without the NVIDIA driver leaves the key out, and no config of the owner's turns GPU services on there. The
+owner still puts `gpuServices` in the seed's `node.json` on a machine that should use its cards. If an image with the
+key runs on a machine without a card, the helper starts no service: it looks for the card itself.
+
+### The template
+
+```json
+{
+  "name": "llm",
+  "description": "A model server.",
+  "kind": "oci",
+  "runtime": "oci-gpu",
+  "ociGpu": { "nvidia": 1, "uid": 1000, "gid": 1000, "shmSize": "8GiB" },
+  "image": "registry.example/models/llm",
+  "digest": "sha256:<64 hex digits>",
+  "entrypoint": ["/usr/bin/server", "--port", "8000"],
+  "ports": [8000],
+  "health": { "port": 8000, "httpPath": "/health" },
+  "data": { "path": "/data", "size": "200GiB" },
+  "limits": { "cpu": "8", "memory": "56GiB" }
+}
+```
+
+`nvidia` is a number of whole cards, or `"all"`. `shmSize` is `/dev/shm`, 1 GiB when left out, and counts against the
+memory limit. A key a GPU service cannot honour is refused, not ignored.
+
+`service_create`, `service_status`, `service_logs`, `service_secret_set`, `service_remove`, `service_list`,
+`instance_start`, `instance_stop` and `instance_restart` work as for other services. A start waits three minutes for the
+health check. A program that still loads after that is left running and its state is `starting`. A program that ends is
+stopped, and the refusal carries its last lines without its secrets. A stop asks the program to end and kills it after
+30 seconds.
+
+A start is refused, with every reason, when the node has no card, no CDI spec, no hook or no usable `crun`, or when the
+cards are taken. While root's setting is off, that is the only reason it gives. If `nvidia-smi` cannot say who uses the
+cards, the start is refused too. A refusal before the create leaves the owner's approval usable.
+
+The registry is asked once for each pinned digest. The node keeps the image until the last service that holds it is
+removed, so a stop, a start or a restart works with the registry down. The helper copies the image only if its size and
+SHA-256 are those the build left. A file that was damaged since is fetched again. A restart fetches and checks
+everything before it stops what runs. If that fails, the service goes on running and the approval stays usable.
+
+The service's systemd unit does not stop with Arca. `systemctl list-units 'arca-gpu-*'` shows it, and its name ends in
+the service's stable ID. When Arca starts, it leaves a running service alone, also one whose model is still loading. It
+starts one that should run and does not, and stops one that should not run. What fails is tried again after 15 seconds,
+then after twice as long each time, up to 10 minutes, for as long as the service should run. The same holds for a
+restart that fails. After a reboot, a service whose image is on the disk does not wait for one that has to fetch its
+own. The first start of a new service is not tried again, but if what it began could not be ended, Arca goes on trying
+to end it, so that its cards become free. If a program ends later, however it ends,
+systemd starts it again, at most five times in ten minutes. After that it stays `failed` until `instance_start` or the
+next start of Arca.
+
+With `fleet.enabled`, the node advertises `oci.gpu.nvidia` and its cards while all the parts above are present and
+`nvidia-smi` answers. It looks once a minute.
+
+### What the container may do
+
+The caller never gives the helper a container configuration. It gives a small closed request, and the helper builds the
+rest: no capabilities, no new privileges, a user namespace of its own, a read-only root filesystem, a seccomp allowlist,
+masked kernel paths, memory without swap, CPU and process limits, and a systemd device rule for its own cards only.
+
+The CDI spec and the image are untrusted input to the helper:
+
+- Every path in the spec is absolute, has no `..`, and is under the driver's own folders. A host path that leaves them
+  through a link is refused. One bad entry refuses the whole spec.
+- The only hook program is `/usr/bin/nvidia-cdi-hook`, with the subcommands and arguments Arca knows. Any other hook
+  refuses the spec. The hook that would run as the host's root is left out.
+- Display, modesetting and management devices and sockets are left out. This is compute only.
+- The image is mounted read-only, without devices or set-user-ID programs.
+
+**An accepted risk: the host's kernel reads an image that Arca made.** Arca runs without root. It checks the image's
+digest, unpacks it and makes the EROFS file, and the root helper mounts that file without checking what is in it.
+Someone who had already taken over the Arca process could hand the helper a crafted file and attack the kernel's file
+system code. **What he would gain is root on the host, and with it every tenant on it.** The SHA-256 the helper checks
+is Arca's own word, so it finds damage and not an attack. The same file of a Firecracker app is read by the guest's
+kernel, not the host's. To close this, the helper would have to fetch, unpack and build the image itself, as root or in
+a sandbox of its own, which is a change of its own size.
+
+**The data volume is an ext4 file system that the host's kernel mounts, too.** The helper makes it, and keeps it in a
+folder of its own (`.gpu/data` in the engine's store) that no microVM's disk can be taken from. A taken-over Arca
+therefore cannot let a microVM write a volume that the host then mounts. The program in the service writes files to it,
+never the blocks under them.
+
+Both are mounted with `nosuid` and `nodev`, so a set-user-ID program or a device file in them has no effect. The volume
+is not `noexec`, because model servers compile libraries into their cache there and load them. These options say what
+may be done with the files. They do not cover a fault in the kernel's own ext4 or EROFS code, which is the risk above.
+
+### Proof on a machine with cards
+
+Arca OS 2 has no shell and no SSH. Every step here is a verb of Arca, and what a service prints is read with
+`service_logs`. Do the steps in order and keep each answer. Stop at the first that differs.
+
+**Before the machine is installed:**
+
+1. **Find the drive that holds your model folder, and make sure the installer does not erase it.** The installer's
+   `arca-installer` file on the USB disk decides. If it is empty, the installer takes the only internal disk, and only
+   if that is blank. If it says `target=/dev/disk/by-id/<name>`, it erases that disk, whatever is on it. So the models
+   must be on another disk than the named one. Compare the serial number in the name with the one on the drive or in the
+   old system. If you are not sure, copy the folder elsewhere or unplug its drive first. Arca cannot read such a folder
+   yet. This proof downloads a small model of its own.
+2. The image has all that [Root's setting](#roots-setting) lists for Arca OS 2, and the seed's `node.json` has
+   `gpuServices`.
+
+The proof uses three of the shipped templates. Arca puts them on the node when it starts (see "Templates on a node
+without a shell").
+**A template of your own cannot be put on Arca OS 2 yet:** no verb writes one, and the first-boot seed does not take
+one.
+
+| Template | Image | What it does |
+|----------|-------|--------------|
+| `gpu-look` | `nvcr.io/nvidia/cuda`, 0.2 GiB | looks at one card and at its own limits, and prints `ok` or `WRONG` for each |
+| `gpu-look-all` | the same | the same, with every card |
+| `gpu-llama` | `ghcr.io/ggml-org/llama.cpp`, 4 GiB | downloads Qwen3 0.6B (0.8 GB, public) and serves it from one card |
+
+There is room for four services. Remove each one where the steps say so.
+
+**On the machine:**
+
+1. **The driver, the CDI spec and the hooks work in a user namespace.** Propose `service_create` with the name and the
+   template `gpu-look`. The owner's card has the `NVIDIA cards` row. After the approval `service_status` is `running`
+   and names one card. `service_logs` lists that card and ends in `LOOKED`, with no `WRONG`. A driver that refuses the
+   user namespace prints an error of its own instead of the card. If a part is missing, the create is refused with every
+   reason, such as `crun 1.21 is too old`, and the approval stays usable. Keep the memory in use that it prints.
+2. **Each service sees only its own card.** Create `gpu-look-2` from `gpu-look`. Its log lists the other card. A third
+   is refused, and the refusal names both holders.
+3. **A service reaches the internet and nothing near it.** The log of step 1 already says so of the node and of the
+   other places in the pool. For your own network, pick two addresses that answer your computer, such as the router's
+   web page and Arca's own on the node. Set them with `service_secret_set` of `gpu-look`, key `ASK`, value
+   `<address>:<port>,<address>:<port>`, and restart the service. Its log says `ok` for both. Only a connection that
+   nothing answers counts. A port that says it is closed was reached, and is `WRONG`.
+4. **`"all"` is all.** Remove both. Create `gpu-look-all` from the template of that name. Its log lists every card.
+   Remove it.
+5. **CUDA works under the system call filter and the device rules.** Create `gpu-llama`. `service_status` goes from
+   `starting` to `running`. Ask for 200 lines of its log. What each run found is under the last `FOUND SO FAR`. The
+   card's memory in use with the model is some hundred MiB above that before it, and the model says something. The
+   memory is the proof: a server that finds no card answers from the processor.
+6. **A killed server gives its memory back.** A minute later the script kills its own server, as a crash would, and
+   systemd starts the service again. Run 2 found the memory in use before the model to be that of run 1 again, and it
+   downloaded nothing.
+7. **So does a stop.** `instance_stop` of `gpu-llama`, then create `gpu-look-all` again. Every card's memory in use is
+   that of the first look. Remove it.
+8. **The service comes back after a real restart of the machine.** `instance_start` of `gpu-llama`, then use the power
+   button. Without a call from anyone `service_status` is `running` again. The list has run 3 and run 4, with no
+   download.
+9. **A removed volume is gone.** Create `gpu-look` again. Its log says `run 1 on this volume`. Remove it.
+
+**A card that another program computes on is refused. Arca OS 2 cannot show this**, because nothing but Arca starts
+programs there. It takes another Linux machine with cards, or a test image with such a program in it: start any CUDA
+program outside Arca, and `service_create` is refused because the card "is held by another program". Until then only a
+made-up `nvidia-smi` has shown it.
+
+An update of Arca restarts it without touching the services. On Arca OS 2 that is no step of its own: Arca comes with
+the OS image there, so its update is step 8 (see "On Arca OS").
 
 ## A registry that asks for a credential
 

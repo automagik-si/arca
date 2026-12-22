@@ -256,6 +256,7 @@ mod tests {
             gid: 200000,
             workspace_storage: WorkspaceStorage::Local,
             vm_import_max_bytes: None,
+            gpu_services: false,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
         let command = Command::Workspace(WorkspaceCommand::ExportDisk(id.into()));
