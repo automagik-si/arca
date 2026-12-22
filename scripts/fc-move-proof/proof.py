@@ -4,11 +4,12 @@
 Each machine is a QEMU VM with nested KVM. The real root helper, jailer and
 Firecracker run inside it, never on this host. Only the paired Link between the
 helpers is replaced, by examples/move_rig.rs, so that the stream can be cut at
-any frame. See README.md for what has to be in WORK.
+any frame. strace holds a helper at one write of its records, for the steps that
+no frame shows. See README.md for what has to be in WORK.
 
-usage: proof.py WORK [--only REGEX] [--memory-mib N] [--ballast-mib N] [--tsc]
+usage: proof.py WORK [--only REGEX] [--memory-mib N] [--ballast-mib N] [--disk-mib N] [--fill-mib N] [--tsc]
 """
-import argparse, base64, json, pathlib, re, shutil, socket, subprocess, sys, tempfile, time
+import argparse, base64, json, pathlib, re, shutil, socket, subprocess, sys, tempfile, time, typing
 
 DISKS = "/var/lib/arca-fc/store/.workspace-data"
 HELPER = "/payload/arca-fc-helper"
@@ -18,8 +19,36 @@ HOLDS = [
     "HotStart", "Accepted", "RoundDone", "PreCopyDone", "ExtentHeader:2", "VmState", "Ready",
     "Attempt", "Proof:ready", "Proof:activate", "Proof:resumed", "Proof:retired_ack",
 ]
-CUTS = ["link", "source-helper", "target-helper", "source-host", "target-host"]
+CUTS = ["link", "source-helper", "target-helper", "both-helpers", "source-host", "target-host", "both-hosts"]
+RECORDS = "/var/lib/arca-fc/jails/arca-workspace-disks"
 
+
+class Step(typing.NamedTuple):
+    """A write of a helper's records, held just before (-) or just after (+) it takes effect."""
+    name: str
+    side: str
+    call: str
+    path: str  # The suffix of the record's name, or "" to count the target's ledger writes.
+    count: int
+    says: str  # What the records say while it is held.
+
+
+STEPS = [
+    Step("fence+", "target", "rename", "", 1, "fence"),
+    Step("admitted+", "target", "rename", "", 2, "fence admitted"),
+    Step("committed-", "target", "rename", "", 3, "fence admitted next:committed"),
+    Step("committed+", "target", "rename", "", 3, "fence committed"),
+    Step("resumed-", "target", "rename", "", 4, "fence committed next:resumed"),
+    Step("resumed+", "target", "rename", "", 4, "fence resumed"),
+    Step("retired+", "source", "rename", "tmp", 2, "mark:retired"),
+]
+# The same while a cut move is settled. The cut before left an admission on the target and a mark on the source.
+SETTLE_STEPS = [
+    Step("aborted+", "target", "rename", "", 1, "fence aborted"),
+    Step("unfenced-", "target", "unlink", "arriving", 1, "fence aborted"),
+    Step("rollback+", "source", "rename", "tmp", 1, "mark:rollback_verified"),
+    Step("cleared-", "source", "unlink", "moved", 1, "mark:rollback_verified"),
+]
 
 def run(*words):
     subprocess.run([str(word) for word in words], check=True)
@@ -139,12 +168,14 @@ class Guest:
     def create(self, host):
         image = f"{self.id[4:]}.ext4"
         host.sh(f"""set -e; cd /var/lib/arca-fc/store/.vm-imports
-cp --sparse=always /payload/guest.ext4 {image}; mkdir -p /run/guest; mount -o loop {image} /run/guest
-echo {self.address} > /run/guest/etc/address
+cp --sparse=always /payload/guest.ext4 {image}; mkdir -p /run/guest
+if [ {self.options.disk_mib} -gt 256 ]; then truncate -s {self.options.disk_mib}M {image}; e2fsck -fp {image}; resize2fs {image}; fi
+mount -o loop {image} /run/guest; echo {self.address} > /run/guest/etc/address
+head -c {self.options.fill_mib}M /dev/urandom > /run/guest/fill
 head -c {self.options.ballast_mib}M /dev/urandom > /run/guest/etc/ballast
-umount /run/guest; chmod 0600 {image}""", limit=120)
+umount /run/guest; chmod 0600 {image}""", limit=600)
         size = host.sh(f"stat -c %s /var/lib/arca-fc/store/.vm-imports/{image}").strip()
-        self.helper(host, "adopt-image", self.id, image, size)
+        self.helper(host, "adopt-image", self.id, image, size, limit=600)
         host.sh(f"rm /var/lib/arca-fc/store/.vm-imports/{image}")
         self.boot(host)
 
@@ -194,17 +225,32 @@ umount /run/guest; chmod 0600 {image}""", limit=120)
             time.sleep(0.3)
         raise AssertionError(f"the guest does not write on {host.name} (state {self.state(host)})")
 
-    def move(self, source, target, hold="none"):
+    def move(self, source, target, hold="none", step=None):
         self.helper(target, "hot-prepare", self.id, PEER[source.name], self.network, "-")
-        self.connect(source, target, hold, "hot-send")
+        self.connect(source, target, hold, "hot-send", step)
 
-    def connect(self, source, target, hold, verb):
+    def command(self, side, source, target, step):
+        """The words that start the helper of one side, held at `step` if that is its step."""
+        if not step or step.side != side:
+            return HELPER
+        count, path = step.count, f"-P {RECORDS}/{self.id}.{step.path}" if step.path else ""
+        if not path:
+            # The clock floor is written first, once a second has passed, and before it the peer's key if it is new.
+            time.sleep(1.1)
+            known = target.run(f"test -e {RECORDS}/moves/peer-{PEER[source.name]}")[0] == 0
+            count += 1 if known else 2
+        when = "enter" if step.name.endswith("-") else "exit"
+        return (f"/payload/bin/strace -qq -o /run/proof/trace -e trace=rename,unlink {path} "
+                f"-e inject={step.call}:delay_{when}=900000000:when={count} {HELPER}")
+
+    def connect(self, source, target, hold, verb, step=None):
+        there, here = self.command("target", source, target, step), self.command("source", source, target, step)
         target.sh(f"""rm -f /run/proof/listen
-setsid /payload/move_rig listen 0.0.0.0:7000 {HELPER} workspace hot-receive {self.id} {PEER[source.name]} </dev/null >/run/proof/listen 2>/run/proof/listen.err &
+setsid /payload/move_rig listen 0.0.0.0:7000 {there} workspace hot-receive {self.id} {PEER[source.name]} </dev/null >/run/proof/listen 2>/run/proof/listen.err &
 for i in $(seq 100); do grep -q LISTENING /run/proof/listen 2>/dev/null && exit 0; sleep 0.05; done; exit 1""")
         address = "10.99.0.1" if target.name == "a" else "10.99.0.2"
         source.sh(f"""rm -f /run/proof/relay
-setsid /payload/move_rig relay {address}:7000 {hold} {HELPER} workspace {verb} {self.id} {PEER[target.name]} </dev/null >/run/proof/relay 2>/run/proof/relay.err &""")
+setsid /payload/move_rig relay {address}:7000 {hold} {here} workspace {verb} {self.id} {PEER[target.name]} </dev/null >/run/proof/relay 2>/run/proof/relay.err &""")
 
     def relay(self, source, limit=180):
         """What the source's side printed: held at a frame, or its result."""
@@ -220,6 +266,27 @@ setsid /payload/move_rig relay {address}:7000 {hold} {HELPER} workspace {verb} {
                 break
             time.sleep(0.1)
         return "lost", source.sh("cat /run/proof/relay /run/proof/relay.err; true")
+
+    def records(self, host):
+        """What the durable records on this host say about this guest."""
+        text = host.sh(f"""cd {RECORDS}; [ -e {self.id}.arriving ] && echo fence
+[ -e {self.id}.moved ] && sed 's/^{{"/mark:/; s/".*//' {self.id}.moved
+grep -h {self.id} moves/*.json 2>/dev/null | sed 's/^{{"//; s/".*//'
+grep -h {self.id} moves/*.tmp 2>/dev/null | sed 's/^{{"/next:/; s/".*//'; true""")
+        return " ".join(text.split())
+
+    def wait_step(self, host, step):
+        until = time.time() + 60
+        while (said := self.records(host)) != step.says:
+            if time.time() > until:
+                raise AssertionError(f"never held at {step.name}: records say '{said}'")
+            time.sleep(0.1)
+        time.sleep(0.3)
+        if self.records(host) != step.says:
+            raise AssertionError(f"{step.name} went by")
+
+    def status(self, host):
+        return json.loads(self.helper(host, "hot-status", self.id))
 
     def settle(self, source, target):
         self.connect(source, target, "none", "hot-settle")
@@ -309,53 +376,84 @@ def refused(a, b, guest):
     guest.grows(a)
 
 
+def disturb(a, b, how):
+    """Cut the link, and before it kill the named helpers or reset the named machines."""
+    side, _, what = how.partition("-")
+    hosts = {"source": [a], "target": [b], "both": [a, b]}.get(side, [])
+    for host in hosts:
+        if what.startswith("helper"):
+            host.sh("pkill -KILL -f 'arca-fc-helper workspace hot-'", check=False)
+        else:
+            host.power_cut()
+    for host in hosts:
+        if what.startswith("host"):
+            host.ready()
+    # A lost peer looks like a closed stream to the other side. A helper that was held goes on after it.
+    for host in (a, b):
+        host.sh("pkill -KILL move_rig", check=False)
+    for host in (a, b):
+        host.sh("pkill -KILL -f /payload/lib/strace", check=False)
+
+
+def follow(a, b, guest):
+    """Do what the status on each host says, and nothing else, until it says that nothing is left to do."""
+    done = []
+    for _ in range(60):
+        said = {host: guest.status(host) for host in (a, b)}
+        text = {host.name: (each["guest"], each["next"]) for host, each in said.items()}
+        here = [host for host in (a, b) if said[host]["guest"] == "running" or said[host]["next"] == "start"]
+        if len(here) > 1:
+            raise AssertionError(f"two hosts may run the guest: {text}")
+        for host in (a, b):
+            if host not in here and said[host]["guest"] == "stopped":
+                code, _ = host.run(f"{HELPER} workspace boot-imported {guest.id} vmlinux '{guest.network}' {guest.options.memory_mib}")
+                if code == 0:
+                    raise AssertionError(f"{host.name} started the guest: {text}")
+        if "wait" in (said[a]["next"], said[b]["next"]):
+            time.sleep(0.5)
+        elif here and said[here[0]]["next"] == "start":
+            guest.boot(here[0])
+            done.append(f"start on {here[0].name}")
+        elif said[a]["next"] == "settle":
+            answer = guest.settle(a, b)
+            done.append("settle: " + (answer["Err"] if "Err" in answer else "moved" if answer["Ok"]["moved"] else "returned"))
+        elif len(here) != 1 or said[b]["next"] != "nothing" or said[a]["next"] != ("nothing" if here[0] is a else "finish"):
+            raise AssertionError(f"nobody says what to do: {text}, after {done}")
+        else:
+            return here[0], done
+    raise AssertionError(f"still not over after {done}")
+
+
 def cut(a, b, guest, hold, how):
     guest.create(a)
     guest.grows(a, more=20)
-    guest.move(a, b, hold)
-    kind, result = guest.relay(a)
-    if kind != "held":
-        raise AssertionError(f"never reached {hold}: {kind} {result}")
+    first = hold
+    if hold in SETTLE_STEPS:
+        # Leave the source with a mark and the target with an admission.
+        first = "Proof:activate"
+    if isinstance(first, Step):
+        guest.move(a, b, step=first)
+        guest.wait_step(b if first.side == "target" else a, first)
+    else:
+        guest.move(a, b, first)
+        kind, result = guest.relay(a)
+        if kind != "held":
+            raise AssertionError(f"never reached {first}: {kind} {result}")
+    if hold in SETTLE_STEPS:
+        disturb(a, b, "target-helper")
+        while "wait" in (guest.status(a)["next"], guest.status(b)["next"]):
+            time.sleep(0.2)
+        guest.connect(a, b, "none", "hot-settle", hold)
+        guest.wait_step(b if hold.side == "target" else a, hold)
     # Read both logs before a reset can lose their tail.
     guest.log(a), guest.log(b)
-    host, other = (a, b) if how.startswith("source") else (b, a)
-    if how.endswith("helper"):
-        host.sh("pkill -KILL -f 'arca-fc-helper workspace hot-'", check=False)
-    elif how.endswith("host"):
-        host.power_cut()
-        host.ready()
-    # A lost peer looks like a closed stream to the other side.
-    for each in (host, other):
-        each.sh("pkill -KILL move_rig", check=False)
-    for _ in range(40):
-        states = [guest.state(a), guest.state(b)]
-        if states.count("Running") > 1:
-            raise AssertionError("two copies run")
-        busy = [host for host in (a, b) if host.sh("pgrep -f 'workspace hot-'; true").strip()]
-        if not busy:
-            break
-        time.sleep(0.5)
-    outcome = "source went on by itself"
-    if guest.state(a) != "Running" or guest.state(b) == "Running":
-        answer = guest.settle(a, b)
-        if "Err" in answer and "start it there" in answer["Err"]:
-            # The target owns the guest and lost power. Its owner starts it.
-            guest.boot(b)
-            guest.grows(b)
-            answer = guest.settle(a, b)
-        if "Err" in answer and "no move to settle" in answer["Err"] and how == "source-host":
-            guest.boot(a)
-            outcome = "source booted again, no move was open"
-        elif "Err" in answer:
-            raise AssertionError(f"settle: {answer}")
-        else:
-            outcome = "settled: " + ("moved" if answer["Ok"]["moved"] else "returned")
-            if answer["Ok"]["source_state"] == "stopped" and not answer["Ok"]["moved"]:
-                guest.boot(a)
-    if guest.state(b) == "Running":
-        guest.grows(b)
+    disturb(a, b, how)
+    owner, done = follow(a, b, guest)
+    guest.grows(owner)
+    guest.log(a), guest.log(b)
+    outcome = f"{', '.join(done) or 'nothing to do'}; runs on the {'source' if owner is a else 'target'}"
+    if owner is b:
         return outcome
-    guest.grows(a)
     # Whatever the cut left behind must not stand in the way of the next try.
     guest.move(a, b)
     kind, result = guest.relay(a)
@@ -371,6 +469,8 @@ def main():
     parser.add_argument("--only", default="")
     parser.add_argument("--memory-mib", type=int, default=512)
     parser.add_argument("--ballast-mib", type=int, default=8)
+    parser.add_argument("--disk-mib", type=int, default=256)
+    parser.add_argument("--fill-mib", type=int, default=0, help="random data on the disk, which the guest never touches")
     parser.add_argument("--tsc", action="store_true", help="keep time with the CPU's counter, as a real host does")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args()
@@ -382,7 +482,8 @@ def main():
     try:
         a.ready(), b.ready()
         cases = [("plain", plain), ("refused", refused)]
-        cases += [(f"{hold}/{how}", (hold, how)) for hold in HOLDS for how in CUTS]
+        for kind, holds in (("", HOLDS), ("at:", STEPS), ("settle:", SETTLE_STEPS)):
+            cases += [(f"{kind}{getattr(hold, 'name', hold)}/{how}", (hold, how)) for hold in holds for how in CUTS]
         for name, case in cases:
             if options.only and not re.search(options.only, name):
                 continue

@@ -7,12 +7,14 @@ mkdir -p "$p/bin" "$p/lib"
 install -m 0755 "$TARGET/arca-fc-helper" "$TARGET/examples/move_rig" "$FIRECRACKER/firecracker" "$FIRECRACKER/jailer" "$BUSYBOX" "$p/"
 install -m 0644 "$KERNEL" "$p/vmlinux"
 install -m 0755 "$here/node.sh" "$p/node.sh"
-# The machine image has no nft. Bring this host's with the libraries it needs.
-nft=$(readlink -f "$(command -v nft)")
-install -m 0755 "$nft" "$p/lib/nft"
-ldd "$nft" | grep -o '/[^ ]*' | while read -r lib; do cp -L "$lib" "$p/lib/"; done
-printf '#!/bin/sh\nexec /payload/lib/ld-linux-x86-64.so.2 --library-path /payload/lib /payload/lib/nft "$@"\n' > "$p/bin/nft"
-chmod 0755 "$p/bin/nft"
+# The machine image has no nft and no strace. Bring this host's with the libraries they need.
+for tool in nft strace; do
+  file=$(readlink -f "$(command -v $tool)")
+  install -m 0755 "$file" "$p/lib/$tool"
+  ldd "$file" | grep -o '/[^ ]*' | while read -r lib; do cp -L "$lib" "$p/lib/"; done
+  printf '#!/bin/sh\nexec /payload/lib/ld-linux-x86-64.so.2 --library-path /payload/lib /payload/lib/%s "$@"\n' $tool > "$p/bin/$tool"
+  chmod 0755 "$p/bin/$tool"
+done
 root=$(mktemp -d "$1/guest.XXXXXX")
 mkdir -p "$root/bin" "$root/dev" "$root/etc" "$root/proc" "$root/sys" "$root/tmp"
 cp "$BUSYBOX" "$root/bin/busybox"; ln -s busybox "$root/bin/sh"
