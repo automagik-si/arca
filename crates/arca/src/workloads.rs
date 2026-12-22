@@ -3279,10 +3279,13 @@ mod tests {
         let why = rig.node.start_refusal(down).unwrap();
         let left = need - 1;
         assert!(why.contains(&format!("{need} MiB")) && why.contains(&format!("{left} MiB free")));
-        // It is not given up: it starts once there is room.
+        // It is not given up once there is room, and memory is not blamed for what fails then.
+        rig.online.store(false, Ordering::Release);
         free(need);
+        until("a try", || rig.node.start_refusal(down).is_none()).await;
+        assert!(!rig.runs(down));
+        rig.online.store(true, Ordering::Release);
         until("both run", || apps.iter().all(|app| rig.runs(app))).await;
-        assert_eq!(rig.node.start_refusal(down), None);
         served.abort();
     }
 
