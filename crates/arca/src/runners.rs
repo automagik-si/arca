@@ -24,6 +24,7 @@ use arca_runners::{
 use crate::config::NodeConfig;
 use crate::github_app::{JobRef as SignerJobRef, MintRefused, MintRequest as SignerMintRequest};
 use crate::github_signer::{Mode, Signer, Status};
+use crate::handlers::ReleaseVersion as Version;
 
 /// The alert input of a tick: one row per pool, with why it cannot sign in. No board, no rows.
 pub fn alert_input(board: Option<&SignInBoard>, now_ms: u64) -> Timed<Vec<RunnerSignInUse>> {
@@ -400,6 +401,46 @@ pub(crate) fn firecracker_pools(cfg: &NodeConfig) -> impl Iterator<Item = (&str,
         )
 }
 
+/// Says in the log, once for each root helper the config names, when it is of an older release than this Arca. Only root
+/// replaces the helper, so an upgrade of Arca leaves the old one, and nothing else would say so.
+pub fn say_older_helpers(cfg: &NodeConfig) {
+    let helpers: BTreeSet<_> = firecracker_pools(cfg).map(|(_, helper)| helper).collect();
+    for helper in helpers {
+        if let Some(line) = older_helper(helper, env!("CARGO_PKG_VERSION")) {
+            eprintln!("arca: {line}");
+        }
+    }
+}
+
+/// The line for one helper, or nothing when it is not older than `arca`, or did not say (`sudo` refused, say).
+fn older_helper(helper: &[String], arca: &str) -> Option<String> {
+    let (program, prefix) = helper.split_first()?;
+    let output = std::process::Command::new(program)
+        .args(prefix)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let said = String::from_utf8_lossy(&output.stdout);
+    let is = if output.status.success() {
+        let is = said.trim().strip_prefix("arca-fc-helper ")?;
+        if Version::parse(is)? >= Version::parse(arca)? {
+            return None;
+        }
+        is.to_string()
+    } else if output.stderr.starts_with(b"arca-fc-helper: refused: ") {
+        // One from before the helper knew this question.
+        "of a release that does not say its version".to_string()
+    } else {
+        return None;
+    };
+    Some(format!(
+        "the root helper `{}` is {is}, older than this Arca, {arca}. To replace it, as root, with the install.sh of this \
+         release: sh install.sh --fc-helper --version {arca} (docs/RUNNERS.md, \"Install or update the root helper\")",
+        helper.join(" ")
+    ))
+}
+
 /// Remembers how to reach the helper even after the last Firecracker pool is removed.
 fn reconcile_firecracker(
     state_dir: &Path,
@@ -598,6 +639,44 @@ mod tests {
         })
         .expect("runner cleanup");
         assert_eq!(calls, 1, "Incus sweep calls for {expected_pools:?}");
+    }
+
+    #[test]
+    fn only_a_root_helper_that_is_older_than_this_arca_is_named() {
+        let line = |script: &str| {
+            let helper = ["sh", "-c", script, "helper"].map(str::to_string);
+            older_helper(&helper, "0.152.0")
+        };
+        let older = line("[ \"$*\" = --version ] && echo arca-fc-helper 0.151.9").expect("older");
+        assert!(
+            older.contains("is 0.151.9, older than this Arca, 0.152.0"),
+            "{older}"
+        );
+        assert!(
+            older.contains("sh install.sh --fc-helper --version 0.152.0"),
+            "{older}"
+        );
+        // What every helper from before `--version` answers.
+        let unknown = line(
+            "echo 'arca-fc-helper: refused: \"--version\" with 0 argument(s) is not a command of the helper' >&2; exit 2",
+        )
+        .expect("older");
+        assert!(unknown.contains("does not say its version"), "{unknown}");
+        for silent in [
+            "echo arca-fc-helper 0.152.0",
+            "echo arca-fc-helper 0.153.0",
+            "echo arca-fc-helper soon",
+            "echo Automagik Arca 0.1.0",
+            "true",
+            "echo 'sudo: a password is required' >&2; exit 1",
+        ] {
+            assert_eq!(line(silent), None, "{silent}");
+        }
+        assert_eq!(
+            older_helper(&["/nowhere/helper".to_string()], "0.152.0"),
+            None
+        );
+        assert_eq!(older_helper(&[], "0.152.0"), None);
     }
 
     #[test]

@@ -866,12 +866,37 @@ fn the_release_files_carry_the_installer_and_an_installer_at_another_version_sto
         "CHANGELOG.md",
         "# Changelog\n\n## Unreleased\n\n## 0.8.0 (2026-11-12)\n\n- a change\n",
     );
-    scratch.write(".gitignore", "/dist/\n/out/\n");
-    // The stand-in build: a program that says the version line of whatever commit is checked out.
+    // The stand-in build: a program that says the version line of whatever commit is checked out, and with --fc-helper a
+    // root helper that says the version in `helper-says`.
     scratch.write(
         "scripts/build-portable.sh",
-        "#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p out\nprintf '#!/bin/sh\\necho \"Automagik Arca 0.8.0 (%s, x86_64-unknown-linux-gnu)\"\\n' \"$(git rev-parse --short HEAD)\" > out/arca\nchmod 0755 out/arca\necho \"binary: $PWD/out/arca\"\necho \"max GLIBC: 2.34\"\n",
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p out
+echo "$*" >> out/calls
+if [ "$*" = --fc-helper ]; then
+    printf '#!/bin/sh\necho "arca-fc-helper %s"\n' "$(cat helper-says)" > out/arca-fc-helper
+    chmod 0755 out/arca-fc-helper
+    echo "helper: $PWD/out/arca-fc-helper"
+    exit 0
+fi
+[ "$#" -eq 0 ]
+printf '#!/bin/sh\necho "Automagik Arca 0.8.0 (%s, %s-unknown-linux-gnu)"\n' "$(git rev-parse --short HEAD)" "$(uname -m)" > out/arca
+chmod 0755 out/arca
+echo "binary: $PWD/out/arca"
+echo "max GLIBC: 2.34"
+"#,
     );
+    scratch.write("helper-says", "0.8.0\n");
+    // `uname -m` answers for the machine the build is on: the release has one of each architecture.
+    scratch.write(".gitignore", "/dist/\n/out/\n/bin/\n/helper-says\n");
+    let on = |machine: &str| {
+        fs::create_dir_all(scratch.0.join("bin")).expect("bin");
+        let uname = scratch.0.join("bin/uname");
+        fs::write(&uname, format!("#!/bin/sh\necho {machine}\n")).expect("uname");
+        fs::set_permissions(&uname, fs::Permissions::from_mode(0o755)).expect("mode");
+    };
+    on("x86_64");
     fs::set_permissions(
         scratch.0.join("scripts/build-portable.sh"),
         fs::Permissions::from_mode(0o755),
@@ -880,6 +905,14 @@ fn the_release_files_carry_the_installer_and_an_installer_at_another_version_sto
     let release = |scratch: &Scratch| {
         Command::new("bash")
             .arg(scratch.0.join("scripts/release.sh"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    scratch.0.join("bin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .output()
@@ -899,8 +932,8 @@ fn the_release_files_carry_the_installer_and_an_installer_at_another_version_sto
     );
     assert!(!scratch.0.join("dist").exists() && !scratch.0.join("out").exists());
 
-    // With the installer at the release's version, the files are the binary, the installer as the commit holds it,
-    // the checksums of those two in that order, and the notes.
+    // With the installer at the release's version, the files are the binary, the root helper, the installer as the
+    // commit holds it, the checksums of those three in that order, and the notes.
     scratch.git(&["tag", "-d", "v0.8.0"]);
     let own = scratch.read("scripts/install.sh");
     let installer = own.replacen("\nARCA_VERSION=0.7.9\n", "\nARCA_VERSION=0.8.0\n", 1);
@@ -913,25 +946,33 @@ fn the_release_files_carry_the_installer_and_an_installer_at_another_version_sto
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let mut files: Vec<String> = fs::read_dir(scratch.0.join("dist"))
-        .expect("dist")
-        .map(|entry| {
-            entry
-                .expect("an entry")
-                .file_name()
-                .to_string_lossy()
-                .to_string()
-        })
-        .collect();
-    files.sort();
+    let files = |scratch: &Scratch| {
+        let mut files: Vec<String> = fs::read_dir(scratch.0.join("dist"))
+            .expect("dist")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        files.sort();
+        files
+    };
     assert_eq!(
-        files,
+        files(&scratch),
         [
             "RELEASE-NOTES.md",
             "SHA256SUMS",
             "arca-0.8.0-linux-x86_64",
+            "arca-fc-helper-0.8.0-linux-x86_64",
             "install.sh"
         ]
+    );
+    assert_eq!(
+        scratch.read("dist/arca-fc-helper-0.8.0-linux-x86_64"),
+        "#!/bin/sh\necho \"arca-fc-helper 0.8.0\"\n"
     );
     assert_eq!(scratch.read("dist/install.sh"), installer);
     assert_eq!(
@@ -945,7 +986,14 @@ fn the_release_files_carry_the_installer_and_an_installer_at_another_version_sto
         .filter_map(|line| line.split_once("  "))
         .map(|(_, name)| name)
         .collect();
-    assert_eq!(names, ["arca-0.8.0-linux-x86_64", "install.sh"]);
+    assert_eq!(
+        names,
+        [
+            "arca-0.8.0-linux-x86_64",
+            "arca-fc-helper-0.8.0-linux-x86_64",
+            "install.sh"
+        ]
+    );
     let checked = Command::new("sha256sum")
         .args(["--check", "--strict", "--quiet", "SHA256SUMS"])
         .current_dir(scratch.0.join("dist"))
@@ -963,9 +1011,42 @@ fn the_release_files_carry_the_installer_and_an_installer_at_another_version_sto
     );
     let said = String::from_utf8_lossy(&built.stdout);
     assert!(
-        said.contains("dist/arca-0.8.0-linux-x86_64 dist/install.sh dist/SHA256SUMS"),
+        said.contains(
+            "dist/arca-0.8.0-linux-x86_64 dist/arca-fc-helper-0.8.0-linux-x86_64 dist/install.sh dist/SHA256SUMS"
+        ),
         "{said}"
     );
+
+    // A helper of another version stops the release.
+    scratch.write("helper-says", "0.7.9\n");
+    let refused = release(&scratch);
+    assert_eq!(refused.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains(
+            "the root helper says \"arca-fc-helper 0.7.9\", not \"arca-fc-helper 0.8.0\""
+        ),
+        "{said}"
+    );
+    // On aarch64 no helper is built: Arca runs Firecracker on x86_64 alone.
+    on("aarch64");
+    fs::remove_file(scratch.0.join("out/calls")).expect("remove");
+    let arm = release(&scratch);
+    assert!(
+        arm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&arm.stderr)
+    );
+    assert_eq!(
+        files(&scratch),
+        [
+            "RELEASE-NOTES.md",
+            "SHA256SUMS",
+            "arca-0.8.0-linux-aarch64",
+            "install.sh"
+        ]
+    );
+    assert_eq!(scratch.read("out/calls"), "\n", "one build, of the program");
 }
 
 const CHANGELOG: &str = "# Changelog\n\nWhat changed.\n\n## Unreleased\n\n<!-- Write here what a reader should know.\nThe release moves it. -->\n\n## 0.1.0-alpha.7\n\nThe first one.\n";
@@ -1495,25 +1576,25 @@ fn the_jobs_that_can_write_run_nothing_of_the_repository() {
         "        if: steps.check.outputs.commit != '' && ",
         "(needs.cut.outputs.mode == 'finish' || steps.push.outputs.pushed == 'true')",
     )));
-    // The checksums are this job's own reading of the two files, and SHA256SUMS is compared with them byte for byte:
+    // The checksums are this job's own reading of the three files, and SHA256SUMS is compared with them byte for byte:
     // no checker's own way of reading a line decides what is published.
-    assert!(
-        publish.contains("written=$(cd \"${HANDOVER}\" && sha256sum -- \"${asset}\" install.sh)")
-    );
     assert!(publish.contains(
-        "printf '%s  %s\\n%s  install.sh\\n' \"${true_sum}\" \"${asset}\" \"${true_installer_sum}\" | git hash-object --stdin"
+        "written=$(cd \"${HANDOVER}\" && sha256sum -- \"${asset}\" \"${helper}\" install.sh)"
+    ));
+    assert!(publish.contains(
+        "printf '%s  %s\\n%s  %s\\n%s  install.sh\\n' \"${true_sum}\" \"${asset}\" \"${true_helper_sum}\" \"${helper}\" \"${true_installer_sum}\" | git hash-object --stdin"
     ));
     assert!(!publish.contains("sha256sum --check"));
     // The installer is published as the release commit holds it, and the cutting job hands it over with the rest.
     // The signature joins them when the signing step wrote one.
     assert!(publish.contains(
-        "files=(\"arca-${VERSION}-linux-x86_64\" \"arca-${VERSION}-linux-aarch64\" install.sh SHA256SUMS)\n"
+        "files=(\"arca-${VERSION}-linux-x86_64\" \"arca-${VERSION}-linux-aarch64\" \"arca-fc-helper-${VERSION}-linux-x86_64\" install.sh SHA256SUMS)\n"
     ));
     assert!(publish.contains("[[ ! -f SHA256SUMS.sig ]] || files+=(SHA256SUMS.sig)\n"));
     assert!(publish.contains("gh release create \"v${VERSION}\" \"${files[@]}\" \"${flags[@]}\""));
     assert!(publish.contains("git hash-object --no-filters \"${HANDOVER}/install.sh\""));
     assert!(job(&rules, "cut").contains(
-        "cp \"dist/arca-${VERSION}-linux-x86_64\" dist/install.sh dist/SHA256SUMS dist/RELEASE-NOTES.md handover/"
+        "cp \"dist/arca-${VERSION}-linux-x86_64\" \"dist/arca-fc-helper-${VERSION}-linux-x86_64\" dist/install.sh dist/SHA256SUMS dist/RELEASE-NOTES.md handover/"
     ));
     // The pushes and the publishing use the workflow's own token and no other: a push made with it starts no run, so
     // the release commit starts neither CI nor this workflow again.
@@ -2337,7 +2418,7 @@ impl Lab {
             git_at(&cut, &["tag", "-a", &tag, "-m", &tag_message]);
         }
 
-        // The build's four files, then the workflow's own step that hands everything over.
+        // The build's five files, then the workflow's own step that hands everything over.
         self.files(&cut.join("dist"), version, "");
         let handed = self.step("Hand over", &cut, &[("MODE", "cut"), ("VERSION", version)]);
         assert_eq!(handed.code, Some(0), "{}", handed.said);
@@ -2380,12 +2461,14 @@ impl Lab {
         }
     }
 
-    /// The four release files, as scripts/release.sh leaves them: the installer is the cutting job's checkout's own.
+    /// The five release files, as scripts/release.sh leaves them: the installer is the cutting job's checkout's own.
     /// `twist` names one thing wrong with them.
     fn files(&self, dir: &Path, version: &str, twist: &str) {
         fs::create_dir_all(dir).expect("the directory");
         let asset = format!("arca-{version}-linux-x86_64");
         fs::write(dir.join(&asset), "a binary\n").expect("write");
+        let helper = format!("arca-fc-helper-{version}-linux-x86_64");
+        fs::write(dir.join(&helper), "a root helper\n").expect("write");
         fs::copy(
             self.dir().join("cut/scripts/install.sh"),
             dir.join("install.sh"),
@@ -2400,20 +2483,39 @@ impl Lab {
                 .expect("run sha256sum");
             String::from_utf8(out.stdout).expect("text")
         };
-        let sums = sums_of(&[&asset, "install.sh"]);
+        let sums = sums_of(&[&asset, &helper, "install.sh"]);
         fs::write(dir.join("SHA256SUMS"), &sums).expect("write");
         match twist {
             "another binary" => fs::write(dir.join(&asset), "another binary\n").expect("write"),
             "an extra file" => fs::write(dir.join("notes.txt"), "words\n").expect("write"),
             "a file missing" => fs::remove_file(dir.join("RELEASE-NOTES.md")).expect("remove"),
             "the installer missing" => fs::remove_file(dir.join("install.sh")).expect("remove"),
-            // A third line that is itself true: only the count of lines is wrong.
-            "a third checksum" => {
+            "the root helper missing" => fs::remove_file(dir.join(&helper)).expect("remove"),
+            "another root helper" => {
+                fs::write(dir.join(&helper), "another root helper\n").expect("write")
+            }
+            // The two lines of before there was a helper: true ones, and the helper beside them unnamed.
+            "no checksum of the root helper" => {
+                fs::write(dir.join("SHA256SUMS"), sums_of(&[&asset, "install.sh"])).expect("write")
+            }
+            // Three true lines, and the second is not the helper's.
+            "the notes' checksum for the root helper's" => fs::write(
+                dir.join("SHA256SUMS"),
+                sums_of(&[&asset, "RELEASE-NOTES.md", "install.sh"]),
+            )
+            .expect("write"),
+            "a tab in the root helper's checksum line" => fs::write(
+                dir.join("SHA256SUMS"),
+                sums.replace(&format!("  {helper}"), &format!("\t{helper}")),
+            )
+            .expect("write"),
+            // A fourth line that is itself true: only the count of lines is wrong.
+            "a fourth checksum" => {
                 let both = format!("{sums}{}", sums_of(&["RELEASE-NOTES.md"]));
                 fs::write(dir.join("SHA256SUMS"), both).expect("write");
             }
-            // The same third line, not ended: a count of line ends alone would call it two lines.
-            "a third checksum on a line not ended" => {
+            // The same fourth line, not ended: a count of line ends alone would call it three lines.
+            "a fourth checksum on a line not ended" => {
                 let both = format!("{sums}{}", sums_of(&["RELEASE-NOTES.md"]).trim_end());
                 fs::write(dir.join("SHA256SUMS"), both).expect("write");
             }
@@ -2440,13 +2542,15 @@ impl Lab {
                 sums.replace("install.sh\n", "install.sh \n"),
             )
             .expect("write"),
-            "the checksums the other way round" => {
-                fs::write(dir.join("SHA256SUMS"), sums_of(&["install.sh", &asset])).expect("write")
-            }
-            // Two true lines, and the second is not the installer's.
+            "the checksums the other way round" => fs::write(
+                dir.join("SHA256SUMS"),
+                sums_of(&["install.sh", &helper, &asset]),
+            )
+            .expect("write"),
+            // Three true lines, and the third is not the installer's.
             "the notes' checksum for the installer's" => fs::write(
                 dir.join("SHA256SUMS"),
-                sums_of(&[&asset, "RELEASE-NOTES.md"]),
+                sums_of(&[&asset, &helper, "RELEASE-NOTES.md"]),
             )
             .expect("write"),
             "an installer that is not the one its checksum names" => {
@@ -2460,7 +2564,15 @@ impl Lab {
                     own.replace("echo \"installing", "echo \"also installing"),
                 )
                 .expect("write");
-                fs::write(dir.join("SHA256SUMS"), sums_of(&[&asset, "install.sh"])).expect("write");
+                fs::write(
+                    dir.join("SHA256SUMS"),
+                    sums_of(&[&asset, &helper, "install.sh"]),
+                )
+                .expect("write");
+            }
+            "the root helper as a link" => {
+                fs::remove_file(dir.join(&helper)).expect("remove");
+                std::os::unix::fs::symlink(dir.join(&asset), dir.join(&helper)).expect("link");
             }
             "a link" => {
                 fs::remove_file(dir.join("RELEASE-NOTES.md")).expect("remove");
@@ -2586,7 +2698,7 @@ fn the_publishing_job_checks_what_it_was_handed_pushes_both_at_once_and_publishe
     fs::write(arm_dir.join(arm), "an arm binary\n").expect("write");
     let added = add(&lab);
     assert_eq!(added.code, Some(0), "{}", added.said);
-    // SHA256SUMS is now what sha256sum writes for the three files, in this order, and every line is true.
+    // SHA256SUMS is now what sha256sum writes for the four files, in this order, and every line is true.
     let handed = lab.handed();
     let sums = fs::read_to_string(handed.join("SHA256SUMS")).expect("the checksums");
     let names: Vec<&str> = sums
@@ -2598,6 +2710,7 @@ fn the_publishing_job_checks_what_it_was_handed_pushes_both_at_once_and_publishe
         [
             "arca-0.8.0-linux-x86_64",
             "arca-0.8.0-linux-aarch64",
+            "arca-fc-helper-0.8.0-linux-x86_64",
             "install.sh"
         ]
     );
@@ -2643,7 +2756,7 @@ fn the_publishing_job_checks_what_it_was_handed_pushes_both_at_once_and_publishe
     assert_eq!(done.code, Some(0), "{}", done.said);
     assert_eq!(
         lab.created(),
-        "release create v0.8.0 arca-0.8.0-linux-x86_64 arca-0.8.0-linux-aarch64 install.sh SHA256SUMS --latest --repo automagik-si/arca --verify-tag \
+        "release create v0.8.0 arca-0.8.0-linux-x86_64 arca-0.8.0-linux-aarch64 arca-fc-helper-0.8.0-linux-x86_64 install.sh SHA256SUMS --latest --repo automagik-si/arca --verify-tag \
          --title Automagik Arca 0.8.0 --notes-file RELEASE-NOTES.md\n"
     );
     assert_eq!(
@@ -2883,7 +2996,7 @@ fn when_a_new_crate_keeps_the_old_version_the_tag_and_release_are_skipped() {
 
 /// Each way a handover is not exactly a release, with the words of the one check that must catch it. Every other part
 /// of each handover is right, so the words name the check that fired.
-const REFUSED: [(&str, &str); 60] = [
+const REFUSED: [(&str, &str); 66] = [
     // The files.
     (
         "an extra file",
@@ -2897,22 +3010,46 @@ const REFUSED: [(&str, &str); 60] = [
         "the installer missing",
         "the handed-over files are not the expected ones",
     ),
+    (
+        "the root helper missing",
+        "the handed-over files are not the expected ones",
+    ),
+    (
+        "the root helper as a link",
+        "./arca-fc-helper-0.8.0-linux-x86_64 is not a plain file",
+    ),
+    (
+        "another root helper",
+        "a release file does not match SHA256SUMS",
+    ),
+    (
+        "no checksum of the root helper",
+        "SHA256SUMS does not hold exactly three lines",
+    ),
+    (
+        "the notes' checksum for the root helper's",
+        "SHA256SUMS does not name arca-fc-helper-0.8.0-linux-x86_64 with a SHA-256 on its second line",
+    ),
+    (
+        "a tab in the root helper's checksum line",
+        "SHA256SUMS is not written as sha256sum writes it",
+    ),
     ("a link", "is not a plain file"),
     (
         "the installer as a link",
         "./install.sh is not a plain file",
     ),
     (
-        "a third checksum",
-        "SHA256SUMS does not hold exactly two lines",
+        "a fourth checksum",
+        "SHA256SUMS does not hold exactly three lines",
     ),
     (
-        "a third checksum on a line not ended",
-        "SHA256SUMS does not hold exactly two lines",
+        "a fourth checksum on a line not ended",
+        "SHA256SUMS does not hold exactly three lines",
     ),
     (
         "the binary's checksum alone",
-        "SHA256SUMS does not hold exactly two lines",
+        "SHA256SUMS does not hold exactly three lines",
     ),
     (
         "a checksum of another name",
@@ -2924,7 +3061,7 @@ const REFUSED: [(&str, &str); 60] = [
     ),
     (
         "the notes' checksum for the installer's",
-        "SHA256SUMS does not name install.sh with a SHA-256 on its second line",
+        "SHA256SUMS does not name install.sh with a SHA-256 on its third line",
     ),
     ("another binary", "a release file does not match SHA256SUMS"),
     (

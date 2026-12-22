@@ -472,7 +472,8 @@ gives each folder it makes its mode explicitly: the jailer's folder `<jails>/fir
 jail, so one left closed is opened), a jail and its `root` 0750, the store's class folders 0755, and the store's pool
 folder 0755 when the helper makes it, while an existing pool folder keeps the mode it has.
 
-**The root helper** (`arca-fc-helper`) is the one program that needs root, and it does only this. Its settings are in
+**The root helper** (`arca-fc-helper`) is the one program that needs root, and it does only this.
+[Install or update the root helper](#install-or-update-the-root-helper) has the command that puts it on a host. Its settings are in
 a root-owned file (`/etc/arca/firecracker.json`: the Firecracker and jailer binaries, the jail folder, the snapshot
 store on the same file system, the image folder, the first jail user `uidBase` and the jails' group `gid`), never on
 its command line; a settings file another user may write is refused, and so is a jail, store or image folder (or the
@@ -535,6 +536,7 @@ anything else is refused before any action:
 
 | Command | What it does |
 |---|---|
+| `--version` | prints `arca-fc-helper <version>`, the release it is from. It reads no settings. A helper from before this command refuses it |
 | `store` | reports the effective settings' store path as JSON, including when the store directory is absent. If the settings cannot be read or used, reports `missing_system_settings` or `unavailable` |
 | `net-up <pool> <subnet> <range>` | reserves the pool's UID range, sets up its nftables table and IPv4 forwarding, and reports what on the host would drop forwarded packets |
 | `net-down <pool>` | deletes the pool's table |
@@ -634,6 +636,46 @@ address and from another MAC: a watch table of the test's own counted 5 packets 
 leaving the host. The next restore found none of the
 marker files (`$HOME`, `/tmp`) nor the image the first made, and had its own hostname and machine-id. Real GitHub jobs
 on this launcher are measured after the merge, on a node with the GitHub connection.
+
+### Install or update the root helper
+
+Every release has the helper as `arca-fc-helper-<version>-linux-x86_64`, one static program, with its checksum in
+`SHA256SUMS`. There is none for aarch64, where Arca runs no Firecracker. Only root installs it, and only when asked:
+Arca's updater and a normal run of `install.sh` leave it alone. So after an upgrade of Arca, do this on each host that has
+the helper:
+
+```sh
+v=$(arca --version | cut -d ' ' -f 3); echo "$v"   # the release that is installed
+curl -fsSL -O "https://github.com/automagik-si/arca/releases/download/v$v/install.sh"
+less install.sh
+sudo sh install.sh --fc-helper
+```
+
+The installer is the release's own, so it installs that release's helper. It:
+
+1. downloads the helper and `SHA256SUMS` beside the installed helper, and stops when the checksum is wrong or missing. That shows the
+   file is the release's own, as for `arca` itself; it does not show who made the release;
+2. makes the file `root:root`, mode 0755, and runs its `--version` once;
+3. copies the helper before to `/usr/local/sbin/arca-fc-helper.previous`, in place of an older copy with that name;
+4. renames the new one to `/usr/local/sbin/arca-fc-helper`, in one step, and prints the command that goes back.
+
+It needs no restart and stops no microVM: Arca starts the helper anew for each command. When the helper is already that
+release's, nothing is replaced, and `.previous` stays what it was. To go back:
+
+```sh
+sudo mv -f /usr/local/sbin/arca-fc-helper.previous /usr/local/sbin/arca-fc-helper
+```
+
+If the host uses GPU services, read the note on older helpers under "GPU services" in [OPERATING.md](OPERATING.md) before you go back.
+
+A helper in another folder is named with `sudo ARCA_INSTALL_FC_HELPER=/path/to/arca-fc-helper sh install.sh --fc-helper`.
+The installer refuses a link, and a second helper beside one it finds on root's `PATH`. On a new host this installs the program
+alone: `/etc/arca/firecracker.json` and the sudo rule for Arca's user are yours to write.
+
+At its start, Arca writes a line in its log for each helper of its config that is of an older release, with this command. An
+upgrade with `install.sh` says so too. A helper that is older may still do all that is asked of it; the line says only that it
+is not this release's. A release whose `SHA256SUMS` does not list the helper has none to download (0.151.0 and older): build it
+at that release's tag with `cargo build --release --locked --target x86_64-unknown-linux-musl -p arca-fc-helper`.
 
 ## Size, budget and warm runners
 
