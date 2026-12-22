@@ -10,6 +10,8 @@
 #   sh install.sh --install-incus     install and configure Incus with sudo if this user cannot reach it
 #   sh install.sh --open              open the first-access UI when the node is ready
 #   sh install.sh --uninstall          remove the program and the service this script installed
+#   sudo sh install.sh --fc-helper     install or replace the root helper of Firecracker microVMs, arca-fc-helper, and
+#                                      nothing else (see "The root helper" below)
 #   sh install.sh --help
 #
 # It leaves what the quickstart, docs/QUICKSTART.md ("By hand"), leaves:
@@ -24,8 +26,8 @@
 #   ~/.config/systemd/user/arca.service      where `systemctl --user` answers: the node as a service, enabled, started
 #   ~/.local/state/arca-install/             this script's own note of the program it installed, for --uninstall
 #
-# Without --install-incus it uses no sudo and writes only in this user's home and runtime directory (XDG_RUNTIME_DIR).
-# It refuses root, leaves configs it did not write alone, keeps tokens private, and asks for --version before putting an
+# Without --install-incus or --fc-helper it uses no sudo and writes only in this user's home and runtime directory (XDG_RUNTIME_DIR).
+# It refuses root, but for --fc-helper, leaves configs it did not write alone, keeps tokens private, and asks for --version before putting an
 # older program over a newer one. Commands take no input from the script stream, so `curl ... | sh` works.
 #
 # The one config it writes again is its own, letter for letter, from an earlier run, and only for the door: to add
@@ -44,15 +46,23 @@
 # edited is kept, and the report names it too, with the one command that replaces it. A node with no templates gets
 # none here.
 #
+# The root helper. `arca-fc-helper` runs as root for a node with Firecracker microVMs, so only root replaces it, and
+# only when it asks: `sudo sh install.sh --fc-helper`. That run checks the release's helper against SHA256SUMS, keeps
+# the one before beside it as `arca-fc-helper.previous`, and prints the command that goes back. No other run writes it.
+# It does nothing else, so it refuses every other word but --version. It also refuses a folder that others than root may
+# write, a second run at the same time, and an older helper over a newer one unless --version names it.
+# An upgrade of the program says when the helper on this machine is not that release's, unless it is a newer one.
+#
 # How it ends:
-#   0   the node runs and answered `arca_status`, and Incus answers the node
+#   0   the node runs and answered `arca_status`, and Incus answers the node; or --fc-helper did its work
 #   1   refused or failed; the words say what and how to continue
 #   3   the program is installed and this script started no node; the words say why and give the one command
 #
 # A second run downloads the release again, replaces the program in place and restarts the service.
 #
-# Four values come from the environment: INCUS_SOCKET, the Incus socket when it is not /var/lib/incus/unix.socket
-# (the name the Incus client itself reads); ARCA_INSTALL_WAIT, how many seconds to wait for the started node's first
+# Five values come from the environment: INCUS_SOCKET, the Incus socket when it is not /var/lib/incus/unix.socket
+# (the name the Incus client itself reads); ARCA_INSTALL_FC_HELPER, the root helper's path when it is not
+# /usr/local/sbin/arca-fc-helper; ARCA_INSTALL_WAIT, how many seconds to wait for the started node's first
 # answer (30); and, for the tests, ARCA_INSTALL_RUN_ROOT, where per-user runtime directories live (/run/user), and
 # ARCA_INSTALL_TCP_TABLES, the files that list this machine's TCP sockets (/proc/net/tcp and /proc/net/tcp6).
 # Keep the script available for the group handoff even when the caller pipes it into sh.
@@ -83,7 +93,7 @@ unset _ARCA_INSTALL_SOURCE
 
 # The release this script installs. `--version` names another. The script never asks GitHub which release is the
 # newest: each release carries its own copy of this script, with this line set to that release.
-ARCA_VERSION=0.156.0
+ARCA_VERSION=0.157.0
 
 RELEASES=https://github.com/automagik-si/arca/releases
 GUIDE=https://github.com/automagik-si/arca/blob/dev/docs/OPERATING.md
@@ -103,6 +113,7 @@ GLIBC_MINOR=34
 # How this script ends when the program is installed and it started no node.
 NOT_STARTED=3
 # Every program this script starts, but for `arca` itself and `systemctl`, which is used only where it answers.
+# --fc-helper also starts `chown` and `flock`.
 INSTALL_PROGRAMS='uname id getconf curl sha256sum mktemp mkdir chmod mv rm cat ls find sleep expr'
 
 tmp=
@@ -139,10 +150,12 @@ Install Automagik Arca as a read-only node for this user.
   sh install.sh                      install, or upgrade in place, release $ARCA_VERSION
   sh install.sh --version VERSION    the same, for the release VERSION names (see $RELEASES)
   sh install.sh --uninstall          remove the program and the service; keep the config, the tokens and the state
+  sh install.sh --fc-helper          as root (put sudo before it), install or replace the root helper of
+                                     Firecracker microVMs, $fc_helper, and nothing else
   sh install.sh --help
 
 It needs Linux on x86_64 or aarch64 with glibc $GLIBC_MAJOR.$GLIBC_MINOR or newer, curl, sha256sum, and an Incus this user can reach.
-Without --install-incus it uses no sudo and writes only in this user's home and runtime directory.
+Without --install-incus or --fc-helper it uses no sudo and writes only in this user's home and runtime directory.
 A program from release $DOOR_SINCE on answers MCP clients of this machine at http://127.0.0.1:PORT/mcp (PORT is
 ${DOOR_PORTS%% *}, or the next free one), with a token. It opens no address another machine can reach.
 
@@ -208,6 +221,33 @@ mine() {
 # Whether neither its group nor anyone else may write the directory $1.
 closed() {
     [ -n "$(find "$1/." -prune ! -perm -020 ! -perm -002 2>/dev/null)" ]
+}
+
+# The first folder that others than root may write, of the folder $1 and those above it, or nothing. One above it may be
+# shared as /tmp is, root's and sticky: nobody takes another's folder away there.
+open_folder() {
+    at=$1
+    while :; do
+        if ! { mine "$at" && closed "$at"; }; then
+            if [ "$at" = "$1" ] || [ -z "$(find "$at/." -prune -user "$uid" -perm -1000 2>/dev/null)" ]; then
+                printf '%s\n' "$at"
+                return 0
+            fi
+        fi
+        [ "$at" != / ] || return 0
+        at=${at%/*}
+        [ -n "$at" ] || at=/
+    done
+}
+
+# The version the installed root helper says, or nothing: one from before helpers said it, or one that others than root
+# may write, which is not run.
+fc_helper_version() {
+    [ -n "$(find "$fc_helper" -prune -user 0 ! -perm -020 ! -perm -002 2>/dev/null)" ] || return 0
+    helper_said=$("$fc_helper" --version 2>/dev/null </dev/null) || return 0
+    case $helper_said in
+        'arca-fc-helper '*) printf '%s\n' "${helper_said#arca-fc-helper }" ;;
+    esac
 }
 
 # The string value of the first "key":"value" in one line of compact JSON.
@@ -776,15 +816,26 @@ check_installed() {
 # 2. The program: one named release, checked against its SHA256SUMS, then put in place in one step.
 # ----------------------------------------------------------------------------------------------------------------------
 
-install_program() {
-    asset="arca-$version-linux-$arch"
+# The checksum that the SHA256SUMS in $tmp gives the file $1, or nothing. SHA256SUMS lists files that are not downloaded.
+checksum_of() {
+    found=
+    sum=
+    while read -r sum name || [ -n "$sum" ]; do
+        case $name in
+            "$1" | "*$1") found=$sum ;;
+        esac
+        sum=
+    done <"$tmp/SHA256SUMS"
+    case $found in
+        *[!0-9a-f]*) found= ;;
+    esac
+    [ "${#found}" -ne 64 ] || printf '%s\n' "$found"
+}
+
+# Downloads the file $asset of release $version into $tmp and checks it against the release's SHA256SUMS. Its checksum
+# is then in $got. A file that is not the one SHA256SUMS names ends the script.
+download_checked() {
     base="$RELEASES/download/v$version"
-
-    mkdir -p "$bin_dir"
-    # The download lands beside its destination: inside the home, and on the same file system, so the last step is a
-    # rename and a running node keeps the program it started with.
-    tmp=$(mktemp -d "$bin_dir/.arca-install.XXXXXX")
-
     say "Downloading $asset and SHA256SUMS from $base"
     for file in "$asset" SHA256SUMS; do
         # A download that stalls ends; it never hangs whoever waits for this script.
@@ -795,19 +846,8 @@ install_program() {
                 "Nothing was installed."
     done
 
-    # The release's checksum for this one file. SHA256SUMS may list other files, which are not downloaded.
-    want=
-    sum=
-    while read -r sum name || [ -n "$sum" ]; do
-        case $name in
-            "$asset" | "*$asset") want=$sum ;;
-        esac
-        sum=
-    done <"$tmp/SHA256SUMS"
-    case $want in
-        *[!0-9a-f]* | '') want= ;;
-    esac
-    [ "${#want}" -eq 64 ] ||
+    want=$(checksum_of "$asset")
+    [ -n "$want" ] ||
         fail "the SHA256SUMS of release v$version has no checksum for $asset." "Nothing was installed."
     got=$(sha256sum <"$tmp/$asset")
     got=${got%% *}
@@ -816,12 +856,30 @@ install_program() {
             "SHA256SUMS says $want" \
             "the file is    $got" \
             "Nothing was installed. Run this again; if it happens twice, do not use this download."
+}
+
+install_program() {
+    asset="arca-$version-linux-$arch"
+
+    mkdir -p "$bin_dir"
+    # The download lands beside its destination: inside the home, and on the same file system, so the last step is a
+    # rename and a running node keeps the program it started with.
+    tmp=$(mktemp -d "$bin_dir/.arca-install.XXXXXX")
+    download_checked
 
     chmod 0755 "$tmp/$asset"
     is=$("$tmp/$asset" --version </dev/null) ||
         fail "the downloaded program does not start on this machine (\`$asset --version\` failed)." \
             "Nothing was installed."
     mv -f "${tmp:?}/$asset" "${bin:?}"
+    # Whether this machine's root helper is this release's: SHA256SUMS says which file that is. It is only looked at.
+    fc_helper_other=
+    want=$(checksum_of "arca-fc-helper-$version-linux-$arch")
+    if [ -n "$want" ] && [ -f "$fc_helper" ] && [ -r "$fc_helper" ]; then
+        fc_helper_is=$(sha256sum <"$fc_helper")
+        # A newer one is right: the helper is replaced before Arca is.
+        [ "${fc_helper_is%% *}" = "$want" ] || newer "$(fc_helper_version)" "$version" || fc_helper_other=1
+    fi
     cleanup
     # This script's own note of what it put there: --uninstall removes the program only while it is still this file.
     mkdir -p "$note_dir"
@@ -1247,6 +1305,10 @@ report() {
         say "              $templates_command"
     fi
     say "  service   $service_note"
+    if [ -n "$fc_helper_other" ]; then
+        say "  helper    $fc_helper is not this release's. It is root's, and this run left it as it was."
+        say "            To replace it with this release's: sudo sh install.sh --fc-helper --version $version"
+    fi
     # The node says whether it holds the door's port. A port another program took first does not stop the node: it
     # runs without the door and keeps trying.
     door_shut=
@@ -1505,6 +1567,116 @@ uninstall() {
     say "Run the installer again and the node comes back with the same config and the same token."
 }
 
+# ----------------------------------------------------------------------------------------------------------------------
+# 7. --fc-helper: the root helper of Firecracker microVMs, by root, and nothing else.
+# ----------------------------------------------------------------------------------------------------------------------
+
+check_fc_helper() {
+    for program in chown flock; do
+        have "$program" || problem "the program \`$program\` is not on PATH." \
+            "Install it with the machine's package manager, then run this again."
+    done
+    [ "$arch" = x86_64 ] || problem "no release has a root helper for $arch: Arca runs Firecracker on x86_64 only."
+    [ "$uid" = 0 ] || problem "only root may replace the root helper, and this is $user." \
+        "Run: sudo sh install.sh --fc-helper"
+    if ! plain_path "$fc_helper"; then
+        problem "ARCA_INSTALL_FC_HELPER is \"$fc_helper\", which is not a plain absolute path."
+    elif [ ! -d "$fc_helper_dir" ]; then
+        problem "there is no folder $fc_helper_dir for the root helper." \
+            "Make it, as root with mode 0755, or name the helper's path in ARCA_INSTALL_FC_HELPER."
+    elif exists "$fc_helper"; then
+        # A link would be replaced, and the file it leads to left as it was.
+        if [ -L "$fc_helper" ] || [ ! -f "$fc_helper" ]; then
+            problem "$fc_helper is not a plain file." \
+                "Name the helper's own path: sudo ARCA_INSTALL_FC_HELPER=PATH sh install.sh --fc-helper"
+        fi
+    elif fc_helper_found=$(command -v arca-fc-helper); then
+        # A second one would not be the one that is used.
+        problem "on this machine the root helper is $fc_helper_found, not $fc_helper." \
+            "Run: sudo ARCA_INSTALL_FC_HELPER=$fc_helper_found sh install.sh --fc-helper"
+    fi
+    if [ "$uid" = 0 ] && [ -d "$fc_helper_dir" ]; then
+        fc_helper_open=$(open_folder "$fc_helper_dir")
+        # The folder may be a link: what it leads to counts as well.
+        [ -n "$fc_helper_open" ] || fc_helper_open=$(open_folder "$(cd -P "$fc_helper_dir" && pwd -P)")
+        [ -z "$fc_helper_open" ] ||
+            problem "others than root may write $fc_helper_open, so they could put another file in the helper's place." \
+                "If nobody else needs to write there, close it as root: chown root $fc_helper_open; chmod go-w $fc_helper_open"
+    fi
+}
+
+# An older helper is never put over a newer one unless `--version` asked for it.
+check_fc_helper_version() {
+    [ "$version_named" = 0 ] || return 0
+    fc_helper_now=$(fc_helper_version)
+    newer "$fc_helper_now" "$version" || return 0
+    set -- "the root helper $fc_helper is $fc_helper_now, which is newer than $version, the release this script installs." \
+        "An older helper can keep Arca from starting: it refuses /etc/arca/firecracker.json when that has a setting it" \
+        "does not know, such as \`gpuServices\`." \
+        "To install $version all the same: sudo ARCA_INSTALL_FC_HELPER=$fc_helper sh install.sh --fc-helper --version $version"
+    if [ -f "$fc_helper.previous" ]; then
+        set -- "$@" "To go back to the helper before instead, as root: mv -f $fc_helper.previous $fc_helper"
+    fi
+    fail "$@" "Nothing was changed."
+}
+
+install_fc_helper() {
+    # One run at a time, or the second would keep the first one's helper as the one before. The lock is on the folder
+    # itself, so it leaves no file, and it ends with this script.
+    exec 9<"$fc_helper_dir"
+    flock -n 9 || fail "another run is replacing the root helper in $fc_helper_dir." \
+        "Nothing was changed. Run this again when that one has ended."
+    check_fc_helper_version
+    asset="arca-fc-helper-$version-linux-$arch"
+    # In the helper's own folder: the last steps are then renames, and the file gets that folder's SELinux label.
+    tmp=$(mktemp -d "$fc_helper_dir/.arca-install.XXXXXX") ||
+        fail "could not write in $fc_helper_dir." "Nothing was installed."
+    download_checked
+    fc_helper_was=
+    if [ -f "$fc_helper" ]; then
+        fc_helper_was=$(sha256sum <"$fc_helper")
+        fc_helper_was=${fc_helper_was%% *}
+    fi
+
+    # Root's, and not to be written by anyone else, before it runs or takes the helper's name.
+    { chown root:root "$tmp/$asset" && chmod 0755 "$tmp/$asset"; } ||
+        fail "could not make the downloaded helper root's." "Nothing was installed."
+    is=$("$tmp/$asset" --version </dev/null) ||
+        fail "the downloaded helper does not start on this machine (\`$asset --version\` failed)." \
+            "Nothing was installed."
+    # The way back stays what it is when there is nothing to replace.
+    if [ -n "$fc_helper_was" ] && [ "$fc_helper_was" != "$got" ]; then
+        { cat "$fc_helper" >"$tmp/previous" && chown root:root "$tmp/previous" && chmod 0755 "$tmp/previous"; } ||
+            fail "could not keep a copy of $fc_helper." "Nothing was installed."
+        mv -f "${tmp:?}/previous" "${fc_helper:?}.previous"
+    fi
+    mv -f "${tmp:?}/$asset" "${fc_helper:?}"
+    cleanup
+
+    say
+    if [ "$fc_helper_was" = "$got" ]; then
+        say "The root helper $fc_helper is that release's already: $is"
+        return 0
+    fi
+    say "The root helper is installed: $is"
+    say "  $fc_helper (root:root, mode 0755)"
+    if [ -n "$fc_helper_was" ]; then
+        say "  the one before is kept: $fc_helper.previous"
+        say "To go back to it, as root:"
+        say "  mv -f $fc_helper.previous $fc_helper"
+    else
+        say "  there was no helper there before. If the node's config names another path in \"helper\", that one was"
+        say "  not replaced."
+    fi
+    say "Arca starts the helper anew for each command, so nothing needs a restart for it."
+}
+
+refuse_problems() {
+    [ "$problems" -gt 0 ] || return 0
+    printf 'install: nothing was changed. Fix what is listed above, then run this again.\n' >&2
+    exit 1
+}
+
 install_main() {
     # What this script makes is this user's alone, unless it sets a mode itself.
     umask 077
@@ -1517,7 +1689,14 @@ install_main() {
     install_incus=0
     open_flag=0
     group_launch=0
+    fc_flag=0
+    other_flag=
+    fc_helper=${ARCA_INSTALL_FC_HELPER:-/usr/local/sbin/arca-fc-helper}
+    fc_helper_dir=${fc_helper%/*}
     while [ "$#" -gt 0 ]; do
+        case $1 in
+            --uninstall | --enable-changes | --install-incus | --open | --no-door | --door) other_flag=$1 ;;
+        esac
         case $1 in
             --version)
                 [ "$#" -ge 2 ] || fail "--version needs a value, such as --version $ARCA_VERSION"
@@ -1530,6 +1709,7 @@ install_main() {
                 version_named=1
                 ;;
             --uninstall) action=uninstall ;;
+            --fc-helper) fc_flag=1 ;;
             --enable-changes) enable_flag=1 ;;
             --install-incus) install_incus=1 ;;
             --open) open_flag=1 ;;
@@ -1552,6 +1732,11 @@ install_main() {
         esac
         shift
     done
+    if [ "$fc_flag" = 1 ]; then
+        [ -z "$other_flag" ] || fail "--fc-helper goes with --version alone, not with $other_flag. Nothing was changed." \
+            "It installs the root helper and does nothing else. This script does not remove one: as root, rm $fc_helper"
+        action=fc-helper
+    fi
     version=${version#v}
     case $version in
         '' | *[!0-9A-Za-z.+-]*)
@@ -1593,6 +1778,14 @@ install_main() {
         exit 0
     fi
 
+    if [ "$action" = fc-helper ]; then
+        check_machine
+        check_fc_helper
+        refuse_problems
+        install_fc_helper
+        exit 0
+    fi
+
     check_machine
     check_user
     check_runtime_dir
@@ -1610,10 +1803,7 @@ install_main() {
             group_launch=1
         fi
     fi
-    if [ "$problems" -gt 0 ]; then
-        printf 'install: nothing was changed. Fix what is listed above, then run this again.\n' >&2
-        exit 1
-    fi
+    refuse_problems
 
     if exists "$config"; then
         say "Installing Automagik Arca $version for the user $user, with the config that is at $config."

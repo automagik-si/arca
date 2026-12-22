@@ -21,13 +21,17 @@ name: Release
 #   publish  may write, and runs no code of the repository and none of its scripts: git, gh, sha256sum and openssl
 #            from the runner's image, on the lines written in this file. It checks what was handed over (the bundle is
 #            exactly one commit on top of the dev commit used to cut, touching only the files that state the version;
-#            the tag points at it; SHA256SUMS matches the binary and the installer; the installer is the release
-#            commit's own), pushes dev and the tag in one atomic push, and publishes the GitHub release `v<version>`
+#            the tag points at it; SHA256SUMS matches the binary, the root helper and the installer; the installer is
+#            the release commit's own), pushes dev and the tag in one atomic push, and publishes the GitHub release `v<version>`
 #            with
 #              arca-<version>-linux-x86_64   the portable binary for x86_64 (glibc 2.34 or newer)
 #              arca-<version>-linux-aarch64  the portable binary for aarch64 (glibc 2.34 or newer)
+#              arca-fc-helper-<version>-linux-x86_64
+#                                            the root helper of Firecracker microVMs, static. Root installs it, with
+#                                            install.sh --fc-helper; no updater does. There is none for aarch64, where
+#                                            Arca runs no Firecracker
 #              install.sh                    scripts/install.sh as the release commit holds it: it installs this release
-#              SHA256SUMS                    the checksums of those three
+#              SHA256SUMS                    the checksums of those four
 #              SHA256SUMS.sig                the Ed25519 signature of SHA256SUMS by the release signing key, when the
 #                                            release-signing environment holds one (ARCA_RELEASE_SIGNING_KEY); the
 #                                            kernel updater installs only a release whose signature verifies
@@ -49,16 +53,17 @@ name: Release
 #   - in CHANGELOG.md no line is removed or changed; the added lines are the one heading `## <version> (<date>)`,
 #     right under Unreleased and outside any comment, and blank lines and list lines (`- ...`) inside that section,
 #     with no control character and no `<`.
-# Of the release files, this is checked: they are the four expected and nothing else; SHA256SUMS is two lines, the
-# binary's and then install.sh's, both files match it, and it is byte for byte what sha256sum writes (each sum, two
-# spaces, the name). The aarch64 binary comes in its own artifact, which holds that one plain file and nothing else;
-# publish then writes the final SHA256SUMS itself with sha256sum: the x86_64 binary, the aarch64 binary, install.sh.
+# Of the release files, this is checked: they are the five expected (the x86_64 binary, the root helper, install.sh,
+# SHA256SUMS and the release notes) and nothing else; SHA256SUMS is three lines, the binary's, the root helper's and then
+# install.sh's, the three files match it, and it is byte for byte what sha256sum writes (each sum, two spaces, the
+# name). The aarch64 binary comes in its own artifact, which holds that one plain file and nothing else; publish then
+# writes the final SHA256SUMS itself with sha256sum: the x86_64 binary, the aarch64 binary, the root helper, install.sh.
 # install.sh is, byte for byte, scripts/install.sh of the release commit, and its one
 # ARCA_VERSION line names this version. The release fails when any of that is not so.
 # What is not checked: what a list line says (it is a commit's subject, and may hold a link), which number the
-# version is, what the binary is, and what the release notes say. Code that runs in cut can therefore still shape
-# the binary it builds, the words of the changelog lines and the release notes, and which version number the
-# release takes. This design does not stop that.
+# version is, what the binaries and the root helper are, and what the release notes say. Code that runs in cut can
+# therefore still shape the binary and the root helper it builds, the words of the changelog lines and the release
+# notes, and which version number the release takes. This design does not stop that.
 #
 # Nothing is taken when anything before the push fails. When dev has advanced, publish merges the release commit
 # into the current dev tip and pushes dev and the original tag atomically before publishing the built files.
@@ -69,6 +74,12 @@ name: Release
 # When the push landed but the publishing failed, the tag has no release (a draft does not count as one). The next
 # run, by a push or by hand, sees that first: it builds that tag again and publishes it, and takes no new version.
 # Run it again for what came after.
+#
+# One tag it cannot finish: one pushed by this workflow's form from before the root helper, and not published before the
+# change that added the helper landed on dev. That tag's own scripts/release.sh builds no helper, and "Hand over" stops,
+# in this run and in each later one, until the tag is published. The way out is the run that pushed the tag, run again
+# as a whole: a rerun keeps the workflow file of its own commit, finds the tag unpublished, and publishes it with the
+# files that form expects. docs/BUILDING.md has the commands.
 #
 # The workflow's own push starts no run. The release commit and any merge that brings it into dev use the workflow
 # token. The cut's gate runs on the release commit's parent and the release files are built from the release commit.
@@ -165,7 +176,9 @@ jobs:
           set -euo pipefail
           channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           [[ -n "${channel}" ]] || { echo "::error::rust-toolchain.toml names no channel"; exit 1; }
-          rustup toolchain install "${channel}" --profile minimal --component clippy --component rustfmt --no-self-update
+          # The musl target is for the root helper, which is static.
+          rustup toolchain install "${channel}" --profile minimal --component clippy --component rustfmt \
+            --target x86_64-unknown-linux-musl --no-self-update
           cargo --version
 
       - name: The gates the release stands on
@@ -252,7 +265,7 @@ jobs:
         if: steps.plan.outputs.mode != 'none'
         run: scripts/release.sh
 
-      # What the publishing job gets: the four files, and for a new cut the release commit and its tag as a bundle.
+      # What the publishing job gets: the five files, and for a new cut the release commit and its tag as a bundle.
       - name: Hand over
         if: steps.plan.outputs.mode != 'none'
         env:
@@ -260,8 +273,13 @@ jobs:
           VERSION: ${{ steps.cut.outputs.version || steps.plan.outputs.version }}
         run: |
           set -euo pipefail
+          # Only a tag from before releases had the root helper builds none (see "the way out" above).
+          if [[ ! -f "dist/arca-fc-helper-${VERSION}-linux-x86_64" ]]; then
+            echo "::error::v${VERSION} was tagged before releases had the root helper, so this workflow cannot publish it. Run the whole run that pushed the tag again: gh run rerun <its id> (docs/BUILDING.md, \"Releasing\")"
+            exit 1
+          fi
           mkdir handover
-          cp "dist/arca-${VERSION}-linux-x86_64" dist/install.sh dist/SHA256SUMS dist/RELEASE-NOTES.md handover/
+          cp "dist/arca-${VERSION}-linux-x86_64" "dist/arca-fc-helper-${VERSION}-linux-x86_64" dist/install.sh dist/SHA256SUMS dist/RELEASE-NOTES.md handover/
           if [[ "${MODE}" == "cut" ]]; then
             git bundle create -q handover/release.bundle "refs/tags/v${VERSION}" "^HEAD~1"
           fi
@@ -377,12 +395,13 @@ jobs:
           [[ "${MODE}" == "cut" || "${MODE}" == "finish" ]] || stop "not a mode: ${MODE}"
           tag="v${VERSION}"
           asset="arca-${VERSION}-linux-x86_64"
+          helper="arca-fc-helper-${VERSION}-linux-x86_64"
 
           # The installer's path inside a commit. It is read with git, as data, and compared; nothing here starts it.
           INSTALLER="scripts/install.sh"
 
           # Exactly the files expected, each a plain file, and nothing else.
-          expected=$'./RELEASE-NOTES.md\n./SHA256SUMS\n./install.sh\n'"./${asset}"
+          expected=$'./RELEASE-NOTES.md\n./SHA256SUMS\n./install.sh\n'"./${asset}"$'\n'"./${helper}"
           [[ "${MODE}" != "cut" ]] || expected+=$'\n./release.bundle'
           found=$(cd "${HANDOVER}" && find . -mindepth 1 | LC_ALL=C sort)
           [[ "${found}" == "$(LC_ALL=C sort <<< "${expected}")" ]] || stop "the handed-over files are not the expected ones: ${found//$'\n'/ }"
@@ -390,20 +409,23 @@ jobs:
             [[ -f "${HANDOVER}/${file}" && ! -L "${HANDOVER}/${file}" ]] || stop "${file} is not a plain file"
           done <<< "${expected}"
 
-          # SHA256SUMS is two whole lines: the binary's, then the installer's. Each file is the one its line names,
-          # by this job's own reading of the two files, and the file is, byte for byte, what sha256sum writes for
-          # them: each sum, two spaces, the name, a line end. Checkers differ in what else they read as a line (one
-          # space, a tab, a space before the sum), so nothing else is published.
-          [[ "$(wc -l < "${HANDOVER}/SHA256SUMS")" == 2 && -z "$(tail -c 1 "${HANDOVER}/SHA256SUMS")" ]] ||
-            stop "SHA256SUMS does not hold exactly two lines"
-          { read -r sum name; read -r installer_sum installer_name; } < "${HANDOVER}/SHA256SUMS"
+          # SHA256SUMS is three whole lines: the binary's, the root helper's, then the installer's. Each file is the
+          # one its line names, by this job's own reading of the three files, and the file is, byte for byte, what
+          # sha256sum writes for them: each sum, two spaces, the name, a line end. Checkers differ in what else they
+          # read as a line (one space, a tab, a space before the sum), so nothing else is published.
+          [[ "$(wc -l < "${HANDOVER}/SHA256SUMS")" == 3 && -z "$(tail -c 1 "${HANDOVER}/SHA256SUMS")" ]] ||
+            stop "SHA256SUMS does not hold exactly three lines"
+          { read -r sum name; read -r helper_sum helper_name; read -r installer_sum installer_name; } < "${HANDOVER}/SHA256SUMS"
           [[ "${sum}" =~ ^[0-9a-f]{64}$ && "${name}" == "${asset}" ]] || stop "SHA256SUMS does not name ${asset} with a SHA-256 on its first line"
+          [[ "${helper_sum}" =~ ^[0-9a-f]{64}$ && "${helper_name}" == "${helper}" ]] ||
+            stop "SHA256SUMS does not name ${helper} with a SHA-256 on its second line"
           [[ "${installer_sum}" =~ ^[0-9a-f]{64}$ && "${installer_name}" == "install.sh" ]] ||
-            stop "SHA256SUMS does not name install.sh with a SHA-256 on its second line"
-          written=$(cd "${HANDOVER}" && sha256sum -- "${asset}" install.sh)
-          { read -r true_sum _; read -r true_installer_sum _; } <<< "${written}"
-          [[ "${sum}" == "${true_sum}" && "${installer_sum}" == "${true_installer_sum}" ]] || stop "a release file does not match SHA256SUMS"
-          [[ "$(git hash-object --no-filters "${HANDOVER}/SHA256SUMS")" == "$(printf '%s  %s\n%s  install.sh\n' "${true_sum}" "${asset}" "${true_installer_sum}" | git hash-object --stdin)" ]] ||
+            stop "SHA256SUMS does not name install.sh with a SHA-256 on its third line"
+          written=$(cd "${HANDOVER}" && sha256sum -- "${asset}" "${helper}" install.sh)
+          { read -r true_sum _; read -r true_helper_sum _; read -r true_installer_sum _; } <<< "${written}"
+          [[ "${sum}" == "${true_sum}" && "${helper_sum}" == "${true_helper_sum}" && "${installer_sum}" == "${true_installer_sum}" ]] ||
+            stop "a release file does not match SHA256SUMS"
+          [[ "$(git hash-object --no-filters "${HANDOVER}/SHA256SUMS")" == "$(printf '%s  %s\n%s  %s\n%s  install.sh\n' "${true_sum}" "${asset}" "${true_helper_sum}" "${helper}" "${true_installer_sum}" | git hash-object --stdin)" ]] ||
             stop "SHA256SUMS is not written as sha256sum writes it: each sum, two spaces, the name"
           # installer <commit>: the handed-over install.sh is, byte for byte, the installer that commit holds, and
           # that installer's one ARCA_VERSION line names this version: the installer published with a release
@@ -575,7 +597,7 @@ jobs:
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
 
       # The aarch64 binary is read as data like the rest: it must be the one plain file expected. The final SHA256SUMS is
-      # then written here, by sha256sum, over the three files this job holds: it is exactly what sha256sum writes.
+      # then written here, by sha256sum, over the four files this job holds: it is exactly what sha256sum writes.
       - name: Add the aarch64 binary
         if: steps.check.outputs.commit != ''
         run: |
@@ -587,7 +609,7 @@ jobs:
           [[ "$(cd "${ARM}" && find . -mindepth 1)" == "./${asset}" && -f "${ARM}/${asset}" && ! -L "${ARM}/${asset}" ]] ||
             stop "the aarch64 files handed over are not exactly ${asset}, a plain file"
           cp -- "${ARM}/${asset}" "${HANDOVER}/${asset}"
-          (cd "${HANDOVER}" && sha256sum -- "arca-${VERSION}-linux-x86_64" "${asset}" install.sh > SHA256SUMS)
+          (cd "${HANDOVER}" && sha256sum -- "arca-${VERSION}-linux-x86_64" "${asset}" "arca-fc-helper-${VERSION}-linux-x86_64" install.sh > SHA256SUMS)
 
       # The kernel updater installs a release by itself only when SHA256SUMS.sig is an Ed25519 signature of SHA256SUMS
       # by a key its program holds (crates/arca/src/self_update.rs, RELEASE_KEYS). The private key is the
@@ -686,7 +708,7 @@ jobs:
           flags=(--latest)
           [[ "${PRERELEASE}" != "true" ]] || flags=(--prerelease --latest=false)
           cd "${RUNNER_TEMP}/release"
-          files=("arca-${VERSION}-linux-x86_64" "arca-${VERSION}-linux-aarch64" install.sh SHA256SUMS)
+          files=("arca-${VERSION}-linux-x86_64" "arca-${VERSION}-linux-aarch64" "arca-fc-helper-${VERSION}-linux-x86_64" install.sh SHA256SUMS)
           [[ ! -f SHA256SUMS.sig ]] || files+=(SHA256SUMS.sig)
           gh release create "v${VERSION}" "${files[@]}" "${flags[@]}" \
             --repo "${GITHUB_REPOSITORY}" \

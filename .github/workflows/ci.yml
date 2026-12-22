@@ -5,7 +5,7 @@
 # GitHub credential. So the pool's labels are used only by events that people with write access to this repository
 # cause, and never by a pull request a bot opened or pushed to. The one condition that decides it is in the `runners`
 # job below; every other job takes its runner from there, but `portable-aarch64`, which names GitHub's own arm64 runner
-# (our pool is x64) and so never reaches the pool.
+# (our pool is x64), and `fc-helper`, which names the GitHub image the release is built on. Neither reaches the pool.
 # No job names a pool label itself, and there is no `pull_request_target` trigger and none may be added.
 #
 # That condition routes; it does not guard. For a pull request GitHub reads the workflow files of the pull request
@@ -425,11 +425,37 @@ jobs:
           file "${binary}"
           "${binary}" --version | grep -F 'aarch64-unknown-linux-gnu'
 
+  # The root helper, built as the release builds it and checked, and published nowhere: a helper that needs a library, or
+  # cannot be built for the musl target, shows here and not as a release that stops. On GitHub's own runner, whose image
+  # is the one the release is built on.
+  fc-helper:
+    name: static root helper
+    needs: runners
+    if: needs.runners.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The Rust toolchain the repository pins, with the musl target
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          [[ -n "${channel}" ]] || { echo "::error::rust-toolchain.toml names no channel"; exit 1; }
+          rustup toolchain install "${channel}" --profile minimal --target x86_64-unknown-linux-musl --no-self-update
+          cargo --version
+      - name: Build it, and check that it is static and runs
+        run: |
+          set -euo pipefail
+          scripts/build-portable.sh --fc-helper | tee build.log
+          helper=$(sed -n 's/^helper: *//p' build.log)
+          "${helper}" --version | grep -E '^arca-fc-helper [0-9]+\.[0-9]+\.[0-9]+$'
+
   # Thin required aggregator: stays green when path-gating skips irrelevant suites on a pull request, and fails if any
   # upstream job failed or was cancelled (or if `runners` did not succeed).
   ci-result:
     name: ci result
-    needs: [runners, fmt, brand, clippy, test, ui, arca-dsh, portable-aarch64]
+    needs: [runners, fmt, brand, clippy, test, ui, arca-dsh, portable-aarch64, fc-helper]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -442,6 +468,7 @@ jobs:
       RESULT_UI: ${{ needs.ui.result }}
       RESULT_DSH: ${{ needs.arca-dsh.result }}
       RESULT_AARCH64: ${{ needs.portable-aarch64.result }}
+      RESULT_FC_HELPER: ${{ needs.fc-helper.result }}
     steps:
       - name: Summarize and gate
         run: |
@@ -455,7 +482,8 @@ jobs:
             "test:$RESULT_TEST" \
             "ui:$RESULT_UI" \
             "arca-dsh:$RESULT_DSH" \
-            "portable-aarch64:$RESULT_AARCH64"
+            "portable-aarch64:$RESULT_AARCH64" \
+            "fc-helper:$RESULT_FC_HELPER"
           do
             name=${pair%%:*}
             res=${pair#*:}
