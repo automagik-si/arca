@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use crate::queue::QueueBoard;
+
 /// Why a pool cannot sign in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SignInReason {
@@ -47,13 +49,19 @@ fn state(failing: Option<SignInReason>, until_minted: bool) -> SignIn {
     }
 }
 
-/// The board every pool writes its state on and the alerts read. Clones share it.
+/// The board every pool writes its state on and the alerts read. Clones share it. It carries the [`QueueBoard`], since it
+/// already reaches every pool and the ticker.
 #[derive(Debug, Clone, Default)]
-pub struct SignInBoard(Arc<Mutex<BTreeMap<String, SignIn>>>);
+pub struct SignInBoard(Arc<Mutex<BTreeMap<String, SignIn>>>, QueueBoard);
 
 impl SignInBoard {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Which classes have jobs that wait. Clones of this board share it.
+    pub fn queue(&self) -> &QueueBoard {
+        &self.1
     }
 
     /// The pool's last exchange signed in. A failure a mint found stays until a mint works.

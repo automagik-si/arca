@@ -44,6 +44,9 @@ pub struct Receipt {
     /// The branch's commit the change was merged with.
     pub base: String,
     pub source_head: String,
+    /// The base's commit this landing brought in. It is the landed commit's second parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<String>,
     pub merged_tree: String,
     pub patch_sha256: String,
     pub policy_sha256: String,
