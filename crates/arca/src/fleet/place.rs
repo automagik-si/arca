@@ -211,7 +211,8 @@ pub fn explain(request: &Request, view: &[Node<'_>]) -> Explanation {
                 a: i32::from(owner == Some(hb.node_id.as_str())),
                 h: percent(hb.cpu.free_milli, u64::from(hb.cpu.logical) * 1000)
                     .min(percent(hb.mem.free_mib, hb.mem.total_mib)),
-                p: i32::from(hb.mem.psi_some10.min(100)),
+                // The wire carries hundredths of a percent; the score counts whole percent.
+                p: i32::from((hb.mem.psi_some10 / 100).min(100)),
                 d: node.distance as i32,
                 t: request
                     .soft_tags
@@ -290,5 +291,64 @@ mod tests {
                 (heartbeats[1].node_id.as_str(), 0)
             ]
         );
+    }
+
+    #[test]
+    fn pressure_counts_in_whole_percent() {
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let mut hb = super::super::tests::heartbeat(&key);
+        let request = Request {
+            pool: "pool".into(),
+            ..Request::default()
+        };
+        for (wire, percent) in [
+            (0, 0),
+            (99, 0),
+            (100, 1),
+            (2_500, 25),
+            (10_000, 100),
+            (u16::MAX, 100),
+        ] {
+            hb.mem.psi_some10 = wire;
+            let view = [Node {
+                observed: Observed {
+                    heartbeat: &hb,
+                    liveness: Liveness::Fresh,
+                    age: Duration::ZERO,
+                    classes: &[],
+                    overflow: None,
+                },
+                distance: Distance::Local,
+            }];
+            assert_eq!(rank(&request, &view)[0].terms.p, percent, "wire {wire}");
+        }
+    }
+
+    #[test]
+    fn a_node_at_one_percent_beats_one_at_thirty() {
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let heartbeats = [("a", 100), ("b", 3_000)].map(|(id, pressure)| {
+            let mut hb = super::super::tests::heartbeat(&key);
+            hb.node_id = id.repeat(64);
+            hb.mem.psi_some10 = pressure;
+            hb
+        });
+        let view = heartbeats.each_ref().map(|heartbeat| Node {
+            observed: Observed {
+                heartbeat,
+                liveness: Liveness::Fresh,
+                age: Duration::ZERO,
+                classes: &[],
+                overflow: None,
+            },
+            distance: Distance::Local,
+        });
+        let request = Request {
+            pool: "pool".into(),
+            ..Request::default()
+        };
+        let ranked = rank(&request, &view);
+        assert_eq!(ranked[0].node_id, heartbeats[0].node_id);
+        assert!(ranked[0].score > ranked[1].score);
     }
 }

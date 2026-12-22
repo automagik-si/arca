@@ -14,6 +14,18 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - A repeated copy no longer joins two equal files that were one hard-linked file in the first attempt.
 - Install the new `arca-import-ssh-linux` and its manifest with this release.
 
+## 0.156.0 (2026-12-22)
+
+- feat(mvm-engine): compute what a pool may offer in one pure function (#631)
+- fix(fleet): read memory pressure in percent when ranking nodes (#633)
+- feat(git): a copy of a repository gets updates its owner accepts or refuses (#626)
+- feat(alerts): say when ci jobs wait and what holds them (#630)
+
+## 0.155.0 (2026-12-22)
+
+- feat(runners): let the firecracker engine keep running jails (#627)
+- feat(runners): keep a record of each job machine on disk (#628)
+
 ## 0.154.0 (2026-12-22)
 
 - **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
