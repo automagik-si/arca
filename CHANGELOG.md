@@ -4,6 +4,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.152.0 (2026-12-22)
+
 - **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
   been stopped halfway could deliver its days-old copy as the last one, with a new plan and without an error. After a dry run
   Arca even told you to use `--resume`, which did the same. Now:
@@ -34,6 +36,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   - Arca says in its log at start, and `install.sh` after an upgrade, when the helper is not the release's.
   - `arca-fc-helper --version` says which release it is from.
   [Install or update the root helper](docs/RUNNERS.md#install-or-update-the-root-helper) has the details.
+
+- fix(import): copy Docker machines over SSH, and never deliver an old copy (#615)
 
 ## 0.151.0 (2026-12-22)
 

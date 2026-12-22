@@ -9,6 +9,7 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arca_alerts::eval::{RunnerSignInUse, Timed};
 use arca_runners::firecracker::FirecrackerLauncher;
@@ -172,17 +173,31 @@ impl Access for SignerAccess {
     }
 }
 
-/// The node's running pools. [`RunnerPools::stop`], or dropping it, stops them: the kernel keeps it while it serves.
+/// How long the kernel's stop waits for the pools. A listener needs at most nine seconds of it: four for a call under
+/// way, five to close its session.
+pub const STOP_WAIT: Duration = Duration::from_secs(12);
+
+/// The node's running pools. The kernel keeps it while it serves, and ends it with [`RunnerPools::stop`]: dropping it
+/// tells the pools to stop too, but nobody waits for them to close their sessions.
 pub struct RunnerPools {
     stop: tokio::sync::watch::Sender<bool>,
-    thread: std::thread::JoinHandle<()>,
+    /// Closed, with nothing sent, once every pool has stopped.
+    done: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl RunnerPools {
-    /// Stops the pools (each closes its sessions and destroys its machines) and waits for them.
-    pub fn stop(self) {
+    /// Stops the pools and waits for them, `limit` at most: each closes its GitHub sessions first, then destroys the
+    /// machines without a job. `false` when they were not done in time: what is left is cleaned up at the next start.
+    pub async fn stop(self, limit: Duration) -> bool {
         let _ = self.stop.send(true);
-        let _ = self.thread.join();
+        let done = tokio::time::timeout(limit, self.done).await.is_ok();
+        if !done {
+            eprintln!(
+                "arca: runners: the pools did not stop in {} s; the next start cleans up what is left",
+                limit.as_secs_f64()
+            );
+        }
+        done
     }
 }
 
@@ -270,7 +285,8 @@ where
         .build()
         .map_err(|error| format!("the runner pools' runtime could not start: {error}"))?;
     let (keep, stop) = tokio::sync::watch::channel(false);
-    let thread = std::thread::Builder::new()
+    let (running, done) = tokio::sync::oneshot::channel::<()>();
+    std::thread::Builder::new()
         .name("arca-runners".to_string())
         .spawn(move || {
             runtime.block_on(async move {
@@ -289,10 +305,12 @@ where
                 for task in tasks {
                     let _ = task.await;
                 }
+                // Before the runtime goes, which waits for the reads of the machines that still run a job.
+                drop(running);
             });
         })
         .map_err(|error| format!("the runner pools' thread could not start: {error}"))?;
-    Ok(RunnerPools { stop: keep, thread })
+    Ok(RunnerPools { stop: keep, done })
 }
 
 /// The Incus launcher of one pool: a virtual machine per job, cloned from the pool's `image`.
@@ -534,7 +552,7 @@ mod tests {
     use arca_runners::access::RegistrationAccess;
     use arca_runners::fake::{FakeGitHub, FakeLauncher, JobSpec};
     use serde_json::json;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     const TOKEN: &str = "fake-installation-token";
     const LABEL: &str = "acme-4vcpu-ubuntu-2404";
@@ -800,12 +818,20 @@ mod tests {
         );
         // The pool whose launcher could not be made did not start, and did not stop the other.
         assert!(!dir.join("runners/broken").exists());
-        tokio::task::spawn_blocking(move || running.stop())
-            .await
-            .expect("stopped");
+        assert!(running.stop(STOP_WAIT).await, "stopped in time");
         assert!(!github.session_open(LABEL), "its session is closed");
         assert!(launcher.live().is_empty(), "no machine is left");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stop_gives_up_on_pools_that_do_not_end() {
+        let (stop, asked) = tokio::sync::watch::channel(false);
+        let (running, done) = tokio::sync::oneshot::channel::<()>();
+        let pools = RunnerPools { stop, done };
+        assert!(!pools.stop(Duration::from_millis(50)).await);
+        assert!(*asked.borrow(), "they were told to stop");
+        drop(running);
     }
 
     #[test]
