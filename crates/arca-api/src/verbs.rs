@@ -1820,7 +1820,7 @@ static VERBS: [Verb; 133] = [
     },
     Verb {
         name: "os_update_apply",
-        summary: "Stage, retry, reboot into, or roll back an Arca OS A/B update through incus-osd, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before issuing the incus-osd request. Every step requires the owner's passkey.",
+        summary: "Stage, retry, reboot into, or roll back an Arca OS A/B update, or on Arca OS 2 follow another update source, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before asking the OS. Every step requires the owner's passkey.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -5046,6 +5046,9 @@ pub fn summary_os_update(v: &Value) -> String {
     if let Some(baking) = v.pointer("/bake/version").and_then(Value::as_str) {
         line.push_str(&format!(", baking {baking}"));
     }
+    if v["releaseOld"].as_bool() == Some(true) {
+        line.push_str(", the newest release it knows is more than 90 days old");
+    }
     if v["needsOwner"].as_bool() == Some(true) {
         line.push_str(", needs owner attention");
     }
@@ -5546,7 +5549,7 @@ fn os_update_result() -> Value {
         (
             "lastErrorKind",
             true,
-            nullable_enum(&["network", "parse", "signature", "trust", "other"]),
+            nullable_enum(&["network", "parse", "signature", "trust", "space", "other"]),
         ),
         (
             "trust",
@@ -5560,6 +5563,7 @@ fn os_update_result() -> Value {
         ),
         ("availableVersion", true, text()),
         ("updateAvailable", true, nullable(boolean())),
+        ("releaseOld", true, nullable(boolean())),
         ("needsOwner", true, nullable(boolean())),
         (
             "failedVersions",
@@ -5611,8 +5615,8 @@ fn os_update_apply_params() -> Value {
             "step",
             true,
             json!({
-                "description": "The OS update operation to run: stage (fetch, verify, and stage an OS-only update into the inactive slot), reboot (reboot into the staged pendingVersion), rollback (reboot into previousVersion), or retry (clear a failed version and re-check).",
-                "enum": ["stage", "reboot", "rollback", "retry"],
+                "description": "The OS update operation to run: stage (fetch, verify, and stage an OS-only update into the inactive slot), reboot (reboot into the staged pendingVersion), rollback (reboot into previousVersion), retry (clear a failed version and re-check), or follow (on Arca OS 2: take releases from another source or channel).",
+                "enum": ["stage", "reboot", "rollback", "retry", "follow"],
                 "type": "string"
             }),
         ),
@@ -5632,8 +5636,36 @@ fn os_update_apply_params() -> Value {
             "targetVersion",
             false,
             os_version_schema(
-                "The target OS version bound by the proposal (pendingVersion for reboot, previousVersion for rollback, version for retry).",
+                "The target OS version bound by the proposal (pendingVersion for reboot, previousVersion for rollback, version for retry, and the release to install for stage on Arca OS 2).",
             ),
+        ),
+        (
+            "targetDigest",
+            false,
+            json!({
+                "description": "SHA-256 of the signed metadata of the release the proposal binds, on Arca OS 2. Exactly this release is installed.",
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+            }),
+        ),
+        (
+            "source",
+            false,
+            json!({
+                "description": "For follow, on Arca OS 2: the https address releases are served at from now on.",
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+            }),
+        ),
+        (
+            "channel",
+            false,
+            json!({
+                "description": "For follow, on Arca OS 2: the channel to take releases from.",
+                "enum": ["stable", "testing"],
+                "type": "string"
+            }),
         ),
         ("approval", true, approval_schema()),
     ]))
@@ -5644,7 +5676,7 @@ fn os_update_apply_result() -> Value {
         (
             "step",
             true,
-            one_of(&["stage", "reboot", "rollback", "retry"]),
+            one_of(&["stage", "reboot", "rollback", "retry", "follow"]),
         ),
         ("currentVersion", true, nullable(string())),
         ("targetVersion", true, nullable(string())),
@@ -6179,7 +6211,10 @@ pub const KERNEL_FILLED: [(&str, &[&str]); 12] = [
         ],
     ),
     ("snapshot_delete", &["kind", "pool", "source"]),
-    ("os_update_apply", &["currentVersion", "targetVersion"]),
+    (
+        "os_update_apply",
+        &["currentVersion", "targetVersion", "targetDigest"],
+    ),
 ];
 
 /// What a branch says of a field in [`KERNEL_FILLED`].

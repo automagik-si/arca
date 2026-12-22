@@ -79,7 +79,9 @@ pub use lifecycle::{
 #[cfg(feature = "write")]
 pub use migrate::{MOVE_SNAPSHOT_PREFIX, MoveWriter, OpState, PushTarget, Receive, Snapshot};
 #[cfg(feature = "write")]
-pub use os_update::{IncusOsUpdate, NextBootVersion, UnixOsUpdate};
+pub use os_update::{
+    IncusOsUpdate, NamedRelease, NextBootVersion, ReleaseStep, Trouble, UnixOsUpdate,
+};
 pub use read::{IncusError, IncusRead, Target, Unconfirmed, UnixIncus};
 pub use read::{
     OPERATIONS_PATH, RunningOp, SESSION_DESCRIPTIONS, TOKEN_CLASS, operation_names, running_on,

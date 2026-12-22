@@ -5,6 +5,7 @@
 //! The security checks each have a test that fails when the check is taken out: PKCE, the resource, the redirect, the
 //! scope ceiling, refresh rotation and reuse, code reuse, revocation, expiry and the owner's passkey.
 
+use crate::before;
 use crate::common;
 use crate::webauthn;
 
@@ -24,6 +25,7 @@ use arca_api::Scope;
 use arca_mcp::{IssuedTokens, Server, TokenStore, serve_unix};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use before::reads_oauth;
 use common::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -54,6 +56,16 @@ struct Rig {
     kernel: Arc<Mutex<arca::kernel::Kernel>>,
     viewer: String,
     _runtime: Runtime,
+}
+
+/// Whatever a test did, its store is one that the version before reads as well: see `state_before.rs`.
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let store = fs::read(self.state_dir.join(arca::mcp_oauth::STORE_FILE));
+        if let (Ok(store), false) = (store, std::thread::panicking()) {
+            reads_oauth(&store);
+        }
+    }
 }
 
 struct Reply {

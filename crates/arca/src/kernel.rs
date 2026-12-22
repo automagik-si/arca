@@ -276,7 +276,7 @@ impl Kernel {
         }
         let converged = reconciler.converged();
         let retained_entries = retained.entries().map_err(retained_failure)?;
-        store.save_applied(converged, retained_entries)?;
+        store.save_applied_at_start(converged, retained_entries)?;
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
         // Recovery runs off the listener thread. An identical add can arrive first.

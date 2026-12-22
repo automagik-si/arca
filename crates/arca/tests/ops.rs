@@ -31,5 +31,7 @@ mod link;
 mod link_call;
 #[path = "ops/onboard_listeners.rs"]
 mod onboard_listeners;
+#[path = "ops/os_trial.rs"]
+mod os_trial;
 #[path = "ops/pid_file.rs"]
 mod pid_file;

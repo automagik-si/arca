@@ -104,6 +104,9 @@ pub struct NodeConfig<L = LauncherKind> {
     /// install one. Absent, it looks every six hours, for releases only, and installs at any hour.
     #[serde(default)]
     pub update: UpdateConfig,
+    /// Where a machine that runs Arca OS 2 finds a newer OS version. It is staged and booted only when the owner approves.
+    #[serde(default)]
+    pub os_update: OsUpdateConfig,
 }
 
 impl<'de> Deserialize<'de> for NodeConfig {
@@ -141,6 +144,7 @@ impl<'de> Deserialize<'de> for NodeConfig {
             gpu_services: raw.gpu_services,
             console: raw.console,
             update: raw.update,
+            os_update: raw.os_update,
         })
     }
 }
@@ -170,6 +174,29 @@ pub struct UpdateConfig {
     /// absent.
     #[serde(default = "default_update_health_seconds")]
     pub health_seconds: u64,
+}
+
+/// The `osUpdate` key: the OS updates of an Arca OS 2 machine (`crate::os2_update`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct OsUpdateConfig {
+    /// The address releases are served at: the release downloads of Arca OS on GitHub when absent. Another `https` address is
+    /// a mirror; `http` only for a loopback address. The machine takes only a release signed by the key in its own image.
+    pub source: String,
+    /// The channel to follow, `stable` when absent.
+    pub channel: String,
+    /// Seconds between two looks, 600 to 604800. 21600 (six hours) when absent.
+    pub check_every_seconds: u64,
+}
+
+impl Default for OsUpdateConfig {
+    fn default() -> Self {
+        Self {
+            source: "https://github.com/automagik-si/arca-os/releases/download".into(),
+            channel: "stable".into(),
+            check_every_seconds: default_update_seconds(),
+        }
+    }
 }
 
 impl Default for UpdateConfig {
@@ -962,6 +989,26 @@ fn check_update(update: &UpdateConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// The rules of the `osUpdate` key.
+pub(crate) fn check_os_update(update: &OsUpdateConfig) -> Result<(), ConfigError> {
+    if !(600..=604_800).contains(&update.check_every_seconds) {
+        return Err(ConfigError::Update(
+            "osUpdate.checkEverySeconds must be a whole number of seconds from 600 to 604800",
+        ));
+    }
+    if !matches!(update.channel.as_str(), "stable" | "testing") {
+        return Err(ConfigError::Update(
+            "osUpdate.channel must be stable or testing",
+        ));
+    }
+    if !update_source_ok(&update.source) {
+        return Err(ConfigError::Update(
+            "osUpdate.source must be an https address with no trailing slash, or http on a loopback address",
+        ));
+    }
+    Ok(())
+}
+
 /// The rules a parsed config must meet.
 pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
     config
@@ -1065,6 +1112,7 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
         return Err(ConfigError::HostNetworkPath);
     }
     check_update(&config.update)?;
+    check_os_update(&config.os_update)?;
     if let Some(runners) = &config.runners {
         let mut names = std::collections::BTreeSet::new();
         let mut ranges = std::collections::BTreeSet::new();
@@ -3061,6 +3109,26 @@ mod tests {
                 Ok(()),
                 "{good:?} is a loopback canvas origin"
             );
+        }
+    }
+
+    #[test]
+    fn the_os_update_key_follows_the_stable_releases_and_refuses_an_unsafe_source() {
+        let mut config =
+            load(&ConfigFile::new("os-update-default", &plain()).0).expect("the default loads");
+        assert_eq!(config.os_update.channel, "stable");
+        assert!(config.os_update.source.starts_with("https://github.com/"));
+        let fine = config.os_update.clone();
+        for (word, change) in [
+            ("checkEverySeconds", |c| c.check_every_seconds = 599),
+            ("channel", |c| c.channel = "../testing".into()),
+            ("source", |c| c.source = "http://example.com/arca-os".into()),
+        ] as [(&str, fn(&mut OsUpdateConfig)); 3]
+        {
+            config.os_update = fine.clone();
+            change(&mut config.os_update);
+            let refused = check(&config).expect_err(word).to_string();
+            assert!(refused.contains(&format!("osUpdate.{word}")), "{refused}");
         }
     }
 

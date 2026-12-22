@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -262,7 +263,7 @@ fn new_sampler_with_helper_store(
     )
     .with_mode_choice(Arc::clone(&shared))
     .with_native_readers(
-        Arc::new(arca_metrics::sysupdate::Systemd),
+        crate::os2_update::native_source(cfg),
         cfg.state_dir.join("os-update-state.json"),
         PathBuf::from("/dev/disk/by-id"),
     );
@@ -573,6 +574,8 @@ pub struct Ticker<S: TickStore, R: IncusRead = UnixIncus> {
     os_update: Option<OsUpdatePublished>,
     runners: Option<arca_runners::SignInBoard>,
     kernel_update: Option<std::path::PathBuf>,
+    /// Set until the store's held migrations ran: it turns true when the running OS version is confirmed.
+    held_steps: Option<Arc<AtomicBool>>,
 }
 
 impl<S: TickStore, R: IncusRead> Ticker<S, R> {
@@ -593,7 +596,15 @@ impl<S: TickStore, R: IncusRead> Ticker<S, R> {
             os_update: None,
             runners: None,
             kernel_update: None,
+            held_steps: None,
         }
+    }
+
+    /// The same ticker, which runs the migrations its store held back on the first tick after `confirmed` is true. It tries
+    /// once: after a failure the store goes on in its old form, and the next start tries again.
+    pub fn with_held_steps(mut self, confirmed: Arc<AtomicBool>) -> Self {
+        self.held_steps = Some(confirmed);
+        self
     }
 
     /// The same ticker, which reads the kernel updater's last result in the state directory `dir` on each tick for the
@@ -639,6 +650,15 @@ impl<S: TickStore, R: IncusRead> Ticker<S, R> {
     /// and the newest watch sweep, evaluates the alerts, commits the tick to the store, and publishes the alert snapshot, whether
     /// the commit worked or not.
     pub fn tick(&mut self, now_ms: u64) {
+        if let Some(confirmed) = &self.held_steps
+            && confirmed.load(Ordering::SeqCst)
+        {
+            self.held_steps = None;
+            match self.engine.run_held_steps() {
+                Ok(()) => eprintln!("arca: the store is in the form of this version"),
+                Err(error) => eprintln!("arca: the store keeps its earlier form: {error}"),
+            }
+        }
         self.sampler.sample(now_ms);
         self.published
             .publish(self.sampler.history(HISTORY_MINUTES));
@@ -1730,6 +1750,7 @@ pub fn plan_handlers_versioned(
         node,
         versions,
         None,
+        None,
     )
 }
 
@@ -1747,6 +1768,7 @@ pub fn plan_handlers_with_os_update(
     node: Option<Arc<NodeConfig>>,
     versions: Arc<crate::image_version::VersionLookup>,
     os_update_published: Option<OsUpdatePublished>,
+    os2_update: Option<Arc<dyn arca_incus::IncusOsUpdate>>,
 ) -> Vec<(&'static str, Arc<dyn ToolHandler>)> {
     let incus_absent = node.as_ref().is_some_and(|node| node.incus.is_none());
     let rate = Arc::new(ProposalRateLimiter::default());
@@ -1778,12 +1800,12 @@ pub fn plan_handlers_with_os_update(
     let os_update_watch_only = node.as_deref().is_some_and(node_only_looks);
     let os_update_client: Option<Arc<dyn arca_incus::IncusOsUpdate>> = (!os_update_watch_only)
         .then(|| {
-            node.as_ref()
-                .and_then(|node| node.incus.as_ref())
-                .map(|incus| {
-                    Arc::new(arca_incus::UnixOsUpdate::new(incus.socket.clone()))
-                        as Arc<dyn arca_incus::IncusOsUpdate>
-                })
+            os2_update.or_else(|| {
+                let incus = node.as_ref()?.incus.as_ref()?;
+                Some(Arc::new(arca_incus::UnixOsUpdate::new(
+                    incus.socket.clone(),
+                )))
+            })
         })
         .flatten();
     let os_update_flight = crate::os_update::OsUpdateFlight::default();
@@ -2439,11 +2461,12 @@ impl ToolHandler for ActionPropose {
             let Some(client) = &self.os_update else {
                 return Err(substrate_absent(name));
             };
-            crate::os_update::enrich_proposal(
+            crate::os_update::enrich_proposal_of(
                 client.as_ref(),
                 &payload,
                 now,
                 &self.os_update_flight,
+                caller.scope == Scope::Admin && !caller.is_issued(),
             )?
         } else {
             payload

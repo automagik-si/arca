@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex};
 
 use arca_api::Scope;
-use arca_incus::{IncusError, IncusOsUpdate, NextBootVersion};
+use arca_incus::{IncusError, IncusOsUpdate, NamedRelease, NextBootVersion, ReleaseStep};
 use arca_mcp::{CallError, Caller, ToolHandler};
 use arca_metrics::{OsUpdate, UpdateMemory, plain_version, update_state};
 use serde_json::{Value, json};
@@ -32,14 +32,18 @@ fn refused(code: &str, message: impl Into<String>) -> CallError {
 /// socket paths, host IPs, or instance names.
 fn safe_incus_error(error: &IncusError) -> String {
     match error {
-        IncusError::Status { code, .. } => format!("incus-osd answered HTTP {code}"),
-        IncusError::Io(_) => "incus-osd socket I/O failed".to_string(),
-        IncusError::Decode(_) => "incus-osd returned a malformed response".to_string(),
-        IncusError::Timeout => "incus-osd timed out".to_string(),
-        IncusError::TooLarge => "incus-osd response exceeded size limit".to_string(),
-        IncusError::Refused(_) => "incus-osd request was refused locally".to_string(),
+        IncusError::Status { code, .. } => format!("the OS update service answered HTTP {code}"),
+        IncusError::Io(_) => "the OS update service could not be reached".to_string(),
+        IncusError::Decode(_) => "the OS update service returned a malformed response".to_string(),
+        IncusError::Timeout => "the OS update service timed out".to_string(),
+        IncusError::TooLarge => {
+            "the answer of the OS update service exceeded size limit".to_string()
+        }
+        IncusError::Refused(_) => {
+            "the request to the OS update service was refused locally".to_string()
+        }
         IncusError::AppliedUnconfirmed(_) | IncusError::CreatedButUnprepared { .. } => {
-            "incus-osd did not confirm the request".to_string()
+            "the OS update service did not confirm the request".to_string()
         }
     }
 }
@@ -116,13 +120,13 @@ impl OsUpdateFlight {
             }
             return Err(refused(
                 "OsUpdateInProgress",
-                "a previously triggered OS update check or retry is still in flight in incus-osd; wait for it to finish before starting another step",
+                "a previously triggered OS update check or retry is still in flight; wait for it to finish before starting another step",
             ));
         }
         if !is_status_idle_admissible(raw_status) {
             return Err(refused(
                 "OsUpdateInProgress",
-                "incus-osd is not in a settled OS update state (check may be in progress or status is unrecognized); wait for it to finish before starting another step",
+                "the OS is not in a settled OS update state (check may be in progress or status is unrecognized); wait for it to finish before starting another step",
             ));
         }
         Ok(())
@@ -537,7 +541,12 @@ pub fn read_live_with_memory(
     at: u64,
     memory: &mut UpdateMemory,
 ) -> Result<OsUpdate, CallError> {
-    read_live_internal(client, at, memory).map(|read| read.state)
+    read_live_internal(client, at, memory, false).map(|read| read.state)
+}
+
+/// The state in an update document that was just read.
+pub(crate) fn read_document(update: &Value, at: u64) -> Result<OsUpdate, CallError> {
+    live_of(update, || None, at, &mut UpdateMemory::default()).map(|read| read.state)
 }
 
 struct LiveRead {
@@ -547,18 +556,20 @@ struct LiveRead {
 }
 
 /// Internal live read that also returns the raw `state.status` string (for allow-listed settlement checks) and
-/// whether a non-null `bake` object was present in the raw document (never persisted or returned to callers).
+/// whether a non-null `bake` object was present in the raw document (never persisted or returned to callers). Only the
+/// `owner` is told what the OS itself says of its trouble.
 fn read_live_internal(
     client: &dyn IncusOsUpdate,
     at: u64,
     memory: &mut UpdateMemory,
+    owner: bool,
 ) -> Result<LiveRead, CallError> {
     let update = match client.get_update() {
         Ok(doc) => doc,
         Err(IncusError::Status { code: 404, .. }) => {
             return Err(refused(
                 "OsUpdateUnavailable",
-                "this node does not report Arca OS update state (incus-osd answered 404)",
+                "this node does not report Arca OS update state (the OS update service answered 404)",
             ));
         }
         Err(error) => {
@@ -566,15 +577,27 @@ fn read_live_internal(
                 "OsUpdateUnavailable",
                 format!(
                     "could not read live Arca OS update state: {}",
-                    safe_incus_error(&error)
+                    client
+                        .trouble()
+                        .map_or_else(|| safe_incus_error(&error), |trouble| trouble.told(owner))
                 ),
             ));
         }
     };
-    if !validate_update_document(&update) {
+    live_of(&update, || client.get_os().ok(), at, memory)
+}
+
+/// What an update document says, with the OS environment document of `get_os` where it names no running version.
+fn live_of(
+    update: &Value,
+    get_os: impl FnOnce() -> Option<Value>,
+    at: u64,
+    memory: &mut UpdateMemory,
+) -> Result<LiveRead, CallError> {
+    if !validate_update_document(update) {
         return Err(refused(
             "OsUpdateUnavailable",
-            "incus-osd returned an empty or malformed OS update document",
+            "the OS update service returned an empty or malformed OS update document",
         ));
     }
     let raw_status = update
@@ -585,31 +608,47 @@ fn read_live_internal(
         .pointer("/state/health/bake")
         .is_some_and(|v| !v.is_null())
         || update.pointer("/state/bake").is_some_and(|v| !v.is_null());
-    memory.observe_document(&update);
+    memory.observe_document(update);
     let has_health_version = update
         .pointer("/state/health/current_version")
         .and_then(Value::as_str)
         .is_some_and(|v| !v.is_empty());
-    let os = (!has_health_version)
-        .then(|| client.get_os().ok())
-        .flatten();
-    let state = update_state(&update, os.as_ref(), at, memory);
+    let os = (!has_health_version).then(get_os).flatten();
+    let state = update_state(update, os.as_ref(), at, memory);
     if !state.known {
         return Err(refused(
             "OsUpdateUnavailable",
-            "incus-osd returned an unreadable OS update document",
+            "the OS update service returned an unreadable OS update document",
         ));
     }
     if raw_bake_present && state.bake.is_none() {
         return Err(refused(
             "OsUpdateUnavailable",
-            "incus-osd returned an empty or malformed OS bake object",
+            "the OS update service returned an empty or malformed OS bake object",
         ));
     }
     Ok(LiveRead {
         state,
         raw_status,
         raw_bake_present,
+    })
+}
+
+/// The step the owner approves for one named release. A rollback goes back to what is already installed.
+fn release_step(step: &str) -> Option<ReleaseStep> {
+    match step {
+        "stage" => Some(ReleaseStep::Stage),
+        "retry" => Some(ReleaseStep::Retry),
+        "reboot" => Some(ReleaseStep::Reboot),
+        _ => None,
+    }
+}
+
+/// The release the owner read on the card, from arguments [`enrich_proposal`] filled in.
+fn approved_release(args: &Value) -> Option<NamedRelease> {
+    Some(NamedRelease {
+        version: args["targetVersion"].as_str()?.into(),
+        digest: args["targetDigest"].as_str()?.into(),
     })
 }
 
@@ -626,8 +665,19 @@ pub fn prepare_args(args: Value) -> Result<Value, String> {
             if args.get("version").is_some() {
                 return Err("args/version: only retry takes a version".to_string());
             }
-            if args.get("targetVersion").is_some() {
-                return Err("args/targetVersion: stage binds only currentVersion".to_string());
+            if args.get("targetVersion").is_some() != args.get("targetDigest").is_some() {
+                return Err(
+                    "args/targetVersion: stage binds a version only together with its digest"
+                        .to_string(),
+                );
+            }
+        }
+        "follow" => {
+            if args.get("version").is_some() || args.get("targetVersion").is_some() {
+                return Err("args/version: follow takes a source or a channel".to_string());
+            }
+            if args.get("source").is_none() && args.get("channel").is_none() {
+                return Err("args/source: follow requires a source or a channel".to_string());
             }
         }
         "reboot" | "rollback" => {
@@ -661,7 +711,15 @@ pub fn prepare_args(args: Value) -> Result<Value, String> {
                 return Err("args/targetVersion: must match version for retry".to_string());
             }
         }
-        _ => return Err("args/step: expected stage, reboot, rollback or retry".to_string()),
+        _ => {
+            return Err("args/step: expected stage, reboot, rollback, retry or follow".to_string());
+        }
+    }
+    if step != "follow" && (args.get("source").is_some() || args.get("channel").is_some()) {
+        return Err("args/source: only follow takes a source or a channel".to_string());
+    }
+    if release_step(step).is_none() && args.get("targetDigest").is_some() {
+        return Err(format!("args/targetDigest: {step} names no release"));
     }
     Ok(args)
 }
@@ -683,11 +741,15 @@ fn has_staged_update(state: &OsUpdate) -> bool {
 /// 4. `previousVersion` is present, plain, and differs from `currentVersion`.
 /// 5. If `goodVersion` is present, it matches `previousVersion` (confirming `previousVersion` is the blessed
 ///    alternate slot rather than stale history superseded after a failed newer boot).
+///
+/// An OS that names its releases (`by_name`) reports `previousVersion` only while the inactive slot holds exactly that
+/// version, so what failed there earlier does not matter.
 fn check_rollback_eligible<'a>(
     state: &'a OsUpdate,
     raw_bake_present: bool,
     current_version: &str,
     code: &str,
+    by_name: bool,
 ) -> Result<&'a str, CallError> {
     if has_staged_update(state) {
         return Err(refused(
@@ -695,10 +757,11 @@ fn check_rollback_eligible<'a>(
             "cannot roll back: an OS update is currently staged in the inactive slot, so rollback cannot guarantee previousVersion",
         ));
     }
-    if state
-        .failed_versions
-        .as_ref()
-        .is_some_and(|failed| !failed.is_empty())
+    if !by_name
+        && state
+            .failed_versions
+            .as_ref()
+            .is_some_and(|failed| !failed.is_empty())
     {
         return Err(refused(
             code,
@@ -711,10 +774,10 @@ fn check_rollback_eligible<'a>(
             "cannot roll back: an OS health bake is currently active or recording a rollback, so the inactive slot cannot be guaranteed to hold previousVersion",
         ));
     }
-    if state.last_result.as_deref() == Some("rolled_back") {
+    if !by_name && state.last_result.as_deref() == Some("rolled_back") {
         return Err(refused(
             code,
-            "cannot roll back: incus-osd already reports a rolled_back state, so the alternate slot cannot be guaranteed to hold previousVersion",
+            "cannot roll back: the OS already reports a rolled_back state, so the alternate slot cannot be guaranteed to hold previousVersion",
         ));
     }
     let Some(previous) = state
@@ -744,13 +807,25 @@ fn check_rollback_eligible<'a>(
     Ok(previous)
 }
 
-/// Validates preconditions against live incus-osd state and binds `currentVersion` (and `targetVersion` for
-/// `reboot`, `rollback`, `retry`) into the proposal arguments. Any caller-supplied kernel-filled fields are stripped first.
+/// [`enrich_proposal_of`] for a caller who is not known to be the owner.
 pub fn enrich_proposal(
     client: &dyn IncusOsUpdate,
     args: &Value,
     now: u64,
     in_flight: &OsUpdateFlight,
+) -> Result<Value, CallError> {
+    enrich_proposal_of(client, args, now, in_flight, false)
+}
+
+/// Validates preconditions against live incus-osd state and binds `currentVersion` (and `targetVersion` for
+/// `reboot`, `rollback`, `retry`) into the proposal arguments. Any caller-supplied kernel-filled fields are stripped first.
+/// Only the `owner` is told what the OS itself says when it refuses.
+pub(crate) fn enrich_proposal_of(
+    client: &dyn IncusOsUpdate,
+    args: &Value,
+    now: u64,
+    in_flight: &OsUpdateFlight,
+    owner: bool,
 ) -> Result<Value, CallError> {
     let mut payload = args.clone();
     let Some(object) = payload.as_object_mut() else {
@@ -758,15 +833,19 @@ pub fn enrich_proposal(
     };
     object.remove("currentVersion");
     object.remove("targetVersion");
+    object.remove("targetDigest");
 
     let step = object
         .get("step")
         .and_then(Value::as_str)
         .ok_or_else(|| CallError::Invalid("args/step: step is required".to_string()))?
         .to_string();
-    if !matches!(step.as_str(), "stage" | "reboot" | "rollback" | "retry") {
+    if !matches!(
+        step.as_str(),
+        "stage" | "reboot" | "rollback" | "retry" | "follow"
+    ) {
         return Err(CallError::Invalid(
-            "args/step: expected stage, reboot, rollback or retry".to_string(),
+            "args/step: expected stage, reboot, rollback, retry or follow".to_string(),
         ));
     }
     let retry_version = match step.as_str() {
@@ -801,7 +880,7 @@ pub fn enrich_proposal(
         state,
         raw_status,
         raw_bake_present,
-    } = read_live_internal(client, now, &mut memory)?;
+    } = read_live_internal(client, now, &mut memory, owner)?;
     in_flight.ensure_idle(raw_status.as_deref(), &state)?;
 
     let Some(current_version) = state.version.as_deref() else {
@@ -813,7 +892,7 @@ pub fn enrich_proposal(
     if plain_version(current_version).is_none() {
         return Err(refused(
             "OsUpdateUnavailable",
-            "incus-osd reported a non-plain running OS version",
+            "the OS reported a non-plain running OS version",
         ));
     }
     object.insert("currentVersion".to_string(), json!(current_version));
@@ -858,6 +937,7 @@ pub fn enrich_proposal(
                 raw_bake_present,
                 current_version,
                 "OsUpdatePreconditionFailed",
+                client.release(ReleaseStep::Reboot, None).is_some(),
             )?;
             object.insert("targetVersion".to_string(), json!(previous));
         }
@@ -877,7 +957,28 @@ pub fn enrich_proposal(
             }
             object.insert("targetVersion".to_string(), json!(version));
         }
+        "follow" => {
+            if client.release(ReleaseStep::Reboot, None).is_none() {
+                return Err(refused(
+                    "OsUpdatePreconditionFailed",
+                    "cannot propose follow: this node's OS configures its own update source",
+                ));
+            }
+        }
         _ => unreachable!(),
+    }
+    // Where the OS names its releases, the owner approves one of them and reads which.
+    if let Some(release) =
+        release_step(&step).and_then(|step| client.release(step, retry_version.as_deref()))
+    {
+        let release = release.map_err(|trouble| {
+            refused(
+                "OsUpdatePreconditionFailed",
+                format!("cannot propose {step}: {}", trouble.told(owner)),
+            )
+        })?;
+        object.insert("targetVersion".to_string(), json!(release.version));
+        object.insert("targetDigest".to_string(), json!(release.digest));
     }
 
     Ok(payload)
@@ -888,7 +989,16 @@ pub fn summary(args: &Value) -> String {
     let step = args["step"].as_str().unwrap_or_default();
     let current = args["currentVersion"].as_str().unwrap_or("unknown");
     let target = args["targetVersion"].as_str().unwrap_or("unknown");
+    if approved_release(args).is_some() && step != "reboot" {
+        let again = if step == "retry" {
+            ", which failed on it before"
+        } else {
+            ""
+        };
+        return format!("Stage Arca OS {target} on this node (running {current}){again}");
+    }
     match step {
+        "follow" => "Take Arca OS updates of this node from another place".to_string(),
         "stage" => {
             format!("Check for and stage an Arca OS update on this node (running {current})")
         }
@@ -910,49 +1020,102 @@ pub fn details(args: &Value) -> Vec<(String, String)> {
     let step = args["step"].as_str().unwrap_or_default();
     let current = args["currentVersion"].as_str().unwrap_or("unknown");
     let target = args["targetVersion"].as_str();
+    let named = approved_release(args);
     let mut rows = vec![
         ("Step".to_string(), step.to_string()),
         ("Current OS version".to_string(), current.to_string()),
     ];
     match (step, target) {
+        ("stage", Some(ver)) => rows.push(("New OS version".to_string(), ver.to_string())),
         ("reboot", Some(ver)) => rows.push(("Staged OS version".to_string(), ver.to_string())),
         ("rollback", Some(ver)) => rows.push(("Rollback OS version".to_string(), ver.to_string())),
         ("retry", Some(ver)) => rows.push(("Retry OS version".to_string(), ver.to_string())),
         _ => {}
     }
+    if let Some(release) = &named {
+        rows.push((
+            "Release digest (SHA-256)".to_string(),
+            release.digest.clone(),
+        ));
+        rows.extend(named_effects(step));
+        return rows;
+    }
+    for (label, key) in [("New source", "source"), ("New channel", "channel")] {
+        if let Some(value) = args[key].as_str() {
+            rows.push((label.to_string(), value.to_string()));
+        }
+    }
     let effect = match step {
+        "follow" => {
+            "This node looks for Arca OS releases there from now on. It still installs only a release signed by a key in its own image, and each one only after your approval. Nothing is installed now."
+        }
         "stage" => {
-            "Asks incus-osd to check for an OS-only update, verify its signature, and stage it into the inactive A/B slot. Depending on the node's incus-osd update policy, incus-osd may reboot automatically immediately after staging (when auto_updates_off and auto_reboot are enabled) or during its configured restart window, without a separate reboot approval."
+            "Asks the OS to check for an OS-only update, verify its signature, and stage it into the inactive A/B slot. Depending on the node's OS update policy, the OS may reboot automatically immediately after staging (when auto_updates_off and auto_reboot are enabled) or during its configured restart window, without a separate reboot approval."
         }
         "reboot" => {
-            "Reboots this node immediately into the staged OS version (next_boot_version: newest). Running instances will stop during the reboot; incus-osd health-bakes the new slot and rolls back automatically if it fails."
+            "Reboots this node immediately into the staged OS version (next_boot_version: newest). Running instances will stop during the reboot; the OS health-bakes the new slot and rolls back automatically if it fails."
         }
         "rollback" => {
-            "Reboots this node immediately into the previous OS version (next_boot_version: oldest). Running instances will stop during the reboot."
+            "Reboots this node immediately into the previous OS version. Every VM, microVM and container on it stops at each restart. If the previous version does not start healthy, the node can restart several more times before it returns to the running one."
         }
         "retry" => {
-            "Clears the failed marker for this OS version in incus-osd and triggers an update check. Depending on the node's incus-osd update policy, if an update is installed incus-osd may reboot automatically immediately or during its configured restart window, without a separate reboot approval."
+            "Clears the failed marker for this OS version and triggers an update check. Depending on the node's OS update policy, if an update is installed the OS may reboot automatically immediately or during its configured restart window, without a separate reboot approval."
         }
-        _ => "Runs an Arca OS update operation through incus-osd.",
+        _ => "Runs an Arca OS update operation.",
     };
     rows.push(("Effect".to_string(), effect.to_string()));
     rows
 }
 
+/// What a step with a named release does, in rows short enough for the card.
+fn named_effects(step: &str) -> Vec<(String, String)> {
+    let row = |label: &str, text: &str| (label.to_string(), text.to_string());
+    if step != "reboot" {
+        return vec![row(
+            "Effect",
+            "Downloads exactly this release, checks its signature and digests, and writes it to the inactive slot. Nothing restarts. The version does not start before you approve the restart, not even when the machine restarts for another reason.",
+        )];
+    }
+    vec![
+        row(
+            "Effect",
+            "Restarts this node now into exactly this version. Every microVM, VM and container on it stops at each restart.",
+        ),
+        row(
+            "If it fails",
+            "The version has three tries. It is kept only if Arca answers and the network and Arca Link work as they do now. Otherwise the running version starts again: four restarts in all, which can take an hour.",
+        ),
+        row(
+            "Before you approve",
+            "Keep the machines this node is linked to switched on. If none of them connects, the new version counts as failed.",
+        ),
+    ]
+}
+
 /// Operator-facing undo explanation for an `os_update_apply` approval card.
 pub fn undo_words_for(args: &Value) -> &'static str {
+    let named = approved_release(args).is_some();
     match args["step"].as_str() {
+        Some("stage" | "retry") if named => {
+            "Nothing changes until you approve the restart. Another release can take the place of this one before that."
+        }
+        Some("reboot") if named => {
+            "If the new version fails its trial, the running one starts again by itself. Once it is confirmed, ask your assistant to propose an OS rollback to return to the version that runs now."
+        }
+        Some("follow") => {
+            "Ask your assistant to propose the earlier source and channel. Installed versions do not change."
+        }
         Some("reboot") => {
-            "If the new OS fails its health bake, incus-osd rolls back automatically. Otherwise ask your assistant to propose an OS rollback to boot back into the previous version."
+            "If the new OS fails its health bake, the OS rolls back automatically. Otherwise ask your assistant to propose an OS rollback to boot back into the previous version."
         }
         Some("rollback") => {
             "To return to the newer version after rolling back, ask your assistant to propose an OS update stage and reboot once the host is back."
         }
         Some("retry") => {
-            "Clearing the failed marker lets incus-osd check that version again. Depending on the node's update policy, incus-osd may reboot automatically immediately or during its configured restart window; if the new OS fails its health bake, incus-osd rolls back automatically."
+            "Clearing the failed marker lets the OS check that version again. Depending on the node's update policy, the OS may reboot automatically immediately or during its configured restart window; if the new OS fails its health bake, the OS rolls back automatically."
         }
         _ => {
-            "Staging writes into the inactive slot. Depending on the node's update policy, incus-osd may reboot automatically immediately or during its configured restart window; if the new OS fails its health bake, incus-osd rolls back automatically."
+            "Staging writes into the inactive slot. Depending on the node's update policy, the OS may reboot automatically immediately or during its configured restart window; if the new OS fails its health bake, the OS rolls back automatically."
         }
     }
 }
@@ -963,6 +1126,7 @@ fn verify_no_drift(
     approved: &Value,
     live: &OsUpdate,
     raw_bake_present: bool,
+    by_name: bool,
 ) -> Result<(), CallError> {
     let approved_current = approved["currentVersion"].as_str().unwrap_or_default();
     if live.version.as_deref() != Some(approved_current) {
@@ -1006,6 +1170,7 @@ fn verify_no_drift(
                 raw_bake_present,
                 approved_current,
                 "OsUpdateDrifted",
+                by_name,
             )?;
             if eligible_previous != approved_target {
                 return Err(refused(
@@ -1032,8 +1197,9 @@ fn verify_no_drift(
             }
             Ok(())
         }
+        "follow" => Ok(()),
         _ => Err(CallError::Invalid(
-            "args/step: expected stage, reboot, rollback or retry".to_string(),
+            "args/step: expected stage, reboot, rollback, retry or follow".to_string(),
         )),
     }
 }
@@ -1107,9 +1273,28 @@ impl ToolHandler for OsUpdateApply {
             state: live,
             raw_status,
             raw_bake_present,
-        } = read_live_internal(client.as_ref(), now, &mut memory)?;
+        } = read_live_internal(client.as_ref(), now, &mut memory, true)?;
         self.in_flight.ensure_idle(raw_status.as_deref(), &live)?;
-        verify_no_drift(step, &prepared, &live, raw_bake_present)?;
+        // Without a name in the approval, an OS that names its releases runs nothing.
+        let staged = client.release(ReleaseStep::Reboot, None);
+        let by_name = staged.is_some();
+        verify_no_drift(step, &prepared, &live, raw_bake_present, by_name)?;
+        let release = approved_release(&prepared);
+        if by_name && release_step(step).is_some() && release.is_none() {
+            return Err(refused(
+                "OsUpdateDrifted",
+                "this approval names no release; propose it again",
+            ));
+        }
+        if step == "reboot"
+            && let Some(staged) = &staged
+            && staged.as_ref().ok() != release.as_ref()
+        {
+            return Err(refused(
+                "OsUpdateDrifted",
+                "the staged release is not the approved one; propose it again",
+            ));
+        }
 
         {
             let mut kernel = lock(&self.kernel)?;
@@ -1124,7 +1309,7 @@ impl ToolHandler for OsUpdateApply {
         let current_version = prepared["currentVersion"].as_str().map(str::to_string);
         let approved_target = prepared["targetVersion"].as_str().map(str::to_string);
         let pre_check_at = live.last_check_at;
-        let is_async_check = matches!(step, "stage" | "retry");
+        let is_async_check = matches!(step, "stage" | "retry" | "follow");
         if is_async_check {
             // Reserve the in-flight slot using the clock reading immediately BEFORE issuing the POST
             // (after the live GET and grant consumption) so an unrelated check completing in that interval
@@ -1133,6 +1318,10 @@ impl ToolHandler for OsUpdateApply {
         }
 
         let post_result = match step {
+            "follow" => client.follow(prepared["source"].as_str(), prepared["channel"].as_str()),
+            _ if let (Some(step), Some(release)) = (release_step(step), &release) => {
+                client.apply(step, release)
+            }
             "stage" => client.check_os_only(),
             "retry" => client.retry_version(approved_target.as_deref().unwrap_or_default()),
             "reboot" => client.reboot(NextBootVersion::Newest),
@@ -1143,19 +1332,23 @@ impl ToolHandler for OsUpdateApply {
             if is_async_check && is_deterministic_not_queued(&error) {
                 self.in_flight.clear();
             }
+            let words = match &error {
+                // The update step of Arca OS 2 answers in fixed sentences that say what to do.
+                IncusError::Refused(words) if by_name => words.clone(),
+                error => safe_incus_error(error),
+            };
             return Err(refused(
                 "OsUpdateFailed",
                 format!(
-                    "the approval was used, and incus-osd did not complete {step}: {}. Propose again once the host is ready",
-                    safe_incus_error(&error)
+                    "the approval was used, and the OS did not complete {step}: {words}. Propose again once the host is ready"
                 ),
             ));
         }
 
         match step {
-            "stage" | "retry" => {
+            "stage" | "retry" | "follow" => {
                 let refreshed =
-                    read_live_internal(client.as_ref(), (self.clock)(), &mut memory).ok();
+                    read_live_internal(client.as_ref(), (self.clock)(), &mut memory, true).ok();
                 if let Some(read) = &refreshed {
                     self.in_flight
                         .clear_if_settled(read.raw_status.as_deref(), &read.state);
@@ -1164,7 +1357,7 @@ impl ToolHandler for OsUpdateApply {
                     }
                 }
                 let final_state = refreshed.map(|read| read.state).unwrap_or(live);
-                let target_version = if step == "retry" {
+                let target_version = if approved_target.is_some() {
                     approved_target
                 } else {
                     final_state
@@ -1172,7 +1365,15 @@ impl ToolHandler for OsUpdateApply {
                         .clone()
                         .or_else(|| final_state.available_version.clone())
                 };
-                let message = if step == "stage" {
+                let message = if step == "follow" {
+                    "This node now takes Arca OS releases from the approved place and is looking there"
+                        .to_string()
+                } else if let Some(release) = &release {
+                    format!(
+                        "Arca OS {} is being downloaded and staged. Read os_update until pendingVersion names it",
+                        release.version
+                    )
+                } else if step == "stage" {
                     match (&final_state.needs_reboot, &final_state.pending_version) {
                         (Some(true), Some(pending)) => format!(
                             "OS update {pending} is staged and waiting for reboot (running {})",
@@ -1643,9 +1844,14 @@ mod tests {
         state.version = Some("202611010000".to_string());
         state.previous_version = Some("202610150000".to_string());
         state.good_version = Some("202610150000".to_string());
-        let err =
-            check_rollback_eligible(&state, true, "202611010000", "OsUpdatePreconditionFailed")
-                .expect_err("raw_bake_present must refuse rollback");
+        let err = check_rollback_eligible(
+            &state,
+            true,
+            "202611010000",
+            "OsUpdatePreconditionFailed",
+            false,
+        )
+        .expect_err("raw_bake_present must refuse rollback");
         assert!(matches!(
             err,
             CallError::Refused { code, .. } if code == "OsUpdatePreconditionFailed"
