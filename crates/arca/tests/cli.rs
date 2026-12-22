@@ -3837,3 +3837,125 @@ fn raw_import_pull_resumes_and_cleans_up_checksum_failures() {
     assert_eq!(fs::read(&output).unwrap(), b"other writer");
     assert!(!part.exists());
 }
+
+/// A node with one Firecracker runner pool, and the folder its pools keep their state in, which is not there yet.
+fn runner_node(scratch: &Scratch) -> (PathBuf, PathBuf) {
+    let mut node = config(scratch, &scratch.at("incus.sock"));
+    node["runners"] = json!({"pools": [{
+        "name": "acme", "binding": "gh-acme",
+        "budget": {"cpu": 2, "memory": "2GiB"},
+        "classes": [{"labels": ["acme"], "cpu": 2, "memory": "2GiB", "max": 1}],
+        "launcher": "firecracker",
+        "firecracker": {"kernel": "vmlinux", "rootfs": "root.ext4", "subnet": "10.217.0.0/24"}
+    }]});
+    (
+        write_config(scratch, "node.json", &node),
+        scratch.at("state").join("runners"),
+    )
+}
+
+fn runners(config: &Path, words: &[&str]) -> Output {
+    arca()
+        .arg("runners")
+        .args(words)
+        .arg("--config")
+        .arg(config)
+        .output()
+        .expect("run the binary")
+}
+
+/// The object a `runners` action prints.
+fn runners_said(config: &Path, words: &[&str]) -> Value {
+    let out = runners(config, words);
+    assert!(out.status.success(), "{words:?}: {}", stderr_text(&out));
+    serde_json::from_slice(&out.stdout).expect("one JSON object")
+}
+
+#[test]
+fn drain_marks_and_resume_clears() {
+    let scratch = Scratch::new("runners-drain");
+    let (config, folder) = runner_node(&scratch);
+    let empty = |draining: bool| json!({"draining": draining, "machines": {}, "left": 0});
+    assert_eq!(runners_said(&config, &["status"]), empty(false));
+    assert!(!folder.exists(), "status makes no folder");
+    for _ in 0..2 {
+        assert_eq!(runners_said(&config, &["drain"]), empty(true));
+        assert_eq!(mode_of(&folder), 0o700);
+        assert!(folder.join("drain").is_file());
+        assert_eq!(runners_said(&config, &["status"]), empty(true));
+    }
+    for _ in 0..2 {
+        assert_eq!(runners_said(&config, &["resume"]), empty(false));
+        assert!(!folder.join("drain").exists());
+    }
+}
+
+#[test]
+fn status_counts_the_machines_of_each_pool() {
+    let scratch = Scratch::new("runners-status");
+    let (config, folder) = runner_node(&scratch);
+    for (pool, names) in [("acme", &["one", "two"][..]), ("other", &["three"])] {
+        let machines = folder.join(pool).join("machines");
+        fs::create_dir_all(&machines).unwrap();
+        for name in names {
+            fs::write(machines.join(format!("{name}.json")), "{}").unwrap();
+        }
+    }
+    fs::create_dir_all(folder.join("idle")).unwrap();
+    assert_eq!(
+        runners_said(&config, &["status"]),
+        json!({"draining": false, "machines": {"acme": 2, "idle": 0, "other": 1}, "left": 3})
+    );
+}
+
+#[test]
+fn a_node_without_pools_is_refused() {
+    let scratch = Scratch::new("runners-none");
+    let node = write_config(
+        &scratch,
+        "node.json",
+        &config(&scratch, &scratch.at("incus.sock")),
+    );
+    for words in [
+        &["status"][..],
+        &["drain"],
+        &["drain", "--wait"],
+        &["resume"],
+    ] {
+        let out = runners(&node, words);
+        assert_eq!(out.status.code(), Some(2), "{words:?}");
+        assert!(out.stdout.is_empty(), "{words:?} prints nothing on stdout");
+        assert_eq!(stderr_text(&out), "arca: this node has no runner pools\n");
+    }
+    assert!(!scratch.at("state").join("runners").exists());
+}
+
+#[test]
+fn a_runners_action_or_flag_that_is_not_known_is_refused_with_the_usage() {
+    let status = "  arca runners status [--config <file>] (whether this host takes new CI jobs, and the job machines left in Firecracker pools)";
+    let drain = "  arca runners drain [--wait] [--config <file>] (take no new CI jobs; --wait ends when no Firecracker job machine is left)";
+    let resume = "  arca runners resume [--config <file>] (take CI jobs again)";
+    let all = format!("usage:\n{status}\n{drain}\n{resume}\n");
+    let cases: [(&[&str], String); 3] = [
+        (
+            &["runners", "stop"],
+            format!(
+                "arca: that is not a runners action: it is one of status, drain, resume\n{all}"
+            ),
+        ),
+        (
+            &["runners"],
+            format!("arca: a runners action is missing: it is one of status, drain, resume\n{all}"),
+        ),
+        (
+            &["runners", "status", "--wait"],
+            format!("arca: unknown flag --wait\nusage:\n{status}\n"),
+        ),
+    ];
+    for (args, want) in cases {
+        let out = arca().args(args).output().expect("run the binary");
+        assert_eq!(out.status.code(), Some(2), "{args:?} is a usage error");
+        assert!(out.stdout.is_empty(), "{args:?} prints nothing on stdout");
+        assert_eq!(stderr_text(&out), want, "{args:?}");
+    }
+}
