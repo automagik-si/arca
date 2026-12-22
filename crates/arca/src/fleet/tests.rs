@@ -442,7 +442,7 @@ fn realistic_inventory_fits_heartbeat_and_places_on_eighth_pool() {
     );
     assert_eq!(ranked.len(), 1);
     assert_eq!(ranked[0].node_id, hb.node_id);
-    assert_eq!(ranked[0].score, 40);
+    assert_eq!(ranked[0].score, 120);
 }
 
 #[test]
@@ -488,48 +488,48 @@ fn placement_golden_terms_scores_and_ties() {
         [
             (
                 "d",
-                840,
+                920,
                 Terms {
                     w: 2,
                     a: 0,
                     h: 60,
-                    p: 40,
+                    p: 0,
                     d: 1,
                     t: 2
                 }
             ),
             (
                 "c",
-                590,
+                670,
                 Terms {
                     w: 1,
                     a: 1,
                     h: 60,
-                    p: 40,
+                    p: 0,
                     d: 2,
                     t: 2
                 }
             ),
             (
                 "a",
-                140,
+                220,
                 Terms {
                     w: 0,
                     a: 0,
                     h: 60,
-                    p: 40,
+                    p: 0,
                     d: 0,
                     t: 2
                 }
             ),
             (
                 "b",
-                140,
+                220,
                 Terms {
                     w: 0,
                     a: 0,
                     h: 60,
-                    p: 40,
+                    p: 0,
                     d: 0,
                     t: 2
                 }
