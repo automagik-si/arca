@@ -76,7 +76,7 @@ fn max_age(id: RuleId) -> u64 {
         RuleId::UpdateFailed => OSD_MAX_AGE_MS,
         RuleId::SmartWarning => SMART_MAX_AGE_MS,
         RuleId::HostNetwork => HOST_NETWORK_MAX_AGE_MS,
-        RuleId::RunnerSignIn => arca_alerts::eval::RUNNER_SIGNIN_MAX_AGE_MS,
+        RuleId::RunnerSignIn | RuleId::RunnerQueue => arca_alerts::eval::RUNNER_SIGNIN_MAX_AGE_MS,
         RuleId::KernelUpdateFailed => arca_alerts::eval::KERNEL_UPDATE_MAX_AGE_MS,
     }
 }
@@ -202,6 +202,20 @@ fn reading_of(id: RuleId, value: f64, at: u64) -> Inputs {
                 },
             });
         }
+        RuleId::RunnerQueue => {
+            inputs.runner_queue = Some(Timed {
+                at,
+                value: if value > 0.0 {
+                    vec![arca_alerts::eval::RunnerQueueUse {
+                        pool: "acme".to_string(),
+                        class: "small".to_string(),
+                        limit: "budget-cpu".to_string(),
+                    }]
+                } else {
+                    Vec::new()
+                },
+            });
+        }
     }
     inputs
 }
@@ -220,7 +234,7 @@ struct Case {
     low: f64,
 }
 
-const CASES: [Case; 13] = [
+const CASES: [Case; 14] = [
     Case {
         id: RuleId::DiskPoolFull,
         high: 95.0,
@@ -299,15 +313,21 @@ const CASES: [Case; 13] = [
         band: None,
         low: 0.0,
     },
+    Case {
+        id: RuleId::RunnerQueue,
+        high: 1.0,
+        band: None,
+        low: 0.0,
+    },
 ];
 
 /// Whether a case's rule uses the default 60 s fire window. The GPU VRAM rule holds for five minutes, so the default-timing
 /// tests skip it and the GPU tests below drive its own clock. A rule whose alert ends by its subject leaving the reading
-/// (`gpu-gone`, `host-network-drift`) has no clearing window to hold, so it is skipped too.
+/// (`gpu-gone`, `host-network-drift`, `runner-queue`) has no clearing window to hold, so it is skipped too.
 fn default_timing(id: RuleId) -> bool {
     !matches!(
         id,
-        RuleId::GpuVramHigh | RuleId::GpuGone | RuleId::HostNetwork
+        RuleId::GpuVramHigh | RuleId::GpuGone | RuleId::HostNetwork | RuleId::RunnerQueue
     )
 }
 
@@ -2483,6 +2503,72 @@ mod gpu_alerts {
             Some(UnknownReason::Missing),
             "a card the tool cannot measure is unknown, never a zero that never fires"
         );
+    }
+}
+
+mod runner_queue_alerts {
+    use super::*;
+
+    #[test]
+    fn a_waiting_class_fires_after_15_s_and_resolves_when_its_row_is_gone() {
+        let rules = Rules::default();
+        let mut eval = Evaluator::default();
+        let case = CASES
+            .iter()
+            .find(|case| case.id == RuleId::RunnerQueue)
+            .expect("runner-queue has a case");
+        for t in [0, 5_000, 10_000] {
+            assert!(
+                eval.step(&rules, &reading_of(case.id, case.high, T0 + t), T0 + t)
+                    .is_empty()
+            );
+        }
+        let fired = eval.step(
+            &rules,
+            &reading_of(case.id, case.high, T0 + 15_000),
+            T0 + 15_000,
+        );
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].rule, "runner-queue");
+        assert_eq!(fired[0].severity, "warning");
+        assert_eq!(fired[0].value, Some(1.0));
+        assert_eq!(fired[0].threshold, Some(0.0));
+        assert_eq!(
+            fired[0].labels,
+            BTreeMap::from(
+                [
+                    ("pool", "acme"),
+                    ("class", "small"),
+                    ("limit", "budget-cpu")
+                ]
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+            )
+        );
+
+        // A stale or missing board is unknown, never a resolve.
+        for (inputs, at, reason) in [
+            (
+                stale_of(case.id, case.low, T0 + 40_000),
+                T0 + 40_000,
+                UnknownReason::Stale,
+            ),
+            (Inputs::default(), T0 + 45_000, UnknownReason::Missing),
+        ] {
+            assert!(eval.step(&rules, &inputs, at).is_empty());
+            assert_eq!(unknown_of(&eval, case.id), Some(reason));
+            assert_eq!(eval.firing().len(), 1);
+        }
+
+        // No job of the class waits: the fresh reading has no row, and the alert resolves once.
+        let resolved = eval.step(
+            &rules,
+            &reading_of(case.id, case.low, T0 + 50_000),
+            T0 + 50_000,
+        );
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].state, EventState::Resolved);
+        assert_eq!(resolved[0].reason, Some(ResolveReason::SubjectGone));
+        assert!(eval.firing().is_empty());
     }
 }
 

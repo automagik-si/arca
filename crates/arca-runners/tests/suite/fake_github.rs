@@ -9,7 +9,7 @@ use arca_runners::access::{AccessError, RegistrationAccess};
 use arca_runners::config::PoolConfig;
 use arca_runners::fake::{FakeGitHub, FakeLauncher, JobSpec};
 use arca_runners::record::Recorder;
-use arca_runners::scaleset::{Http, ScaleSetClient};
+use arca_runners::scaleset::{Auth, Http, Message, ScaleSetClient, Session};
 use arca_runners::signin::SignInReason;
 use arca_runners::{Access, ActionsConnection, JobRef, MintRequest, Minted};
 use arca_runners::{Pool, Secret, SignInBoard, Timing};
@@ -322,6 +322,8 @@ async fn the_budget_caps_the_machines_and_the_queue_drains() {
     .await;
     assert!(rig.launcher.peak() <= 2, "peak {}", rig.launcher.peak());
     assert_eq!(rig.launcher.created().len(), 6);
+    // Nor did GitHub ever hand the set more than the two jobs it had room for.
+    assert_eq!(rig.github.peak_held(), 2);
     // The capacity GitHub was told never passed what the budget holds.
     assert!(
         rig.github
@@ -1272,4 +1274,239 @@ async fn a_class_the_launcher_cannot_make_yet_takes_no_job_until_it_can() {
     .await;
     assert!(rig.pool.capacity(0) > 0);
     rig.finish().await;
+}
+
+/// A scale set with an open session, polled by hand where the pool would hide what the fake does.
+struct ByHand {
+    github: FakeGitHub,
+    client: ScaleSetClient<RegistrationAccess>,
+    set: u64,
+    session: Session,
+    runners: u32,
+}
+
+impl ByHand {
+    async fn open(github: &FakeGitHub, name: &str, labels: &[&str]) -> Self {
+        let client = client(github, &one_class());
+        let labels: Vec<String> = labels.iter().map(|label| (*label).to_string()).collect();
+        let set = client
+            .create_scale_set(3, name, &labels)
+            .await
+            .expect("a scale set")
+            .id;
+        let session = client
+            .create_session(set, "node-a")
+            .await
+            .expect("a session");
+        Self {
+            github: github.clone(),
+            client,
+            set,
+            session,
+            runners: 0,
+        }
+    }
+
+    /// One poll that tells `capacity`, from the start of the queue.
+    async fn poll(&self, capacity: u32) -> Option<Message> {
+        self.client
+            .get_message(&self.session, 0, capacity)
+            .await
+            .expect("a poll")
+    }
+
+    /// The set's jobs that are offered, assigned (the running ones too) and running.
+    async fn counts(&mut self) -> (i64, i64, i64) {
+        self.session = self
+            .client
+            .refresh_session(self.set, &self.session)
+            .await
+            .expect("a refresh");
+        let statistics = self.session.statistics.expect("statistics");
+        (
+            statistics.total_available_jobs,
+            statistics.total_assigned_jobs,
+            statistics.total_running_jobs,
+        )
+    }
+
+    async fn acquire(&self, ids: &[i64]) {
+        let taken = self
+            .client
+            .acquire_jobs(self.set, &self.session, ids)
+            .await
+            .expect("acquired");
+        assert_eq!(taken, ids);
+    }
+
+    /// A new runner of the set comes online and takes an assigned job: its name.
+    async fn start_runner(&mut self) -> String {
+        self.runners += 1;
+        let minted = self
+            .client
+            .access()
+            .mint(MintRequest {
+                binding: self.client.binding().to_string(),
+                scale_set_id: self.set,
+                runner_name: format!("acme-{}-{}", self.set, self.runners),
+                labels: Vec::new(),
+                work_folder: arca_runners::config::work_folder().to_string(),
+                caller: "test".to_string(),
+            })
+            .await
+            .expect("a runner");
+        let name = self
+            .github
+            .runner_online(minted.encoded_jit_config.expose())
+            .expect("online");
+        assert!(self.github.runner_holds_job(&name), "{name} took no job");
+        name
+    }
+}
+
+/// A fake that answers a poll with nothing at once.
+async fn by_hand() -> FakeGitHub {
+    let github = FakeGitHub::start(TOKEN).await.expect("fake GitHub");
+    github.poll_time(Duration::ZERO);
+    github
+}
+
+fn queue(github: &FakeGitHub, jobs: usize, label: &str) -> Vec<i64> {
+    (0..jobs)
+        .map(|index| github.queue_job(job(&format!("j{index}"), &[label], 0.1)))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_job_is_offered_beyond_the_capacity_of_the_last_poll() {
+    let github = by_hand().await;
+    let mut set = ByHand::open(&github, LABEL, &[LABEL]).await;
+    let jobs = queue(&github, 5, LABEL);
+    set.poll(2).await.expect("an offer");
+    assert_eq!(github.capacity_of(LABEL), Some(2));
+    assert_eq!(set.counts().await, (2, 0, 0));
+
+    // Assigned and running jobs take room as offered ones do.
+    set.acquire(&jobs[..2]).await;
+    let first = set.start_runner().await;
+    set.poll(2).await;
+    assert_eq!(set.counts().await, (0, 2, 1));
+
+    // A finished job makes room, which the next poll fills.
+    github.finish(&first, "succeeded");
+    assert_eq!(set.counts().await, (0, 1, 0));
+    set.poll(2).await;
+    assert_eq!(set.counts().await, (1, 1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_job_is_offered_before_the_first_poll() {
+    let github = by_hand().await;
+    let mut set = ByHand::open(&github, LABEL, &[LABEL]).await;
+    queue(&github, 1, LABEL);
+    assert_eq!(github.capacity_of(LABEL), None);
+    assert_eq!(set.counts().await, (0, 0, 0));
+
+    // A poll that tells no capacity makes no room either.
+    let without = Http::new()
+        .expect("http")
+        .send(
+            "GET",
+            &set.session.message_queue_url,
+            Auth::Bearer(&set.session.message_queue_access_token),
+            None,
+            &[],
+        )
+        .await
+        .expect("a poll");
+    assert_eq!(without.status, 202);
+    assert_eq!(github.capacity_of(LABEL), None);
+
+    // A poll counts when it arrives, not when it is answered: the waiting job is in this one's answer, and one queued
+    // while the next is held is in that one's.
+    github.poll_time(Duration::from_secs(60));
+    let limit = Duration::from_secs(10);
+    let message = tokio::time::timeout(limit, set.poll(2))
+        .await
+        .expect("answered at once")
+        .expect("an offer");
+    assert_eq!(message.available.len(), 1);
+    set.client
+        .delete_message(&set.session, message.message_id)
+        .await
+        .expect("deleted");
+    let held = set.poll(3);
+    let queued = async {
+        until("the held poll", limit, || {
+            github.capacity_of(LABEL) == Some(3)
+        })
+        .await;
+        queue(&github, 1, LABEL);
+    };
+    let (message, ()) = tokio::time::timeout(limit, async { tokio::join!(held, queued) })
+        .await
+        .expect("answered once the job is there");
+    assert_eq!(message.expect("an offer").available.len(), 1);
+
+    // The capacity is the open session's: it goes with the session, and a new one starts with none.
+    set.client
+        .delete_session(set.set, &set.session.session_id)
+        .await
+        .expect("closed");
+    assert_eq!(github.capacity_of(LABEL), None);
+    set.session = set
+        .client
+        .create_session(set.set, "node-a")
+        .await
+        .expect("a session");
+    assert_eq!(github.capacity_of(LABEL), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_set_with_more_room_gets_the_job() {
+    const SHARED: &str = "acme-shared";
+    let github = by_hand().await;
+    // The set with less room has the lower id, so the first match is not the answer.
+    let mut small = ByHand::open(&github, "acme-low", &["acme-low", SHARED]).await;
+    let mut big = ByHand::open(&github, "acme-high", &["acme-high", SHARED]).await;
+    assert!(small.set < big.set);
+    small.poll(1).await;
+    big.poll(3).await;
+    // Room 1 and 3, then 1 and 2, then 1 and 1 where the lower id wins, then 0 and 1.
+    for (low, high) in [(0, 1), (0, 2), (1, 2), (1, 3)] {
+        queue(&github, 1, SHARED);
+        assert_eq!((small.counts().await.0, big.counts().await.0), (low, high));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lower_capacity_takes_nothing_back() {
+    let github = by_hand().await;
+    let mut set = ByHand::open(&github, LABEL, &[LABEL]).await;
+    set.poll(3).await;
+    let jobs = queue(&github, 4, LABEL);
+    assert_eq!(set.counts().await, (3, 0, 0));
+    set.poll(1).await;
+    assert_eq!(set.counts().await, (3, 0, 0), "the offers stay");
+    set.acquire(&jobs[..3]).await;
+    let mut runners = Vec::new();
+    for _ in 0..3 {
+        runners.push(set.start_runner().await);
+    }
+    set.poll(1).await;
+    assert_eq!(set.counts().await, (0, 3, 3), "the jobs stay");
+
+    // With two and then one still running there is no room under a capacity of one.
+    for (runner, left) in runners.iter().zip([2, 1, 0]) {
+        github.finish(runner, "succeeded");
+        set.poll(1).await;
+        let offered = i64::from(left == 0);
+        assert_eq!(set.counts().await, (offered, left, left), "{left} left");
+    }
+    let finished = github.finished();
+    assert_eq!(finished.len(), 3);
+    assert!(
+        finished.iter().all(|job| job.result == "succeeded"),
+        "{finished:?}"
+    );
 }
