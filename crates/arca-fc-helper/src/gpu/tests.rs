@@ -605,15 +605,32 @@ fn the_config_holds_the_service_in() {
 }
 
 #[test]
-fn an_image_has_a_size_that_is_neither_nothing_nor_over_the_limit() {
-    let copy = |bytes: usize| {
-        let mut to = Vec::new();
-        copy_image(&vec![7; bytes][..], &mut to, 100).map(|()| to.len())
-    };
-    assert_eq!((copy(1), copy(100)), (Ok(1), Ok(100)));
-    for bytes in [0, 101, 5000] {
-        assert_eq!(copy(bytes).unwrap_err(), "invalid image size", "{bytes}");
+fn a_copy_ends_when_the_disk_fills_under_it() {
+    /// Gives one byte at a time, as a slow pipe may.
+    struct Drip(u64);
+    impl io::Read for Drip {
+        fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+            let Some(left) = self.0.checked_sub(1) else {
+                return Ok(0);
+            };
+            self.0 = left;
+            to[0] = b'x';
+            Ok(1)
+        }
     }
+    let asked = std::cell::RefCell::new(Vec::new());
+    let room = |more| {
+        asked.borrow_mut().push(more);
+        // Another copy takes the rest meanwhile.
+        super::room(
+            KEPT_FREE + 200 - 150 * (asked.borrow().len() as u64 - 1),
+            more,
+        )
+    };
+    let mut to = Vec::new();
+    let refusal = copy_image(Drip(200), &mut to, 200, "", room).unwrap_err();
+    assert!(refusal.contains("10 GiB stay free"), "{refusal}");
+    assert_eq!((asked.take(), to.len()), (vec![200, 136], 64));
 }
 
 #[test]
@@ -640,7 +657,10 @@ fn commands_read_back_as_they_are_written() {
     let image = "b".repeat(64) + ".v1.squashfs";
     for words in [
         "probe".to_string(),
-        format!("publish {image}"),
+        format!("publish {image} 1 {}", "0a".repeat(32)),
+        format!("publish {image} {} {}", 48_u64 << 30, "0a".repeat(32)),
+        "volume gpu one.ext4 16777216".into(),
+        "volume-remove gpu one.ext4".into(),
         "prune".into(),
         "list gpu".into(),
         "start gpu gpu-a".into(),
@@ -657,12 +677,30 @@ fn commands_read_back_as_they_are_written() {
         "start gpu other-a",
         "logs gpu gpu-a 100000",
         "start gpu ../x",
-        "publish x.erofs",
         "exec gpu gpu-a",
+        "volume gpu ../one.ext4 16777216",
+        "volume gpu one.img 16777216",
+        "volume gpu one.ext4 4096",
+        "volume gpu one.ext4 16777217",
+        "volume ../gpu one.ext4 16777216",
+        "volume-remove gpu ../one.ext4",
+        "volume-remove ../gpu one.ext4",
     ] {
         assert!(
             GpuCommand::parse(&words.split(' ').collect::<Vec<_>>()).is_err(),
             "{words}"
         );
+    }
+    let digest = "0a".repeat(32);
+    for (image, bytes, sha256, why) in [
+        ("x.erofs", "1", digest.as_str(), "OCI image file"),
+        (&image, "0", &digest, "invalid image size"),
+        (&image, "51539607553", &digest, "invalid image size"),
+        (&image, "-1", &digest, "image size"),
+        (&image, "1", "0a", "invalid image digest"),
+        (&image, "1", &digest.to_uppercase(), "invalid image digest"),
+    ] {
+        let refusal = GpuCommand::parse(&["publish", image, bytes, sha256]).unwrap_err();
+        assert!(refusal.contains(why), "{refusal}");
     }
 }

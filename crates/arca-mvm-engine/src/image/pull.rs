@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::gzip;
+use super::{Cancel, Watched, gzip};
 use crate::LaunchError;
 
 const MAX_MANIFEST: u64 = 4 << 20;
@@ -261,6 +261,7 @@ fn decode_zstd(
     mut output: File,
     limit: u64,
     layer: &Descriptor,
+    cancel: &Cancel,
 ) -> Result<u64, LaunchError> {
     let mut child = Command::new("zstd")
         .args(["-dc", "--"])
@@ -271,7 +272,8 @@ fn decode_zstd(
         .map_err(|error| {
             LaunchError(format!("cannot run zstd for {}: {error}", layer.media_type))
         })?;
-    let mut stdout = child.stdout.take().expect("piped zstd stdout");
+    let stdout = child.stdout.take().expect("piped zstd stdout");
+    let mut stdout = Watched(stdout, cancel.clone());
     let mut copy = || -> io::Result<u64> {
         let size = io::copy(&mut (&mut stdout).take(limit), &mut output)?;
         if stdout.read(&mut [0])? != 0 {
@@ -301,7 +303,18 @@ pub(super) fn layers(
     layers: &[Descriptor],
     staging: &Path,
     max_bytes: u64,
+    cancel: &Cancel,
 ) -> Result<Vec<PathBuf>, LaunchError> {
+    // Unpacked they are no smaller than this, so an image that cannot fit is refused before its first byte.
+    let packed = layers
+        .iter()
+        .fold(0_u64, |sum, layer| sum.saturating_add(layer.size));
+    if packed > max_bytes {
+        return Err(LaunchError(format!(
+            "the OCI layers exceed the byte limit: packed they are {} MiB",
+            packed >> 20
+        )));
+    }
     let mut paths = Vec::with_capacity(layers.len());
     let mut remaining = max_bytes;
     for (index, layer) in layers.iter().enumerate() {
@@ -325,9 +338,10 @@ pub(super) fn layers(
             let size = match encoding {
                 Encoding::Gzip => {
                     let input = File::open(&blob).map_err(io_error)?;
-                    gzip::decode(BufReader::new(input), output, remaining).map_err(io_error)?
+                    let input = BufReader::new(Watched(input, cancel.clone()));
+                    gzip::decode(input, output, remaining).map_err(io_error)?
                 }
-                Encoding::Zstd => decode_zstd(&blob, output, remaining, layer)?,
+                Encoding::Zstd => decode_zstd(&blob, output, remaining, layer, cancel)?,
                 Encoding::Tar => unreachable!(),
             };
             std::fs::remove_file(blob).map_err(io_error)?;

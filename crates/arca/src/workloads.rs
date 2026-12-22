@@ -37,7 +37,7 @@ pub(crate) const IMAGE_BUILD: Duration = Duration::from_secs(300);
 
 /// An app's root image, fetched and built, with the OCI config its start reads.
 pub(crate) type Prepared = (BuiltImage, ImageConfig);
-type ImageBuild = Pin<Box<dyn Future<Output = Result<Prepared, String>> + Send>>;
+pub(crate) type ImageBuild = Pin<Box<dyn Future<Output = Result<Prepared, String>> + Send>>;
 /// Where a workload's root image comes from: the registry build, a local OCI layout, or a test's fixture.
 pub(crate) type ImageSource = Arc<dyn Fn(String, PathBuf, Instant) -> ImageBuild + Send + Sync>;
 

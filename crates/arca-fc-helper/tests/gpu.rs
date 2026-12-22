@@ -10,6 +10,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 #[path = "support/gpu_host.rs"]
 mod gpu_host;
@@ -40,7 +41,7 @@ impl Lab {
             "units",
             "host",
             "jails",
-            "store/.workload-data/gpu",
+            "store/.gpu/data/gpu",
             "images",
         ] {
             fs::create_dir_all(lab.at(folder)).unwrap();
@@ -49,7 +50,9 @@ impl Lab {
             "",
             "jails",
             "store",
-            "store/.workload-data",
+            "store/.gpu",
+            "store/.gpu/data",
+            "store/.gpu/data/gpu",
             "images",
             "host",
         ] {
@@ -58,7 +61,7 @@ impl Lab {
         gpu_host::make(&lab.at("host"));
         fs::write(lab.at("jails/arca-fc-pool-ranges.json"), r#"{"gpu":3}"#).unwrap();
         for volume in ["one.ext4", "two.ext4"] {
-            fs::write(lab.at("store/.workload-data/gpu").join(volume), "volume").unwrap();
+            fs::write(lab.at("store/.gpu/data/gpu").join(volume), "volume").unwrap();
         }
         fs::write(
             lab.at("settings.json"),
@@ -68,9 +71,11 @@ impl Lab {
         )
         .unwrap();
         let top = lab.top.display();
-        for program in ["modprobe", "mount", "ip", "nsenter", "nft", "journalctl"] {
+        for program in ["modprobe", "mount", "ip", "nsenter", "journalctl"] {
             lab.stub(program, "");
         }
+        // It reads its rules: one that ended first would break the pipe under the helper.
+        lab.stub("nft", "/bin/cat > /dev/null\n");
         lab.stub(
             "systemctl",
             &format!(
@@ -93,7 +98,7 @@ impl Lab {
             &lab.at("host"),
             "/usr/bin/crun",
             &format!(
-                "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo crun version 1.26; exit; }}\n\
+                "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo crun version 1.32; exit; }}\n\
                  echo \"crun $*\" >> {top}/calls\n"
             ),
             0o755,
@@ -166,7 +171,7 @@ impl Lab {
 
     fn published() -> Self {
         let lab = Self::new();
-        lab.ok(&format!("gpu publish {}", image()), "an image");
+        lab.ok(&publish(&image(), "an image"), "an image");
         lab
     }
 
@@ -185,6 +190,13 @@ impl Lab {
 
 fn image() -> String {
     format!("{}.v1.erofs", "a".repeat(64))
+}
+
+/// The words that publish `content`, whole, as the image `name`.
+fn publish(name: &str, content: &str) -> String {
+    let digest = Sha256::digest(content);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("gpu publish {name} {} {hex}", content.len())
 }
 
 fn request(slot: u32, cards: Value) -> Value {
@@ -380,7 +392,7 @@ fn a_start_that_fails_leaves_no_claim_on_a_card() {
             .contains(".gpu"),
         "no image store"
     );
-    lab.ok(&format!("gpu publish {}", image()), "an image");
+    lab.ok(&publish(&image(), "an image"), "an image");
     let mut other = asked.clone();
     other["image"] = json!(image().replace('a', "b"));
     assert!(
@@ -394,7 +406,7 @@ fn a_start_that_fails_leaves_no_claim_on_a_card() {
             .contains("volume is missing")
     );
     // A name that leads to another file is not the volume, whoever made it, and neither is a link in the image store.
-    let volumes = lab.at("store/.workload-data/gpu");
+    let volumes = lab.at("store/.gpu/data/gpu");
     let missing = |file: &str| {
         let mut other = asked.clone();
         other["data"] = json!({"file": file, "path": "/data"});
@@ -532,9 +544,9 @@ fn a_crun_that_would_end_every_start_at_the_hooks_is_refused_before_it_runs() {
     for (answer, why) in [
         (
             "crun version 1.21",
-            "crun 1.21 is too old: a GPU service needs 1.26 or newer",
+            "crun 1.21 is too old: a GPU service needs 1.31 or newer",
         ),
-        ("crun version 1.25.1", "crun 1.25 is too old"),
+        ("crun version 1.30.1", "crun 1.30 is too old"),
         ("crun version 0.27", "crun 0.27 is too old"),
         ("runc version 1.3.0", "does not say its version"),
         ("", "does not say its version"),
@@ -547,8 +559,8 @@ fn a_crun_that_would_end_every_start_at_the_hooks_is_refused_before_it_runs() {
         assert!(probe["missing"].to_string().contains(why), "{probe}");
     }
     for answer in [
-        "crun version 1.26",
-        "crun version 1.31.0.0.4-1a2b",
+        "crun version 1.31",
+        "crun version 1.32.0.0.4-1a2b",
         "crun version 2.0",
     ] {
         crun(answer);
@@ -606,6 +618,18 @@ fn the_units_process_mounts_and_becomes_crun_only_inside_its_unit() {
         calls[4].contains("--cgroup-manager=disabled run --bundle"),
         "{calls:?}"
     );
+    // systemd starts the unit again after somebody put an old crun in its place.
+    gpu_host::put(
+        &lab.at("host"),
+        "/usr/bin/crun",
+        "#!/bin/sh\necho crun version 1.30.1\n",
+        0o755,
+    );
+    assert!(
+        lab.refusal("gpu run gpu gpu-a", "")
+            .contains("crun 1.30 is too old")
+    );
+    assert!(lab.calls().is_empty(), "nothing was mounted");
 }
 
 #[test]
@@ -659,7 +683,7 @@ fn a_pool_that_left_the_config_loses_its_services_and_no_other_does() {
 fn only_an_image_no_service_holds_is_pruned() {
     let lab = Lab::published();
     let named = |letter: &str| format!("{}.v1.erofs", letter.repeat(64));
-    lab.ok(&format!("gpu publish {}", named("b")), "another");
+    lab.ok(&publish(&named("b"), "another"), "another");
     lab.ok("gpu start gpu gpu-a", &request(0, json!(1)).to_string());
     lab.ok("gpu prune", "");
     let store = lab.at("store/.gpu/images");
@@ -669,10 +693,7 @@ fn only_an_image_no_service_holds_is_pruned() {
     let mut gone = Command::new("/bin/true").spawn().unwrap();
     gone.wait().unwrap();
     let part = |process: u32| store.join(format!(".{}.{process}.part", named("c")));
-    for clear in [
-        "gpu prune".to_string(),
-        format!("gpu publish {}", named("a")),
-    ] {
+    for clear in ["gpu prune".to_string(), publish(&named("a"), "an image")] {
         for process in [gone.id(), std::process::id()] {
             fs::write(part(process), "half").unwrap();
         }
@@ -681,8 +702,63 @@ fn only_an_image_no_service_holds_is_pruned() {
         assert!(part(std::process::id()).exists(), "{clear}");
     }
     assert_eq!(fs::metadata(&store).unwrap().mode() & 0o777, 0o700);
+}
+
+#[test]
+fn only_the_whole_image_that_was_built_is_published_and_never_onto_a_full_disk() {
+    let lab = Lab::new();
+    let store = lab.at("store/.gpu/images");
+    let whole = publish(&image(), "an image");
+    let nothing_left = || fs::read_dir(&store).unwrap().next().is_none();
+    for (given, why) in [
+        ("", "not whole"),
+        ("an ima", "not whole"),
+        ("an image and more", "larger than it was said to be"),
+        ("an imagE", "not the one that was built"),
+    ] {
+        let refusal = lab.refusal(&whole, given);
+        assert!(refusal.contains(why), "{given}: {refusal}");
+        assert!(nothing_left(), "{given}");
+    }
+    // The volumes of the microVMs grow on the same disk.
+    let kept = 10_u64 << 30;
+    lab.host("/free", &(kept + 7).to_string());
+    let refusal = lab.refusal(&whole, "an image");
     assert!(
-        lab.refusal(&format!("gpu publish {}", named("d")), "")
-            .contains("invalid image size")
+        refusal.contains("has 10240 MiB free") && refusal.contains("10 GiB stay free"),
+        "{refusal}"
     );
+    assert!(nothing_left());
+    lab.host("/free", &(kept + 8).to_string());
+    lab.ok(&whole, "an image");
+    assert_eq!(fs::read(store.join(image())).unwrap(), b"an image");
+    // One that is there is not copied again, so it needs no room.
+    lab.host("/free", "0");
+    lab.ok(&whole, "");
+}
+
+#[test]
+fn a_volume_is_kept_where_no_microvm_finds_it() {
+    let lab = Lab::new();
+    // `mkfs.ext4` is run by its own path, so the volume is put there by hand: it is taken as it is or refused.
+    let volume = lab.at("store/.gpu/data/gpu/three.ext4");
+    let file = fs::File::create(&volume).unwrap();
+    file.set_len(16 << 20).unwrap();
+    fs::set_permissions(&volume, fs::Permissions::from_mode(0o600)).unwrap();
+    lab.ok("gpu volume gpu three.ext4 16777216", "");
+    assert!(
+        lab.refusal("gpu volume gpu three.ext4 33554432", "")
+            .contains("size differs")
+    );
+    assert!(
+        lab.refusal("gpu volume other three.ext4 16777216", "")
+            .contains("unknown workload pool")
+    );
+    // The commands of the microVMs' volumes do not see it.
+    lab.ok("workload-volume-remove gpu three.ext4", "");
+    assert!(volume.exists());
+    assert!(!lab.at("store/.workload-data").exists());
+    lab.ok("gpu volume-remove gpu three.ext4", "");
+    assert!(!volume.exists());
+    lab.ok("gpu volume-remove gpu three.ext4", "");
 }

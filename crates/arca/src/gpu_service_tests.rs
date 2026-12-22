@@ -3,7 +3,6 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +17,9 @@ use arca_metrics::gpu::{GpuTelemetry, Nvidia, NvidiaError, NvidiaProcess, Nvidia
 use arca_mvm_engine::helper::Command;
 use arca_mvm_engine::helper::gpu::GpuCommand;
 use arca_mvm_engine::helper::gpu::spec::Request;
-use arca_mvm_engine::image::{BuiltImage, ImageConfig, ImageFormat};
+use arca_mvm_engine::image::{BuiltImage, Cancel, FilesystemBuilder, ImageConfig, ImageFormat};
 use arca_reconcile::PluginSet;
+use sha2::{Digest as _, Sha256};
 
 use super::*;
 use crate::fleet::heartbeat::Cap;
@@ -49,25 +49,41 @@ fn helper(at: &Path, command: &Command, input: Input) -> Result<String, String> 
         status
     };
     let mut given = Vec::new();
-    match input {
-        Input::Nothing => {}
-        Input::Bytes(bytes) => given = bytes,
-        Input::File(mut file) => drop(file.read_to_end(&mut given).unwrap()),
-    }
+    input.feed(&mut given);
+    // What a test makes this command refuse, in the words of its file.
+    let refused = |verb: &str| match read(&format!("refuse-{verb}")) {
+        why if why.is_empty() => Ok(()),
+        why => Err(why),
+    };
     let Command::Gpu(command) = command else {
         return Ok(String::new());
     };
     match command {
         GpuCommand::Probe => return Ok(read("probe")),
-        GpuCommand::Publish(_) => fs::write(at.join("published"), given).unwrap(),
+        GpuCommand::Publish { bytes, sha256, .. } => {
+            refused("publish")?;
+            if !read("published").is_empty() {
+                // It has its copy, and reads no other.
+                return Ok(String::new());
+            }
+            let is: String = Sha256::digest(&given)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            if (given.len() as u64, &is) != (*bytes, sha256) {
+                return Err("the image is not the one that was built".into());
+            }
+            fs::write(at.join("published"), given).unwrap();
+        }
         GpuCommand::Start { name, .. } => {
             fs::write(at.join("request"), given).unwrap();
-            if at.join("refuse").exists() {
-                return Err(read("refuse"));
-            }
+            refused("start")?;
             fs::write(unit(name), read("becomes")).unwrap();
         }
-        GpuCommand::Stop { name, .. } => drop(fs::remove_file(unit(name))),
+        GpuCommand::Stop { name, .. } => {
+            refused("stop")?;
+            let _ = fs::remove_file(unit(name));
+        }
         GpuCommand::State { name, .. } => return Ok(status(name).to_string()),
         GpuCommand::List { .. } => {
             let units = fs::read_dir(at.join("units")).unwrap();
@@ -138,6 +154,8 @@ struct Rig {
     healthy: Arc<AtomicBool>,
     /// The service's state and its recorded wish, at each fetch of an image and each look at a health check.
     witness: Arc<Mutex<Vec<(&'static str, bool)>>>,
+    /// What ends the last build that was asked for.
+    building: Arc<Mutex<Cancel>>,
 }
 
 fn start_args() -> Value {
@@ -205,7 +223,7 @@ fn open(scratch: Scratch) -> Rig {
 }
 
 /// With `real`, the command of a real root helper, only the driver's own tool is stood in for.
-fn open_with(scratch: Scratch, real: Option<&[&str]>) -> Rig {
+fn open_with(scratch: Scratch, real: Option<&[String]>) -> Rig {
     let dir = scratch.0.clone();
     let mut cfg = node_config(&dir);
     if let Some(helper) = real {
@@ -239,6 +257,7 @@ fn open_with(scratch: Scratch, real: Option<&[&str]>) -> Rig {
     let kernel = Arc::new(Mutex::new(kernel));
     let (cards, healthy) = (Arc::new(Cards::default()), Arc::new(AtomicBool::new(true)));
     let witness = Arc::new(Mutex::new(Vec::new()));
+    let building = Arc::new(Mutex::new(Cancel::default()));
     // What the owner would see, and what the next start of Arca would find, in the middle of a start.
     let look = {
         let (kernel, witness) = (Arc::downgrade(&kernel), witness.clone());
@@ -259,31 +278,52 @@ fn open_with(scratch: Scratch, real: Option<&[&str]>) -> Rig {
     };
     let edges = Edges {
         helper: {
-            let at = Mutex::new(dir.join("fc"));
-            Arc::new(move |_, command, input| helper(&at.lock().unwrap(), command, input))
+            let (slow, at) = (dir.join("fc/copy-slow"), Mutex::new(dir.join("fc")));
+            Arc::new(move |_, command, input| {
+                // Others are answered meanwhile.
+                while matches!(&input, Input::File(_, cancel) if slow.exists() && !cancel.is_cancelled())
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                helper(&at.lock().unwrap(), command, input)
+            })
         },
         images: {
-            let (at, look) = (dir.join("fc"), look.clone());
-            Arc::new(move |reference: String, dir: PathBuf, _| {
-                let (at, look) = (at.clone(), look.clone());
-                Box::pin(async move {
-                    look(true);
-                    let fetches = fs::read_to_string(at.join("fetches")).unwrap_or_default();
-                    fs::write(at.join("fetches"), fetches + "x").unwrap();
-                    if at.join("registry-down").exists() {
-                        return Err("the registry does not answer".into());
-                    }
-                    let hex = reference.rsplit_once("@sha256:").unwrap().1;
-                    let path = dir.join(format!("{hex}.v1.erofs"));
-                    fs::write(&path, "the image").unwrap();
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-                    let image = BuiltImage {
-                        path,
-                        format: ImageFormat::Erofs,
-                    };
-                    Ok((image, ImageConfig::default()))
-                })
-            })
+            let (at, look, building) = (dir.join("fc"), look.clone(), building.clone());
+            Arc::new(
+                move |reference: String, dir: PathBuf, builder: FilesystemBuilder, _| {
+                    let (at, look) = (at.clone(), look.clone());
+                    *building.lock().unwrap() = builder.cancel.clone();
+                    Box::pin(async move {
+                        look(true);
+                        assert_eq!(builder.limits.entries, 1_000_000);
+                        let fetches = fs::read_to_string(at.join("fetches")).unwrap_or_default();
+                        fs::write(at.join("fetches"), fetches + "x").unwrap();
+                        if at.join("registry-down").exists() {
+                            return Err("the registry does not answer".into());
+                        }
+                        if at.join("image-large").exists() {
+                            return Err("the OCI layers exceed the byte limit".into());
+                        }
+                        while at.join("registry-slow").exists() {
+                            builder.cancel.check().map_err(|error| error.to_string())?;
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        let hex = reference.rsplit_once("@sha256:").unwrap().1;
+                        let path = dir.join(format!("{hex}.v1.erofs"));
+                        // One that is there already is taken for its own work.
+                        if !path.exists() {
+                            fs::write(&path, "the image").unwrap();
+                            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+                        }
+                        let image = BuiltImage {
+                            path,
+                            format: ImageFormat::Erofs,
+                        };
+                        Ok((image, ImageConfig::default()))
+                    })
+                },
+            )
         },
         nvidia: cards.clone(),
         answers: {
@@ -294,8 +334,17 @@ fn open_with(scratch: Scratch, real: Option<&[&str]>) -> Rig {
                 healthy.load(Ordering::SeqCst)
             })
         },
-        boot: Duration::from_millis(60),
+        boot: if dir.join("fc/slow-boot").exists() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_millis(60)
+        },
         pace: Duration::from_millis(5),
+        cancel: if dir.join("fc/impatient").exists() {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_secs(60)
+        },
         retry: (Duration::from_millis(1), Duration::from_millis(4)),
     };
     let edges = if real.is_some() {
@@ -331,6 +380,7 @@ fn open_with(scratch: Scratch, real: Option<&[&str]>) -> Rig {
         cards,
         healthy,
         witness,
+        building,
     }
 }
 
@@ -511,7 +561,7 @@ impl Rig {
         self.reopen_with(None)
     }
 
-    fn reopen_with(self, real: Option<&[&str]>) -> Rig {
+    fn reopen_with(self, real: Option<&[String]>) -> Rig {
         let Rig {
             scratch,
             kernel,
@@ -573,12 +623,7 @@ async fn an_approved_service_gets_its_cards_and_gives_them_back() {
     );
     assert_eq!(
         rig.asked(),
-        [
-            "gpu publish",
-            "workload-volume gpu",
-            "gpu publish",
-            "gpu start"
-        ]
+        ["gpu publish", "gpu volume", "gpu publish", "gpu start"]
     );
     assert_eq!(rig.read("published"), "the image");
     let record = rig.records().remove(0);
@@ -643,7 +688,7 @@ async fn an_approved_service_gets_its_cards_and_gives_them_back() {
         [
             "gpu publish",
             "gpu stop",
-            "workload-volume gpu",
+            "gpu volume",
             "gpu publish",
             "gpu start"
         ]
@@ -661,10 +706,7 @@ async fn an_approved_service_gets_its_cards_and_gives_them_back() {
     rig.asked();
     rig.approved("service_remove", json!({"name": "llm"}))
         .unwrap();
-    assert_eq!(
-        rig.asked(),
-        ["gpu stop", "workload-volume-remove gpu", "gpu prune"]
-    );
+    assert_eq!(rig.asked(), ["gpu stop", "gpu volume-remove", "gpu prune"]);
     assert!(rig.records().is_empty());
     assert!(
         !rig.cfg
@@ -795,6 +837,24 @@ async fn a_node_that_cannot_run_it_says_why_and_leaves_the_approval_unspent() {
     let request: Request = serde_json::from_str(&rig.read("request")).unwrap();
     assert_eq!(request.busy, [pci(1)]);
 
+    // Whoever holds a card is named as the owner knows it.
+    let unit = |id: &str| format!("gpu-{}", id.strip_prefix("svc_").unwrap());
+    let llm = unit(rig.records()[0].id.as_ref().unwrap());
+    rig.probe(&[], &[(0, &llm), (1, "gpu-b")]);
+    let second = json!({"name": "second", "template": "llm"});
+    let second = refusal(rig.approved("service_create", second));
+    assert!(
+        second.contains("card 0 is held by service llm, card 1"),
+        "{second}"
+    );
+    rig.probe(&[], &[]);
+    rig.put("refuse-start", &format!("held by service {llm}"));
+    let args = json!({"project": rig.records()[0].project, "instance": "llm"});
+    let taken = refusal(rig.approved("instance_restart", args));
+    assert!(taken.contains("held by service llm"), "{taken}");
+    rig.put("refuse-start", "");
+    assert!(rig.settle().is_empty());
+
     // A restart on a node that lost its driver keeps what runs.
     rig.asked();
     rig.probe(&["the node has no NVIDIA card"], &[(0, "gpu-a")]);
@@ -852,7 +912,7 @@ async fn a_program_that_ends_is_stopped_and_its_last_words_are_told_without_secr
         [
             "gpu publish",
             "gpu stop",
-            "workload-volume gpu",
+            "gpu volume",
             "gpu publish",
             "gpu start",
             "gpu stop"
@@ -864,10 +924,10 @@ async fn a_program_that_ends_is_stopped_and_its_last_words_are_told_without_secr
     tokio::task::block_in_place(|| rig.node.retry(&mut failed));
     assert_eq!(failed, 1);
     // What the root helper refuses reaches the caller in the helper's own words.
-    rig.put("refuse", "the data volume is in use");
+    rig.put("refuse-start", "the data volume is in use");
     let message = refusal(rig.call("instance_start", start_args()));
     assert!(message.contains("the data volume is in use"), "{message}");
-    fs::remove_file(rig.scratch.0.join("fc/refuse")).unwrap();
+    rig.put("refuse-start", "");
     rig.put("becomes", "running");
     tokio::task::block_in_place(|| rig.node.retry(&mut failed));
     assert_eq!(failed, 0);
@@ -918,6 +978,7 @@ async fn a_restart_needs_no_registry_and_one_that_cannot_have_its_image_stops_no
     let record = rig.running();
     let project = json!({"project": record.project, "instance": "llm"});
     assert_eq!(rig.fetches(), 1);
+    assert!(!rig.building.lock().unwrap().is_cancelled());
     rig.put("registry-down", "");
     rig.approved("instance_restart", project.clone()).unwrap();
     assert_eq!(rig.fetches(), 1);
@@ -927,19 +988,355 @@ async fn a_restart_needs_no_registry_and_one_that_cannot_have_its_image_stops_no
         fs::remove_file(rig.scratch.0.join("gpu-images").join(file)).unwrap();
     }
     rig.asked();
-    // A call nobody approved makes the node fetch nothing.
-    assert!(refusal(rig.call("instance_restart", project.clone())).contains("approve"));
-    assert_eq!(rig.fetches(), 1);
+    // A call nobody approved makes the node fetch nothing, whatever it says.
+    let mut forged = project.clone();
+    forged["approval"] = json!("made-up");
+    for args in [project.clone(), forged] {
+        assert!(refusal(rig.call("instance_restart", args)).contains("approve"));
+        assert_eq!(rig.fetches(), 1);
+    }
     let card = rig.propose("instance_restart", &project).unwrap();
     let approved = rig.grant(&card).unwrap();
     assert!(refusal(rig.run(&approved)).contains("the registry does not answer"));
     assert_eq!(rig.fetches(), 2);
     assert!(rig.asked().is_empty());
     assert!(rig.records()[0].start);
+    // A build that ran out of time would go on in its own thread.
+    assert!(rig.building.lock().unwrap().is_cancelled());
     fs::remove_file(rig.scratch.0.join("fc/registry-down")).unwrap();
     assert_eq!(rig.run(&approved).unwrap()["status"], "running");
     // It is spent now.
     assert!(rig.run(&approved).is_err());
+}
+
+/// Waits, for as long as a slow machine may need, until `what` holds.
+fn wait_for(what: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !what() {
+        assert!(std::time::Instant::now() < until, "it never came");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approved_stop_or_removal_ends_a_fetch_a_copy_and_a_start() {
+    let began = std::time::Instant::now();
+    let rig = rig();
+    rig.put("slow-boot", "");
+    let rig = rig.reopen();
+    let create = json!({"name": "llm", "template": "llm"});
+    let secret = json!({"name": "llm", "key": "MODEL_TOKEN", "value": TOKEN});
+    let note = || {
+        let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
+        status["note"].as_str().unwrap().to_string()
+    };
+    let fetch = ("registry-slow", "its image is being fetched");
+    let copy = ("copy-slow", "its image is being copied");
+    let boot = (
+        "unhealthy",
+        "its program runs and its health check does not answer yet",
+    );
+    for (action, (slow, doing)) in [
+        ("instance_stop", fetch),
+        ("service_remove", fetch),
+        ("instance_stop", copy),
+        ("service_remove", copy),
+        ("instance_stop", boot),
+        ("service_remove", boot),
+    ] {
+        if rig.records().is_empty() {
+            rig.approved("service_create", create.clone()).unwrap();
+            rig.call("service_secret_set", secret.clone()).unwrap();
+        }
+        rig.put(slow, "");
+        rig.healthy.store(slow != boot.0, Ordering::SeqCst);
+        let args = match action {
+            "service_remove" => json!({"name": "llm"}),
+            _ => start_args(),
+        };
+        rig.asked();
+        let handle = tokio::runtime::Handle::current();
+        std::thread::scope(|scope| {
+            let start = scope.spawn(|| {
+                let _node = handle.enter();
+                rig.call("instance_start", start_args())
+            });
+            wait_for(|| note() == doing);
+            // Nobody but the owner ends it, and no other change takes its place.
+            let mut forged = args.clone();
+            forged["approval"] = json!("made-up");
+            assert!(refusal(rig.call(action, forged)).contains("approve"));
+            let restart = rig.approved("instance_restart", start_args());
+            assert!(refusal(restart).contains("another change"));
+            assert_eq!(note(), doing);
+            rig.approved(action, args).unwrap();
+            let ended = refusal(start.join().unwrap());
+            assert!(
+                ended.contains("a stop or a removal of the service ended it"),
+                "{action}: {ended}"
+            );
+        });
+        let started = rig.asked().contains(&"gpu start".to_string());
+        assert_eq!(started, slow == boot.0, "{action}");
+        fs::remove_file(rig.scratch.0.join("fc").join(slow)).unwrap();
+        assert_eq!(
+            fs::read_dir(rig.scratch.0.join("fc/units"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(rig.records().iter().all(|record| !record.start));
+        assert_eq!(rig.records().is_empty(), action == "service_remove");
+        assert!(rig.settle().is_empty());
+        assert!(!rig.asked().contains(&"gpu start".to_string()));
+    }
+    // Between the two, when nothing is under way that could end.
+    rig.approved("service_create", create).unwrap();
+    rig.call("service_secret_set", secret).unwrap();
+    let record = rig.records().remove(0);
+    let turn = rig.node.turn(&record).unwrap();
+    let ready = tokio::task::block_in_place(|| rig.node.prepare(&record)).unwrap();
+    rig.node.cancel_of(&record).cancel();
+    let ended = tokio::task::block_in_place(|| rig.node.launch(&record, &ready).err().unwrap());
+    assert!(ended.contains("ended it"), "{ended}");
+    assert!(!rig.asked().contains(&"gpu start".to_string()));
+    drop(turn);
+    assert!(
+        began.elapsed() < Duration::from_secs(50),
+        "a stop waited for longer than the start it ended"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_that_must_wait_too_long_leaves_its_approval_to_be_used_again() {
+    let rig = rig();
+    rig.put("impatient", "");
+    let rig = rig.reopen();
+    let record = rig.running();
+    let stop = rig.propose("instance_stop", &start_args()).unwrap();
+    let approved = rig.grant(&stop).unwrap();
+    // A helper that does not come back.
+    let turn = rig.node.turn(&record).unwrap();
+    assert!(refusal(rig.run(&approved)).contains("another change"));
+    assert!(rig.records()[0].start);
+    drop(turn);
+    assert_eq!(rig.run(&approved).unwrap()["status"], "stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_image_is_fetched_at_a_time_and_one_that_came_meanwhile_is_not_asked_again() {
+    let rig = rig();
+    let mut plain = template();
+    plain["secrets"] = json!([]);
+    plain["env"] = json!({});
+    rig.template(&plain);
+    plain["name"] = json!("other");
+    plain["digest"] = json!(format!("sha256:{}", "b".repeat(64)));
+    rig.template(&plain);
+    for (name, template) in [("a", "llm"), ("b", "other"), ("c", "llm")] {
+        let args = json!({"name": name, "template": template, "start": false});
+        rig.approved("service_create", args).unwrap();
+    }
+    rig.put("registry-slow", "");
+    let start = |name: &str| {
+        let mut args = start_args();
+        args["instance"] = json!(name);
+        rig.call("instance_start", args)
+    };
+    let note = |name: &str| {
+        let status = rig.call("service_status", json!({"name": name})).unwrap();
+        status["note"].as_str().unwrap().to_string()
+    };
+    let handle = tokio::runtime::Handle::current();
+    let start = |name: &str| {
+        let _node = handle.enter();
+        start(name)
+    };
+    std::thread::scope(|scope| {
+        let start = &start;
+        let begin = move |name: &'static str| scope.spawn(move || start(name));
+        let first = begin("a");
+        wait_for(|| note("a") == "its image is being fetched");
+        let others = [begin("b"), begin("c")];
+        for name in ["b", "c"] {
+            wait_for(|| note(name) == "it waits for the fetch of another service's image");
+        }
+        assert_eq!(rig.fetches(), 1);
+        // A stop ends the wait of one, and not the fetch that it waits for.
+        let mut stop = start_args();
+        stop["instance"] = json!("c");
+        rig.approved("instance_stop", stop).unwrap();
+        assert_eq!(note("c"), super::COLD_START_ONLY);
+        assert_eq!(note("a"), "its image is being fetched");
+        let [b, c] = others;
+        let refused = refusal(c.join().unwrap());
+        assert!(refused.contains("ended it"), "{refused}");
+        let others = [b, begin("c")];
+        wait_for(|| note("c") == "it waits for the fetch of another service's image");
+        fs::remove_file(rig.scratch.0.join("fc/registry-slow")).unwrap();
+        for start in others.into_iter().chain([first]) {
+            assert_eq!(start.join().unwrap().unwrap()["status"], "running");
+        }
+    });
+    assert_eq!(rig.fetches(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_image_that_was_damaged_on_the_disk_is_fetched_again() {
+    let rig = rig();
+    rig.running();
+    let hex = DIGEST.strip_prefix("sha256:").unwrap();
+    let image = rig.scratch.0.join(format!("gpu-images/{hex}.v1.erofs"));
+    let restart = || rig.approved("instance_restart", start_args());
+    let mode = |mode| fs::set_permissions(&image, fs::Permissions::from_mode(mode)).unwrap();
+    for (now, content, left) in [
+        (2, "the imag", 0o444),
+        (3, "the imagE", 0o444),
+        // Whoever may write to it may be writing.
+        (4, "the image", 0o644),
+    ] {
+        mode(0o644);
+        fs::write(&image, content).unwrap();
+        mode(left);
+        rig.put("published", "");
+        assert_eq!(restart().unwrap()["status"], "running", "{content}");
+        assert_eq!(rig.fetches(), now, "{content}");
+        assert_eq!(rig.read("published"), "the image");
+        assert_eq!(fs::read(&image).unwrap(), b"the image");
+    }
+    // Root may refuse a good one for another reason, which reaches the owner. The service still runs.
+    rig.put("refuse-publish", "the disk of the images is full");
+    rig.asked();
+    assert!(refusal(restart()).contains("the disk of the images is full"));
+    assert_eq!(rig.fetches(), 4);
+    assert!(rig.asked().iter().all(|call| call == "gpu publish"));
+    rig.put("refuse-publish", "");
+    // Another reference that gave the same image cannot vouch for the damaged one, and the last removal deletes that too.
+    let records = rig.scratch.0.join("gpu-images");
+    let other = records.join(format!("{}.json", "c".repeat(64)));
+    let own = records.join(format!("{hex}.json"));
+    fs::copy(&own, &other).unwrap();
+    rig.put("published", "");
+    mode(0o644);
+    fs::write(&image, "the imagE").unwrap();
+    mode(0o444);
+    assert_eq!(restart().unwrap()["status"], "running");
+    assert_eq!((rig.fetches(), other.exists()), (5, false));
+    // The build finds the other's image and takes it for its own work, so what is known of it counts.
+    fs::rename(&own, &other).unwrap();
+    mode(0o644);
+    fs::write(&image, "the imagE").unwrap();
+    mode(0o444);
+    rig.put("published", "");
+    assert_eq!(restart().unwrap()["status"], "running");
+    assert_eq!((rig.fetches(), other.exists()), (7, false));
+    assert_eq!(rig.read("published"), "the image");
+    // One that cannot fit says how much would.
+    mode(0o644);
+    fs::write(&image, "").unwrap();
+    rig.put("image-large", "");
+    let refused = refusal(restart());
+    assert!(
+        refused.contains("byte limit. An image may unpack to")
+            && refused.contains("a third of what the disk of Arca's state has free after 10 GiB"),
+        "{refused}"
+    );
+    fs::remove_file(rig.scratch.0.join("fc/image-large")).unwrap();
+    restart().unwrap();
+    mode(0o644);
+    fs::write(&image, "").unwrap();
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap();
+    assert!(rig.kept_images().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_that_failed_is_tried_again_by_the_node() {
+    let rig = rig();
+    let unit = |record: &ServiceConfig| {
+        let id = record.id.as_ref().unwrap().strip_prefix("svc_").unwrap();
+        rig.scratch.0.join(format!("fc/units/gpu-{id}"))
+    };
+    let mut failed = 0;
+    let mut retry = || {
+        tokio::task::block_in_place(|| rig.node.retry(&mut failed));
+        rig.asked()
+    };
+    let record = rig.running();
+    assert!(retry().is_empty());
+    let refuse = |why: &str| rig.put("refuse-stop", why);
+
+    refuse("the unit does not end");
+    assert!(refusal(rig.approved("instance_stop", start_args())).contains("does not end"));
+    assert!(!rig.records()[0].start && unit(&record).exists());
+    rig.asked();
+    assert_eq!(retry(), ["gpu stop"]);
+    refuse("");
+    assert_eq!(retry(), ["gpu stop"]);
+    assert!(!unit(&record).exists());
+    assert!(retry().is_empty());
+
+    // A restart that could not stop it, and it ended a moment later: it is meant to run.
+    rig.call("instance_start", start_args()).unwrap();
+    refuse("the unit does not end");
+    assert!(refusal(rig.approved("instance_restart", start_args())).contains("does not end"));
+    fs::remove_file(unit(&record)).unwrap();
+    refuse("");
+    rig.asked();
+    assert!(retry().contains(&"gpu start".into()));
+    assert!(unit(&record).exists());
+
+    // A removal gives the card back too, and the owner can finish it.
+    refuse("the unit does not end");
+    let removal = json!({"name": "llm"});
+    assert!(refusal(rig.approved("service_remove", removal.clone())).contains("does not end"));
+    assert!(rig.records()[0].removing);
+    refuse("");
+    rig.asked();
+    assert_eq!(retry(), ["gpu stop"]);
+    assert!(!unit(&record).exists());
+    rig.approved("service_remove", removal).unwrap();
+    assert!(rig.records().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_with_no_shell_has_the_templates_of_its_proof() {
+    let rig = rig();
+    fs::remove_dir_all(rig.cfg.state_dir.join("templates")).unwrap();
+    crate::cmd_templates::offer(&rig.cfg).unwrap().unwrap();
+    for (name, cards, script) in [
+        (
+            "gpu-look",
+            json!(1),
+            include_str!("../../../templates/gpu-look.sh"),
+        ),
+        (
+            "gpu-look-all",
+            json!("all"),
+            include_str!("../../../templates/gpu-look.sh"),
+        ),
+        (
+            "gpu-llama",
+            json!(1),
+            include_str!("../../../templates/gpu-llama.sh"),
+        ),
+    ] {
+        let args = json!({"name": name, "template": name});
+        let created = rig.approved("service_create", args).unwrap();
+        assert_eq!(created["state"], "running", "{name}: {created}");
+        let request: Request = serde_json::from_str(&rig.read("request")).unwrap();
+        assert_eq!(request.args, ["/bin/bash", "-c", script], "{name}");
+        assert_eq!(json!(request.cards), cards, "{name}");
+        assert!(!request.env.contains_key("ASK"));
+    }
+    // What the look asks of the owner's network is set as a secret, and then it is there.
+    let ask = json!({"name": "gpu-look", "key": "ASK", "value": "192.0.2.1:80"});
+    rig.call("service_secret_set", ask).unwrap();
+    let mut project = start_args();
+    project["instance"] = json!("gpu-look");
+    rig.approved("instance_restart", project).unwrap();
+    let request: Request = serde_json::from_str(&rig.read("request")).unwrap();
+    assert_eq!(request.env["ASK"], "192.0.2.1:80");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1048,22 +1445,110 @@ async fn a_service_that_is_being_removed_is_not_started() {
     assert!(rig.records().is_empty());
 }
 
+/// A node with the root helper of a disposable machine, and the command of that helper.
+fn real_rig() -> (Rig, Vec<String>) {
+    let helper = std::env::var("ARCA_GPU_HELPER").unwrap();
+    let helper: Vec<_> = helper.split(' ').map(String::from).collect();
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("arca-gpu-{}", &fresh_nonce().unwrap()[..12])));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch.0)
+        .unwrap();
+    let rig = open_with(scratch, Some(&helper));
+    crate::cmd_templates::offer(&rig.cfg).unwrap().unwrap();
+    (rig, helper)
+}
+
+/// The proof of docs/OPERATING.md, "GPU services", with the templates every node has, on a machine with two cards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "for a disposable machine: ARCA_GPU_HELPER as below, ASK is what no service may reach"]
+async fn the_proof_runs_as_the_manual_says() {
+    let (rig, _) = real_rig();
+    let logs = |name: &str| {
+        let logs = rig.call("service_logs", json!({"name": name, "lines": 200}));
+        let lines = logs.unwrap()["lines"].take();
+        let lines: Vec<String> = serde_json::from_value(lines).unwrap();
+        lines.join("\n")
+    };
+    let read = |name: &str, last: &str| {
+        let until = std::time::Instant::now() + Duration::from_secs(600);
+        while !logs(name).contains(last) {
+            assert!(std::time::Instant::now() < until, "{}", logs(name));
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        println!("===== {name}\n{}", logs(name));
+        assert!(!logs(name).contains("WRONG"));
+    };
+    let create = |name: &str, template: &str| {
+        let args = json!({"name": name, "template": template});
+        rig.approved("service_create", args)
+    };
+    let remove = |name: &str| {
+        rig.approved("service_remove", json!({"name": name}))
+            .unwrap()
+    };
+    let cards = |name: &str| {
+        let status = rig.call("service_status", json!({"name": name})).unwrap();
+        status["gpu"]["cards"].as_array().unwrap().clone()
+    };
+    create("gpu-look", "gpu-look").unwrap();
+    read("gpu-look", "LOOKED");
+    create("gpu-look-2", "gpu-look").unwrap();
+    read("gpu-look-2", "LOOKED");
+    assert_ne!(cards("gpu-look"), cards("gpu-look-2"));
+    let third = refusal(create("gpu-look-3", "gpu-look"));
+    for holder in ["held by service gpu-look,", "held by service gpu-look-2"] {
+        assert!(third.contains(holder), "{third}");
+    }
+    let ask = json!({"name": "gpu-look", "key": "ASK", "value": std::env::var("ASK").unwrap()});
+    rig.call("service_secret_set", ask).unwrap();
+    let project = |name: &str| {
+        let record = rig.records().into_iter().find(|record| record.name == name);
+        json!({"project": record.unwrap().project, "instance": name})
+    };
+    rig.approved("instance_restart", project("gpu-look"))
+        .unwrap();
+    read("gpu-look", "address 2 of ASK");
+    read("gpu-look", "run 2 on this volume");
+    remove("gpu-look");
+    remove("gpu-look-2");
+    create("gpu-look-all", "gpu-look-all").unwrap();
+    read("gpu-look-all", "LOOKED");
+    assert_eq!(cards("gpu-look-all").len(), 2);
+    remove("gpu-look-all");
+    create("gpu-llama", "gpu-llama").unwrap();
+    // What a run found is there in one answer, however much the server prints.
+    let found = |run: u32| {
+        read("gpu-llama", &format!("run {run} the model says"));
+        read("gpu-llama", "FOUND SO FAR");
+        let found = logs("gpu-llama");
+        let found = found.rsplit("FOUND SO FAR").next().unwrap().to_string();
+        assert_eq!(found.matches("downloads the model").count(), 1);
+        for run in 1..=run {
+            for what in ["before the model", "with the model", "the model says"] {
+                assert!(found.contains(&format!("run {run} {what}")), "{found}");
+            }
+        }
+        found
+    };
+    assert!(found(2).contains("run 1 kills its server"));
+    rig.approved("instance_stop", project("gpu-llama")).unwrap();
+    create("gpu-look", "gpu-look").unwrap();
+    read("gpu-look", "run 1 on this volume");
+    remove("gpu-look");
+    rig.call("instance_start", project("gpu-llama")).unwrap();
+    found(3);
+    remove("gpu-llama");
+    assert!(rig.records().is_empty() && rig.kept_images().is_empty());
+}
+
 /// From the owner's approval to the removal with nothing stood in but `nvidia-smi`'s answer to Arca: the registry, the
 /// image tools, sudo, the root helper, systemd, `crun` and the NVIDIA hooks are real. The cards may be made up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "for a disposable machine: ARCA_GPU_HELPER is the command of its root helper, with a pool of services to lose"]
 async fn the_real_root_helper_runs_an_approved_service() {
-    let helper = std::env::var("ARCA_GPU_HELPER").unwrap();
-    let helper: Vec<_> = helper.split(' ').collect();
-    let scratch =
-        Scratch(std::env::temp_dir().join(format!("arca-gpu-{}", &fresh_nonce().unwrap()[..12])));
-    let templates = scratch.0.join("templates");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&templates)
-        .unwrap();
-    let rig = open_with(scratch, Some(&helper));
+    let (rig, helper) = real_rig();
     let mut own = template();
     own["image"] = json!("docker.io/library/debian");
     own["digest"] =
@@ -1201,12 +1686,7 @@ async fn a_restart_of_arca_leaves_a_running_service_alone_and_brings_back_a_miss
     assert!(rig.settle().is_empty());
     assert_eq!(
         rig.asked(),
-        [
-            "gpu publish",
-            "workload-volume gpu",
-            "gpu publish",
-            "gpu start"
-        ]
+        ["gpu publish", "gpu volume", "gpu publish", "gpu start"]
     );
     assert_eq!(rig.read(&format!("units/{unit}")), "running");
 

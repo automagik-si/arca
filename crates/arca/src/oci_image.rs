@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use arca_mvm_engine::LaunchError;
 use arca_mvm_engine::image::{
-    BuiltImage, FilesystemBuilder, ImageBuilder, ImageConfig, LayerSource, Platform, image_config,
+    BuiltImage, Cancel, FilesystemBuilder, ImageBuilder, ImageConfig, LayerSource, Platform,
+    image_config,
 };
 use reqwest::{Client, Response, StatusCode, Url, header};
 use rustix::fs::{Mode, OFlags, open, openat};
@@ -167,6 +168,7 @@ async fn build_registry(
         scope: format!("repository:{repository}:pull"),
         token: Mutex::new(None),
         deadline,
+        cancel: builder.cancel.clone(),
     };
     build_with_source(
         digest,
@@ -320,9 +322,24 @@ struct Registry {
     scope: String,
     token: Mutex<Option<String>>,
     deadline: Option<Instant>,
+    cancel: Cancel,
 }
 
 impl Registry {
+    /// Waits for `answer`, however long a silent registry takes, but not once the build is cancelled.
+    fn wait<T>(&self, answer: impl Future<Output = T>) -> io::Result<T> {
+        self.runtime.block_on(async {
+            let mut answer = std::pin::pin!(answer);
+            loop {
+                self.cancel.check()?;
+                let turn = tokio::time::timeout(Duration::from_millis(500), &mut answer);
+                if let Ok(answer) = turn.await {
+                    return Ok(answer);
+                }
+            }
+        })
+    }
+
     fn timeout(&self, maximum: Duration) -> Result<Duration, LaunchError> {
         self.deadline.map_or(Ok(maximum), |deadline| {
             arca_mvm_engine::workload::remaining(deadline).map(|remaining| remaining.min(maximum))
@@ -450,9 +467,11 @@ impl Registry {
         digest: &str,
         accept: &str,
     ) -> Result<Box<dyn Read + '_>, LaunchError> {
-        let response = self.runtime.block_on(self.get(kind, digest, accept))?;
+        let response = self
+            .wait(self.get(kind, digest, accept))
+            .map_err(registry_error)??;
         Ok(Box::new(RegistryReader {
-            runtime: &self.runtime,
+            registry: self,
             response,
             pending: vec![],
             offset: 0,
@@ -471,7 +490,7 @@ impl LayerSource for Registry {
 }
 
 struct RegistryReader<'a> {
-    runtime: &'a Handle,
+    registry: &'a Registry,
     response: Response,
     pending: Vec<u8>,
     offset: usize,
@@ -484,8 +503,8 @@ impl Read for RegistryReader<'_> {
         }
         while self.offset == self.pending.len() {
             let Some(chunk) = self
-                .runtime
-                .block_on(self.response.chunk())
+                .registry
+                .wait(self.response.chunk())?
                 .map_err(|error| io::Error::other(error.without_url()))?
             else {
                 return Ok(0);
@@ -733,15 +752,33 @@ mod tests {
             let images = temp.0.join("images");
             build_local(&layout, &reference, LINUX_AMD64, images, builder, false).await
         };
-        // Before its layers are on the disk, not when they are merged.
         let refused = build(100).await.unwrap_err();
-        assert!(
-            refused.0.contains("OCI layer exceeds byte limit"),
-            "{refused}"
-        );
+        assert!(refused.0.contains("exceed the byte limit"), "{refused}");
         // Nothing of it stays on the disk.
         assert_eq!(fs::read_dir(temp.0.join("images")).unwrap().count(), 0);
         build(1 << 20).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_registry_does_not_hold_a_cancelled_build() {
+        let cancel = Cancel::default();
+        let registry = Registry {
+            client: registry_client().unwrap(),
+            runtime: Handle::current(),
+            base: Url::parse("https://registry.invalid/v2/").unwrap(),
+            scope: String::new(),
+            token: Mutex::new(None),
+            deadline: None,
+            cancel: cancel.clone(),
+        };
+        let (answered, first) = tokio::sync::oneshot::channel();
+        let silent = tokio::task::spawn_blocking(move || {
+            answered.send(registry.wait(async { 7 }).unwrap()).unwrap();
+            registry.wait(std::future::pending::<()>())
+        });
+        assert_eq!(first.await.unwrap(), 7);
+        cancel.cancel();
+        assert!(silent.await.unwrap().is_err());
     }
 
     #[tokio::test]

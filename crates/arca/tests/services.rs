@@ -3031,6 +3031,9 @@ fn the_shipped_templates_and_nothing_else_load_and_are_pinned() {
             "gitlab",
             "gitlab-runner-pool",
             "gitlab-runner-pool-large",
+            "gpu-llama",
+            "gpu-look",
+            "gpu-look-all",
             "nats",
             "nats-cluster",
             "nats-primary",
@@ -5027,6 +5030,9 @@ fn every_shipped_entrypoint_reaches_init_as_its_own_words_on_either_liblxc() {
             "cloudflare-tunnel",
             "garage",
             "gitlab",
+            "gpu-llama",
+            "gpu-look",
+            "gpu-look-all",
             "nats",
             "nats-cluster",
             "nats-primary",
@@ -5587,7 +5593,7 @@ fn templates_install_puts_every_shipped_template_and_its_script_in_place_in_one_
         service::entrypoint(&loaded, &dir).expect("its entrypoint script is installed with it");
         service::first_boot(&loaded, &dir).expect("its first-boot script is installed with it");
     }
-    assert_eq!(templates, 21);
+    assert_eq!(templates, 24);
     assert!(installed.contains(&"gitlab.sh"));
     assert!(installed.contains(&"postgres-autopg.sh"));
     // One script serves nats and nats-primary; the replica has its own.
@@ -5598,6 +5604,9 @@ fn templates_install_puts_every_shipped_template_and_its_script_in_place_in_one_
     // One script serves both sizes of the GitLab pool.
     assert!(installed.contains(&"gitlab-runner-pool.sh"));
     assert!(installed.contains(&"automagik-workspace.sh"));
+    // One script serves both looks at the cards.
+    assert!(installed.contains(&"gpu-look.sh"));
+    assert!(installed.contains(&"gpu-llama.sh"));
     assert!(installed.contains(&"tailscale.sh"));
     assert_eq!(
         fs::metadata(&dir).expect("dir").permissions().mode() & 0o777,

@@ -59,8 +59,9 @@ pub fn make(root: &Path) {
     put(
         root,
         "/usr/bin/crun",
-        "#!/bin/sh\necho crun version 1.26\n",
+        "#!/bin/sh\necho crun version 1.32\n",
         0o755,
     );
     put(root, "/run/cdi/nvidia.json", CDI, 0o644);
+    put(root, "/free", "1099511627776\n", 0o644);
 }

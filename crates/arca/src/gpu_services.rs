@@ -6,28 +6,29 @@
 //! of a card's memory, and it does not move to another node.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
+use std::io::Read as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use arca_metrics::gpu::{Nvidia, normalize_pci};
 use arca_mvm_engine::helper::gpu::spec::{DataVolume, GpuCount, Request};
 use arca_mvm_engine::helper::gpu::{Card, GpuCommand, Readiness, SLOTS, Status, UnitState, choose};
 use arca_mvm_engine::helper::{Command, Subnet, WorkloadImage, pool_tag};
-use arca_mvm_engine::image::{FilesystemBuilder, ImageConfig, Limits};
+use arca_mvm_engine::image::{Cancel, FilesystemBuilder, ImageConfig, Limits};
 use arca_mvm_engine::workload::public_dns;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tokio::runtime::Handle;
 
 use crate::config::NodeConfig;
 use crate::fleet::heartbeat::{Gpu, GpuMode, Vendor};
 use crate::kernel::Kernel;
 use crate::service::{GpuApp, Runtime, ServiceConfig};
-use crate::workloads::{self, EXPLICIT_BOOT, ImageSource};
+use crate::workloads::{self, EXPLICIT_BOOT, ImageBuild};
 
 /// How often the node looks at its cards for the fleet.
 const WATCH: Duration = Duration::from_secs(60);
@@ -41,6 +42,8 @@ const IMAGE_BUILD: Duration = Duration::from_secs(2 * 3600);
 const MAX_UNPACKED: u64 = 40 << 30;
 /// What the build of an image leaves free on the node's disk.
 const KEPT_FREE: u64 = 10 << 30;
+/// How long a stop or a removal waits for the start it ends: longer than the 30 seconds a program has to stop.
+const CANCEL: Duration = Duration::from_secs(120);
 
 /// The one pool of GPU services: `gpuServices` in the node's config.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -142,7 +145,7 @@ pub(crate) enum Started {
 }
 
 /// What an image may unpack to on a disk with `free` bytes left: its layers, their merged archive and the image made
-/// from them are all there at once.
+/// from them are all there at once. One image is fetched at a time, so no other build counts on the same bytes.
 fn image_limits(free: u64) -> Limits {
     Limits {
         bytes: MAX_UNPACKED.min(free.saturating_sub(KEPT_FREE) / 3),
@@ -151,55 +154,59 @@ fn image_limits(free: u64) -> Limits {
     }
 }
 
-/// The registry, with room for a model server.
-fn registry_images() -> ImageSource {
-    Arc::new(|reference, dir, deadline| {
-        Box::pin(async move {
-            let disk = rustix::fs::statvfs(&dir).map_err(|error| error.to_string())?;
-            let limits = image_limits(disk.f_bavail.saturating_mul(disk.f_frsize));
-            let builder = FilesystemBuilder {
-                limits,
-                ..FilesystemBuilder::default()
-            };
-            crate::oci_image::build_registry_workload(
-                &reference,
-                workloads::platform(),
-                dir,
-                builder,
-                deadline,
-            )
+/// Where an image comes from. The builder holds what fits on the disk, and ends the build when the service is stopped.
+type Images = dyn Fn(String, PathBuf, FilesystemBuilder, Instant) -> ImageBuild + Send + Sync;
+
+fn registry_image(
+    reference: String,
+    dir: PathBuf,
+    builder: FilesystemBuilder,
+    deadline: Instant,
+) -> ImageBuild {
+    Box::pin(async move {
+        let platform = workloads::platform();
+        crate::oci_image::build_registry_workload(&reference, platform, dir, builder, deadline)
             .await
-            .map_err(|error| {
-                if error.0.contains("byte limit") {
-                    format!(
-                        "{}: with the disk's free space an image may unpack to {} MiB here, and never to more than {} GiB",
-                        error.0,
-                        limits.bytes >> 20,
-                        MAX_UNPACKED >> 30
-                    )
-                } else {
-                    error.0
-                }
-            })
-        })
+            .map_err(|error| error.0)
     })
 }
 
 /// What a fetch of a pinned digest gave, kept beside the image so that the next start asks no registry.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Fetched {
     image: String,
+    /// The size and SHA-256 of the image as the build left it.
+    bytes: u64,
+    sha256: String,
     config: ImageConfig,
 }
 
-/// The image `fetched` names in `dir`, when its file is there as the build left it.
+/// The size and SHA-256 of a file.
+fn fingerprint(path: &Path, cancel: &Cancel) -> std::io::Result<(u64, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut part = vec![0; 1 << 20];
+    let mut bytes = 0;
+    loop {
+        cancel.check()?;
+        let read = file.read(&mut part)?;
+        if read == 0 {
+            break;
+        }
+        bytes += read as u64;
+        hash.update(&part[..read]);
+    }
+    let hex = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((bytes, hex))
+}
+
+/// The image `fetched` names in `dir`, when its file looks as the build left it. What is in it is checked as root copies
+/// it.
 fn image_file(dir: &Path, fetched: &Fetched) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
     let path = dir.join(WorkloadImage::parse(&fetched.image).ok()?.name());
     std::fs::symlink_metadata(&path)
-        .is_ok_and(|meta| {
-            meta.is_file() && meta.len() > 0 && meta.permissions().mode() & 0o7777 == 0o444
-        })
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o7777 == 0o444)
         .then_some(path)
 }
 
@@ -216,16 +223,36 @@ type Helper = dyn Fn(&[String], &Command, Input) -> Result<String, String> + Sen
 pub(crate) enum Input {
     Nothing,
     Bytes(Vec<u8>),
-    File(std::fs::File),
+    /// A file, until the start it is for is cancelled: the helper refuses what is not whole.
+    File(std::fs::File, Cancel),
+}
+
+impl Input {
+    /// Writes it all, or what there is until the reader has gone: a helper that refuses before it reads closes its end,
+    /// and its own words say why.
+    pub(crate) fn feed(self, to: &mut impl std::io::Write) {
+        match self {
+            Self::Nothing => {}
+            Self::Bytes(bytes) => drop(to.write_all(&bytes)),
+            Self::File(mut file, cancel) => {
+                let mut part = vec![0; 1 << 20];
+                while !cancel.is_cancelled() {
+                    match file.read(&mut part) {
+                        Ok(read) if read > 0 && to.write_all(&part[..read]).is_ok() => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Runs the root helper, and gives its answer or its own words for a refusal.
 fn run_helper(program: &[String], command: &Command, input: Input) -> Result<String, String> {
     let failed = |error: std::io::Error| format!("the root helper: {error}");
-    let (stdin, bytes) = match input {
-        Input::Nothing => (Stdio::null(), Vec::new()),
-        Input::Bytes(bytes) => (Stdio::piped(), bytes),
-        Input::File(file) => (file.into(), Vec::new()),
+    let stdin = match input {
+        Input::Nothing => Stdio::null(),
+        _ => Stdio::piped(),
     };
     let mut child = std::process::Command::new(&program[0])
         .args(&program[1..])
@@ -236,8 +263,7 @@ fn run_helper(program: &[String], command: &Command, input: Input) -> Result<Str
         .spawn()
         .map_err(failed)?;
     if let Some(mut stdin) = child.stdin.take() {
-        // A helper that refuses before it reads closes its end; its own words say why.
-        let _ = stdin.write_all(&bytes);
+        input.feed(&mut stdin);
     }
     let output = child.wait_with_output().map_err(failed)?;
     if output.status.success() {
@@ -259,12 +285,14 @@ fn run_helper(program: &[String], command: &Command, input: Input) -> Result<Str
 /// The node's edges, given so a test needs no registry, no card, no network and no root.
 pub(crate) struct Edges {
     pub helper: Arc<Helper>,
-    pub images: ImageSource,
+    pub images: Arc<Images>,
     pub nvidia: Arc<dyn Nvidia>,
     pub answers: Arc<Probing>,
     /// How long a start waits for health, and between two looks.
     pub boot: Duration,
     pub pace: Duration,
+    /// How long a stop or a removal waits for the start it ends.
+    pub cancel: Duration,
     /// The first and the longest wait before what failed is tried again.
     pub retry: (Duration, Duration),
 }
@@ -273,7 +301,7 @@ impl Default for Edges {
     fn default() -> Self {
         Self {
             helper: Arc::new(run_helper),
-            images: registry_images(),
+            images: Arc::new(registry_image),
             nvidia: Arc::new(arca_metrics::gpu::NvidiaSmi::new()),
             answers: Arc::new(|at, path| {
                 let wait = Duration::from_secs(3);
@@ -287,9 +315,18 @@ impl Default for Edges {
             }),
             boot: EXPLICIT_BOOT,
             pace: Duration::from_secs(2),
+            cancel: CANCEL,
             retry: RETRY,
         }
     }
+}
+
+/// A start, stop or removal of a service while it runs.
+#[derive(Default)]
+struct Change {
+    /// What a start is busy with, for the status.
+    doing: &'static str,
+    cancel: Cancel,
 }
 
 pub(crate) struct GpuServices {
@@ -299,8 +336,12 @@ pub(crate) struct GpuServices {
     handle: Handle,
     state: PathBuf,
     edges: Edges,
-    /// The services a start, stop or removal is changing now, and what a start is busy with.
-    changing: Mutex<BTreeMap<String, &'static str>>,
+    /// The services that are being changed now.
+    changing: Mutex<BTreeMap<String, Change>>,
+    /// Told when a change is over.
+    changed: Condvar,
+    /// Held by the one image that is being fetched: each may take a third of what the disk can spare.
+    fetching: Mutex<()>,
     /// Whether something may not be as recorded, so that it has to be looked at again.
     unsettled: AtomicBool,
     /// Read from an image's publication until its service holds it, so that one long copy does not keep another service
@@ -325,6 +366,7 @@ impl Drop for Turn {
             .lock()
             .expect("GPU service turns")
             .remove(&self.id);
+        self.node.changed.notify_all();
         // Only now: while the turn is held, the node passes the service over.
         if self.unsettled {
             self.node.unsettled.store(true, Ordering::SeqCst);
@@ -336,7 +378,7 @@ impl Drop for Turn {
 pub(crate) struct Ready {
     /// Complete but for the cards that are in use when it starts.
     request: Request,
-    image: WorkloadImage,
+    image: Fetched,
     path: PathBuf,
 }
 
@@ -360,6 +402,8 @@ impl GpuServices {
             state: cfg.state_dir.clone(),
             edges,
             changing: Mutex::default(),
+            changed: Condvar::new(),
+            fetching: Mutex::default(),
             // What runs is as this start of Arca finds it.
             unsettled: AtomicBool::new(true),
             images: RwLock::default(),
@@ -393,15 +437,41 @@ impl GpuServices {
 
     /// The service's turn, or a refusal while another change of it runs.
     pub(crate) fn turn(self: &Arc<Self>, config: &ServiceConfig) -> Result<Turn, String> {
+        self.turn_after(config, Duration::ZERO, false)
+    }
+
+    /// The service's turn for a stop or a removal the owner approved. A fetch or a start that has it now is ended first:
+    /// it may go on for two hours.
+    pub(crate) fn take_turn(self: &Arc<Self>, config: &ServiceConfig) -> Result<Turn, String> {
+        self.turn_after(config, self.edges.cancel, true)
+    }
+
+    fn turn_after(
+        self: &Arc<Self>,
+        config: &ServiceConfig,
+        wait: Duration,
+        cancel: bool,
+    ) -> Result<Turn, String> {
         let id = config.entry_id();
-        let mut changing = self.changing.lock().expect("GPU service turns");
-        if changing.contains_key(&id) {
+        let changing = self.changing.lock().expect("GPU service turns");
+        let (mut changing, waited) = self
+            .changed
+            .wait_timeout_while(changing, wait, |changing| {
+                let holder = changing.get(&id);
+                // Whoever has it now: the node's own retry may have come first.
+                if let Some(holder) = holder.filter(|_| cancel) {
+                    holder.cancel.cancel();
+                }
+                holder.is_some()
+            })
+            .expect("GPU service turns");
+        if waited.timed_out() {
             return Err(format!(
                 "another change of service {} is running",
                 config.name
             ));
         }
-        changing.insert(id.clone(), "");
+        changing.insert(id.clone(), Change::default());
         Ok(Turn {
             node: Arc::clone(self),
             id,
@@ -413,7 +483,23 @@ impl GpuServices {
     fn busy_with(&self, config: &ServiceConfig, what: &'static str) {
         let mut changing = self.changing.lock().expect("GPU service turns");
         if let Some(now) = changing.get_mut(&config.entry_id()) {
-            *now = what;
+            now.doing = what;
+        }
+    }
+
+    /// What ends the change of the service that runs now, if one does.
+    pub(crate) fn cancel_of(&self, config: &ServiceConfig) -> Cancel {
+        let changing = self.changing.lock().expect("GPU service turns");
+        let change = changing.get(&config.entry_id());
+        change.map(|now| now.cancel.clone()).unwrap_or_default()
+    }
+
+    /// Refuses to go on with a start that a stop or a removal has ended.
+    fn go_on(&self, config: &ServiceConfig) -> Result<(), String> {
+        if self.cancel_of(config).is_cancelled() {
+            Err("a stop or a removal of the service ended it".into())
+        } else {
+            Ok(())
         }
     }
 
@@ -479,8 +565,18 @@ impl GpuServices {
             .filter_map(|held| Some((held.card.minor, held.held_by.clone()?)))
             .collect();
         let cards: Vec<_> = probe.cards.into_iter().map(|held| held.card).collect();
-        choose(&cards, count, &taken, &busy)?;
+        choose(&cards, count, &taken, &busy).map_err(|why| self.in_names(why))?;
         Ok(busy)
+    }
+
+    /// `text` with the name of each service instead of that of its unit, which only the root helper knows it by.
+    fn in_names(&self, mut text: String) -> String {
+        for record in self.records().unwrap_or_default() {
+            if let Ok(unit) = self.unit(&record) {
+                text = text.replace(&unit, &record.name);
+            }
+        }
+        text
     }
 
     fn images_dir(&self) -> PathBuf {
@@ -530,42 +626,136 @@ impl GpuServices {
         Ok(())
     }
 
+    /// Forgets what the pinned digest behind `name` gave, so that it is fetched again.
+    fn forget(&self, name: &str) -> Result<(), String> {
+        let Some(fetched) = self.fetched()?.remove(name) else {
+            return Ok(());
+        };
+        self.discard(name, &fetched)
+    }
+
+    /// Deletes an image and what says that it is there: `name`, and every other reference that gave the same image.
+    fn discard(&self, name: &str, fetched: &Fetched) -> Result<(), String> {
+        self.delete(name)?;
+        for (other, _) in self
+            .fetched()?
+            .iter()
+            .filter(|(_, other)| other.image == fetched.image)
+        {
+            self.delete(other)?;
+        }
+        WorkloadImage::parse(&fetched.image).map_or(Ok(()), |image| self.delete(image.name()))
+    }
+
+    fn delete(&self, file: &str) -> Result<(), String> {
+        match std::fs::remove_file(self.images_dir().join(file)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{file}: {error}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The image of a pinned reference. One that was fetched before needs no registry: the digest names its content.
-    fn image(
-        &self,
-        config: &ServiceConfig,
-        reference: &str,
-    ) -> Result<(PathBuf, ImageConfig), String> {
+    fn image(&self, config: &ServiceConfig, reference: &str) -> Result<(PathBuf, Fetched), String> {
         let dir = self.images_dir();
         let name = fetched_name(reference).ok_or("the image is not pinned by its digest")?;
-        if let Some(fetched) = self.fetched()?.remove(&name)
-            && let Some(path) = image_file(&dir, &fetched)
-        {
-            return Ok((path, fetched.config));
-        }
+        let _one = loop {
+            let turn = self.fetching.try_lock();
+            if let Some(fetched) = self.fetched()?.remove(&name)
+                && let Some(path) = image_file(&dir, &fetched)
+            {
+                return Ok((path, fetched));
+            }
+            self.go_on(config)?;
+            match turn {
+                Ok(turn) => break turn,
+                Err(TryLockError::Poisoned(turn)) => break turn.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    self.busy_with(config, "it waits for the fetch of another service's image");
+                    std::thread::sleep(self.edges.pace);
+                }
+            }
+        };
         self.busy_with(config, "its image is being fetched");
+        // A record without its whole file: the build would take a damaged file for its own work.
+        self.forget(&name)?;
+        let disk = rustix::fs::statvfs(&dir).map_err(|error| error.to_string())?;
+        let limits = image_limits(disk.f_bavail.saturating_mul(disk.f_frsize));
+        let cancel = self.cancel_of(config);
+        let builder = FilesystemBuilder {
+            limits,
+            cancel: cancel.clone(),
+            ..FilesystemBuilder::default()
+        };
         let deadline = Instant::now() + IMAGE_BUILD;
-        let build = (self.edges.images)(reference.into(), dir.clone(), deadline);
+        let build = (self.edges.images)(reference.into(), dir.clone(), builder, deadline);
         let (built, oci) = self
             .handle
-            .block_on(async { tokio::time::timeout_at(deadline.into(), build).await })
-            .map_err(|_| "the image build deadline expired")??;
+            .block_on(build)
+            .map_err(|why| {
+                let ended = self.go_on(config).err();
+                // A build that is out of time would go on in its thread, on the disk space of the next one.
+                cancel.cancel();
+                ended.unwrap_or(if Instant::now() < deadline {
+                    why
+                } else {
+                    let hours = IMAGE_BUILD.as_secs() / 3600;
+                    format!("the image was not fetched and built within {hours} hours")
+                })
+            })
+            .map_err(|why| {
+                if !why.contains("byte limit") {
+                    return why;
+                }
+                format!(
+                    "{why}. An image may unpack to {} MiB here: a third of what the disk of Arca's state has free after {} GiB, and never more than {} GiB",
+                    limits.bytes >> 20,
+                    KEPT_FREE >> 30,
+                    MAX_UNPACKED >> 30
+                )
+            })?;
         let image = built.path.file_name().and_then(|name| name.to_str());
+        let image = image.unwrap_or_default().to_string();
+        // Two references may name one image. What its build left is known from the first.
+        let known = self
+            .fetched()?
+            .into_values()
+            .find(|other| other.image == image);
+        let (bytes, sha256) = match known {
+            Some(other) => (other.bytes, other.sha256),
+            None => fingerprint(&built.path, &cancel)
+                .map_err(|error| self.go_on(config).err().unwrap_or(error.to_string()))?,
+        };
         let fetched = Fetched {
-            image: image.unwrap_or_default().into(),
+            image,
+            bytes,
+            sha256,
             config: oci,
         };
-        let bytes = serde_json::to_vec(&fetched).map_err(|error| error.to_string())?;
-        crate::local_onboard::atomic_private(&dir, &name, &bytes)
+        let text = serde_json::to_vec(&fetched).map_err(|error| error.to_string())?;
+        crate::local_onboard::atomic_private(&dir, &name, &text)
             .map_err(|error| error.to_string())?;
-        Ok((built.path, fetched.config))
+        Ok((built.path, fetched))
     }
 
     /// Gives root its own copy of the image, unless it has one. The caller holds the images.
-    fn publish(&self, image: &WorkloadImage, path: &Path) -> Result<(), String> {
+    fn publish(&self, config: &ServiceConfig, image: &Fetched, path: &Path) -> Result<(), String> {
         let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-        let publish = Command::Gpu(GpuCommand::Publish(image.clone()));
-        self.command(&publish, Input::File(file)).map(drop)
+        let publish = Command::Gpu(GpuCommand::Publish {
+            image: WorkloadImage::parse(&image.image)?,
+            bytes: image.bytes,
+            sha256: image.sha256.clone(),
+        });
+        self.command(&publish, Input::File(file, self.cancel_of(config)))
+            .map(drop)
+            .map_err(|why| self.go_on(config).err().unwrap_or(why))
+    }
+
+    /// Whether Arca's copy is still what the build made. Root takes nothing else, and says no more than that.
+    fn whole(&self, image: &Fetched, path: &Path) -> bool {
+        fingerprint(path, &Cancel::default())
+            .is_ok_and(|(bytes, sha256)| (bytes, &sha256) == (image.bytes, &image.sha256))
     }
 
     /// The approved cards of a service.
@@ -592,12 +782,11 @@ impl GpuServices {
             &app.optional_secrets,
         )?;
         let slot = self.slot(config)?;
-        let (path, oci) = self.image(config, &app.image)?;
-        let image = path.file_name().and_then(|name| name.to_str());
-        let image = WorkloadImage::parse(image.unwrap_or_default())?;
-        let (program, args) = workloads::command(&app.command, &oci)?;
+        let (mut path, mut image) = self.image(config, &app.image)?;
+        let oci = &image.config;
+        let (program, args) = workloads::command(&app.command, oci)?;
         let address = self.subnet.guest(slot);
-        let (mut env, secret_env) = workloads::environment(config, app, &oci, &secrets, address);
+        let (mut env, secret_env) = workloads::environment(config, app, oci, &secrets, address);
         env.extend(
             secret_env
                 .into_iter()
@@ -620,10 +809,10 @@ impl GpuServices {
             })
         });
         let request = Request {
-            image: image.name().into(),
+            image: image.image.clone(),
             args: std::iter::once(program).chain(args).collect(),
             env,
-            cwd: workloads::workdir(&oci),
+            cwd: workloads::workdir(oci),
             uid: gpu.uid,
             gid: gpu.gid,
             cards: gpu.nvidia,
@@ -638,9 +827,27 @@ impl GpuServices {
             dns: self.config.dns.clone(),
         };
         request.check()?;
-        self.busy_with(config, "its image is being copied");
-        let _images = self.images.read().expect("GPU images");
-        self.publish(&image, &path)?;
+        let copy = |image: &Fetched, path: &Path| {
+            self.busy_with(config, "its image is being copied");
+            let _images = self.images.read().expect("GPU images");
+            self.publish(config, image, path)
+        };
+        if copy(&image, &path).is_err() {
+            self.go_on(config)?;
+            {
+                // Nobody copies it now, and no other service puts a good one in its place.
+                let _images = self.images.write().expect("GPU images");
+                if !self.whole(&image, &path) {
+                    eprintln!(
+                        "arca: the image of {} was damaged on the disk: it is fetched again",
+                        config.name
+                    );
+                    self.forget(&fetched_name(&app.image).unwrap_or_default())?;
+                }
+            }
+            (path, image) = self.image(config, &app.image)?;
+            copy(&image, &path)?;
+        }
         Ok(Ready {
             request,
             image,
@@ -651,15 +858,15 @@ impl GpuServices {
     /// Starts a service that is ready and stopped, whose turn the caller holds, and waits until it answers. A service
     /// whose program ends is stopped again and its last lines are in the refusal.
     pub(crate) fn launch(&self, config: &ServiceConfig, ready: &Ready) -> Result<Started, String> {
+        self.go_on(config)?;
         self.busy_with(config, "its program is being started");
         let (pool, name) = self.named(config)?;
         if let (Some(data), Some(bytes)) = (&ready.request.data, workloads::volume(config)?) {
-            let command = Command::WorkloadVolume {
+            self.gpu(GpuCommand::Volume {
                 pool: pool.clone(),
                 name: data.file.clone(),
                 bytes,
-            };
-            self.command(&command, Input::Nothing)?;
+            })?;
         }
         let mut request = ready.request.clone();
         request.busy = self.busy()?;
@@ -667,11 +874,12 @@ impl GpuServices {
         {
             let _images = self.images.read().expect("GPU images");
             // Again: a removal of another service may have deleted the copy since.
-            self.publish(&ready.image, &ready.path)?;
+            self.publish(config, &ready.image, &ready.path)?;
             self.command(
                 &Command::Gpu(GpuCommand::Start { pool, name }),
                 Input::Bytes(request),
-            )?;
+            )
+            .map_err(|why| self.in_names(why))?;
         }
         self.wait(config).inspect_err(|_| {
             if let Err(error) = self.stop(config) {
@@ -694,6 +902,7 @@ impl GpuServices {
         let until = Instant::now() + self.edges.boot;
         loop {
             std::thread::sleep(self.edges.pace);
+            self.go_on(config)?;
             let unit = self.status(config)?;
             if unit.state != UnitState::Running || unit.restarts > 0 {
                 let lines = self.logs(config, 20).unwrap_or_default();
@@ -775,10 +984,8 @@ impl GpuServices {
         };
         let busy_with = {
             let changing = self.changing.lock().expect("GPU service turns");
-            changing
-                .get(&config.entry_id())
-                .copied()
-                .unwrap_or_default()
+            let change = changing.get(&config.entry_id());
+            change.map(|now| now.doing).unwrap_or_default()
         };
         let (state, note) = match unit.state {
             UnitState::Stopped | UnitState::Failed if !busy_with.is_empty() => ("starting", Some(busy_with.into())),
@@ -815,11 +1022,10 @@ impl GpuServices {
     /// Deletes the volume of a service that is stopped, then the images no service holds.
     pub(crate) fn delete_data(&self, config: &ServiceConfig) -> Result<(), String> {
         if config.data.is_some() {
-            let command = Command::WorkloadVolumeRemove {
+            self.gpu(GpuCommand::VolumeRemove {
                 pool: self.config.name.clone(),
                 name: self.volume(config)?,
-            };
-            self.command(&command, Input::Nothing)?;
+            })?;
         }
         let _images = self.images.write().expect("GPU images");
         self.gpu(GpuCommand::Prune)?;
@@ -835,13 +1041,10 @@ impl GpuServices {
             .into_iter()
             .partition(|(name, _)| held.contains(name));
         for (name, fetched) in gone {
-            let mut files = vec![name];
-            if !kept.iter().any(|(_, kept)| kept.image == fetched.image) {
-                files.extend(image_file(&self.images_dir(), &fetched).map(|_| fetched.image));
-            }
-            for file in files {
-                std::fs::remove_file(self.images_dir().join(&file))
-                    .map_err(|error| format!("{file}: {error}"))?;
+            if kept.iter().any(|(_, kept)| kept.image == fetched.image) {
+                self.delete(&name)?;
+            } else {
+                self.discard(&name, &fetched)?;
             }
         }
         Ok(())
@@ -1019,6 +1222,8 @@ mod tests {
     fn an_image_may_unpack_to_a_third_of_what_the_disk_can_spare() {
         let gib = |free: u64| image_limits(free << 30).bytes >> 30;
         assert_eq!((gib(1000), gib(130), gib(70), gib(9)), (40, 40, 20, 0));
+        // Arca OS 2 keeps Arca's state on a volume of 64 GiB, of which its file system takes some.
+        assert_eq!((gib(64), gib(58)), (18, 16));
         let default = Limits::default();
         let own = image_limits(1 << 40);
         assert!(own.entries > default.entries && own.metadata > default.metadata);
@@ -1030,7 +1235,11 @@ mod tests {
         let dir = PathBuf::from(std::env::var_os("ARCA_GPU_IMAGE_DIR").unwrap());
         let reference = "ghcr.io/ggml-org/llama.cpp@sha256:8ea427ae20c168110d9c6cbbcb0bc9f0d4578ca9223d402906aa1910103e69e5";
         let began = Instant::now();
-        let build = registry_images()(reference.into(), dir.clone(), began + IMAGE_BUILD);
+        let builder = FilesystemBuilder {
+            limits: image_limits(u64::MAX),
+            ..FilesystemBuilder::default()
+        };
+        let build = registry_image(reference.into(), dir.clone(), builder, began + IMAGE_BUILD);
         let (image, config) = build.await.unwrap();
         let bytes = image.path.metadata().unwrap().len();
         println!("{bytes} bytes in {:?}: {config:?}", began.elapsed());
@@ -1050,12 +1259,13 @@ mod tests {
             run("cat", Input::Bytes(b"a request".into())).unwrap(),
             "a request"
         );
-        let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
-        assert!(
-            run("cat", Input::File(file))
-                .unwrap()
-                .contains("name = \"arca\"")
-        );
+        let manifest =
+            || std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let cancel = Cancel::default();
+        let read = run("cat", Input::File(manifest(), cancel.clone())).unwrap();
+        assert!(read.contains("name = \"arca\""));
+        cancel.cancel();
+        assert_eq!(run("cat", Input::File(manifest(), cancel)).unwrap(), "");
         let large = Input::Bytes(vec![b' '; 1 << 20]);
         let refused = "echo 'arca-fc-helper: gpu: the cards are taken' >&2; exit 1";
         assert_eq!(run(refused, large).unwrap_err(), "the cards are taken");

@@ -52,7 +52,7 @@ impl From<GpuCount> for Value {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DataVolume {
-    /// The volume's file, as `workload-volume` made it for this pool.
+    /// The volume's file, as `gpu volume` made it for this pool.
     pub file: String,
     /// Where the service sees it.
     pub path: String,

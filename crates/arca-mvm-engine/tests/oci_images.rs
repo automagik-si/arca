@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use arca_fc_helper::{WorkloadImage, WorkloadImageFormat};
 use arca_mvm_engine::LaunchError;
-use arca_mvm_engine::image::{FilesystemBuilder, ImageBuilder, ImageFormat, LayerSource, Platform};
+use arca_mvm_engine::image::{
+    Cancel, FilesystemBuilder, ImageBuilder, ImageFormat, LayerSource, Platform,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -294,6 +296,121 @@ fn a_tampered_layer_cannot_publish_an_image() {
         "{error}"
     );
     assert!(fs::read_dir(images).unwrap().next().is_none());
+}
+
+#[test]
+fn an_image_that_cannot_fit_is_refused_before_its_first_layer() {
+    let temp = Temp::new();
+    let (mut source, manifest, _) = fixture();
+    let packed: u64 = source.blobs.values().map(|blob| blob.len() as u64).sum();
+    let mut builder = FilesystemBuilder {
+        mkfs_erofs: mock_erofs(&temp),
+        ..FilesystemBuilder::default()
+    };
+    let images = temp.0.join("images");
+    // A layer that is asked for now is a panic.
+    let layers = std::mem::take(&mut source.blobs);
+    builder.limits.bytes = packed - 1;
+    let refused = builder
+        .build(&source, &manifest, &PLATFORM, &images)
+        .unwrap_err();
+    assert!(refused.0.contains("exceed the byte limit"), "{refused}");
+    assert!(fs::read_dir(&images).unwrap().next().is_none());
+    source.blobs = layers;
+    builder.limits.bytes = packed;
+    builder
+        .build(&source, &manifest, &PLATFORM, &images)
+        .unwrap();
+}
+
+/// A source that cancels the build with the last byte of its only layer.
+struct Cancelling {
+    manifest: Vec<u8>,
+    layer: Vec<u8>,
+    cancel: Cancel,
+}
+
+impl LayerSource for Cancelling {
+    fn manifest(&self, _: &str) -> Result<Box<dyn Read + '_>, LaunchError> {
+        Ok(Box::new(Cursor::new(&self.manifest)))
+    }
+
+    fn blob(&self, _: &str) -> Result<Box<dyn Read + '_>, LaunchError> {
+        self.cancel.cancel();
+        Ok(Box::new(Cursor::new(&self.layer)))
+    }
+}
+
+#[test]
+fn a_cancelled_build_ends_wherever_it_is_and_leaves_nothing() {
+    let temp = Temp::new();
+    let images = temp.0.join("images");
+    // Unpacking what is no archive has an error of its own, if it is begun.
+    let tar = archive(&[("keep", b"keep")]);
+    for (kind, layer) in [
+        ("tar", tar),
+        ("tar+gzip", vec![1; 64]),
+        ("tar+zstd", vec![1; 64]),
+    ] {
+        let manifest = json!({"schemaVersion": 2, "layers": [{
+            "mediaType": format!("application/vnd.oci.image.layer.v1.{kind}"),
+            "size": layer.len(), "digest": digest(&layer),
+        }]})
+        .to_string()
+        .into_bytes();
+        let builder = FilesystemBuilder {
+            mkfs_erofs: temp.0.join("not-reached"),
+            mksquashfs: temp.0.join("not-reached"),
+            ..FilesystemBuilder::default()
+        };
+        let pinned = digest(&manifest);
+        let source = Cancelling {
+            manifest,
+            layer,
+            cancel: builder.cancel.clone(),
+        };
+        let refused = builder
+            .build(&source, &pinned, &PLATFORM, &images)
+            .unwrap_err();
+        assert!(refused.0.contains("was cancelled"), "{kind}: {refused}");
+        assert!(fs::read_dir(&images).unwrap().next().is_none(), "{kind}");
+    }
+
+    // An image tool that would go on for an hour.
+    let (source, manifest, _) = fixture();
+    let tool = temp.0.join("slow-mkfs");
+    let begun = temp.0.join("begun");
+    let script = format!(
+        "#!/bin/sh\necho $$ > {}\nexec sleep 3600\n",
+        begun.display()
+    );
+    fs::write(&tool, script).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let builder = FilesystemBuilder {
+        mkfs_erofs: tool,
+        ..FilesystemBuilder::default()
+    };
+    let cancel = builder.cancel.clone();
+    let process = std::thread::scope(|scope| {
+        let build = scope.spawn(|| builder.build(&source, &manifest, &PLATFORM, &images));
+        let process = loop {
+            let text = fs::read_to_string(&begun).unwrap_or_default();
+            if text.ends_with('\n') {
+                break text.trim().to_string();
+            }
+            assert!(!build.is_finished(), "it ended before its tool ran");
+            std::thread::yield_now();
+        };
+        cancel.cancel();
+        let refused = build.join().unwrap().unwrap_err();
+        assert!(refused.0.contains("was cancelled"), "{refused}");
+        process
+    });
+    assert!(
+        !Path::new("/proc").join(process).exists(),
+        "the tool goes on"
+    );
+    assert!(fs::read_dir(&images).unwrap().next().is_none());
 }
 
 #[test]

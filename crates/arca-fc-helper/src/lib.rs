@@ -589,6 +589,22 @@ fn file_ok(file: &str) -> Result<String, String> {
     }
 }
 
+fn volume_ok(name: &str) -> Result<String, String> {
+    file_ok(name)
+        .ok()
+        .filter(|name| name.ends_with(".ext4"))
+        .ok_or_else(|| "invalid workload volume name".into())
+}
+
+fn volume_size(text: &str) -> Result<u64, String> {
+    let bytes = number::<u64>(text, "volume size")?;
+    if (16 << 20..=1 << 40).contains(&bytes) && bytes % 4096 == 0 {
+        Ok(bytes)
+    } else {
+        Err("invalid workload volume size".into())
+    }
+}
+
 fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, String> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(format!("{text:?} is not a {what}"));
@@ -733,31 +749,15 @@ impl Command {
             ["publish-workload-image", image] => {
                 Self::PublishWorkloadImage(WorkloadImage::parse(image)?)
             }
-            ["workload-volume", pool, name, bytes] => {
-                let bytes = number::<u64>(bytes, "volume size")?;
-                if !(16 << 20..=1 << 40).contains(&bytes) || bytes % 4096 != 0 {
-                    return Err("invalid workload volume size".into());
-                }
-                let name = file_ok(name)?;
-                if !name.ends_with(".ext4") {
-                    return Err("invalid workload volume name".into());
-                }
-                Self::WorkloadVolume {
-                    pool: pool_ok(pool)?,
-                    name,
-                    bytes,
-                }
-            }
-            ["workload-volume-remove", pool, name] => {
-                let name = file_ok(name)?;
-                if !name.ends_with(".ext4") {
-                    return Err("invalid workload volume name".into());
-                }
-                Self::WorkloadVolumeRemove {
-                    pool: pool_ok(pool)?,
-                    name,
-                }
-            }
+            ["workload-volume", pool, name, bytes] => Self::WorkloadVolume {
+                pool: pool_ok(pool)?,
+                name: volume_ok(name)?,
+                bytes: volume_size(bytes)?,
+            },
+            ["workload-volume-remove", pool, name] => Self::WorkloadVolumeRemove {
+                pool: pool_ok(pool)?,
+                name: volume_ok(name)?,
+            },
             ["jail-image", pool, name, image, data_kind, data_name] => Self::JailImage {
                 pool: pool_ok(pool)?,
                 name: name_ok(pool, name)?,
@@ -2480,9 +2480,11 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         }
         Command::PublishWorkloadImage(image) => workload::publish(settings, image),
         Command::WorkloadVolume { pool, name, bytes } => {
-            workload::provision(settings, pool, name, *bytes)
+            workload::provision(settings, workload::VOLUMES, pool, name, *bytes)
         }
-        Command::WorkloadVolumeRemove { pool, name } => workload::remove(settings, pool, name),
+        Command::WorkloadVolumeRemove { pool, name } => {
+            workload::remove(settings, workload::VOLUMES, pool, name)
+        }
         Command::JailImage {
             pool,
             name,

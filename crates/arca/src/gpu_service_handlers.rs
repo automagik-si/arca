@@ -223,6 +223,29 @@ pub(crate) fn power_target(
     Some((node, record))
 }
 
+/// Refuses a call the owner did not approve, and leaves the approval of one he did to be spent later.
+fn approved(kernel: &Mutex<Kernel>, verb: &str, args: &Value) -> Result<(), CallError> {
+    let held = args["approval"]
+        .as_str()
+        .map(|grant| Ok::<_, CallError>(lock(kernel)?.holds_action_grant(verb, args, grant)));
+    match held.transpose()? {
+        Some(true) => Ok(()),
+        _ => Err(import_not_approved()),
+    }
+}
+
+/// The turn of an approved stop or removal, which ends the fetch or the start that has it.
+fn last_word(
+    kernel: &Mutex<Kernel>,
+    node: &Arc<GpuServices>,
+    seen: &ServiceConfig,
+    verb: &str,
+    args: &Value,
+) -> Result<Turn, CallError> {
+    approved(kernel, verb, args)?;
+    node.take_turn(seen).map_err(service_refused)
+}
+
 /// `instance_start`, `instance_stop` and `instance_restart` of a GPU service.
 pub(crate) fn power(
     kernel: &Mutex<Kernel>,
@@ -236,7 +259,11 @@ pub(crate) fn power(
     };
     let verb = action.as_str();
     caller_allowed(verb, args, caller)?;
-    let mut turn = node.turn(&seen).map_err(service_refused)?;
+    let mut turn = if action == ActionKind::InstanceStop {
+        last_word(kernel, &node, &seen, verb, args)?
+    } else {
+        node.turn(&seen).map_err(service_refused)?
+    };
     let mut record = current(kernel, &seen)?;
     let kind = verb.strip_prefix("instance_").expect("instance action");
     let answer = |record: &ServiceConfig, changed: bool, message: &str| {
@@ -268,10 +295,8 @@ pub(crate) fn power(
         GpuServices::asked(&record)
             .and_then(|gpu| node.could_start(gpu.nvidia))
             .map_err(service_refused)?;
-    } else if !args["approval"].as_str().is_some_and(|grant| {
-        lock(kernel).is_ok_and(|kernel| kernel.holds_action_grant(verb, args, grant))
-    }) {
-        return Err(import_not_approved());
+    } else {
+        approved(kernel, verb, args)?;
     }
     // Before anything stops or an approval is spent: a node that lost its driver, its CDI spec or its registry keeps
     // what still runs.
@@ -429,13 +454,16 @@ impl ServiceHandler {
                 json!({"ok": true})
             }
             "service_remove" => {
-                let _turn = node.turn(&seen).map_err(service_refused)?;
+                let mut turn = last_word(&self.kernel, &node, &seen, self.verb, args)?;
                 let mut record = current(&self.kernel, &seen)?;
                 gate(&mut *lock(&self.kernel)?, self.verb, args)?;
                 record.start = false;
                 record.removing = true;
                 save(&self.kernel, &record, now)?;
-                node.stop(&record).map_err(service_refused)?;
+                node.stop(&record).map_err(|why| {
+                    turn.unsettled = true;
+                    service_refused(why)
+                })?;
                 node.delete_data(&record).map_err(service_refused)?;
                 let id = record.entry_id();
                 match std::fs::remove_dir_all(node.state_dir().join("secrets").join(&id)) {

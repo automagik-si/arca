@@ -540,6 +540,10 @@ fn a_node_with_kernel_projects_reports_kernel_mode_before_any_document_applies()
     assert_eq!(row["incusReachable"], json!(true));
     assert_eq!(row["appliedSeq"], Value::Null);
     assert_eq!(serve.terminate().code(), Some(0));
+    // A node nobody gave templates has those it can run.
+    let templates = scratch.at("state/templates");
+    arca::service::load_template(&templates, "nats").expect("a template of an Incus node");
+    assert!(!templates.join("gpu-look.json").exists());
 }
 
 /// `snapshot_list` as `arca serve` wires it: a call that names a tenant is answered for the tenant first. Without that
@@ -1000,6 +1004,11 @@ fn validated_watch_only_node_refuses_retained_firecracker_app_power() {
     assert_eq!(status, 200, "{text}");
     assert_eq!(tool_result(&text)["name"], "web", "{text}");
     assert!(serve.terminate().success());
+    assert_eq!(
+        fs::read_dir(&templates).unwrap().count(),
+        1,
+        "a node with its own templates is left as it is"
+    );
     let commands = scratch.at("helper.log");
     let before_commands = fs::read(&commands).unwrap();
 

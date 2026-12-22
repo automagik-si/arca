@@ -10,6 +10,8 @@
 //!
 //! A template and the script it reads move together. Where the owner edited one of them, the other is kept as it is too,
 //! though it is an earlier shipped version: a new template is never paired with a script it was not shipped with.
+//!
+//! An OS without a shell has nobody to run this, so a start of Arca does it there ([`offer`]).
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
@@ -18,6 +20,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::config::NodeConfig;
+use crate::service::{Runtime, Template};
 use crate::{Failure, Flags};
 
 macro_rules! shipped {
@@ -45,6 +49,11 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
     "gitlab-runner-pool.sh",
     "gitlab.json",
     "gitlab.sh",
+    "gpu-llama.json",
+    "gpu-llama.sh",
+    "gpu-look-all.json",
+    "gpu-look.json",
+    "gpu-look.sh",
     "nats-cluster.json",
     "nats-cluster.sh",
     "nats-primary.json",
@@ -384,15 +393,24 @@ enum Held {
     Edited,
 }
 
+/// One shipped file: its name and its text.
+type Shipped = (&'static str, &'static str);
+
+/// The shipped scripts the text of a template names.
+fn scripts_of(text: &str) -> impl Iterator<Item = &'static str> {
+    SHIPPED
+        .iter()
+        .map(|(script, _)| *script)
+        .filter(|script| !script.ends_with(".json") && text.contains(&format!("\"{script}\"")))
+}
+
 /// The files that move together: each shipped template with every shipped script its text names. Two templates that
 /// name the same script are one group.
 fn groups() -> Vec<Vec<&'static str>> {
     let mut groups: Vec<Vec<&'static str>> = Vec::new();
     for (name, text) in SHIPPED.iter().filter(|(name, _)| name.ends_with(".json")) {
         let mut group: Vec<&'static str> = vec![name];
-        group.extend(SHIPPED.iter().map(|(script, _)| *script).filter(|script| {
-            !script.ends_with(".json") && text.contains(&format!("\"{script}\""))
-        }));
+        group.extend(scripts_of(text));
         // Whatever shares a file with it is the same group.
         let (shared, apart): (Vec<_>, Vec<_>) = groups
             .into_iter()
@@ -421,39 +439,104 @@ pub fn install(flags: &Flags) -> Result<Option<Value>, Failure> {
     install_into(&cfg.state_dir.join("templates"), flags.switch("replace")).map(Some)
 }
 
+/// The file that says a start of Arca filled the templates directory. Without it the directory is the node's own.
+const OFFERED: &str = ".offered-by-arca";
+
+/// Whether this node has what `template` asks for: Incus, a pool of Firecracker apps, or one of GPU services.
+fn runs(cfg: &NodeConfig, template: &Template) -> bool {
+    let apps = cfg
+        .workloads
+        .as_ref()
+        .is_some_and(|pools| pools.app.is_some());
+    match template.runtime {
+        Runtime::Incus if cfg.incus.is_some() => true,
+        Runtime::Incus | Runtime::Firecracker => apps && template.firecracker.is_some(),
+        Runtime::OciGpu => cfg.gpu_services.is_some(),
+    }
+}
+
+/// The shipped templates this node can run, each with the scripts it names.
+fn runnable(cfg: &NodeConfig) -> Result<Vec<Shipped>, Failure> {
+    let mut names = Vec::new();
+    for (name, text) in SHIPPED.iter().filter(|(name, _)| name.ends_with(".json")) {
+        let template: Template = serde_json::from_str(text)
+            .map_err(|error| Failure::Runtime(format!("the shipped {name}: {error}")))?;
+        if runs(cfg, &template) {
+            names.push(*name);
+            names.extend(scripts_of(text));
+        }
+    }
+    Ok(SHIPPED
+        .iter()
+        .filter(|(name, _)| names.contains(name))
+        .copied()
+        .collect())
+}
+
+/// Puts the shipped templates this node can run in its templates directory, at a start of Arca. Only a directory that
+/// is missing, empty, or filled by an earlier start is written to: what is in any other is the node's own choice, and a
+/// tenant can create from all of it. `None` is a node that was left as it is.
+pub fn offer(cfg: &NodeConfig) -> Result<Option<Value>, Failure> {
+    if crate::handlers::node_only_looks(cfg) {
+        return Ok(None);
+    }
+    let files = runnable(cfg)?;
+    let dir = cfg.state_dir.join("templates");
+    let mark = dir.join(OFFERED);
+    let its_own = match fs::read_dir(&dir) {
+        Ok(mut held) => held.next().is_some() && !mark.exists(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(failed("the templates directory cannot be read", error)),
+    };
+    if files.is_empty() || its_own {
+        return Ok(None);
+    }
+    make(&dir)?;
+    // Before the first template: a start that ends half way is finished by the next.
+    fs::write(&mark, "")
+        .map_err(|error| failed("the templates directory cannot be written", error))?;
+    install_with(&files, &dir, false, &mut |from, to| fs::rename(from, to)).map(Some)
+}
+
 /// Installs [`SHIPPED`] into `dir`, which is made (mode 0700) when it is missing. Answers the directory and each file's
 /// name under `installed` (it was missing, or `replace` overwrote an edit), `unchanged`, `kept` (it differs and stays)
 /// or `replaced` (it was an earlier release's own file, unedited, and is now this release's).
 pub fn install_into(dir: &Path, replace: bool) -> Result<Value, Failure> {
-    install_with(dir, replace, &mut |from, to| fs::rename(from, to))
+    install_with(SHIPPED, dir, replace, &mut |from, to| fs::rename(from, to))
 }
 
-/// [`install_into`], with the step that puts one written file in its place given by the caller: the tests make it
-/// fail part-way.
+/// Makes the templates directory when it is missing, and refuses what is no directory.
+fn make(dir: &Path) -> Result<(), Failure> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(Failure::Refused(format!(
+            "{} is not a directory",
+            dir.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|error| failed("the templates directory cannot be made", error)),
+        Err(error) => Err(failed("the templates directory cannot be read", error)),
+    }
+}
+
+fn failed(what: &str, error: std::io::Error) -> Failure {
+    Failure::Runtime(format!("{what} ({})", error.kind()))
+}
+
+/// [`install_into`] of `files`, with the step that puts one written file in its place given by the caller: the tests
+/// make it fail part-way.
 fn install_with(
+    files: &[Shipped],
     dir: &Path,
     replace: bool,
     put: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Value, Failure> {
-    let failed =
-        |what: &str, error: std::io::Error| Failure::Runtime(format!("{what} ({})", error.kind()));
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return Err(Failure::Refused(format!(
-                "{} is not a directory",
-                dir.display()
-            )));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DirBuilder::new()
-            .mode(0o700)
-            .create(dir)
-            .map_err(|error| failed("the templates directory cannot be made", error))?,
-        Err(error) => return Err(failed("the templates directory cannot be read", error)),
-    }
+    make(dir)?;
     // What is there, before anything is written.
-    let mut held = Vec::with_capacity(SHIPPED.len());
-    for (name, text) in SHIPPED {
+    let mut held = Vec::with_capacity(files.len());
+    for (name, text) in files {
         let path = dir.join(name);
         held.push(match fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_file() => {
@@ -484,7 +567,7 @@ fn install_with(
         });
     }
     let state = |name: &str| {
-        SHIPPED
+        files
             .iter()
             .position(|(shipped, _)| *shipped == name)
             .map(|at| held[at])
@@ -499,7 +582,7 @@ fn install_with(
     let (mut installed, mut unchanged, mut kept, mut replaced) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut to_write = Vec::new();
-    for ((name, text), held) in SHIPPED.iter().zip(&held) {
+    for ((name, text), held) in files.iter().zip(&held) {
         let path = dir.join(name);
         match held {
             Held::Current => {
@@ -730,7 +813,7 @@ mod tests {
     fn a_failure_part_way_names_what_is_already_in_place_and_the_next_run_finishes() {
         let dir = scratch("part-way").join("templates");
         let mut calls = 0;
-        let refused = install_with(&dir, false, &mut |from, to| {
+        let refused = install_with(SHIPPED, &dir, false, &mut |from, to| {
             calls += 1;
             if calls == 3 {
                 return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
@@ -788,5 +871,134 @@ mod tests {
             fs::read_to_string(&taken).expect("the file in the way"),
             "not this run's"
         );
+    }
+
+    fn node(dir: &Path, more: Value) -> NodeConfig {
+        let mut cfg = json!({
+            "stateDir": dir, "kernel": {"projects": [], "droiddProjects": []},
+            "listen": {"unix": dir.join("arca.sock")}, "tokens": {"hashDir": dir.join("tokens")},
+        });
+        cfg.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        serde_json::from_value(cfg).unwrap()
+    }
+
+    fn held(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir.join("templates"))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn gpu() -> Value {
+        json!({"gpuServices": {
+            "name": "gpu", "subnet": "10.219.0.0/28", "uidRange": 5, "dns": ["1.1.1.1"],
+            "helper": ["arca-fc-helper"]
+        }})
+    }
+
+    #[test]
+    fn a_start_offers_each_node_the_templates_it_can_run() {
+        let pool = json!({"name": "apps", "settings": {
+            "subnet": "10.245.0.0/28", "uidRange": 21, "dns": ["1.1.1.1"], "egress": [],
+            "kernel": "vmlinux", "supervisor": "workload.ext4", "scratch": "empty.ext4",
+            "helper": ["arca-fc-helper"], "maxInstances": 2
+        }});
+        let workloads = |role: &str| json!({"workloads": {"listen": "127.0.0.1:1", role: pool}});
+        let incus = |projects: Value| {
+            json!({
+                "incus": {"socket": "/nonexistent/incus.sock", "pools": []},
+                "kernel": {"projects": projects, "droiddProjects": []}
+            })
+        };
+        let gpus = [
+            "gpu-llama.json",
+            "gpu-llama.sh",
+            "gpu-look-all.json",
+            "gpu-look.json",
+            "gpu-look.sh",
+        ];
+        let apps = [
+            "alex.json",
+            "arca-edge.json",
+            "arca-edge.sh",
+            "cloudflare-tunnel.json",
+            "omni-api.json",
+            "tailscale.json",
+            "tailscale.sh",
+            "workit.json",
+        ];
+        for (what, more, has, lacks) in [
+            ("gpu", gpu(), &gpus[..], &["nats.json", "alex.json"][..]),
+            (
+                "apps",
+                workloads("app"),
+                &apps,
+                &["nats.json", "gpu-look.json"],
+            ),
+            ("functions", workloads("function"), &[], &["alex.json"]),
+            (
+                "incus",
+                incus(json!(["arca"])),
+                &["nats.json", "nats.sh", "tailscale.json"],
+                &["alex.json", "workit.json", "gpu-look.json", "gpu-look.sh"],
+            ),
+            ("watch-only", incus(json!([])), &[], &["nats.json"]),
+        ] {
+            let dir = scratch(what);
+            offer(&node(&dir, more)).unwrap();
+            let held = held(&dir);
+            for name in has {
+                assert!(held.iter().any(|held| held == name), "{what}: no {name}");
+            }
+            for name in lacks {
+                assert!(!held.iter().any(|held| held == name), "{what}: {name}");
+            }
+            // Each template came with its script, and nothing came that no template of this node names.
+            if what != "incus" {
+                let marks = usize::from(!has.is_empty());
+                assert_eq!(held.len(), has.len() + marks, "{what}: {held:?}");
+            }
+            for name in held.iter().filter_map(|name| name.strip_suffix(".json")) {
+                let content = crate::service::load_template_content(&dir.join("templates"), name);
+                assert!(content.unwrap().digest.is_some(), "{what}: {name}");
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_start_keeps_an_edit_and_leaves_a_node_its_own_templates() {
+        // What an earlier start filled is completed, and an edit in it stays.
+        let dir = scratch("offered");
+        let cfg = node(&dir, gpu());
+        fs::create_dir(dir.join("templates")).unwrap();
+        offer(&cfg).unwrap().unwrap();
+        let file = |name: &str| dir.join("templates").join(name);
+        fs::write(file("gpu-look.sh"), "edited").unwrap();
+        fs::write(file("own.json"), "{}").unwrap();
+        fs::remove_file(file("gpu-llama.json")).unwrap();
+        let report = offer(&cfg).unwrap().unwrap();
+        assert_eq!(report["installed"], json!(["gpu-llama.json"]));
+        assert_eq!(report["kept"], json!(["gpu-look.sh"]));
+        assert_eq!(fs::read_to_string(file("gpu-look.sh")).unwrap(), "edited");
+        assert_eq!(fs::read_to_string(file("own.json")).unwrap(), "{}");
+        // Without the mark it is the node's own.
+        fs::remove_file(file(OFFERED)).unwrap();
+        fs::remove_file(file("gpu-llama.json")).unwrap();
+        let before = held(&dir);
+        assert!(offer(&cfg).unwrap().is_none());
+        assert_eq!(held(&dir), before);
+        // So is one `arca templates install` filled.
+        let dir = scratch("own");
+        install_into(&dir.join("templates"), false).unwrap();
+        fs::remove_file(dir.join("templates/gpu-look.json")).unwrap();
+        let before = held(&dir);
+        assert!(offer(&node(&dir, gpu())).unwrap().is_none());
+        assert_eq!(held(&dir), before);
     }
 }

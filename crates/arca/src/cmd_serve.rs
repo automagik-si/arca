@@ -297,6 +297,13 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     if kernel_mode && (cfg.workloads.is_some() || cfg.gpu_services.is_some()) {
         crate::runners::remove_gone_pools(&cfg).map_err(Failure::Runtime)?;
     }
+    // What runs needs no template, so a node whose templates cannot be written still starts.
+    if let Err(error) = crate::cmd_templates::offer(&cfg) {
+        eprintln!(
+            "arca: the shipped templates were not installed: {}",
+            error.message()
+        );
+    }
     let workloads = crate::workloads::Workloads::open(&cfg, &kernel, runtime.handle().clone())
         .map_err(Failure::Runtime)?;
     kernel.lock().expect("kernel mutex at startup").workloads = workloads.clone();

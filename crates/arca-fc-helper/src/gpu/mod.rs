@@ -22,11 +22,12 @@ use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
-use crate::workload::{protected, staged};
+use crate::workload::{protected, provision, remove, staged};
 use crate::{
     GUEST_MAC, POOL_USERS, Settings, Subnet, WorkloadImage, WorkloadImageFormat, capture, jail_uid,
-    name_ok, number, pool_ok, pool_ranges, sh, start_lock, tap_name,
+    name_ok, number, pool_ok, pool_ranges, sh, start_lock, tap_name, volume_ok, volume_size,
 };
 use cdi::Cards;
 use spec::{GpuCount, MAX_REQUEST, Request};
@@ -38,13 +39,20 @@ pub const IDS: u32 = POOL_USERS / SLOTS;
 /// Holds one folder per service that is running or was: in memory, so a request's secrets never reach a disk.
 const RUNS: &str = "/run/arca-gpu";
 const CRUN: &str = "/usr/bin/crun";
-/// The oldest `crun` that can start a GPU service. An older one makes the container's root read-only before it runs the
-/// `createContainer` hooks, so NVIDIA's hooks cannot write the driver's links and every start ends there
-/// (containers/crun#1924, fixed by #1925 in 1.26). The root stays read-only; the runtime has to be new enough.
-const CRUN_NEEDED: (u32, u32) = (1, 26);
+/// The oldest `crun` that may run a GPU service. Before 1.31 an image could turn the read-only remount of its root to
+/// another mount and keep a root it can write to (CVE-2026-115521). Before 1.26 no service starts at all: the root was
+/// made read-only before the `createContainer` hooks, so NVIDIA's could not write the driver's links
+/// (containers/crun#1924).
+const CRUN_NEEDED: (u32, u32) = (1, 31);
 const DRIVER_CARDS: &str = "/proc/driver/nvidia/gpus";
 /// The largest root image `gpu publish` takes: Arca's own limit for a GPU image, with room for the file system.
 const MAX_IMAGE: u64 = 48 << 30;
+/// What the copy of an image leaves free on the disk of the store. The volumes and roots of the microVMs grow there: a
+/// disk that is full stops their writes.
+const KEPT_FREE: u64 = 10 << 30;
+/// The volumes of the GPU services, which the host mounts. No microVM's disk can be one of them, so only this helper
+/// and the host's own kernel ever write what the host's kernel reads.
+const VOLUMES: &[&str] = &[".gpu", "data"];
 const MAX_LOG_LINES: u32 = 1000;
 const MAX_LOG_BYTES: usize = 1 << 20;
 
@@ -53,10 +61,24 @@ const MAX_LOG_BYTES: usize = 1 << 20;
 pub enum GpuCommand {
     /// What the node has and lacks for a GPU service, and its cards.
     Probe,
-    /// Copies one unprivileged OCI build from stdin into the protected store.
-    Publish(WorkloadImage),
+    /// Copies one unprivileged OCI build from stdin into the protected store, if it has this size and SHA-256.
+    Publish {
+        image: WorkloadImage,
+        bytes: u64,
+        sha256: String,
+    },
     /// Deletes every published image that no service holds.
     Prune,
+    /// Provisions the ext4 volume of a service, unless it is there.
+    Volume {
+        pool: String,
+        name: String,
+        bytes: u64,
+    },
+    VolumeRemove {
+        pool: String,
+        name: String,
+    },
     /// Starts a service from the [`Request`] on stdin.
     Start {
         pool: String,
@@ -97,8 +119,31 @@ impl GpuCommand {
             |pool: &str, name: &str| Ok::<_, String>((pool_ok(pool)?, name_ok(pool, name)?));
         Ok(match words {
             ["probe"] => Self::Probe,
-            ["publish", image] => Self::Publish(WorkloadImage::parse(image)?),
+            ["publish", image, bytes, sha256] => {
+                let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+                if sha256.len() != 64 || !sha256.bytes().all(hex) {
+                    return Err("invalid image digest".into());
+                }
+                let bytes = number(bytes, "image size")?;
+                if !(1..=MAX_IMAGE).contains(&bytes) {
+                    return Err("invalid image size".into());
+                }
+                Self::Publish {
+                    image: WorkloadImage::parse(image)?,
+                    bytes,
+                    sha256: (*sha256).into(),
+                }
+            }
             ["prune"] => Self::Prune,
+            ["volume", pool, name, bytes] => Self::Volume {
+                pool: pool_ok(pool)?,
+                name: volume_ok(name)?,
+                bytes: volume_size(bytes)?,
+            },
+            ["volume-remove", pool, name] => Self::VolumeRemove {
+                pool: pool_ok(pool)?,
+                name: volume_ok(name)?,
+            },
             ["list", pool] => Self::List {
                 pool: pool_ok(pool)?,
             },
@@ -134,8 +179,23 @@ impl GpuCommand {
         };
         let mut words = match self {
             Self::Probe => vec!["probe".into()],
-            Self::Publish(image) => vec!["publish".into(), image.name().into()],
+            Self::Publish {
+                image,
+                bytes,
+                sha256,
+            } => vec![
+                "publish".into(),
+                image.name().into(),
+                bytes.to_string(),
+                sha256.clone(),
+            ],
             Self::Prune => vec!["prune".into()],
+            Self::Volume { pool, name, bytes } => {
+                let mut words = named("volume", pool, name);
+                words.push(bytes.to_string());
+                words
+            }
+            Self::VolumeRemove { pool, name } => named("volume-remove", pool, name),
             Self::List { pool } => vec!["list".into(), pool.clone()],
             Self::Start { pool, name } => named("start", pool, name),
             Self::Stop { pool, name } => named("stop", pool, name),
@@ -206,6 +266,19 @@ impl Host {
         self.root.join(path.trim_start_matches('/'))
     }
 
+    /// What is free on the disk of `folder`.
+    fn free(&self, folder: &Path) -> Result<u64, String> {
+        // A test says how full its disk is.
+        if self.fake
+            && let Ok(free) = self.read("/free")
+        {
+            return number(free.trim(), "free space");
+        }
+        let disk = rustix::fs::statvfs(folder)
+            .map_err(|error| format!("{}: {error}", folder.display()))?;
+        Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+    }
+
     fn read(&self, path: &str) -> io::Result<String> {
         fs::read_to_string(self.path(path))
     }
@@ -253,7 +326,7 @@ impl Host {
         match crun_version(&text) {
             Some(version) if version >= CRUN_NEEDED => Ok(program),
             Some((is, at)) => Err(format!(
-                "crun {is}.{at} is too old: a GPU service needs {major}.{minor} or newer, because an older one makes the root read-only before the NVIDIA hooks have written to it"
+                "crun {is}.{at} is too old: a GPU service needs {major}.{minor} or newer, because with an older one an image can keep a root it may write to, and before 1.26 no service starts"
             )),
             None => Err(format!(
                 "{CRUN} does not say its version: a GPU service needs crun {major}.{minor} or newer"
@@ -654,16 +727,69 @@ fn sweep(store: &Path, stale: impl Fn(&str) -> bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Copies an image that is neither empty nor larger than `most`.
-fn copy_image(from: impl io::Read, to: &mut impl io::Write, most: u64) -> Result<(), String> {
-    match io::copy(&mut from.take(most + 1), to) {
-        Ok(bytes) if bytes == 0 || bytes > most => Err("invalid image size".into()),
-        Ok(_) => Ok(()),
-        Err(error) => Err(error.to_string()),
+/// Refuses `more` bytes that would not leave [`KEPT_FREE`] of what is `free`.
+fn room(free: u64, more: u64) -> Result<(), String> {
+    if free >= more.saturating_add(KEPT_FREE) {
+        return Ok(());
+    }
+    let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+    Err(format!(
+        "the disk of the images and volumes has {} MiB free: the image needs {} MiB more, and {} GiB stay free for the volumes that grow there",
+        free >> 20,
+        mib(more),
+        KEPT_FREE >> 30
+    ))
+}
+
+/// Copies an image of exactly `bytes` with this SHA-256. `room` is asked before each part for what is still to come:
+/// another copy, or a volume, may fill the same disk meanwhile.
+fn copy_image(
+    mut from: impl io::Read,
+    to: &mut impl io::Write,
+    bytes: u64,
+    sha256: &str,
+    room: impl Fn(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut hash = Sha256::new();
+    let mut part = vec![0; 1 << 20];
+    let mut left = bytes;
+    for turn in 0_u32.. {
+        if turn.is_multiple_of(64) {
+            room(left)?;
+        }
+        let read = from.read(&mut part).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        left = left
+            .checked_sub(read as u64)
+            .ok_or("the image is larger than it was said to be")?;
+        hash.update(&part[..read]);
+        to.write_all(&part[..read])
+            .map_err(|error| error.to_string())?;
+    }
+    if left > 0 {
+        return Err("the image is not whole".into());
+    }
+    let is: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if is == sha256 {
+        Ok(())
+    } else {
+        Err("the image is not the one that was built".into())
     }
 }
 
-fn publish(settings: &Settings, image: &WorkloadImage) -> Result<String, String> {
+fn publish(
+    settings: &Settings,
+    host: &Host,
+    image: &WorkloadImage,
+    bytes: u64,
+    sha256: &str,
+) -> Result<String, String> {
     let store = {
         let _lock = start_lock(settings)?;
         let store = image_store(settings, true)?;
@@ -679,7 +805,8 @@ fn publish(settings: &Settings, image: &WorkloadImage) -> Result<String, String>
     // this process's own.
     let temporary = store.join(part(image.name(), std::process::id()));
     staged(&temporary, &path, |file| {
-        copy_image(io::stdin().lock(), &mut &*file, MAX_IMAGE)
+        let room = |more| room(host.free(&store)?, more);
+        copy_image(io::stdin().lock(), &mut &*file, bytes, sha256, room)
     })
 }
 
@@ -784,7 +911,9 @@ fn start(settings: &Settings, host: &Host, pool: &str, name: &str) -> Result<Str
 }
 
 fn volume(settings: &Settings, pool: &str, file: &str) -> PathBuf {
-    settings.store.join(".workload-data").join(pool).join(file)
+    let mut path = settings.store.clone();
+    path.extend(VOLUMES);
+    path.join(pool).join(file)
 }
 
 fn clear(bundle: &Path) -> Result<(), String> {
@@ -961,7 +1090,8 @@ fn run(settings: &Settings, host: &Host, pool: &str, name: &str) -> Result<Strin
         return Err("the unit has no mount namespace of its own".into());
     }
     let claim = claim_of(host, pool, name)?;
-    let crun = host.program(CRUN, "container runtime")?;
+    // Again: systemd starts the unit anew when its program ends, and the file may be another one since.
+    let crun = host.crun()?;
     let bundle = bundle(host, name);
     let at = |folder: &str| bundle.join(folder).display().to_string();
     // On disk a file keeps the user it has in the image or in the service; in the mount it is that user of the
@@ -1148,8 +1278,16 @@ pub(crate) fn execute(settings: &Settings, command: &GpuCommand) -> Result<Strin
     let host = Host::current();
     match command {
         GpuCommand::Probe => Ok(json!(probe(&host)?).to_string()),
-        GpuCommand::Publish(image) => publish(settings, image),
+        GpuCommand::Publish {
+            image,
+            bytes,
+            sha256,
+        } => publish(settings, &host, image, *bytes, sha256),
         GpuCommand::Prune => prune(settings, &host),
+        GpuCommand::Volume { pool, name, bytes } => {
+            provision(settings, VOLUMES, pool, name, *bytes)
+        }
+        GpuCommand::VolumeRemove { pool, name } => remove(settings, VOLUMES, pool, name),
         GpuCommand::Start { pool, name } => start(settings, &host, pool, name),
         GpuCommand::Stop { pool: _, name } => stop(settings, &host, name),
         GpuCommand::State { pool: _, name } => {

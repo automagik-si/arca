@@ -7,7 +7,7 @@ use std::io::{self, Read as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, flock, open, openat, statat, unlinkat};
 
@@ -166,8 +166,24 @@ pub(crate) fn publish(settings: &Settings, image: &WorkloadImage) -> Result<Stri
     })
 }
 
+/// The volumes a microVM's disk may be.
+pub(crate) const VOLUMES: &[&str] = &[".workload-data"];
+
+/// The folders of a pool's volumes, from the one in the store down: `kind` is where that kind of volume is kept.
+fn volume_folders(settings: &Settings, kind: &[&str], pool: &str) -> Vec<PathBuf> {
+    let mut path = settings.store.clone();
+    kind.iter()
+        .chain([&pool])
+        .map(|part| {
+            path.push(part);
+            path.clone()
+        })
+        .collect()
+}
+
 pub(crate) fn provision(
     settings: &Settings,
+    kind: &[&str],
     pool: &str,
     name: &str,
     bytes: u64,
@@ -176,9 +192,8 @@ pub(crate) fn provision(
     if !crate::pool_ranges(settings)?.contains_key(pool) {
         return Err("unknown workload pool".into());
     }
-    let parent = settings.store.join(".workload-data");
-    let dir = parent.join(pool);
-    for path in [&parent, &dir] {
+    let folders = volume_folders(settings, kind, pool);
+    for path in &folders {
         match fs::DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -186,6 +201,7 @@ pub(crate) fn provision(
         }
         protected(path)?;
     }
+    let dir = folders.last().expect("the pool's folder");
     let path = dir.join(name);
     match fs::symlink_metadata(&path) {
         Ok(meta)
@@ -210,9 +226,15 @@ pub(crate) fn provision(
     })
 }
 
-pub(crate) fn remove(settings: &Settings, pool: &str, name: &str) -> Result<String, String> {
+pub(crate) fn remove(
+    settings: &Settings,
+    kind: &[&str],
+    pool: &str,
+    name: &str,
+) -> Result<String, String> {
     remove_checked(
         settings,
+        kind,
         pool,
         name,
         Path::new("/sys/block"),
@@ -222,6 +244,7 @@ pub(crate) fn remove(settings: &Settings, pool: &str, name: &str) -> Result<Stri
 
 fn remove_checked(
     settings: &Settings,
+    kind: &[&str],
     pool: &str,
     name: &str,
     sys_block: &Path,
@@ -231,15 +254,15 @@ fn remove_checked(
     if !crate::pool_ranges(settings)?.contains_key(pool) {
         return Err("unknown workload pool".into());
     }
-    let parent = settings.store.join(".workload-data");
-    let dir = parent.join(pool);
-    for path in [&parent, &dir] {
+    let folders = volume_folders(settings, kind, pool);
+    for path in &folders {
         if fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
             return Ok(String::new());
         }
         protected(path)?;
     }
-    remove_volume(&dir, name, sys_block, probe)
+    let dir = folders.last().expect("the pool's folder");
+    remove_volume(dir, name, sys_block, probe)
 }
 
 pub(super) fn open_volume_dir(dir: &Path) -> Result<File, String> {
@@ -532,7 +555,7 @@ mod tests {
         let second = lab.join("second.ext4");
         data_disk(&settings, "test", &data, &disk).unwrap();
         assert!(data_disk(&settings, "test", &data, &second).is_err());
-        assert!(remove(&settings, "test", "data.ext4").is_err());
+        assert!(remove(&settings, VOLUMES, "test", "data.ext4").is_err());
         fs::remove_file(&disk).unwrap();
         data_disk(&settings, "test", &data, &second).unwrap();
         assert_eq!(fs::read(&second).unwrap(), b"persistent data");
@@ -546,10 +569,17 @@ mod tests {
             (meta.dev(), meta.ino())
         };
         let remove = |sys_block: &Path, status: io::Result<Option<(u64, u64)>>| {
-            remove_checked(&settings, "test", "data.ext4", sys_block, |device| {
-                assert_eq!(device, "loop0");
-                status.as_ref().copied().map_err(|err| err.kind().into())
-            })
+            remove_checked(
+                &settings,
+                VOLUMES,
+                "test",
+                "data.ext4",
+                sys_block,
+                |device| {
+                    assert_eq!(device, "loop0");
+                    status.as_ref().copied().map_err(|err| err.kind().into())
+                },
+            )
         };
         let held = File::open(&volume).unwrap();
         flock(&held, FlockOperation::LockShared).unwrap();

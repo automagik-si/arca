@@ -6,8 +6,8 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use super::ImageFormat;
 use super::tar::{self, Entry, OwnerNames, invalid};
+use super::{Cancel, ImageFormat, Watched};
 
 const MAX_TAR_BYTES: u64 = 4 << 30;
 const MAX_ENTRIES: usize = 250_000;
@@ -328,8 +328,9 @@ impl<'a> Archive<'a> {
         })
     }
 
-    pub fn write_tar(&self, path: &Path, format: ImageFormat) -> io::Result<()> {
-        self.write(BufWriter::new(File::create(path)?), format)
+    pub fn write_tar(&self, path: &Path, format: ImageFormat, cancel: &Cancel) -> io::Result<()> {
+        let output = Watched(File::create(path)?, cancel.clone());
+        self.write(BufWriter::new(output), format)
     }
 
     fn write(&self, output: impl Write, format: ImageFormat) -> io::Result<()> {
