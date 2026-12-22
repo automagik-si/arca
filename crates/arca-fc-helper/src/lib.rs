@@ -197,7 +197,7 @@ pub struct Settings {
     /// Maximum bytes accepted in one raw disk import, up to 512 GiB.
     #[serde(default)]
     pub vm_import_max_bytes: Option<u64>,
-    /// Whether this machine may run GPU services: without it the helper does nothing of [`Command::Gpu`].
+    /// Whether this machine may run GPU services: without it the helper starts none, and ends those that run.
     #[serde(default)]
     pub gpu_services: bool,
     /// The first jail user. Reserve `uidBase` through `uidBase + JAIL_USERS + WORKSPACE_USERS`
@@ -2383,15 +2383,20 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         }
         Command::Reconcile { pools } => {
             // Once root has turned GPU services off, none of them is left either.
-            let kept = if settings.gpu_services {
+            let on = if settings.gpu_services {
                 pools
             } else {
                 &[][..]
             };
-            gpu::retire(settings, &gpu::Host::current(), kept)?;
-            reconcile_pools(
+            let (busy, mut failures): (Vec<_>, Vec<_>) =
+                gpu::retire(settings, &gpu::Host::current(), on)?
+                    .into_iter()
+                    .unzip();
+            // A service that still runs keeps its network and its users.
+            let kept = [&pools[..], &busy].concat();
+            let others = reconcile_pools(
                 settings,
-                pools,
+                &kept,
                 |pool, name| {
                     end_jail(
                         settings,
@@ -2403,8 +2408,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                     )
                 },
                 net_down,
-            )?;
-            Ok(String::new())
+            );
+            failures.extend(others.err());
+            if failures.is_empty() {
+                Ok(String::new())
+            } else {
+                Err(failures.join("; "))
+            }
         }
         Command::Key {
             pool,

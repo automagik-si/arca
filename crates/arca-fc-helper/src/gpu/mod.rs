@@ -114,6 +114,25 @@ pub enum GpuCommand {
 }
 
 impl GpuCommand {
+    /// Whether the command starts something, or prepares or asks for a start. Only those need root's setting: what runs
+    /// can always be seen, stopped and removed.
+    pub fn starts(&self) -> bool {
+        match self {
+            Self::Probe
+            | Self::Publish { .. }
+            | Self::Volume { .. }
+            | Self::Start { .. }
+            | Self::Run { .. }
+            | Self::Net { .. } => true,
+            Self::Stop { .. }
+            | Self::State { .. }
+            | Self::Logs { .. }
+            | Self::List { .. }
+            | Self::VolumeRemove { .. }
+            | Self::Prune => false,
+        }
+    }
+
     pub(crate) fn parse(words: &[&str]) -> Result<Self, String> {
         let named =
             |pool: &str, name: &str| Ok::<_, String>((pool_ok(pool)?, name_ok(pool, name)?));
@@ -1240,14 +1259,22 @@ fn stop(settings: &Settings, host: &Host, name: &str) -> Result<String, String> 
     Ok(String::new())
 }
 
-/// Stops the services of every pool that is not in `pools`, before its network is taken down.
-pub(crate) fn retire(settings: &Settings, host: &Host, pools: &[String]) -> Result<(), String> {
-    for (name, claim) in claims(host)? {
-        if !pools.contains(&claim.pool) {
-            stop(settings, host, &name)?;
-        }
-    }
-    Ok(())
+/// Stops the services of every pool that is not in `pools`, before its network is taken down. The answer is each one
+/// that did not stop: its pool, and why.
+pub(crate) fn retire(
+    settings: &Settings,
+    host: &Host,
+    pools: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    let gone = claims(host)?
+        .into_iter()
+        .filter(|(_, claim)| !pools.contains(&claim.pool));
+    Ok(gone
+        .filter_map(|(name, claim)| {
+            let why = stop(settings, host, &name).err()?;
+            Some((claim.pool, format!("{name}: {why}")))
+        })
+        .collect())
 }
 
 fn probe(host: &Host) -> Result<Readiness, String> {
@@ -1274,11 +1301,11 @@ fn probe(host: &Host) -> Result<Readiness, String> {
     })
 }
 
-/// What every command answers on a machine whose root has not turned GPU services on.
+/// What every command that [starts](GpuCommand::starts) something answers while root has not turned GPU services on.
 pub const OFF: &str = r#"root has not turned GPU services on for this machine: /etc/arca/firecracker.json needs "gpuServices": true"#;
 
 pub(crate) fn execute(settings: &Settings, command: &GpuCommand) -> Result<String, String> {
-    if !settings.gpu_services {
+    if command.starts() && !settings.gpu_services {
         return Err(OFF.into());
     }
     let host = Host::current();

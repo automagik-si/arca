@@ -9424,23 +9424,29 @@ and nothing else does.
 ### Root's setting
 
 Whether a machine runs GPU services at all is for root to say, not for Arca's own config. The root helper reads it from
-its settings file and does no `gpu` command without it:
+its settings file, and starts and prepares nothing without it:
 
 ```json
 { "gpuServices": true }
 ```
 
-Add that key to the others in `/etc/arca/firecracker.json`. **Install this release's `arca-fc-helper` first.** An older
-one refuses a file with a key it does not know, and then no microVM starts either. Arca needs no restart: a create works
-at once, and a service from before starts within ten minutes.
+Add that key to the others in `/etc/arca/firecracker.json`. Arca needs no restart: a create works at once, and a service
+from before starts within ten minutes.
+
+**Install this release's `arca-fc-helper` before you add the key, and remove the key before you go back to an older
+helper.** A helper from v0.148.0 or before does not know the key. While it is in the file, also as `false`, that helper
+refuses every command that needs its settings, so no microVM can be started or stopped. If the node's config has
+`workloads` or `gpuServices`, **Arca itself does not start** at its next restart either.
 
 If the node's config has `gpuServices` and root's file does not, Arca starts as usual and runs no GPU service. A proposed
 `service_create` is refused before the owner is asked. That refusal, Arca's log and the `service_status` of a service
-from before all say the same: `root has not turned GPU services on for this machine: /etc/arca/firecracker.json needs
-"gpuServices": true`.
+that should run and does not all say the same: `root has not turned GPU services on for this machine:
+/etc/arca/firecracker.json needs "gpuServices": true`.
 
-To turn it off again, delete the key and restart Arca. That stops every GPU service and keeps their volumes. Remove the
-services first if the volumes should go too: with the setting off, `service_remove` is refused as well.
+To turn it off again, delete the key. From then on nothing starts, not even a service whose program ended. One that runs
+goes on and holds its cards until you stop it or remove it, which works as always, or until Arca starts again. At that
+start Arca stops them all, and tries again with those that do not stop. It keeps their volumes and the record that they
+should run, so they start by themselves once the key is back.
 
 **On Arca OS 2 the image decides.** The file comes with it, and the owner has no shell to change it. An image for
 machines with an NVIDIA card must ship all of this:

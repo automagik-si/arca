@@ -58,7 +58,9 @@ fn helper(at: &Path, command: &Command, input: Input) -> Result<String, String> 
     let Command::Gpu(command) = command else {
         return Ok(String::new());
     };
-    refused("gpu")?;
+    if command.starts() {
+        refused("gpu")?;
+    }
     match command {
         GpuCommand::Probe => return Ok(read("probe")),
         GpuCommand::Publish { bytes, sha256, .. } => {
@@ -1373,41 +1375,110 @@ async fn a_node_whose_root_keeps_gpu_services_off_says_what_to_change() {
     let approved = rig
         .grant(&rig.propose("service_create", &create).unwrap())
         .unwrap();
-    let off = |on: bool| rig.put("refuse-gpu", if on { "" } else { OFF });
+    let allow = |on: bool| rig.put("refuse-gpu", if on { "" } else { OFF });
     let says = |why: &str| {
         assert!(
             why.contains(r#"/etc/arca/firecracker.json needs "gpuServices": true"#),
             "{why}"
         );
     };
-    off(false);
+    allow(false);
     // The log, from the start of Arca on.
-    says(&rig.node.settle().unwrap_err());
+    let log = || match &rig.settle()[..] {
+        [(_, why)] => says(why),
+        other => panic!("{other:?}"),
+    };
+    log();
     // Before the owner is asked, and when an approval from before is used. It is not spent.
     says(&refusal(rig.propose("service_create", &create)));
     says(&refusal(rig.run(&approved)));
     assert!(rig.records().is_empty());
     rig.node.look();
     assert!(rig.node.fleet_rows().is_none());
-    off(true);
+    allow(true);
     assert_eq!(rig.run(&approved).unwrap()["state"], "running");
 
-    // A service from before says so too, and starts by itself once root allows it.
-    off(false);
-    let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
-    assert_eq!(status["state"], "unknown");
-    says(status["note"].as_str().unwrap());
-    let unit = rig.node.seen(&rig.records()[0]);
-    assert!(unit.cards.is_empty());
+    // What runs when root turns it off goes on, and is seen as it is.
+    let status = || rig.call("service_status", json!({"name": "llm"})).unwrap();
+    allow(false);
+    rig.asked();
+    log();
+    assert!(rig.asked().is_empty());
+    let seen = status();
+    assert_eq!(
+        (
+            &seen["state"],
+            seen["gpu"]["cards"].as_array().unwrap().len()
+        ),
+        (&json!("running"), 1)
+    );
+    says(&refusal(rig.approved("instance_restart", start_args())));
+    assert_eq!(status()["state"], "running");
+    // One that ended by itself says why it is not started again, and is once root allows it.
     for unit in fs::read_dir(rig.scratch.0.join("fc/units")).unwrap() {
         fs::remove_file(unit.unwrap().path()).unwrap();
     }
-    let retry = || rig.node.retry(&mut 0);
-    retry();
-    off(true);
-    retry();
-    let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
-    assert_eq!(status["state"], "running", "{status}");
+    rig.asked();
+    log();
+    assert!(rig.asked().is_empty());
+    let seen = status();
+    assert_eq!(seen["state"], "failed");
+    says(seen["note"].as_str().unwrap());
+    allow(true);
+    assert!(rig.settle().is_empty());
+    assert_eq!(status()["state"], "running");
+
+    // The owner's stop and removal do what they say.
+    allow(false);
+    let stopped = rig.approved("instance_stop", start_args()).unwrap();
+    assert_eq!(stopped["status"], "stopped");
+    assert_eq!(status()["state"], "stopped");
+    allow(true);
+    rig.call("instance_start", start_args()).unwrap();
+    allow(false);
+    rig.asked();
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap();
+    assert_eq!(rig.asked(), ["gpu stop", "gpu volume-remove", "gpu prune"]);
+    assert!(rig.records().is_empty() && rig.kept_images().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_of_arca_ends_what_root_turned_off_and_goes_on_trying() {
+    let rig = rig();
+    for (name, digest) in [("one", 'a'), ("two", 'b')] {
+        rig.template(&plain(name, digest));
+        rig.approved("service_create", json!({"name": name, "template": name}))
+            .unwrap();
+    }
+    // A helper that fails says nothing about what root wants.
+    rig.put("refuse-gpu", "sudo: a password is required");
+    let rig = rig.reopen();
+    rig.asked();
+    assert!(rig.settle().is_empty());
+    assert!(rig.asked().is_empty());
+
+    rig.put("refuse-gpu", OFF);
+    let rig = rig.reopen();
+    // Its helper was told to end them as Arca started, and could not.
+    rig.put("refuse-stop", "it does not end");
+    rig.asked();
+    let left: Vec<_> = rig.settle().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(left, ["one", "two", "GPU services"]);
+    assert_eq!(rig.asked(), ["gpu stop", "gpu stop"]);
+    rig.put("refuse-stop", "");
+    rig.node.retry(&mut 0);
+    assert_eq!(rig.asked(), ["gpu stop", "gpu stop"]);
+    // Only the machine's root said no. The owner's wish stands, and counts again once root allows it.
+    assert!(rig.records().iter().all(|record| record.start));
+    rig.put("refuse-gpu", "");
+    rig.node.retry(&mut 0);
+    let asked = rig.asked();
+    assert_eq!(asked.iter().filter(|call| *call == "gpu start").count(), 2);
+    // Turned off once more, what runs goes on until the next start of Arca.
+    rig.put("refuse-gpu", OFF);
+    assert_eq!(rig.settle().len(), 1);
+    assert!(rig.asked().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

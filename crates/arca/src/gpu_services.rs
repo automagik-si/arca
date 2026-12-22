@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use arca_metrics::gpu::{Nvidia, normalize_pci};
 use arca_mvm_engine::helper::gpu::spec::{DataVolume, GpuCount, Request};
-use arca_mvm_engine::helper::gpu::{Card, GpuCommand, Readiness, SLOTS, Status, UnitState, choose};
+use arca_mvm_engine::helper::gpu::{
+    Card, GpuCommand, OFF, Readiness, SLOTS, Status, UnitState, choose,
+};
 use arca_mvm_engine::helper::{Command, Subnet, WorkloadImage, pool_tag};
 use arca_mvm_engine::image::{Cancel, FilesystemBuilder, ImageConfig, Limits};
 use arca_mvm_engine::workload::public_dns;
@@ -344,6 +346,9 @@ pub(crate) struct GpuServices {
     fetching: Mutex<()>,
     /// Whether something may not be as recorded, so that it has to be looked at again.
     unsettled: AtomicBool,
+    /// Root had GPU services turned off when Arca started, so whatever runs has to end. What runs when root turns them off
+    /// later goes on until the next start.
+    ending: AtomicBool,
     /// Read from an image's publication until its service holds it, so that one long copy does not keep another service
     /// down. Written while unheld images are deleted.
     images: RwLock<()>,
@@ -406,11 +411,13 @@ impl GpuServices {
             fetching: Mutex::default(),
             // What runs is as this start of Arca finds it.
             unsettled: AtomicBool::new(true),
+            ending: AtomicBool::default(),
             images: RwLock::default(),
             fleet: Mutex::default(),
         });
         node.tidy_images()?;
         node.command(&network, Input::Nothing)?;
+        node.ending.store(node.off(), Ordering::SeqCst);
         Ok(Some(node))
     }
 
@@ -526,9 +533,14 @@ impl GpuServices {
             .map_err(|error| format!("the root helper: {error}"))
     }
 
-    /// Whether the root helper does anything for GPU services: its own settings have to turn them on.
+    /// Whether the root helper starts GPU services: its own settings have to turn them on.
     pub(crate) fn allowed(&self) -> Result<(), String> {
         self.probe().map(drop)
+    }
+
+    /// Whether root has them turned off. A helper that fails in any other way says nothing about that.
+    fn off(&self) -> bool {
+        self.allowed().is_err_and(|why| why == OFF)
     }
 
     /// The cards some program that is not a GPU service computes on. Not being able to tell is a refusal: a card taken
@@ -1019,7 +1031,9 @@ impl GpuServices {
             UnitState::Failed => ("failed", Some(failure(&unit))),
             UnitState::Stopped if config.start => (
                 "failed",
-                Some("it should run and does not. Arca tries a start that failed again by itself; instance_start starts it now".into()),
+                Some(self.allowed().err().unwrap_or_else(|| {
+                    "it should run and does not. Arca tries a start that failed again by itself; instance_start starts it now".into()
+                })),
             ),
             UnitState::Stopped => ("stopped", None),
         };
@@ -1084,6 +1098,7 @@ impl GpuServices {
 
     /// Makes what runs match the records, once: a service that should run and does is left alone, one that does not is
     /// started, and one of this pool that should not run is stopped. The names of those that are still not as recorded.
+    /// While root has GPU services turned off nothing is started, and the answer says so.
     ///
     /// One whose turn somebody holds is passed over: whoever holds it says when it has to be looked at again.
     pub(crate) fn settle(self: &Arc<Self>) -> Result<Vec<(String, String)>, String> {
@@ -1100,6 +1115,11 @@ impl GpuServices {
         let of = |unit: &Status, record: &ServiceConfig| {
             self.unit(record).is_ok_and(|name| name == unit.name)
         };
+        let off = self.off();
+        if !off {
+            self.ending.store(false, Ordering::SeqCst);
+        }
+        let ending = self.ending.load(Ordering::SeqCst);
         let mut unsettled = Vec::new();
         for unit in &units {
             if records.iter().any(|record| of(unit, record)) {
@@ -1122,13 +1142,16 @@ impl GpuServices {
             let settled =
                 self.runs(record)
                     .and_then(|runs| match (runs, record.start && !record.removing) {
-                        (true, false) => self.stop(record),
-                        (false, true) => self.start(record).map(drop),
+                        (true, wished) if !wished || ending => self.stop(record),
+                        (false, true) if !off => self.start(record).map(drop),
                         _ => Ok(()),
                     });
             if let Err(why) = settled {
                 unsettled.push((record.name.clone(), why));
             }
+        }
+        if off {
+            unsettled.push(("GPU services".into(), OFF.into()));
         }
         Ok(unsettled)
     }

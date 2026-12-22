@@ -83,7 +83,10 @@ impl Lab {
                 "if [ \"$1\" = show ]; then\n\
                  \x20 if [ -e {top}/units/$2 ]; then while read -r line; do echo \"$line\"; done < {top}/units/$2\n\
                  \x20 else echo LoadState=not-found; echo ActiveState=inactive; fi\n\
-                 elif [ \"$1\" = stop ]; then /bin/rm -f {top}/units/$2; fi\n"
+                 elif [ \"$1\" = stop ]; then\n\
+                 \x20 read -r stuck 2>/dev/null < {top}/stuck\n\
+                 \x20 [ \"$stuck\" = \"$2\" ] && {{ echo 'it does not end' >&2; exit 1; }}\n\
+                 \x20 /bin/rm -f {top}/units/$2; fi\n"
             ),
         );
         lab.stub(
@@ -681,12 +684,17 @@ fn the_network_hook_links_only_a_process_of_its_own_unit() {
 }
 
 #[test]
-fn no_gpu_command_does_anything_unless_root_allows_it() {
+fn nothing_starts_unless_root_allows_it_and_what_runs_can_be_ended() {
     let lab = Lab::published();
     let asked = request(0, json!(1)).to_string();
+    fs::create_dir_all(lab.at("host/sys/block")).unwrap();
+    // `mkfs.ext4` is run by its own path, so the volume is put there by hand.
+    let volume = lab.at("store/.gpu/data/gpu/three.ext4");
+    fs::write(&volume, "volume").unwrap();
+    fs::set_permissions(&volume, fs::Permissions::from_mode(0o600)).unwrap();
     lab.ok("gpu start gpu gpu-a", &asked);
     lab.enter_unit("gpu-a", "self");
-    let files = || {
+    let files = |lab: &Lab| {
         let mut found = Vec::new();
         let mut folders = vec![lab.at("store"), lab.at("host/run")];
         while let Some(folder) = folders.pop() {
@@ -701,21 +709,15 @@ fn no_gpu_command_does_anything_unless_root_allows_it() {
         found.sort();
         found
     };
-    let (before, publish) = (files(), publish(&image(), "an image"));
+    let (before, publish) = (files(&lab), publish(&image(), "an image"));
     lab.calls();
     for off in [Value::Null, json!(false)] {
         lab.allow(off);
         for (words, input) in [
             ("gpu probe", ""),
             (&publish, "an image"),
-            ("gpu prune", ""),
             ("gpu volume gpu new.ext4 1073741824", ""),
-            ("gpu volume-remove gpu two.ext4", ""),
             ("gpu start gpu gpu-b", &asked),
-            ("gpu stop gpu gpu-a", ""),
-            ("gpu state gpu gpu-a", ""),
-            ("gpu logs gpu gpu-a 5", ""),
-            ("gpu list gpu", ""),
             ("gpu run gpu gpu-a", ""),
             ("gpu net gpu gpu-a", r#"{"id":"gpu-a","pid":1}"#),
         ] {
@@ -727,10 +729,83 @@ fn no_gpu_command_does_anything_unless_root_allows_it() {
             );
         }
     }
-    assert_eq!((lab.calls(), files()), (vec![], before));
-    // What ran before root turned it off ends at the next start of Arca, whose config still names the pool.
-    lab.ok("reconcile gpu", "");
-    assert!(!lab.run_folder("gpu-a").exists());
+    assert_eq!((lab.calls(), files(&lab)), (vec![], before));
+
+    let state = lab.json("gpu state gpu gpu-a", "");
+    assert_eq!(
+        (&state["state"], &state["cards"][0]["minor"]),
+        (&json!("running"), &json!(0))
+    );
+    assert_eq!(lab.json("gpu list gpu", "").as_array().unwrap().len(), 1);
+    lab.ok("gpu logs gpu gpu-a 5", "");
+    lab.ok("gpu stop gpu gpu-a", "");
+    lab.ok("gpu volume-remove gpu three.ext4", "");
+    lab.ok("gpu prune", "");
+    assert_eq!(lab.json("gpu state gpu gpu-a", "")["state"], "stopped");
+    for gone in [
+        lab.run_folder("gpu-a"),
+        volume,
+        lab.at("store/.gpu/images").join(image()),
+    ] {
+        assert!(!gone.exists(), "{}", gone.display());
+    }
+
+    // On a machine that never had one there is nothing to end, and nothing comes of asking.
+    let lab = Lab::new();
+    lab.allow(Value::Null);
+    fs::remove_dir_all(lab.at("store/.gpu")).unwrap();
+    let before = files(&lab);
+    for words in [
+        "gpu stop gpu gpu-a",
+        "gpu state gpu gpu-a",
+        "gpu logs gpu gpu-a 5",
+        "gpu list gpu",
+        "gpu volume-remove gpu two.ext4",
+        "gpu prune",
+    ] {
+        lab.output(words, "");
+    }
+    assert_eq!(files(&lab), before);
+}
+
+#[test]
+fn a_service_that_will_not_stop_keeps_no_other_from_being_stopped() {
+    for off in [false, true] {
+        let lab = Lab::published();
+        for (slot, name) in [(0, "gpu-a"), (1, "gpu-b")] {
+            let asked = request(slot, json!(1)).to_string();
+            lab.ok(&format!("gpu start gpu {name}"), &asked);
+        }
+        // Root turned them off, or their pool left Arca's config.
+        let words = if off {
+            "reconcile gpu"
+        } else {
+            "reconcile apps"
+        };
+        lab.allow(json!(!off));
+        fs::write(lab.at("stuck"), "arca-gpu-gpu-a.service").unwrap();
+        lab.calls();
+        let why = lab.refusal(words, "");
+        assert!(why.contains("gpu-a: ") && !why.contains("gpu-b"), "{why}");
+        assert_eq!(
+            ["gpu-a", "gpu-b"].map(|name| lab.run_folder(name).exists()),
+            [true, false]
+        );
+        // The one that still runs keeps its network and its users.
+        assert!(!lab.calls().iter().any(|call| call.starts_with("nft")));
+        let ranges = || fs::read_to_string(lab.at("jails/arca-fc-pool-ranges.json")).unwrap();
+        assert!(ranges().contains("gpu"));
+        fs::remove_file(lab.at("stuck")).unwrap();
+        if !off {
+            // Nor does a service that ended hide what is wrong with its pool.
+            lab.stub("nft", "/bin/cat > /dev/null; exit 1\n");
+            assert!(lab.refusal(words, "").contains("pool gpu: "));
+            lab.stub("nft", "/bin/cat > /dev/null\n");
+        }
+        lab.ok(words, "");
+        assert!(!lab.run_folder("gpu-a").exists());
+        assert_eq!(ranges().contains("gpu"), off);
+    }
 }
 
 #[test]
