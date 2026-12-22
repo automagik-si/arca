@@ -21,6 +21,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - `arca templates install` has three new templates for it: `gpu-look`, `gpu-look-all` and `gpu-llama`.
 - An app or function image whose packed layers are already over the 4 GiB limit is refused before the first layer is
   fetched.
+
+## 0.150.0 (2026-12-22)
+
 - Arca now keeps a Firecracker app running by itself when the app was created from a template with `autostart`: from its
   create, after each restart of Arca, and after a request to it has failed. `instance_stop` keeps it off.
 - **Every other Firecracker app stays idle after a restart of Arca, this update included,** until a request wakes it or you run
@@ -37,6 +40,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   names the states `starting`, `stopping` and `idle`.
 - With a workload rootfs built from this release, a stop signals an app's entrypoint alone (`KillMode=mixed`), as a container
   engine does. An entrypoint that starts other processes must pass the signal on.
+
+- feat(workloads): run a standalone Omni in one microVM (#609)
 
 ## 0.149.0 (2026-12-22)
 
