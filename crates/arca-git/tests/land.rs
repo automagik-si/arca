@@ -990,6 +990,66 @@ fn an_update_goes_through_the_copys_own_checks() {
     assert!(w.lander.waiting("app").unwrap().is_empty());
 }
 
+/// The base's newest commit, submitted by hand as if it were an ordinary change.
+fn submit_by_hand(w: &World, base: &Git, id: &str) -> Result<Outcome> {
+    let from = base.dir.to_str().unwrap();
+    w.agent().run(&["fetch", "-q", from, "dev"]).unwrap();
+    w.agent()
+        .run(&["reset", "-q", "--hard", "FETCH_HEAD"])
+        .unwrap();
+    w.land(id)
+}
+
+#[test]
+fn a_newer_commit_of_the_base_cannot_pass_for_an_ordinary_change() {
+    let Some((w, base)) = copy_of_base("byhand") else {
+        return;
+    };
+    let pending = |outcome| {
+        assert!(
+            matches!(outcome, Ok(Outcome::PendingApproval { .. })),
+            "{outcome:?}"
+        )
+    };
+    // The Lander has never looked at the base.
+    improve(&base, "a", "two\n", "Two");
+    pending(submit_by_hand(&w, &base, "h1"));
+    // It has looked, and the base moved on since.
+    let id = waits(w.lander.update("app"));
+    accept(&w, &id);
+    improve(&base, "a", "three\n", "Three");
+    pending(submit_by_hand(&w, &base, "h2"));
+
+    accept(&w, &waits(w.lander.update("app")));
+
+    // It holds all it knew of the base, which moved on once more and now does not answer. Own changes still land.
+    improve(&base, "a", "four\n", "Four");
+    let mut config = w.lander.config("app").unwrap();
+    config.base.as_mut().unwrap().url = "/nowhere/at/all".into();
+    w.lander.save_config("app", &config).unwrap();
+    pending(submit_by_hand(&w, &base, "h3"));
+    w.fresh();
+    w.commit(&[("b", "mine\n")], "My own");
+    landed(w.land("own"));
+    assert_eq!((w.show("a"), w.show("b")), ("three".into(), "mine".into()));
+}
+
+#[test]
+fn the_same_update_can_be_asked_for_twice_at_once() {
+    let Some((w, base)) = copy_of_base("twice") else {
+        return;
+    };
+    improve(&base, "a", "two\n", "Two");
+    let ids: Vec<String> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..6)
+            .map(|_| s.spawn(|| waits(w.lander.update("app"))))
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(ids.iter().all(|id| *id == ids[0]));
+    assert_eq!(w.lander.waiting("app").unwrap().len(), 1);
+}
+
 #[test]
 fn an_update_that_failed_is_tried_again_when_asked() {
     let Some((w, base)) = copy_of_base("again") else {

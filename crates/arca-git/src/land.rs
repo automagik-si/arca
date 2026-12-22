@@ -1,6 +1,6 @@
 //! One landing, step by step, and the check of everything landed so far.
 
-use crate::config::{Policy, RepoConfig, valid_change_id, valid_name, write_private};
+use crate::config::{Base, Policy, RepoConfig, valid_change_id, valid_name, write_private};
 use crate::gate::Gate;
 use crate::git::Git;
 use crate::receipt::{self, Approval, Receipt};
@@ -295,6 +295,11 @@ impl Lander {
         };
         // The newest commit of the base that the change brings in. Landed as a second parent, it lets the next update
         // merge only what is new.
+        // Looked up now: with an old answer, a newer commit of the base would pass for an ordinary change.
+        let looked_up = match &config.base {
+            Some(base) => fetch_base(&main, base).is_ok(),
+            None => true,
+        };
         let update = match (&config.base, main.resolve(BASE)?) {
             (Some(_), Some(base)) => git
                 .merge_base(&base, &meta.head_commit)?
@@ -368,8 +373,16 @@ impl Lander {
             .filter(|path| policy.is_protected(path))
             .collect();
         let mut approvals = Vec::new();
+        // Without an answer from the base, a change that starts from one of its commits may be the base's own.
+        let unsure = !looked_up
+            && match main.resolve(BASE)? {
+                Some(base) => git
+                    .merge_base(&tip, &meta.head_commit)?
+                    .is_none_or(|from| git.is_ancestor(&from, &base).unwrap_or(true)),
+                None => true,
+            };
         // The base is somebody else's: what comes from it always waits for a person.
-        if !protected.is_empty() || update.is_some() {
+        if !protected.is_empty() || update.is_some() || unsure {
             if self
                 .approval_file(&meta.repo, &meta.patch_sha256, "refused")
                 .exists()
@@ -602,15 +615,7 @@ impl Lander {
         let git = Git::new(self.repo_dir(repo));
         {
             let _lock = self.lock(repo)?;
-            git.run(&[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--",
-                &base.url,
-                &format!("+refs/heads/{}:{BASE}", base.branch),
-            ])?;
+            fetch_base(&git, base)?;
         }
         self.offer(repo, &git.line(&["rev-parse", "--verify", BASE])?)
     }
@@ -643,6 +648,8 @@ impl Lander {
             // Asked again on purpose: a check that failed by chance gets another run.
             fs::remove_file(answer)?;
         }
+        // Two offers of the same update use the same names.
+        let preparing = self.lock(&format!(".{repo}.offer"))?;
         let name = format!("refs/alex/land/{change_id}");
         let file = self.state(repo).join(format!("{change_id}.bundle"));
         fs::create_dir_all(self.state(repo))?;
@@ -660,6 +667,7 @@ impl Lander {
         git.run(&["update-ref", "-d", &name])?;
         let _ = fs::remove_file(&file);
         let bundle = bundled?;
+        drop(preparing);
         let meta = Metadata {
             schema: SCHEMA.into(),
             repo: repo.into(),
@@ -973,6 +981,24 @@ fn merge(
         }
     });
     Ok(Err(conflicts.collect()))
+}
+
+fn fetch_base(git: &Git, base: &Base) -> Result<()> {
+    git.run(&[
+        // A server that stops answering must not hold up the landings.
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=20",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--",
+        &base.url,
+        &format!("+refs/heads/{}:{BASE}", base.branch),
+    ])?;
+    Ok(())
 }
 
 /// A change's patch as the contract defines it; see the client.

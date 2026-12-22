@@ -91,6 +91,7 @@ arca-git refuse mine <id>      # leave it
 
 - An update brings everything that is new in the base, not single commits. A refused update is not offered again, but the next
   one holds its changes too. To drop a part, take the update and revert that part.
+- When the base does not answer, your own changes still land. A change that could be the base's waits for you.
 - An update is a merge, so the next one brings only what is new.
 - When an update and your own changes touch the same lines, or a check fails, nothing changes. To take it anyway, fetch and merge
   `refs/base/branch` from the Lander's repository in a clone, fix it, commit and land that. It still waits for a person.
