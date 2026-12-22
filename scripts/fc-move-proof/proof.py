@@ -9,7 +9,7 @@ no frame shows. See README.md for what has to be in WORK.
 
 usage: proof.py WORK [--only REGEX] [--memory-mib N] [--ballast-mib N] [--disk-mib N] [--fill-mib N] [--tsc]
 """
-import argparse, base64, json, pathlib, re, shutil, socket, subprocess, sys, tempfile, time, typing
+import argparse, base64, json, pathlib, re, shutil, signal, socket, subprocess, sys, tempfile, time, typing
 
 DISKS = "/var/lib/arca-fc/store/.workspace-data"
 HELPER = "/payload/arca-fc-helper"
@@ -474,6 +474,8 @@ def main():
     parser.add_argument("--tsc", action="store_true", help="keep time with the CPU's counter, as a real host does")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args()
+    # A caller's time limit must not leave the machines behind.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     scratch = pathlib.Path(tempfile.mkdtemp(prefix="run.", dir=options.work))
     print(f"scratch {scratch}", flush=True)
     failures, number = [], 0
