@@ -1163,9 +1163,11 @@ async fn the_status_says_that_a_removal_did_not_finish_whatever_the_program_does
     std::thread::scope(|scope| {
         let settled = scope.spawn(|| rig.node.settle().unwrap());
         wait_for(changing);
-        unfinished(&rig, "running", "the unit still runs");
+        let told = rig.why();
+        // Before any check: a failed one would leave the other thread waiting.
         fs::remove_file(rig.scratch.0.join("fc/stop-slow")).unwrap();
         assert!(settled.join().unwrap().is_empty());
+        assert!(told.unwrap().contains("the unit still runs"));
     });
     unfinished(&rig, "stopped", "");
     rig.put("stop-slow", "x");
@@ -1176,9 +1178,10 @@ async fn the_status_says_that_a_removal_did_not_finish_whatever_the_program_does
             rig.approved("service_remove", removal.clone())
         });
         wait_for(changing);
-        assert_eq!(rig.why(), None);
+        let told = rig.why();
         fs::remove_file(rig.scratch.0.join("fc/stop-slow")).unwrap();
         assert!(refusal(removed.join().unwrap()).contains("loop device"));
+        assert_eq!(told, None);
     });
     unfinished(&rig, "stopped", "loop device");
     rig.put("refuse-volume-remove", "");
@@ -1264,7 +1267,7 @@ async fn no_answer_but_the_log_has_what_the_program_wrote() {
         let mut server = Server::new(arca_api::verbs(), tokens);
         for (verb, handler) in &rig.handlers {
             if ["service_list", "service_status", "service_logs"].contains(verb) {
-                server = server.handle(*verb, handler.clone());
+                server = server.handle(verb, handler.clone());
             }
         }
         server
