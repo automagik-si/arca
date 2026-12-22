@@ -1832,12 +1832,12 @@ impl ToolHandler for TenantHandler {
                     .collect();
                 instances.extend(tenant_apps(&entries, &scope).map(|app| {
                     let resource = crate::workloads::resources(&app);
-                    let address = workloads
-                        .as_ref()
-                        .and_then(|node| node.app_address(&app.entry_id()));
+                    let node = workloads.as_ref();
+                    let address = node.and_then(|node| node.app_address(&app.entry_id()));
+                    let without_node = if app.start { "idle" } else { "stopped" };
                     let mut row = json!({
                         "name": app.instance, "service": app.name, "kind": "vm",
-                        "state": workload_handlers::state(&app, address.is_some()),
+                        "state": node.map_or(without_node, |node| node.app_state(&app)),
                         "limitsCpu": resource.cpu.to_string(),
                         "limitsMemory": format!("{}MiB", resource.memory_mib),
                         "rootDiskSize": app.data.as_ref().and_then(|data| data.size.as_deref())
