@@ -683,3 +683,38 @@ fn a_source_without_a_mark_acknowledges_an_abort_once_the_window_closed() {
         }
     }
 }
+
+#[test]
+fn stored_records_round_trip_and_refuse_anything_else() {
+    let tuple = attempt();
+    let marks = [
+        SourceMark::Activated(tuple),
+        SourceMark::Quarantined {
+            tuple,
+            reason: QuarantineReason::ConflictingEvidence,
+        },
+    ];
+    for mark in marks {
+        let text = serde_json::to_string(&mark).unwrap();
+        assert_eq!(serde_json::from_str::<SourceMark>(&text).unwrap(), mark);
+    }
+    let cert = proof(CertKind::Aborted, tuple);
+    let text = serde_json::to_string(&cert).unwrap();
+    assert!(text.contains(&"02".repeat(32)) && text.contains("\"aborted\""));
+    assert_eq!(serde_json::from_str::<Certificate>(&text).unwrap(), cert);
+    let entry = serde_json::to_string(&LedgerEntry::Uncertain(tuple)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<LedgerEntry>(&entry).unwrap(),
+        LedgerEntry::Uncertain(tuple)
+    );
+    for bad in [
+        entry.replace("uncertain", "running"),
+        entry.replace(&"02".repeat(32), &"0A".repeat(32)),
+        entry.replace(&"02".repeat(32), &"02".repeat(31)),
+        entry.replace("svc_0", "svc-0"),
+        entry.replace("not_after_unix_s", "not_after"),
+        entry.replacen("{\"workspace", "{\"extra\":1,\"workspace", 1),
+    ] {
+        assert!(serde_json::from_str::<LedgerEntry>(&bad).is_err(), "{bad}");
+    }
+}

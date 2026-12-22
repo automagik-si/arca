@@ -5,8 +5,10 @@ use super::{
     MAX_ACTIVATE_WINDOW_S, MigrationId, ProofAuthority, StoreError, VmControl, VmError, VmState,
     WorkspaceId,
 };
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum LedgerEntry {
     Admitted(AttemptTuple),
     Committed(AttemptTuple),
@@ -29,7 +31,8 @@ impl LedgerEntry {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DestFence {
     pub migration_id: MigrationId,
     pub not_after_unix_s: u64,
@@ -256,6 +259,28 @@ fn abort_admitted(
     finish_aborted(ledger, vm, auth, tuple)
 }
 
+/// Give up an admission before its window ends, or finish the interrupted
+/// cleanup of an abort. Safe even after Ready was sent: an Activate needs the
+/// workspace lock and the Admitted entry, and this durably replaces the entry.
+pub fn withdraw_admission(
+    ledger: &mut impl TargetLedger,
+    vm: &mut impl VmControl,
+    auth: &impl ProofAuthority,
+    id: &MigrationId,
+) -> Result<Certificate, CoreError> {
+    let tuple = *ledger.get(id)?.ok_or(CoreError::InvalidTransition)?.tuple();
+    if tuple.migration_id != *id {
+        return Err(CoreError::InvalidTransition);
+    }
+    locked(ledger, tuple.workspace_id, |ledger| {
+        match matching(ledger, &tuple)? {
+            Some(LedgerEntry::Admitted(_)) => abort_admitted(ledger, vm, auth, tuple),
+            Some(LedgerEntry::Aborted(_)) => finish_aborted(ledger, vm, auth, tuple),
+            _ => Err(CoreError::InvalidTransition),
+        }
+    })
+}
+
 /// Abort an expired admission, or finish its interrupted cleanup.
 pub fn expire_admitted(
     ledger: &mut impl TargetLedger,
@@ -317,21 +342,23 @@ fn finish_resumed(
     signed(auth, CertKind::Resumed, tuple)
 }
 
+// Commit is the point of no return: the source can never get an abort after
+// it. So a guest seen running here, also one booted later from its disk after
+// a power loss, is the one copy.
 fn resolve_commit(
     ledger: &mut impl TargetLedger,
     auth: &impl ProofAuthority,
-    tuple: AttemptTuple,
+    entry: LedgerEntry,
     vm: &impl VmControl,
 ) -> Result<Certificate, CoreError> {
+    let tuple = *entry.tuple();
     let next = match vm.state().map_err(|_| VmError::Unavailable)? {
         VmState::Running => LedgerEntry::Resumed(tuple),
         VmState::Paused | VmState::Stopped => LedgerEntry::Uncertain(tuple),
     };
-    ledger.cas(
-        &tuple.migration_id,
-        Some(&LedgerEntry::Committed(tuple)),
-        next,
-    )?;
+    if next != entry {
+        ledger.cas(&tuple.migration_id, Some(&entry), next)?;
+    }
     if matches!(next, LedgerEntry::Uncertain(_)) {
         return Err(CoreError::Uncertain);
     }
@@ -365,27 +392,29 @@ pub fn activate(
             LedgerEntry::Committed(tuple),
         )?;
         let _ = vm.resume();
-        resolve_commit(ledger, auth, tuple, vm)
+        resolve_commit(ledger, auth, LedgerEntry::Committed(tuple), vm)
     })
 }
 
+/// Settle an attempt that committed without a known outcome, from the VM's
+/// observed state.
 pub fn recover_committed(
     ledger: &mut impl TargetLedger,
     vm: &impl VmControl,
     auth: &impl ProofAuthority,
     migration_id: &MigrationId,
 ) -> Result<Certificate, CoreError> {
-    let Some(LedgerEntry::Committed(tuple)) = ledger.get(migration_id)? else {
+    let Some(entry @ (LedgerEntry::Committed(tuple) | LedgerEntry::Uncertain(tuple))) =
+        ledger.get(migration_id)?
+    else {
         return Err(CoreError::InvalidTransition);
     };
     locked(ledger, tuple.workspace_id, |ledger| {
-        if tuple.migration_id != *migration_id
-            || matching(ledger, &tuple)? != Some(LedgerEntry::Committed(tuple))
-        {
+        if tuple.migration_id != *migration_id || matching(ledger, &tuple)? != Some(entry) {
             return Err(CoreError::InvalidTransition);
         }
         require_fence(ledger, &tuple)?;
-        resolve_commit(ledger, auth, tuple, vm)
+        resolve_commit(ledger, auth, entry, vm)
     })
 }
 

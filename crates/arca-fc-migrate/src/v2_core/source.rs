@@ -3,14 +3,17 @@ use super::{
     AttemptTuple, AuthError, CertKind, Certificate, Clock, CoreError, MAX_ACTIVATE_WINDOW_S,
     ProofAuthority, StoreError, VmControl, VmError, VmState,
 };
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QuarantineReason {
     OutcomeUnknown,
     ConflictingEvidence,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourceMark {
     Activated(AttemptTuple),
     RollbackVerified(AttemptTuple),

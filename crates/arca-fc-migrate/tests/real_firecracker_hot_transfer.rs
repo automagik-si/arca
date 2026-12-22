@@ -99,7 +99,7 @@ impl Guest {
             "/boot-source",
             json!({
                 "kernel_image_path": kernel,
-                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw rootflags=noatime init=/bin/sh",
+                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/bin/sh",
             }),
         );
         self.put("/drives/rootfs", json!({

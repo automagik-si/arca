@@ -1,5 +1,50 @@
 //! Canonical input to the injected proof authority. No wire framing.
 use super::AuthError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+/// Stored and sent as lowercase hexadecimal of the exact length.
+macro_rules! hex_form {
+    ($($name:ident: $len:literal),*) => {$(
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = &'static str;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> {
+                let digits = text.as_bytes();
+                if digits.len() != 2 * $len
+                    || !digits
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                {
+                    return Err(concat!(stringify!($name), " is not lowercase hex of its length"));
+                }
+                let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+                Ok(Self(std::array::from_fn(|i| {
+                    digit(digits[2 * i]) << 4 | digit(digits[2 * i + 1])
+                })))
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+                out.collect_str(self)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+                String::deserialize(input)?.parse().map_err(D::Error::custom)
+            }
+        }
+    )*};
+}
+
+hex_form!(KeyId: 32, Signature: 64, MigrationId: 16, Digest32: 32);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KeyId(pub [u8; 32]);
@@ -37,6 +82,25 @@ impl WorkspaceId {
     }
 }
 
+impl std::fmt::Display for WorkspaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(std::str::from_utf8(&self.0).expect("a workspace ID is ASCII"))
+    }
+}
+
+impl Serialize for WorkspaceId {
+    fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+        out.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkspaceId {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        Self::try_from(String::deserialize(input)?.as_str())
+            .map_err(|_| D::Error::custom("invalid workspace ID"))
+    }
+}
+
 impl TryFrom<&str> for WorkspaceId {
     type Error = InvalidWorkspaceId;
 
@@ -46,7 +110,8 @@ impl TryFrom<&str> for WorkspaceId {
 }
 
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CertKind {
     Ready = 1,
     Activate = 2,
@@ -57,7 +122,8 @@ pub enum CertKind {
     RollbackAck = 7,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttemptTuple {
     pub workspace_id: WorkspaceId,
     pub migration_id: MigrationId,
@@ -96,7 +162,8 @@ pub trait ProofAuthority {
     fn verify(&self, key: &KeyId, msg: &[u8], sig: &Signature) -> Result<(), AuthError>;
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Certificate {
     pub kind: CertKind,
     pub tuple: AttemptTuple,

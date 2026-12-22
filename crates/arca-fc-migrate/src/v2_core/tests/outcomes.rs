@@ -751,3 +751,61 @@ fn interrupted_target_abort_and_source_rollback_recover_together() {
         }
     }
 }
+
+#[test]
+fn an_uncertain_commit_settles_once_the_guest_runs_here() {
+    let mut s = Scenario::new();
+    s.dest.fail_resume = true;
+    assert_eq!(s.transfer(), Err(CoreError::Uncertain));
+    let id = s.tuple.migration_id;
+    let writes = s.target.writes.count;
+    assert_eq!(
+        recover_committed(&mut s.target, &s.dest, &s.auth, &id),
+        Err(CoreError::Uncertain)
+    );
+    assert_eq!(s.target.writes.count, writes);
+    assert!(withdraw_admission(&mut s.target, &mut s.dest, &s.auth, &id).is_err());
+    assert_eq!(s.dest.stops, 0);
+    // The host lost power, and the guest was booted from its disk.
+    s.dest.state = VmState::Running;
+    let resumed = recover_committed(&mut s.target, &s.dest, &s.auth, &id).unwrap();
+    assert_eq!(resumed.kind, CertKind::Resumed);
+    assert!(!s.fenced());
+    let retired = apply_resumed(&mut s.source, &mut s.origin, &s.auth, &resumed).unwrap();
+    retired.stop.unwrap();
+    assert_eq!(s.origin.state, VmState::Stopped);
+}
+
+#[test]
+fn a_withdrawn_admission_can_never_be_activated() {
+    let mut s = Scenario::new();
+    let cert = s.start().unwrap();
+    let id = s.tuple.migration_id;
+    // Interrupt the abort entry, then the removal of the fence.
+    for offset in [1, 2] {
+        s.target.writes.fail_at = Some(s.target.writes.count + offset);
+        assert_eq!(
+            withdraw_admission(&mut s.target, &mut s.dest, &s.auth, &id),
+            Err(CoreError::Store(StoreError::Unavailable))
+        );
+        assert!(s.fenced());
+        s.invariants();
+    }
+    let abort = withdraw_admission(&mut s.target, &mut s.dest, &s.auth, &id).unwrap();
+    assert_eq!(abort.kind, CertKind::Aborted);
+    assert!(!s.fenced());
+    assert_eq!(
+        activate(&mut s.target, &mut s.dest, &s.auth, &s.clock, &cert),
+        Err(CoreError::InvalidTransition)
+    );
+    assert_eq!(s.dest.loads, 0);
+    apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort).unwrap();
+    assert_eq!(s.origin.state, VmState::Running);
+    s.invariants();
+    s.tuple.migration_id.0[0] ^= 1;
+    let unknown = s.tuple.migration_id;
+    assert_eq!(
+        withdraw_admission(&mut s.target, &mut s.dest, &s.auth, &unknown),
+        Err(CoreError::InvalidTransition)
+    );
+}
