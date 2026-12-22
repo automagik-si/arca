@@ -1,0 +1,16 @@
+{
+  "name": "omni",
+  "description": "A whole Omni in one Firecracker microVM: Omni, PostgreSQL 18 and NATS, with everything they keep on the data volume. It needs no link. Arca starts it by itself and again after every restart. OMNI_API_KEY is Omni's primary key: Omni takes it at its first start and keeps it, so set your own before that start or let Arca make one.",
+  "kind": "oci",
+  "runtime": "firecracker",
+  "firecracker": { "role": "app", "uid": 1000, "gid": 1000 },
+  "image": "ghcr.io/automagik-si/arca-omni-app",
+  "entrypoint": ["/usr/local/bin/arca-omni-app"],
+  "ports": [8882],
+  "health": { "port": 8882, "httpPath": "/api/v2/info" },
+  "data": { "path": "/data", "uid": 1000, "gid": 1000, "size": "100GiB" },
+  "limits": { "cpu": "2", "memory": "4GiB" },
+  "autostart": true,
+  "secrets": ["OMNI_API_KEY"],
+  "generate": { "OMNI_API_KEY": "omni_sk_" }
+}

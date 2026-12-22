@@ -802,6 +802,7 @@ fn app_record(
     cfg.connector.clone_from(&template.connector);
     cfg.source = service::source(&template).map_err(service_template_error)?;
     cfg.start = args["start"] != false;
+    cfg.autostart = template.autostart;
     cfg.workload_app = Some(
         content
             .workload_app(&template)
@@ -1583,8 +1584,8 @@ impl ServiceHandler {
             secret_dir(&self.cfg, &id)?;
             service::generate_secret(&dir, &id, key, prefix).map_err(service_template_error)?;
         }
-        // A registered app wakes on its first request. Explicit start also
-        // supports apps without an HTTP route, such as connector workloads.
+        // A registered app wakes on its first request, or at once when its template sets autostart
+        // (`Workloads::keep_apps`). Explicit start also supports apps without an HTTP route.
         put(&mut kernel, &cfg, now)?;
         Ok(cfg)
     }
@@ -3304,6 +3305,91 @@ mod tests {
             tools: None,
             limits: Default::default(),
         }
+    }
+
+    /// The standalone Omni of `images/omni-app`, from its approved create to its removal, on a node whose keeper runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_standalone_omni_runs_by_itself_and_keeps_its_volume_until_it_is_removed() {
+        async fn until(what: &str, mut done: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "not in time: {what}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let keep = |rig: &UpdateRig| {
+            let node = rig.node.clone();
+            tokio::spawn(async move { node.keep_apps().await })
+        };
+        let running = |rig: &UpdateRig, id: &str| rig.node.app_address(id).is_some();
+
+        let rig = update_rig();
+        // The file lacks only the digest its image gets when it is published.
+        let mut template: Value =
+            serde_json::from_str(include_str!("../../../images/omni-app/omni.json")).unwrap();
+        assert!(template.get("digest").is_none());
+        template["digest"] = json!(format!("sha256:{}", "a".repeat(64)));
+        let file = rig.cfg.state_dir.join("templates/omni.json");
+        fs::write(&file, template.to_string()).unwrap();
+
+        let keeper = keep(&rig);
+        rig.execute("service_create", json!({"name":"omni","template":"omni"}))
+            .unwrap();
+        let made = rig.record("omni");
+        let id = made.entry_id();
+        assert_eq!(crate::workloads::volume(&made).unwrap(), Some(100 << 30));
+        let resources = crate::workloads::resources(&made);
+        assert_eq!((resources.cpu, resources.memory_mib), (2, 4096));
+        until("the new Omni runs", || running(&rig, &id)).await;
+        assert!(rig.pinned(&made));
+        let (_, start) = rig.helper.app_starts().pop().unwrap();
+        assert_eq!((start.uid, start.gid), (1000, 1000));
+        assert_eq!(start.data_mount, "/data");
+        assert_eq!(
+            (start.health_port, start.health_path.as_str()),
+            (8882, "/api/v2/info")
+        );
+        // The key reaches the guest as a file. Nothing is linked: Omni finds its database inside the guest.
+        assert_eq!(start.secrets.keys().collect::<Vec<_>>(), ["OMNI_API_KEY"]);
+        assert!(start.secrets["OMNI_API_KEY"].starts_with("omni_sk_"));
+        assert!(start.env.is_empty() && start.secret_env.is_empty());
+        let disk = format!("{}.ext4", made.id.as_ref().unwrap());
+        let volume = rig.helper.store().join(".workload-data/apps").join(disk);
+        fs::write(&volume, b"messages").unwrap();
+
+        // An update runs the new image, on the same volume.
+        rig.approved_update(&json!({"name":"omni","digest":NEW_DIGEST}))
+            .unwrap();
+        assert!(rig.pinned(&made));
+        assert_eq!(fs::read(&volume).unwrap(), b"messages");
+
+        // Arca restarts: nobody asks for the app, and it runs again.
+        keeper.abort();
+        let _ = keeper.await;
+        let rig = rig.reopen();
+        assert!(!running(&rig, &id));
+        let keeper = keep(&rig);
+        until("Omni runs after a restart", || running(&rig, &id)).await;
+        assert_eq!(fs::read(&volume).unwrap(), b"messages");
+
+        // Its owner stops it: neither the keeper nor another restart brings it back, and instance_start does.
+        let target = json!({"project":made.project,"instance":made.instance});
+        rig.execute("instance_stop", target).unwrap();
+        keeper.abort();
+        let _ = keeper.await;
+        let rig = rig.reopen();
+        let keeper = keep(&rig);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!running(&rig, &id));
+        rig.instance_start(&rig.record("omni")).unwrap();
+        assert!(running(&rig, &id));
+
+        rig.execute("service_remove", json!({"name":"omni"}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!running(&rig, &id));
+        assert!(!volume.exists());
+        keeper.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

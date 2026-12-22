@@ -1238,7 +1238,8 @@ complete (for example the create's outcome is not known), the refusal says so.
 Templates may also set `limits` with an optional decimal-string `cpu` and/or a size-string `memory` (for example,
 `{"cpu":"4","memory":"4GiB"}`); at least one is required when `limits` is present. These instance settings override the
 shared profile. `cpu`, `memory` and a data `size` must start with a digit 1-9; zero is refused. `autostart` defaults to
-false; true sets `boot.autostart=true`.
+false; true sets `boot.autostart=true`. A Firecracker app with it is started by Arca itself ([Firecracker apps and
+functions](#firecracker-apps-and-functions)).
 
 `noNewPrivileges` defaults to false. With `true` the container runs with no-new-privileges: the kernel's
 `PR_SET_NO_NEW_PRIVS` is set on its init, so a setuid or setcap binary inside it (`su`, `passwd`, `mount`) cannot raise
@@ -9268,6 +9269,8 @@ Use the Incus `arca-edge` template for managed ingress. Arca writes Caddy's
 configuration through the Incus file API. Use the Incus `omni-api` template
 for `DATABASE_URL` and `NATS_URL` supplied through service links. Firecracker
 v0 has no support for these mechanisms.
+For an Omni in a microVM of its own, with its database and NATS inside, see
+[STANDALONE-OMNI.md](STANDALONE-OMNI.md).
 
 The same `runtime: "firecracker"` field on a `function_create` card
 selects Firecracker for that function.
@@ -9291,8 +9294,14 @@ the original Host and HTTPS scheme. The router accepts these routes from a
 configured edge peer only. Use `route_remove` to remove both registrations.
 Apps wake on traffic and drain after 30 seconds of inactivity.
 Use `instance_start` to keep an app running, including a connector with no
-HTTP route. An approved stop, restart, or removal gives active streams
-15 seconds to finish before closing them.
+HTTP route. That lasts until Arca restarts, which ends every guest. An app
+whose template sets `autostart` when the app is created needs no request and
+no `instance_start`: Arca starts it at once, after each restart, and again
+when a request to it has failed. After a start that fails it tries again,
+first after 5 seconds and at most 5 minutes apart. `instance_stop`, or a
+create with `start: false`, keeps the app off until `instance_start`.
+An approved stop, restart, or removal gives active streams 15 seconds to
+finish before closing them.
 `service_app_control` lets an admin send a fixed signal or select a command
 from the approved template's `firecracker.exec` table.
 
