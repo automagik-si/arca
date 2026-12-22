@@ -71,6 +71,21 @@ alex-serve land --repo myrepo --base arca/dev --endpoint http://127.0.0.1:7790 -
 `arca-git verify <repo>` walks from the branch back to the import. Every commit must have a receipt signed by this Lander, in an
 unbroken chain. It fails if anything else moved the branch.
 
+## Keep a second copy
+
+Without a hosting site, a copy on another machine is what saves you when this one is lost. Make a bare repository there, copy
+`lander.pub` beside it, and add it to `backups` with the receipts:
+
+```json
+{ "url": "ssh://me@other-machine/home/me/copies/myrepo.git",
+  "refspecs": ["refs/heads/dev:refs/heads/dev", "refs/arca/*:refs/arca/*"] }
+```
+
+Each landing then goes there too. `arca-git verify` says when a copy is behind; the next landing sends everything it missed.
+
+If the machine is lost, run `arca-git init` on another one with `--from` the copy. The new Lander has its own key and starts its
+own ledger. The old receipts stay in the copy, and `lander.pub` is enough to check them.
+
 ## What it does not do
 
 - **It does not stop a program that runs as you.** The key, the settings and the repository belong to your user account. Such a
@@ -79,6 +94,5 @@ unbroken chain. It fails if anything else moved the branch.
 - **Approval is a typed word at a terminal**, not a passkey. A program that runs as you can type it.
 - **The box shares the host's kernel.** It is not a virtual machine.
 - **It listens on this machine only.** There is no TLS.
-- **A copy holds only the branch**, unless `refspecs` adds `refs/arca/*:refs/arca/*`. If you lose the machine, you lose the
-  receipts that were not copied. Keep a second copy on another machine.
+- **A copy holds only the branch**, unless you ask for the receipts too: see [Keep a second copy](#keep-a-second-copy).
 - **Issues, reviews and releases** are not part of it.

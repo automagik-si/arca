@@ -142,6 +142,16 @@ pub fn load_key(path: &Path) -> Result<SigningKey> {
     }
 }
 
+/// The public half: all it takes to check receipts, also on another machine.
+pub fn load_public(path: &Path) -> Result<VerifyingKey> {
+    let text = std::fs::read_to_string(path)?;
+    hex::decode(text.trim())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
+        .ok_or_else(|| Error::Internal(format!("{} is not a public key", path.display())))
+}
+
 /// Makes the key if there is none. Its public half is written beside it, for auditors.
 pub fn create_key(path: &Path) -> Result<()> {
     if path.exists() {

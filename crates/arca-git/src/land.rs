@@ -500,7 +500,7 @@ impl Lander {
 
     fn landing(&self, git: &Git, entry: &str) -> Result<Landing> {
         let signed = git.run(&["cat-file", "blob", &format!("{entry}:receipt.json")])?;
-        let key = receipt::load_key(&self.root.join("lander.key"))?.verifying_key();
+        let key = receipt::load_public(&self.root.join("lander.pub"))?;
         let commit = git.line(&["log", "-1", "--format=%s", entry])?;
         Ok(Landing {
             subject: git.line(&["log", "-1", "--format=%s", "--end-of-options", &commit])?,

@@ -674,8 +674,12 @@ fn a_branch_moved_by_anything_else_is_noticed() {
         .unwrap();
     assert_eq!(w.lander.verify("app").unwrap().len(), 1);
     // A receipt signed by another key.
-    let key = w.dir.join("root/lander.key");
-    fs::write(&key, [7; 32]).unwrap();
+    // The public key is enough, and only the right one.
+    fs::remove_file(w.dir.join("root/lander.key")).unwrap();
+    assert_eq!(w.lander.verify("app").unwrap().len(), 1);
+    let other = w.dir.join("other.key");
+    arca_git::receipt::create_key(&other).unwrap();
+    fs::copy(other.with_extension("pub"), w.dir.join("root/lander.pub")).unwrap();
     assert!(
         w.lander
             .verify("app")
