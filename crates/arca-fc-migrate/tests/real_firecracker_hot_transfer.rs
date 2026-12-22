@@ -7,8 +7,11 @@ mod support;
 
 use arca_fc_api::{API_SOCKET, call, wait_socket};
 use arca_fc_migrate::{
+    handover::{self, Arrival, Signer},
+    host::HostFacts,
     hot_snapshot::{self, Firecracker, MEMORY_FILE, Receipt, STATE_FILE, SourceState},
     transport::{MIGRATE_ALPN, MigrateFrame, MigrationStream, connect, quic_stream},
+    v2_core::{MigrationId, SourceMark, VmControl, VmError, VmState},
 };
 use serde_json::{Value, json};
 use std::{
@@ -16,12 +19,10 @@ use std::{
     io::Read as _,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use support::proofs::{Keys, Ledger, Mark, Now, workspace};
 
 const DISK: &str = "rootfs.ext4";
 const MARKER: &str = "HOT:before-cutover:3127";
@@ -154,50 +155,78 @@ impl Drop for Guest {
     }
 }
 
-struct Fence<'a> {
-    guest: Mutex<&'a mut Guest>,
-    marked: AtomicBool,
+impl VmControl for Guest {
+    fn state(&self) -> Result<VmState, VmError> {
+        self.vm.vm_state()
+    }
+
+    fn pause(&mut self) -> Result<(), VmError> {
+        if self.vm.vm_state()? == VmState::Paused {
+            return Ok(());
+        }
+        self.vm.pause().map_err(|_| VmError::Unavailable)
+    }
+
+    fn load_paused(&mut self) -> Result<(), VmError> {
+        panic!("a source loads nothing")
+    }
+
+    fn resume(&mut self) -> Result<(), VmError> {
+        self.vm.resume().map_err(|_| VmError::Unavailable)
+    }
+
+    fn stop(&mut self) -> Result<(), VmError> {
+        Guest::stop(self);
+        Ok(())
+    }
 }
 
-impl hot_snapshot::SourceFence for Fence<'_> {
-    fn fence(&self) -> Result<(), String> {
-        self.marked.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn clear_fence(&self) -> Result<(), String> {
-        self.marked.store(false, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn retire(&self) -> Result<(), String> {
-        self.guest.lock().unwrap().stop();
-        Ok(())
+impl handover::Guest for Guest {
+    fn api(&self) -> &Firecracker {
+        &self.vm
     }
 }
 
 struct Destination {
-    assets: PathBuf,
+    binary: PathBuf,
     vm: Firecracker,
     guest: Option<Guest>,
     inject_failure: bool,
 }
 
-impl hot_snapshot::Target for Destination {
-    fn prepare(&mut self) -> Result<(), String> {
+impl VmControl for Destination {
+    fn state(&self) -> Result<VmState, VmError> {
+        self.vm.vm_state()
+    }
+
+    fn pause(&mut self) -> Result<(), VmError> {
+        panic!("a target pauses nothing")
+    }
+
+    fn load_paused(&mut self) -> Result<(), VmError> {
         if self.inject_failure {
-            return Err("injected target failure before Firecracker LoadSnapshot".into());
+            fs::write(self.vm.root.join(STATE_FILE), "damaged").unwrap();
         }
-        self.guest = Some(Guest::start(&self.assets, self.vm.root.clone()));
+        self.vm.load_paused().map_err(|error| {
+            println!("load: {error}");
+            VmError::Unavailable
+        })
+    }
+
+    fn resume(&mut self) -> Result<(), VmError> {
+        assert_eq!(self.vm.vm_state(), Ok(VmState::Paused));
+        self.vm.resume().map_err(|_| VmError::Unavailable)
+    }
+
+    fn stop(&mut self) -> Result<(), VmError> {
+        self.guest.take();
         Ok(())
     }
+}
 
-    fn vm(&self) -> &Firecracker {
-        &self.vm
-    }
-
-    fn abort(&mut self) -> Result<(), String> {
-        self.guest.take();
+impl Arrival for Destination {
+    fn prepare(&mut self) -> Result<(), String> {
+        self.guest = Some(Guest::start(&self.binary, self.vm.root.clone()));
         Ok(())
     }
 }
@@ -251,8 +280,12 @@ async fn migrate(inject_failure: bool) -> Option<Receipt> {
                 root,
                 network_overrides: Vec::new(),
             };
+            HostFacts::read("1.18.0")
+                .unwrap()
+                .accept(&request.host)
+                .unwrap();
             let mut target = Destination {
-                assets: binary,
+                binary,
                 vm,
                 guest: None,
                 inject_failure,
@@ -266,6 +299,12 @@ async fn migrate(inject_failure: bool) -> Option<Receipt> {
                     state: &state,
                 },
                 &mut target,
+                &mut Ledger::default(),
+                &Signer {
+                    key: Keys::new(2).id(),
+                    auth: &Keys::new(2),
+                    clock: &Now,
+                },
             )
             .await;
             let (_, mut send) = stream.into_inner().into_inner();
@@ -277,38 +316,40 @@ async fn migrate(inject_failure: bool) -> Option<Receipt> {
     let (source_link, target_link) = support::migration_pair(&temp, handler).await;
     let (_connection, mut stream) = connect(&source_link, "target").await.unwrap();
     let disk = File::open(source_root.join(DISK)).unwrap();
-    let source_vm = Firecracker {
-        root: source_root,
-        network_overrides: Vec::new(),
-    };
-    let fence = Fence {
-        guest: Mutex::new(&mut guest),
-        marked: AtomicBool::new(false),
-    };
+    let mut mark = Mark::default();
+    let version = guest.vm.version().unwrap();
     let outcome = hot_snapshot::send_snapshot(
         &mut stream,
         hot_snapshot::Source {
-            vm: &source_vm,
             disk: &disk,
-            workspace: "disposable",
+            workspace: workspace(),
+            migration_id: MigrationId([4; 16]),
+            host: HostFacts::read(&version).unwrap(),
             guest_address: None,
+            gateway_mac: None,
             rootfs_sha256: None,
             precopy: true,
-            fence: &fence,
+            trust: &|_| Ok(()),
+        },
+        &mut guest,
+        &mut mark,
+        &Signer {
+            key: Keys::new(1).id(),
+            auth: &Keys::new(1),
+            clock: &Now,
         },
     )
     .await;
     let (_, send) = stream.into_inner().into_inner();
     drop(send);
     let (target_result, target) = observed.await.unwrap();
-    let source_fenced = fence.marked.load(Ordering::SeqCst);
     let source_digest = hot_snapshot::sha256(&disk).await.unwrap();
 
     let receipt = if inject_failure {
         let error = outcome.unwrap_err();
-        assert!(error.cause.contains("injected target failure"));
+        assert!(error.cause.contains("did not load"), "{error:?}");
         assert_eq!(error.source_state, SourceState::Running);
-        assert!(target_result.is_err() && target.is_none() && !source_fenced);
+        assert!(target_result.is_err() && target.is_none() && mark.get().is_none());
         assert_eq!(guest.vm.state().unwrap(), "Running");
         let from = guest.serial().len();
         guest.write_console(
@@ -320,7 +361,8 @@ async fn migrate(inject_failure: bool) -> Option<Receipt> {
     } else {
         let receipt = outcome.unwrap();
         target_result.unwrap();
-        assert!(source_fenced && guest.process.try_wait().unwrap().is_some());
+        assert!(matches!(mark.get(), Some(SourceMark::Retired(_))));
+        assert!(guest.process.try_wait().unwrap().is_some());
         assert_eq!(receipt.source_state, SourceState::Stopped);
         assert!(receipt.target_resumed && receipt.disk_verified && !receipt.uffd_used);
         let mut target = target.expect("resumed target Firecracker");

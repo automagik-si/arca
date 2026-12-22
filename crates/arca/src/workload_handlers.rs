@@ -8572,7 +8572,8 @@ mod tests {
         let request = |path: &str| calls.iter().find(|c| c.path == path).unwrap().body.clone();
         assert_eq!(
             request("/machine-config"),
-            json!({"vcpu_count":3,"mem_size_mib":1536,"smt":false})
+            // Without the tracking a running guest could not move to another host.
+            json!({"vcpu_count":3,"mem_size_mib":1536,"smt":false,"track_dirty_pages":true})
         );
         assert_eq!(request("/drives/rootfs")["is_read_only"], false);
         assert_eq!(request("/drives/rootfs")["cache_type"], "Writeback");

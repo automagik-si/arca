@@ -251,8 +251,10 @@ async fn cli_forwards_fast_export_refusals() {
 #[tokio::test]
 async fn fc_migrate_cli_relays_a_verified_refusal_through_paired_link() {
     use arca_fc_migrate::{
+        host::HostFacts,
         hot_snapshot::{Failure as MigrationFailure, Request, SourceState},
         transport::{FramedStream, MigrateFrame, MigrationStream},
+        v2_core::{KeyId, MigrationId},
     };
 
     async fn encode(frame: MigrateFrame, path: &Path) {
@@ -271,7 +273,9 @@ async fn fc_migrate_cli_relays_a_verified_refusal_through_paired_link() {
         let paired_id = scratch.0.join("source-id");
         encode(
             MigrateFrame::HotStart { request: Request {
-                workspace: ID.into(), guest_address: None, rootfs_sha256: None,
+                workspace: ID.try_into().unwrap(), migration_id: MigrationId([1; 16]),
+                source_key: KeyId([2; 32]), host: HostFacts::read("1.18.0").unwrap(),
+                guest_address: None, gateway_mac: None, rootfs_sha256: None, disk_used_bytes: 0,
                 memory_mib: 512, precopy_disk: true, precopy_memory: false,
             }},
             &start,
@@ -317,14 +321,13 @@ async fn fc_migrate_cli_relays_a_verified_refusal_through_paired_link() {
 }
 
 #[test]
-fn fc_migrate_resolve_requires_one_action_and_invokes_local_helper() {
+fn fc_migrate_finish_is_local_and_the_attested_resume_is_gone() {
     let scratch = Scratch::new();
     let config = scratch.0.join("config.json");
     let helper = json!([
         "sh",
         "-ec",
-        r#"test "$2" = workspace && test "$3" = hot-resolve && test "$4" = "$1" || exit 1
-           printf '{"action":"%s"}' "$5""#,
+        r#"test "$2" = workspace && test "$3" = hot-finish && test "$4" = "$1""#,
         "fixture",
         ID
     ]);
@@ -332,26 +335,23 @@ fn fc_migrate_resolve_requires_one_action_and_invokes_local_helper() {
     cfg.as_object_mut().unwrap().remove("incus");
     cfg["kernel"]["projects"] = json!([]);
     fs::write(&config, cfg.to_string()).unwrap();
-    let resolve = |flags: &[&str]| {
-        let mut args = vec![
-            "fc-migrate".into(),
-            "resolve".into(),
-            ID.into(),
-            "--config".into(),
-            config.to_string_lossy().into_owned(),
-        ];
-        args.extend(flags.iter().map(|s| s.to_string()));
+    let run = |words: &[&str]| {
+        let mut args = vec!["fc-migrate".to_owned()];
+        args.extend(words.iter().map(|word| word.to_string()));
+        args.extend(["--config".into(), config.to_string_lossy().into_owned()]);
         crate::run(&args)
     };
-    assert!(matches!(resolve(&[]), Err(Failure::Usage(_))));
-    assert!(matches!(
-        resolve(&["--retire-source", "--resume-source"]),
-        Err(Failure::Usage(_))
-    ));
-    for action in ["resume-source", "retire-source"] {
-        assert_eq!(
-            resolve(&[&format!("--{action}")]).unwrap().unwrap()["action"],
-            action
-        );
+    assert_eq!(run(&["finish", ID]).unwrap().unwrap()["finished"], true);
+    for words in [
+        &["finish"][..],
+        &["settle", ID],
+        &["resolve", ID, "--resume-source"],
+    ] {
+        assert!(matches!(run(words), Err(Failure::Usage(_))), "{words:?}");
     }
+    // A move is settled with one paired host, never on a person's word.
+    assert!(matches!(
+        run(&["settle", "nobody", ID]),
+        Err(Failure::Config(_))
+    ));
 }

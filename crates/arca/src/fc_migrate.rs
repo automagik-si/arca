@@ -1,12 +1,8 @@
 //! Operator command and paired Link endpoint for Firecracker hot migration.
-use arca_fc_migrate::{
-    hot_snapshot::Outcome,
-    transport::{FramedStream, MIGRATE_ALPN, MigrateFrame, MigrationStream},
-};
+use arca_fc_migrate::transport::{FramedStream, MIGRATE_ALPN, MigrateFrame, MigrationStream};
 use arca_link::{Error, Handler, State};
 use arca_mvm_engine::helper::{
-    Command, ExecHelper, Helper, WorkspaceCommand,
-    workspace::{Resolution, validate_id},
+    Command, ExecHelper, Helper, WorkspaceCommand, workspace::validate_id,
 };
 use serde_json::{Value, json};
 use std::{
@@ -78,20 +74,18 @@ async fn receive(
             .await?
             .map_err(io::Error::other)?
     };
-    let MigrateFrame::HotStart { request } = &start else {
-        return Err(io::Error::other("expected Firecracker migration request"));
-    };
-    validate_id(&request.workspace).map_err(io::Error::other)?;
-    let _lock = crate::workspace::lock_lifecycle(state, &request.workspace)
+    // Only names the workspace to lock. The helper checks the frame itself.
+    let id = match &start {
+        MigrateFrame::HotStart { request } => request.workspace,
+        MigrateFrame::Proof { cert, .. } => cert.tuple.workspace_id,
+        _ => return Err(io::Error::other("expected Firecracker migration request")),
+    }
+    .to_string();
+    validate_id(&id).map_err(io::Error::other)?;
+    let _lock = crate::workspace::lock_lifecycle(state, &id)
         .map_err(|error| io::Error::other(refusal(&error)))?;
-    let mut child = raw_import::image_helper(
-        helper,
-        WorkspaceCommand::HotReceive {
-            id: request.workspace.clone(),
-            peer,
-        },
-    )?
-    .spawn()?;
+    let mut child =
+        raw_import::image_helper(helper, WorkspaceCommand::HotReceive { id, peer })?.spawn()?;
     let mut input = child.stdin.take().expect("helper stdin");
     let mut output = child.stdout.take().expect("helper stdout");
     let mut start_pipe = FramedStream::new(tokio::io::join(tokio::io::empty(), &mut input));
@@ -121,66 +115,54 @@ async fn receive(
 
 pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
     let usage = || {
-        Failure::Usage("fc-migrate expects prepare SOURCE_PEER WORKSPACE_ID --network JSON [--rootfs IMAGE], send TARGET_PEER WORKSPACE_ID [--no-precopy], or resolve WORKSPACE_ID (--retire-source | --resume-source)".into())
+        Failure::Usage("fc-migrate expects prepare SOURCE_PEER WORKSPACE_ID --network JSON [--rootfs IMAGE], send TARGET_PEER WORKSPACE_ID [--no-precopy], settle TARGET_PEER WORKSPACE_ID, or finish WORKSPACE_ID".into())
     };
-    if let [action, id, flags @ ..] = args
-        && action == "resolve"
-    {
-        validate_id(id).map_err(Failure::Usage)?;
-        let flags = crate::parse_flags(flags, &["config"], &["retire-source", "resume-source"])?;
-        let action = match (flags.switch("retire-source"), flags.switch("resume-source")) {
-            (true, false) => Resolution::RetireSource,
-            (false, true) => Resolution::ResumeSource,
-            _ => return Err(usage()),
-        };
-        let (_, cfg) = crate::load_node_config_to(&flags, Does::Acts)?;
-        let _lock = crate::workspace::lock_lifecycle(&cfg.state_dir, id)
-            .map_err(|error| runtime_error(refusal(&error)))?;
-        let command = WorkspaceCommand::HotResolve {
-            id: id.clone(),
-            action,
-        };
-        let reply = ExecHelper::new(helper(&cfg)?.to_vec())
-            .and_then(|helper| helper.run(&Command::Workspace(command)))
-            .map_err(runtime_error)?;
-        return serde_json::from_str(&reply)
-            .map(Some)
-            .map_err(runtime_error);
-    }
-    let [action, peer, id, flags @ ..] = args else {
-        return Err(usage());
+    let (action, peer, id, flags) = match args {
+        [action, id, flags @ ..] if action == "finish" => (action.as_str(), None, id, flags),
+        [action, peer, id, flags @ ..] => (action.as_str(), Some(peer), id, flags),
+        _ => return Err(usage()),
     };
     validate_id(id).map_err(Failure::Usage)?;
-    let flags = match action.as_str() {
+    let flags = match action {
         "prepare" => crate::parse_flags(flags, &["config", "network", "rootfs"], &[])?,
         "send" => crate::parse_flags(flags, &["config"], &["no-precopy"])?,
+        "settle" | "finish" => crate::parse_flags(flags, &["config"], &[])?,
         _ => return Err(usage()),
     };
     let (_, cfg) = crate::load_node_config_to(&flags, Does::Acts)?;
     let helper = helper(&cfg)?;
     let _lock = crate::workspace::lock_lifecycle(&cfg.state_dir, id)
         .map_err(|error| runtime_error(refusal(&error)))?;
-    if action == "prepare" {
-        let state = State::new(&cfg.state_dir).map_err(crate::cmd_link::failure)?;
-        let peers = state.peers().map_err(crate::cmd_link::failure)?;
-        let mut matching = peers.iter().filter(|candidate| &candidate.name == peer);
-        let source = matching
-            .next()
-            .filter(|_| matching.next().is_none())
-            .ok_or_else(|| Failure::Config("source must identify one paired node".into()))?;
-        let network = serde_json::from_str(flags.required("network")?)
-            .map_err(|_| Failure::Usage("invalid workspace network JSON".into()))?;
-        let command = WorkspaceCommand::HotPrepare {
-            id: id.clone(),
-            peer: source.id.clone(),
-            network,
-            rootfs: flags.value("rootfs").map(str::to_owned),
-        };
+    let run = |command| {
         ExecHelper::new(helper.to_vec())
             .and_then(|helper| helper.run(&Command::Workspace(command)))
-            .map_err(runtime_error)?;
-        return Ok(Some(json!({"prepared": true})));
-    }
+            .map_err(runtime_error)
+    };
+    let id = id.clone();
+    let Some(peer) = peer else {
+        run(WorkspaceCommand::HotFinish(id))?;
+        return Ok(Some(json!({"finished": true})));
+    };
+    let peer_id = paired(&cfg, peer)?;
+    let command = match action {
+        "prepare" => {
+            let network = serde_json::from_str(flags.required("network")?)
+                .map_err(|_| Failure::Usage("invalid workspace network JSON".into()))?;
+            run(WorkspaceCommand::HotPrepare {
+                id,
+                peer: peer_id,
+                network,
+                rootfs: flags.value("rootfs").map(str::to_owned),
+            })?;
+            return Ok(Some(json!({"prepared": true})));
+        }
+        "send" => WorkspaceCommand::HotSend {
+            id,
+            peer: peer_id,
+            precopy: !flags.switch("no-precopy"),
+        },
+        _ => WorkspaceCommand::HotSettle { id, peer: peer_id },
+    };
 
     let (socket, reply) =
         raw_import::dial(&cfg.state_dir, peer, MIGRATE_ALPN).map_err(runtime_error)?;
@@ -198,18 +180,39 @@ pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
     let result = runtime
         .block_on(async {
             let socket = tokio::net::UnixStream::from_std(socket)?;
-            send(socket, helper, id, !flags.switch("no-precopy")).await
+            source(socket, helper, command).await
         })
         .map_err(runtime_error)?;
     match result {
-        Ok(receipt) => serde_json::to_value(receipt)
+        MigrateFrame::HotResult {
+            result: Err(failure),
+        } => Err(Failure::Tool(
+            serde_json::to_value(failure).map_err(runtime_error)?,
+        )),
+        MigrateFrame::HotResult {
+            result: Ok(receipt),
+        } => serde_json::to_value(receipt)
             .map(Some)
             .map_err(runtime_error),
-        Err(error) => {
-            let failure = serde_json::to_value(error).map_err(runtime_error)?;
-            Err(Failure::Tool(failure))
+        MigrateFrame::SettleResult { result } => {
+            serde_json::to_value(result.map_err(runtime_error)?)
+                .map(Some)
+                .map_err(runtime_error)
         }
+        _ => Err(Failure::Runtime("unexpected helper reply".into())),
     }
+}
+
+/// The Link identity of the one paired node with this name.
+fn paired(cfg: &NodeConfig, name: &str) -> Result<String, Failure> {
+    let state = State::new(&cfg.state_dir).map_err(crate::cmd_link::failure)?;
+    let peers = state.peers().map_err(crate::cmd_link::failure)?;
+    let mut matching = peers.into_iter().filter(|peer| peer.name == name);
+    matching
+        .next()
+        .filter(|_| matching.next().is_none())
+        .map(|peer| peer.id)
+        .ok_or_else(|| Failure::Config("the peer must name one paired node".into()))
 }
 
 fn helper(cfg: &NodeConfig) -> Result<&[String], Failure> {
@@ -233,21 +236,14 @@ fn runtime_error(error: impl std::fmt::Display) -> Failure {
     Failure::Runtime(error.to_string())
 }
 
-async fn send(
+async fn source(
     socket: tokio::net::UnixStream,
     helper: &[String],
-    id: &str,
-    precopy: bool,
-) -> io::Result<Outcome> {
-    let mut child = raw_import::image_helper(
-        helper,
-        WorkspaceCommand::HotSend {
-            id: id.into(),
-            precopy,
-        },
-    )?
-    .process_group(0)
-    .spawn()?;
+    command: WorkspaceCommand,
+) -> io::Result<MigrateFrame> {
+    let mut child = raw_import::image_helper(helper, command)?
+        .process_group(0)
+        .spawn()?;
     let input = child.stdin.take().expect("helper stdin");
     let output = child.stdout.take().expect("helper stdout");
     let (reader, writer) = socket.into_split();
@@ -265,7 +261,7 @@ async fn relay_source(
     output: impl AsyncRead + Unpin + Send,
     mut reader: impl AsyncRead + Unpin,
     writer: impl AsyncWrite + Unpin + Send,
-) -> io::Result<Outcome> {
+) -> io::Result<MigrateFrame> {
     let mut read_helper = FramedStream::new(tokio::io::join(output, tokio::io::sink()));
     let mut write_peer = FramedStream::new(tokio::io::join(tokio::io::empty(), writer));
     let (disconnected, interrupted) = tokio::sync::oneshot::channel();
@@ -281,9 +277,9 @@ async fn relay_source(
         let mut disconnected = Some(disconnected);
         loop {
             let message = read_helper.recv().await.map_err(io::Error::other)?;
-            if let MigrateFrame::HotResult { result } = message {
+            if let MigrateFrame::HotResult { .. } | MigrateFrame::SettleResult { .. } = message {
                 let _ = write_peer.into_inner().shutdown().await;
-                break Ok(result);
+                break Ok(message);
             }
             if disconnected.is_some()
                 && !matches!(

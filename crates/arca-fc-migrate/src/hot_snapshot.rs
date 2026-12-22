@@ -1,7 +1,13 @@
 //! Planned migration of a locally backed microVM using Firecracker File snapshots.
+use crate::v2_core::{
+    AttemptTuple, Clock, Digest32, KeyId, MigrationId, ProofAuthority, SourceStore, TargetLedger,
+    VmError, VmState, WorkspaceId,
+};
 use crate::{
     cluster_move::{display, expect, recv, send},
     delta::checked_end,
+    handover::{self, Arrival, Guest, Settled, Signer, short},
+    host::HostFacts,
     transport::{Chunk, MAX_CHUNK_BYTES, MigrateFrame, MigrationStream},
 };
 use arca_fc_api::{API_SOCKET, call, call_waiting};
@@ -16,7 +22,7 @@ use std::{
     fs::{File, OpenOptions, remove_file},
     io::{self, Read},
     net::Ipv4Addr,
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -36,12 +42,20 @@ const DIFF_STATE: &str = "hot.diff.state";
 
 type Hash = [u8; 32];
 
+/// What the target checks before the source stops anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    pub workspace: String,
+    pub workspace: WorkspaceId,
+    pub migration_id: MigrationId,
+    pub source_key: KeyId,
+    pub host: HostFacts,
     pub guest_address: Option<Ipv4Addr>,
-    pub rootfs_sha256: Option<Hash>,
+    /// The guest's gateway keeps its link address, which the guest has cached.
+    pub gateway_mac: Option<[u8; 6]>,
+    pub rootfs_sha256: Option<Digest32>,
+    /// Space the disk occupies now, not its size.
+    pub disk_used_bytes: u64,
     pub memory_mib: u64,
     pub precopy_disk: bool,
     pub precopy_memory: bool,
@@ -86,44 +100,18 @@ pub struct Failure {
 pub type Outcome = Result<Receipt, Failure>;
 
 /// The local owner must exclude lifecycle operations for the lifetime of a transfer.
-pub trait SourceFence: Sync {
-    /// Persist a restart interlock before any activation frame can reach the target.
-    fn fence(&self) -> Result<(), String>;
-    fn clear_fence(&self) -> Result<(), String>;
-    /// End the fenced VM after the target confirms it is running.
-    fn retire(&self) -> Result<(), String>;
-}
-
-impl Receipt {
-    /// Resumed commits the move. A local cleanup failure cannot undo it.
-    pub fn record_resumed(
-        &mut self,
-        fence: &dyn SourceFence,
-        state: impl FnOnce() -> Result<String, String>,
-    ) {
-        self.target_resumed = true;
-        self.source_state = match fence.retire() {
-            Ok(()) => SourceState::Stopped,
-            Err(error) => {
-                self.source_cleanup_error = Some(error.chars().take(512).collect());
-                match state().as_deref() {
-                    Ok("Paused") => SourceState::PausedFenced,
-                    Ok("Running") => SourceState::Running,
-                    _ => SourceState::Unknown,
-                }
-            }
-        };
-    }
-}
-
 pub struct Source<'a> {
-    pub vm: &'a Firecracker,
     pub disk: &'a File,
-    pub workspace: &'a str,
+    pub workspace: WorkspaceId,
+    pub migration_id: MigrationId,
+    pub host: HostFacts,
     pub guest_address: Option<Ipv4Addr>,
-    pub rootfs_sha256: Option<Hash>,
+    /// The guest's gateway keeps its link address, which the guest has cached.
+    pub gateway_mac: Option<[u8; 6]>,
+    pub rootfs_sha256: Option<Digest32>,
     pub precopy: bool,
-    pub fence: &'a dyn SourceFence,
+    /// Compare the target's key with the one this host trusts for that peer.
+    pub trust: &'a (dyn Fn(&KeyId) -> Result<(), String> + Sync),
 }
 
 /// The adapter supplies empty, exclusive files in a protected staging area.
@@ -133,15 +121,7 @@ pub struct Staging<'a> {
     pub state: &'a File,
 }
 
-pub trait Target: Send {
-    /// Install verified files and start a fresh Firecracker process.
-    fn prepare(&mut self) -> Result<(), String>;
-    /// Return the socket and paths for the fresh process.
-    fn vm(&self) -> &Firecracker;
-    /// Stop the process and remove staging. Success must confirm the VM is gone.
-    fn abort(&mut self) -> Result<(), String>;
-}
-
+#[derive(Clone)]
 pub struct Firecracker {
     pub root: PathBuf,
     pub network_overrides: Vec<(String, String)>,
@@ -159,6 +139,32 @@ impl Firecracker {
         let reply = call(&self.root.join(API_SOCKET), "GET", path, None).map_err(display)?;
         let mut reply: Value = serde_json::from_str(&reply).map_err(display)?;
         Ok(reply[key].take())
+    }
+
+    /// The running process's version, which wrote any snapshot of its guest.
+    pub fn version(&self) -> Result<String, String> {
+        self.get("/version", "firecracker_version")?
+            .as_str()
+            .map(str::to_owned)
+            .ok_or("invalid Firecracker version".into())
+    }
+
+    /// The state of a guest that this process holds. A process without one,
+    /// or one that does not answer, is not proof that the guest is dead.
+    pub fn vm_state(&self) -> Result<VmState, VmError> {
+        match self.state().as_deref() {
+            Ok("Running") => Ok(VmState::Running),
+            Ok("Paused") => Ok(VmState::Paused),
+            _ => Err(VmError::Unavailable),
+        }
+    }
+
+    pub fn pause(&self) -> Result<(), String> {
+        self.set_state("Paused")
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        self.set_state("Resumed")
     }
 
     fn set_state(&self, state: &str) -> Result<(), String> {
@@ -181,7 +187,8 @@ impl Firecracker {
                 "snapshot_type": if diff { "Diff" } else { "Full" },
                 "mem_file_path": files.memory,
                 "snapshot_path": files.state,
-                "sync_snapshot_files": true,
+                // They only live until the target has them.
+                "sync_snapshot_files": false,
             })),
             SNAPSHOT_TIMEOUT,
         )
@@ -189,7 +196,11 @@ impl Firecracker {
         .map_err(display)
     }
 
-    fn load(&self, track_dirty_pages: bool) -> Result<(), String> {
+    /// Load the verified snapshot into this fresh process and keep it paused.
+    pub fn load_paused(&self) -> Result<(), String> {
+        if self.state()? != "Not started" {
+            return Err("target Firecracker must be fresh".into());
+        }
         let overrides: Vec<_> = self
             .network_overrides
             .iter()
@@ -203,8 +214,10 @@ impl Firecracker {
                 "snapshot_path": STATE_FILE,
                 "mem_backend": {"backend_type": "File", "backend_path": MEMORY_FILE},
                 "network_overrides": overrides,
-                "track_dirty_pages": track_dirty_pages,
-                "resume_vm": true,
+                // So that the guest can move on, or back, with a short pause.
+                "track_dirty_pages": true,
+                "resume_vm": false,
+                "clock_realtime": true,
             })),
             SNAPSHOT_TIMEOUT,
         )
@@ -221,11 +234,13 @@ struct SnapshotPaths<'a> {
 
 impl<'a> SnapshotPaths<'a> {
     fn new(root: &'a Path, memory: &'static str, state: &'static str) -> Result<Self, String> {
+        // The caller excludes other moves, so these are from one that was killed.
         for name in [memory, state] {
-            match root.join(name).symlink_metadata() {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(display(error)),
-                Ok(_) => return Err("Firecracker snapshot path is in use".into()),
+            match remove_file(root.join(name)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(display(error));
+                }
+                _ => (),
             }
         }
         Ok(Self {
@@ -244,27 +259,21 @@ impl Drop for SnapshotPaths<'_> {
     }
 }
 
-struct Pause<'a> {
-    vm: &'a Firecracker,
-    fence: &'a dyn SourceFence,
+struct Pause<'a, G: Guest> {
+    guest: &'a mut G,
     reversible: bool,
-    marked: bool,
 }
 
-impl Pause<'_> {
+impl<G: Guest> Pause<'_, G> {
     fn start(&mut self) -> Result<(), String> {
         // A failed HTTP exchange can still have changed the VM state.
         self.reversible = true;
-        self.vm.set_state("Paused")
+        self.guest.api().pause()
     }
 
     fn rollback(&mut self) -> Result<(), String> {
-        if self.marked {
-            self.fence.clear_fence()?;
-            self.marked = false;
-        }
-        let resumed = self.vm.set_state("Resumed");
-        if self.vm.state()?.as_str() != "Running" {
+        let resumed = self.guest.api().resume();
+        if self.guest.api().state()?.as_str() != "Running" {
             return resumed.and(Err("source did not return to Running".into()));
         }
         self.reversible = false;
@@ -272,7 +281,7 @@ impl Pause<'_> {
     }
 }
 
-impl Drop for Pause<'_> {
+impl<G: Guest> Drop for Pause<'_, G> {
     fn drop(&mut self) {
         if self.reversible {
             let _ = self.rollback();
@@ -280,14 +289,18 @@ impl Drop for Pause<'_> {
     }
 }
 
-pub async fn send_snapshot(stream: &mut impl MigrationStream, source: Source<'_>) -> Outcome {
+pub async fn send_snapshot<A: ProofAuthority, C: Clock>(
+    stream: &mut impl MigrationStream,
+    source: Source<'_>,
+    guest: &mut impl Guest,
+    store: &mut impl SourceStore,
+    signer: &Signer<'_, A, C>,
+) -> Outcome {
     let mut pause = Pause {
-        vm: source.vm,
-        fence: source.fence,
+        guest,
         reversible: false,
-        marked: false,
     };
-    match transfer(stream, source, &mut pause).await {
+    match transfer(stream, source, &mut pause, store, signer).await {
         Ok(receipt) => Ok(receipt),
         Err(mut cause) => {
             if pause.reversible
@@ -297,31 +310,39 @@ pub async fn send_snapshot(stream: &mut impl MigrationStream, source: Source<'_>
                 // Report the state from this attempt. Drop handles cancellation only.
                 pause.reversible = false;
             }
-            let source_state = match pause.vm.state().as_deref() {
-                Ok("Running") => SourceState::Running,
-                Ok("Paused") if pause.marked => SourceState::PausedFenced,
-                Ok("Paused") => SourceState::Paused,
+            let source_state = match pause.guest.api().vm_state() {
+                Ok(VmState::Running) => SourceState::Running,
+                Ok(VmState::Paused) if !matches!(store.load(), Ok(None)) => {
+                    SourceState::PausedFenced
+                }
+                Ok(VmState::Paused) => SourceState::Paused,
                 _ => SourceState::Unknown,
             };
             Err(Failure {
-                cause: cause.chars().take(512).collect(),
+                cause: short(&cause),
                 source_state,
             })
         }
     }
 }
 
-async fn transfer(
+async fn transfer<A: ProofAuthority, C: Clock>(
     stream: &mut impl MigrationStream,
     source: Source<'_>,
-    pause: &mut Pause<'_>,
+    pause: &mut Pause<'_, impl Guest>,
+    store: &mut impl SourceStore,
+    signer: &Signer<'_, A, C>,
 ) -> Result<Receipt, String> {
     let started = Instant::now();
-    let vm = source.vm;
+    let vm = &pause.guest.api().clone();
     if vm.state()? != "Running" {
         return Err("source Firecracker must be Running".into());
     }
-    let disk_bytes = source.disk.metadata().map_err(display)?.len();
+    if !matches!(store.load(), Ok(None)) {
+        return Err("an earlier move of this workspace is not settled".into());
+    }
+    let disk_meta = source.disk.metadata().map_err(display)?;
+    let disk_bytes = disk_meta.len();
     if !(2048..=MAX_DISK_BYTES).contains(&disk_bytes) {
         return Err("invalid source disk size".into());
     }
@@ -357,8 +378,13 @@ async fn transfer(
         IO_TIMEOUT,
         MigrateFrame::HotStart {
             request: Request {
-                workspace: source.workspace.into(),
+                workspace: source.workspace,
+                migration_id: source.migration_id,
+                source_key: signer.key,
+                host: source.host,
+                disk_used_bytes: disk_meta.blocks() * 512,
                 guest_address: source.guest_address,
+                gateway_mac: source.gateway_mac,
                 rootfs_sha256: source.rootfs_sha256,
                 memory_mib,
                 precopy_disk: source.precopy,
@@ -367,7 +393,10 @@ async fn transfer(
         },
     )
     .await?;
-    expect(stream, IO_TIMEOUT, MigrateFrame::Ready).await?;
+    let MigrateFrame::Accepted { key: target_key } = recv(stream, FINAL_TIMEOUT).await? else {
+        return Err("the target did not accept the request".into());
+    };
+    (source.trust)(&target_key)?;
 
     let memory_bytes = memory_mib * MIB;
     let precopy_started = Instant::now();
@@ -430,148 +459,153 @@ async fn transfer(
     if body.is_empty() {
         return Err("empty Firecracker VM state".into());
     }
+    let state_hash = Sha256::digest(&body).into();
     let chunk = Chunk::new(&body).map_err(display)?;
     send(stream, IO_TIMEOUT, MigrateFrame::VmState { chunk }).await?;
     expect(stream, FINAL_TIMEOUT, MigrateFrame::Ready).await?;
     receipt.disk_verified = true;
 
-    pause.marked = true;
-    source.fence.fence()?;
-    // From this point an ambiguous delivery cannot safely resume the source.
-    pause.reversible = false;
-    send(stream, IO_TIMEOUT, MigrateFrame::Activate).await?;
-    match timed_frame(stream, SNAPSHOT_TIMEOUT + IO_TIMEOUT).await? {
-        MigrateFrame::Resumed => (),
-        MigrateFrame::Failed {
-            message,
-            target_stopped,
-        } => {
-            pause.reversible = target_stopped;
-            return Err(message);
-        }
-        _ => return Err("invalid activation result; source remains fenced".into()),
-    }
+    let attempt = AttemptTuple {
+        workspace_id: source.workspace,
+        migration_id: source.migration_id,
+        source_key: signer.key,
+        target_key,
+        snapshot_digest: snapshot_digest(disk_bytes, disk_hash, memory_bytes, mem_hash, state_hash),
+        not_after_unix_s: 0,
+    };
+    let Settled {
+        source_state,
+        cleanup_error,
+        ..
+    } = handover::give(
+        stream,
+        pause.guest,
+        store,
+        signer,
+        attempt,
+        &mut pause.reversible,
+    )
+    .await?;
+    receipt.target_resumed = true;
+    receipt.source_state = source_state;
+    receipt.source_cleanup_error = cleanup_error;
     receipt.switchover_pause_ms = millis(switchover.elapsed());
-    receipt.disk_sha256 = hex_digest(disk_hash);
-    receipt.record_resumed(source.fence, || vm.state());
+    receipt.disk_sha256 = Digest32(disk_hash).to_string();
     receipt.total_ms = millis(started.elapsed());
     Ok(receipt)
 }
 
-pub async fn receive_snapshot(
+/// Bind the one signed digest to all three parts of the copy.
+fn snapshot_digest(
+    disk_bytes: u64,
+    disk: Hash,
+    memory_bytes: u64,
+    memory: Hash,
+    state: Hash,
+) -> Digest32 {
+    let mut hash = Sha256::new();
+    hash.update(b"arca-fc-snapshot:");
+    hash.update(disk_bytes.to_be_bytes());
+    hash.update(disk);
+    hash.update(memory_bytes.to_be_bytes());
+    hash.update(memory);
+    hash.update(state);
+    Digest32(hash.finalize().into())
+}
+
+/// The caller compared the request with its own authorization, the two hosts
+/// and the source's key. An error before the handover leaves nothing behind
+/// that `arrival.stop` does not remove.
+pub async fn receive_snapshot<A: ProofAuthority, C: Clock>(
     stream: &mut impl MigrationStream,
     request: &Request,
     staging: Staging<'_>,
-    target: &mut impl Target,
+    arrival: &mut impl Arrival,
+    ledger: &mut impl TargetLedger,
+    signer: &Signer<'_, A, C>,
 ) -> Result<(), String> {
-    let mut load_attempted = false;
-    let result = async {
-        if !(1..=MAX_MEMORY_MIB).contains(&request.memory_mib) {
-            return Err("invalid requested Firecracker memory size".into());
+    let snapshot_digest = match receive_copy(stream, request, staging, signer.key).await {
+        Ok(digest) => digest,
+        Err(message) => {
+            handover::refuse(stream, &message).await;
+            return Err(message);
         }
-        for file in [staging.disk, staging.memory, staging.state] {
-            if file.metadata().map_err(display)?.len() != 0 {
-                return Err("snapshot staging must be empty".into());
-            }
-        }
-        send(stream, IO_TIMEOUT, MigrateFrame::Ready).await?;
-        let mut disk_size = None;
-        if request.precopy_disk {
-            disk_size = Some(receive_disk(stream, staging.disk, None, false).await?);
-        }
-        let memory_bytes = request.memory_mib * MIB;
-        if request.precopy_memory {
-            receive_memory(stream, staging.memory, memory_bytes, false).await?;
-        }
-        let disk_bytes = receive_disk(stream, staging.disk, disk_size, true).await?;
-        let MigrateFrame::VolumeChecksum {
-            total_bytes,
-            sha256: disk_hash,
-        } = recv(stream, IO_TIMEOUT).await?
-        else {
-            return Err("missing final volume checksum".into());
-        };
-        receive_memory(stream, staging.memory, memory_bytes, request.precopy_memory).await?;
-        let MigrateFrame::MemoryChecksum {
-            bytes,
-            sha256: memory_hash,
-        } = recv(stream, FINAL_TIMEOUT).await?
-        else {
-            return Err("missing final memory checksum".into());
-        };
-        let MigrateFrame::VmState { chunk } = recv(stream, IO_TIMEOUT).await? else {
-            return Err("missing Firecracker VM state".into());
-        };
-        let state = chunk.decode().map_err(display)?;
-        if state.is_empty() {
-            return Err("empty Firecracker VM state".into());
-        }
-        if total_bytes != disk_bytes || sha256(staging.disk).await? != disk_hash {
-            return Err("final disk SHA-256 or size mismatch".into());
-        }
-        if bytes != memory_bytes || sha256(staging.memory).await? != memory_hash {
-            return Err("final memory SHA-256 or size mismatch".into());
-        }
-        staging.state.write_all_at(&state, 0).map_err(display)?;
-        for file in [staging.disk, staging.memory, staging.state] {
-            file.sync_all().map_err(display)?;
-        }
-        target.prepare()?;
-        expect_fresh(target.vm())?;
-        send(stream, IO_TIMEOUT, MigrateFrame::Ready).await?;
-        expect(stream, IO_TIMEOUT, MigrateFrame::Activate).await?;
-        load_attempted = true;
-        let load = target.vm().load(request.precopy_memory);
-        match target.vm().state().as_deref() {
-            Ok("Running") => Ok(()),
-            Ok("Not started")
-                if load.as_ref().is_err_and(|error| {
-                    error.starts_with("Firecracker PUT /snapshot/load answered 4")
-                }) =>
-            {
-                load_attempted = false;
-                load
-            }
-            _ => load.and(Err("cannot confirm target Firecracker is Running".into())),
-        }
-    }
-    .await;
-
-    if let Err(mut message) = result {
-        // A load may have executed guest writes even if its response was lost.
-        // Preserve those files and the source interlock when activation is uncertain.
-        let safe = if load_attempted {
-            false
-        } else {
-            match target.abort() {
-                Ok(()) => true,
-                Err(error) => {
-                    message.push_str(&format!("; stopping target: {error}"));
-                    false
-                }
-            }
-        };
-        let _ = send(
-            stream,
-            IO_TIMEOUT,
-            MigrateFrame::Failed {
-                message: message.chars().take(512).collect(),
-                target_stopped: safe,
-            },
-        )
-        .await;
-        return Err(message);
-    }
-
-    // A running target owns the copy even if the acknowledgement is lost.
-    send(stream, IO_TIMEOUT, MigrateFrame::Resumed).await
+    };
+    let expected = AttemptTuple {
+        workspace_id: request.workspace,
+        migration_id: request.migration_id,
+        source_key: request.source_key,
+        target_key: signer.key,
+        snapshot_digest,
+        not_after_unix_s: 0,
+    };
+    handover::take(stream, arrival, ledger, signer, expected).await
 }
 
-fn expect_fresh(vm: &Firecracker) -> Result<(), String> {
-    if vm.state()? != "Not started" {
-        return Err("target Firecracker must be fresh".into());
+async fn receive_copy(
+    stream: &mut impl MigrationStream,
+    request: &Request,
+    staging: Staging<'_>,
+    key: KeyId,
+) -> Result<Digest32, String> {
+    if !(1..=MAX_MEMORY_MIB).contains(&request.memory_mib) {
+        return Err("invalid requested Firecracker memory size".into());
     }
-    Ok(())
+    for file in [staging.disk, staging.memory, staging.state] {
+        if file.metadata().map_err(display)?.len() != 0 {
+            return Err("snapshot staging must be empty".into());
+        }
+    }
+    send(stream, IO_TIMEOUT, MigrateFrame::Accepted { key }).await?;
+    let mut disk_size = None;
+    if request.precopy_disk {
+        disk_size = Some(receive_disk(stream, staging.disk, None, false).await?);
+    }
+    let memory_bytes = request.memory_mib * MIB;
+    if request.precopy_memory {
+        receive_memory(stream, staging.memory, memory_bytes, false).await?;
+    }
+    let disk_bytes = receive_disk(stream, staging.disk, disk_size, true).await?;
+    let MigrateFrame::VolumeChecksum {
+        total_bytes,
+        sha256: disk_hash,
+    } = recv(stream, IO_TIMEOUT).await?
+    else {
+        return Err("missing final volume checksum".into());
+    };
+    receive_memory(stream, staging.memory, memory_bytes, request.precopy_memory).await?;
+    let MigrateFrame::MemoryChecksum {
+        bytes,
+        sha256: memory_hash,
+    } = recv(stream, FINAL_TIMEOUT).await?
+    else {
+        return Err("missing final memory checksum".into());
+    };
+    let MigrateFrame::VmState { chunk } = recv(stream, IO_TIMEOUT).await? else {
+        return Err("missing Firecracker VM state".into());
+    };
+    let state = chunk.decode().map_err(display)?;
+    if state.is_empty() {
+        return Err("empty Firecracker VM state".into());
+    }
+    if total_bytes != disk_bytes || sha256(staging.disk).await? != disk_hash {
+        return Err("final disk SHA-256 or size mismatch".into());
+    }
+    if bytes != memory_bytes || sha256(staging.memory).await? != memory_hash {
+        return Err("final memory SHA-256 or size mismatch".into());
+    }
+    staging.state.write_all_at(&state, 0).map_err(display)?;
+    // Only the disk has to survive a power loss. Memory and state are useless
+    // without the process that is about to load them.
+    staging.disk.sync_all().map_err(display)?;
+    send(stream, IO_TIMEOUT, MigrateFrame::Ready).await?;
+    Ok(snapshot_digest(
+        disk_bytes,
+        disk_hash,
+        memory_bytes,
+        memory_hash,
+        Sha256::digest(&state).into(),
+    ))
 }
 
 struct DiskRound<'a> {
@@ -834,25 +868,6 @@ pub async fn sha256(file: &File) -> Result<Hash, String> {
         tokio::task::yield_now().await;
     }
     Ok(hash.finalize().into())
-}
-
-fn hex_digest(bytes: Hash) -> String {
-    use std::fmt::Write as _;
-    let mut hex = String::with_capacity(64);
-    for byte in bytes {
-        write!(&mut hex, "{byte:02x}").expect("writing to a string");
-    }
-    hex
-}
-
-async fn timed_frame(
-    stream: &mut impl MigrationStream,
-    limit: Duration,
-) -> Result<MigrateFrame, String> {
-    tokio::time::timeout(limit, stream.recv())
-        .await
-        .map_err(display)?
-        .map_err(display)
 }
 
 fn millis(duration: Duration) -> u64 {

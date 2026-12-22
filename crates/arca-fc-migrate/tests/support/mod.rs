@@ -21,6 +21,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+pub mod proofs;
+
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct FinalAckStream<S> {

@@ -285,7 +285,7 @@ fn lock_path(dir: &std::path::Path, name: &str) -> Result<File, CallError> {
         .map_err(refused)?;
     file.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => {
-            refused("workspace lifecycle operation is in progress; retry after it finishes")
+            refused("the workspace is still starting, stopping or moving; retry after it finishes")
         }
         TryLockError::Error(error) => refused(error),
     })?;

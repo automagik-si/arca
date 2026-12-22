@@ -61,6 +61,32 @@ pub enum CoreError {
     RollbackFailed(VmError),
 }
 
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auth(AuthError::SigningFailed) => "this host cannot sign with its move key",
+            Self::Auth(_) => "the other host's proof is not valid for this move",
+            Self::Store(StoreError::Conflict) => "another writer changed the move's record",
+            Self::Store(StoreError::Indeterminate) => {
+                "the move's record may not have reached the disk"
+            }
+            Self::Store(_) => "cannot read or write the move's record",
+            Self::Vm(_) => "Firecracker did not reach the expected state",
+            Self::UnrecognizedState => "the move's record has a form this version does not know",
+            Self::InvalidTransition => "the move's record does not allow this step",
+            Self::Busy => "another step of this move is still running",
+            Self::Fenced => "another move of this workspace is not settled",
+            Self::Expired => "the time for the handover is over",
+            Self::ImplausibleClock => "this host's clock is too far from its last recorded time",
+            Self::ActivatedUnsigned => {
+                "the handover began but was not sent; settle the move to resume the guest"
+            }
+            Self::Uncertain => "the guest's state after the handover is not known",
+            Self::RollbackFailed(_) => "the paused guest did not resume",
+        })
+    }
+}
+
 impl From<AuthError> for CoreError {
     fn from(error: AuthError) -> Self {
         Self::Auth(error)

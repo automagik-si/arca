@@ -235,6 +235,8 @@ version = "0.149.0"
 dependencies = [
  "arca-fc-api",
  "arca-fc-migrate",
+ "ed25519-dalek 2.2.0",
+ "getrandom 0.4.3",
  "linux-raw-sys",
  "rustix",
  "serde",
@@ -251,6 +253,7 @@ dependencies = [
  "arca-link",
  "arca-storage",
  "arca-uffd",
+ "ed25519-dalek 2.2.0",
  "iroh",
  "iroh-tickets",
  "libc",

@@ -9928,61 +9928,63 @@ stopped using the files. Preserve them while ownership or post-copy completion
 is uncertain. Once recovery is settled, remove only those files from the
 source jail root and verify that the paths are clear before retrying.
 
-For local File snapshots, a lost activation reply can leave the source
-`paused_fenced`. Keep it fenced while ownership is uncertain. Check the
-destination independently, including any in-flight activation. On the source
-host choose exactly one action.
+### Move a running workspace between two linked hosts
 
-- If the destination owns the workspace, run
-  `arca fc-migrate resolve <workspace-id> --retire-source`. A receipt with
-  `target_resumed: true` and `source_cleanup_error` also calls for retirement.
-  Never resume that source. Its stale disk stays fenced against boot and
-  export until normal local workspace removal deletes it. After removal,
-  the ID can receive a return transfer or a cold import.
-- Only after confirming the destination never took ownership, is stopped
-  and cannot activate, run
-  `arca fc-migrate resolve <workspace-id> --resume-source`. This flag records
-  your attestation. The helper verifies local VM state, but cannot check the
-  remote host. It clears the fence only after observing the source running.
+`arca fc-migrate` moves a running workspace or imported machine whose disk is a
+local file. The guest keeps its memory, its processes, its address and its open
+files. It pauses twice: once for the first memory copy and once for the switch.
+Both hosts need this release's `arca` and `arca-fc-helper`, and a paired Link.
 
-After the target reports `Resumed`, the source helper tries both to persist
-`RETIRED` in `<id>.moved` and to stop the source jail. A crash before either
-takes effect can leave the source paused with the earlier `ACTIVATED` mark.
-The same risk remains if both operations fail. In that state, `paused_fenced`
-blocks ordinary boot and export but still allows an operator-attested
-`--resume-source`. Resuming could create two owners. If the destination took
-ownership, correct the reported failures and retry `--retire-source` only.
-A recorded retirement rejects resume even if stopping failed. If the jail
-was removed first, retirement can finish recording it after verifying that
-the jail and its cgroup are absent.
+1. On the target, approve this one arrival, with the network the guest has:
+   `arca fc-migrate prepare <source-peer> <workspace-id> --network <json>`.
+   Add `--rootfs <image>` for a workspace that runs on a shared root image.
+2. On the source, run `arca fc-migrate send <target-peer> <workspace-id>`.
+3. Check the guest on the target. Then, on the source,
+   `arca fc-migrate finish <workspace-id>` deletes the old copy of the disk.
 
-The pre-record crash and dual-failure window above remains an unresolved
-blocker (R1). Retrying cleanup cannot establish which host owns the workspace.
+Nobody but an operator with a shell on both hosts can start a move. The command
+does not move routes, records or approvals: the target's Arca does not list
+the guest yet, so do not use it for a guest that Arca must keep managing.
 
-If the kill succeeded but cgroup, tap or jail cleanup failed, retry
-`--retire-source`. An unavailable Firecracker API alone never proves death.
-With the jail locked, the helper requires readable cgroup v2 controllers and
-either an absent workspace cgroup or a real cgroup directory whose events
-report exactly one `populated 0`. It removes an empty group without sending
-another kill. Missing or ambiguous evidence, a symlink, or a failed group
-removal stops recovery. Even with `RETIRED`, a hung API and `populated 1`
-leave the jail and mark in place. Investigate the source before retrying.
+The target refuses before the guest is paused, and says why, when:
 
-The helper keeps the local backing disk locked and checks surviving disk
-links. Only an already `RETIRED` source with proven absence of processes
-may finish cleaning up a partially removed jail with missing attachments
-or a missing `arca-pool`. A present pool marker must identify a workspace.
-The helper records retirement before finishing tap and jail cleanup.
-This recovery path never authorizes `--resume-source`.
+- it did not approve this workspace, source and address;
+- the Firecracker version, the kernel series or the CPU model differ, or its
+  CPU lacks a feature that the source has;
+- the two clocks differ by more than 30 seconds;
+- it lacks the memory or the disk space, or already uses the guest's address;
+- the source's key is not the one it saw first from that peer.
 
-The next migration mark write for that workspace removes an orphaned
-`<id>.tmp` under the workspace lock before staging a fresh `.moved` or
-`.incoming` mark. The temporary file is never evidence of ownership.
-A directory at that path blocks the write and is left intact.
+A guest on Ceph RBD or DRBD storage cannot move this way. Open vsock
+connections end at the switch, so an exec session has to reconnect. A guest that
+an older release started pauses for longer, because none of its memory can be
+copied early. Restart it once to shorten that.
 
-The helper records requested actions and their outcomes in the workspace's
-private `.resolutions` audit log. A request without a completion record needs
-independent state verification before retrying.
+**After a cut.** The source stops the guest for good only once the target has
+signed that the guest runs there. Before the source has authorized the target, a
+failed move resumes the guest on the source. If the source's own helper was
+killed during the copy, the guest can stay paused; `settle` resumes it. After the
+authorization, a source that gets no signed answer keeps its guest paused,
+because the target may be running it.
+Run `arca fc-migrate settle <target-peer> <workspace-id>` on the source. It asks
+the target for its signed record and then either retires the source's copy or
+resumes the guest. It is safe to repeat.
+
+- If the target took the guest over and then lost power, the guest has to start
+  there from its disk before settling can end the move. No `arca` command does
+  that yet. It takes the target's helper and the Firecracker API.
+- If the target cannot be reached, bring it back first. There is no command that
+  resumes the source on an operator's word. If the target is lost for good
+  after the authorization, the guest stays paused and its disk stays intact on
+  the source. No command recovers it yet.
+- While a move is open, the source's disk cannot be booted, exported or
+  removed.
+
+The helper keeps its records in `.workspace-data`: `<id>.moved` on the source,
+and `moves/` and `<id>.arriving` on the target. `moves/key` signs this
+host's answers and `moves/peer-*` holds the keys of its peers. Never delete or
+copy these files: they are what stops a guest from running twice. The key of a
+peer is trusted at first use, and it travels through the unprivileged `arca`.
 
 For a cross-cluster `cluster_move`, use the same framed transfer over a trusted
 storage TCP link or the paired `arca-link` Iroh QUIC protocol

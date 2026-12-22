@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 mod import;
 mod local;
 mod migration;
+mod records;
 pub use serial::capture as capture_console;
 pub(crate) mod serial;
 mod snapshot;
@@ -16,31 +17,20 @@ pub const WORKSPACE_GATEWAY: Ipv4Addr = Ipv4Addr::new(169, 254, 1, 1);
 const POOL: &str = "incus";
 const NAMESPACE: &str = "arca-workspaces";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Resolution {
-    RetireSource,
-    ResumeSource,
-}
-
-impl Resolution {
-    fn argument(self) -> &'static str {
-        match self {
-            Self::RetireSource => "retire-source",
-            Self::ResumeSource => "resume-source",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCommand {
     ReceiveImage,
     ExportDisk(String),
-    HotResolve {
+    /// Finish an attempt whose end this source did not see.
+    HotSettle {
         id: String,
-        action: Resolution,
+        peer: String,
     },
+    /// Remove the stopped copy that a finished move left on the source.
+    HotFinish(String),
     HotSend {
         id: String,
+        peer: String,
         precopy: bool,
     },
     HotReceive {
@@ -196,22 +186,20 @@ impl WorkspaceCommand {
         Ok(match words {
             ["receive-image"] => Self::ReceiveImage,
             ["export-disk", name] => Self::ExportDisk(id(name)?),
-            ["hot-resolve", name, action] => Self::HotResolve {
+            ["hot-settle", name, peer] if migration::valid_peer(peer) => Self::HotSettle {
                 id: id(name)?,
-                action: match *action {
-                    "retire-source" => Resolution::RetireSource,
-                    "resume-source" => Resolution::ResumeSource,
-                    _ => return Err("invalid migration resolution".into()),
-                },
+                peer: (*peer).into(),
             },
-            ["hot-send", name] => Self::HotSend {
-                id: id(name)?,
-                precopy: true,
-            },
-            ["hot-send", name, "no-precopy"] => Self::HotSend {
-                id: id(name)?,
-                precopy: false,
-            },
+            ["hot-finish", name] => Self::HotFinish(id(name)?),
+            ["hot-send", name, peer, precopy @ ..]
+                if migration::valid_peer(peer) && matches!(precopy, [] | ["no-precopy"]) =>
+            {
+                Self::HotSend {
+                    id: id(name)?,
+                    peer: (*peer).into(),
+                    precopy: precopy.is_empty(),
+                }
+            }
             ["hot-receive", name, peer] if migration::valid_peer(peer) => Self::HotReceive {
                 id: id(name)?,
                 peer: (*peer).into(),
@@ -332,11 +320,10 @@ impl WorkspaceCommand {
         match self {
             Self::ReceiveImage => vec!["receive-image".into()],
             Self::ExportDisk(id) => args("export-disk", id),
-            Self::HotResolve { id, action } => {
-                vec!["hot-resolve".into(), id.clone(), action.argument().into()]
-            }
-            Self::HotSend { id, precopy } => {
-                let mut words = args("hot-send", id);
+            Self::HotSettle { id, peer } => vec!["hot-settle".into(), id.clone(), peer.clone()],
+            Self::HotFinish(id) => args("hot-finish", id),
+            Self::HotSend { id, peer, precopy } => {
+                let mut words = vec!["hot-send".into(), id.clone(), peer.clone()];
                 if !precopy {
                     words.push("no-precopy".into());
                 }
@@ -1100,7 +1087,7 @@ fn boot_local(
     mib: Option<u64>,
 ) -> Result<String, String> {
     let ownership = DiskOwnership::lock(settings, id)?;
-    migration::require_unfenced(&ownership)?;
+    migration::require_bootable(&ownership)?;
     ownership.require_local(id)?;
     let disk = local::Disk::for_boot(settings, id, rootfs.is_none())?
         .ok_or("workspace disk is missing")?;
@@ -1479,17 +1466,20 @@ pub fn execute(
         )
         .map(|()| String::new())
         .map_err(|e| e.to_string()),
-        WorkspaceCommand::HotResolve { id, action } => {
-            migration::resolve(settings, cgroups, id, *action)
+        WorkspaceCommand::HotSettle { id, peer } => migration::settle(settings, cgroups, id, peer),
+        WorkspaceCommand::HotFinish(id) => migration::finish(settings, cgroups, id),
+        WorkspaceCommand::HotSend { id, peer, precopy } => {
+            migration::send(settings, cgroups, id, peer, *precopy)
         }
-        WorkspaceCommand::HotSend { id, precopy } => migration::send(settings, id, *precopy),
-        WorkspaceCommand::HotReceive { id, peer } => migration::receive(settings, id, peer),
+        WorkspaceCommand::HotReceive { id, peer } => {
+            migration::receive(settings, cgroups, id, peer)
+        }
         WorkspaceCommand::HotPrepare {
             id,
             peer,
             network,
             rootfs,
-        } => migration::prepare(settings, id, peer, network, rootfs.as_deref()),
+        } => migration::prepare(settings, cgroups, id, peer, network, rootfs.as_deref()),
         WorkspaceCommand::ListImages => raw_image::list(&settings.store)
             .map(|v| v.to_string())
             .map_err(|e| e.to_string()),

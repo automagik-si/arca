@@ -4,6 +4,13 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **An operator can move a running workspace to a linked host, as an experiment.** `arca fc-migrate prepare`, `send`,
+  `settle` and `finish` move a guest whose disk is a local file, with its memory and its open files. The two hosts sign each
+  step, so the guest never runs on both. Both need the same Firecracker version, kernel series and CPU model. The target's Arca
+  does not list the guest yet, so do not use this for a guest that Arca must keep managing.
+- `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
+  asks the target for its signed record. Settle any open move with the old release before you update.
+
 ## 0.149.0 (2026-12-22)
 
 - **Check your Firecracker image folder before you install this release's `arca-fc-helper`.** Arca's own update leaves the

@@ -24,6 +24,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 iroh-tickets.workspace = true
 tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread"] }
 

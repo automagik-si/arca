@@ -5,19 +5,24 @@ mod support;
 
 use arca_fc_api::API_SOCKET;
 use arca_fc_migrate::{
+    handover::{self, Arrival, Guest, Signer},
     hot_snapshot::{self, Firecracker, STATE_FILE, SourceState},
-    transport::{MigrateFrame, MigrationStream, connect, quic_stream},
+    transport::{
+        FramedStream, MigrateFrame, MigrationStream, NoProof, TransportError, connect, quic_stream,
+    },
+    v2_core::{
+        CertKind, Certificate, LedgerEntry, MigrationId, SourceMark, TargetLedger as _, VmControl,
+        VmError, VmState,
+    },
 };
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     os::unix::fs::FileExt as _,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
+use support::proofs::{Keys, Ledger, Mark, Now, host, workspace};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::UnixListener,
@@ -32,8 +37,11 @@ enum Case {
     Move,
     RejectLoad,
     BadDiskHash,
-    LostResumed,
-    RetireFailure,
+    BadDigest,
+    ForgedOutcome,
+    LostActivate,
+    LostOutcome,
+    StopFailure,
 }
 
 fn vm(root: PathBuf) -> Firecracker {
@@ -43,50 +51,62 @@ fn vm(root: PathBuf) -> Firecracker {
     }
 }
 
-#[derive(Default)]
-struct Fence {
-    marked: AtomicBool,
-    retired: AtomicBool,
-    fail_retire: bool,
+struct Machine {
+    api: Firecracker,
+    stopped: bool,
+    fail_stop: bool,
 }
 
-impl hot_snapshot::SourceFence for Fence {
-    fn fence(&self) -> Result<(), String> {
-        assert!(!self.marked.swap(true, Ordering::SeqCst));
-        Ok(())
-    }
-
-    fn clear_fence(&self) -> Result<(), String> {
-        assert!(self.marked.swap(false, Ordering::SeqCst));
-        Ok(())
-    }
-
-    fn retire(&self) -> Result<(), String> {
-        assert!(self.marked.load(Ordering::SeqCst));
-        if self.fail_retire {
-            return Err("injected retirement failure".into());
+impl Machine {
+    fn new(api: Firecracker) -> Self {
+        Self {
+            api,
+            stopped: false,
+            fail_stop: false,
         }
-        self.retired.store(true, Ordering::SeqCst);
+    }
+}
+
+impl VmControl for Machine {
+    fn state(&self) -> Result<VmState, VmError> {
+        if self.stopped {
+            return Ok(VmState::Stopped);
+        }
+        self.api.vm_state()
+    }
+
+    fn pause(&mut self) -> Result<(), VmError> {
+        if self.state()? == VmState::Paused {
+            return Ok(());
+        }
+        self.api.pause().map_err(|_| VmError::Unavailable)
+    }
+
+    fn load_paused(&mut self) -> Result<(), VmError> {
+        self.api.load_paused().map_err(|_| VmError::Unavailable)
+    }
+
+    fn resume(&mut self) -> Result<(), VmError> {
+        self.api.resume().map_err(|_| VmError::Unavailable)
+    }
+
+    fn stop(&mut self) -> Result<(), VmError> {
+        if self.fail_stop {
+            return Err(VmError::Unavailable);
+        }
+        self.stopped = true;
         Ok(())
     }
 }
 
-struct Destination {
-    vm: Firecracker,
-    aborted: bool,
+impl Guest for Machine {
+    fn api(&self) -> &Firecracker {
+        &self.api
+    }
 }
 
-impl hot_snapshot::Target for Destination {
+impl Arrival for Machine {
     fn prepare(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn vm(&self) -> &Firecracker {
-        &self.vm
-    }
-
-    fn abort(&mut self) -> Result<(), String> {
-        self.aborted = true;
         Ok(())
     }
 }
@@ -172,7 +192,7 @@ fn socket(root: PathBuf, disk: Option<File>, reject_load: bool) -> tokio::task::
                 "PUT /snapshot/load HTTP/1.1" => {
                     assert_eq!(state, "Not started");
                     assert_eq!(value["mem_backend"]["backend_type"], "File");
-                    assert_eq!(value["resume_vm"], true);
+                    assert_eq!(value["resume_vm"], false);
                     if reject_load {
                         (400, "injected refusal before target startup".into())
                     } else {
@@ -184,7 +204,7 @@ fn socket(root: PathBuf, disk: Option<File>, reject_load: bool) -> tokio::task::
                         assert_eq!(memory[PAGE..2 * PAGE], [91; PAGE]);
                         assert_eq!(memory[2 * PAGE..3 * PAGE], [67; PAGE]);
                         assert_eq!(fs::read_to_string(root.join(STATE_FILE)).unwrap(), "Diff");
-                        state = "Running";
+                        state = "Paused";
                         (204, String::new())
                     }
                 }
@@ -209,25 +229,89 @@ struct Fault<S> {
     case: Case,
 }
 
+fn broken() -> TransportError {
+    std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()
+}
+
 impl<S: MigrationStream> MigrationStream for Fault<S> {
-    async fn send(
-        &mut self,
-        mut frame: MigrateFrame,
-    ) -> Result<(), arca_fc_migrate::transport::TransportError> {
-        if self.case == Case::BadDiskHash
-            && let MigrateFrame::VolumeChecksum { sha256, .. } = &mut frame
-        {
-            sha256[0] ^= 1;
+    async fn send(&mut self, mut frame: MigrateFrame) -> Result<(), TransportError> {
+        match (&mut frame, self.case) {
+            (MigrateFrame::VolumeChecksum { sha256, .. }, Case::BadDiskHash) => sha256[0] ^= 1,
+            (MigrateFrame::Attempt { tuple }, Case::BadDigest) => tuple.snapshot_digest.0[0] ^= 1,
+            (MigrateFrame::Proof { cert, .. }, Case::LostActivate)
+                if cert.kind == CertKind::Activate =>
+            {
+                return Err(broken());
+            }
+            _ => (),
         }
         self.inner.send(frame).await
     }
 
-    async fn recv(&mut self) -> Result<MigrateFrame, arca_fc_migrate::transport::TransportError> {
-        let frame = self.inner.recv().await?;
-        if self.case == Case::LostResumed && frame == MigrateFrame::Resumed {
-            return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+    async fn recv(&mut self) -> Result<MigrateFrame, TransportError> {
+        let mut frame = self.inner.recv().await?;
+        if let MigrateFrame::Proof { cert, .. } = &mut frame
+            && cert.kind == CertKind::Resumed
+        {
+            match self.case {
+                Case::LostOutcome => return Err(broken()),
+                // Whoever relays the stream claims that the target gave up.
+                Case::ForgedOutcome => cert.kind = CertKind::Aborted,
+                _ => (),
+            }
         }
         Ok(frame)
+    }
+}
+
+struct Peer {
+    keys: Keys,
+    ledger: Ledger,
+    root: PathBuf,
+}
+
+impl Peer {
+    async fn receive(&self, stream: &mut impl MigrationStream) -> Result<(), String> {
+        let request = match stream.recv().await.unwrap() {
+            MigrateFrame::HotStart { request } => request,
+            MigrateFrame::Proof { cert, .. } => {
+                let mut guest = Machine::new(vm(self.root.clone()));
+                let mut ledger = self.ledger.clone();
+                return handover::answer(stream, &mut guest, &mut ledger, &self.keys, &cert).await;
+            }
+            frame => panic!("unexpected {frame:?}"),
+        };
+        let disk = create(&self.root.join("disk"));
+        let memory = create(&self.root.join(hot_snapshot::MEMORY_FILE));
+        let state = create(&self.root.join(STATE_FILE));
+        let mut target = Machine::new(vm(self.root.clone()));
+        let result = hot_snapshot::receive_snapshot(
+            stream,
+            &request,
+            hot_snapshot::Staging {
+                disk: &disk,
+                memory: &memory,
+                state: &state,
+            },
+            &mut target,
+            &mut self.ledger.clone(),
+            &Signer {
+                key: self.keys.id(),
+                auth: &self.keys,
+                clock: &Now,
+            },
+        )
+        .await;
+        // An aborted admission stops the copy before its fence is cleared.
+        assert_eq!(
+            target.stopped,
+            matches!(self.ledger.entry(), Some(LedgerEntry::Aborted(_)))
+                || matches!(
+                    self.ledger.entry(),
+                    Some(LedgerEntry::RollbackAcknowledged(_))
+                )
+        );
+        result
     }
 }
 
@@ -243,39 +327,24 @@ async fn transfer(case: Case) {
 
     let source_api = socket(source.clone(), Some(disk.try_clone().unwrap()), false);
     let target_api = socket(destination.clone(), None, case == Case::RejectLoad);
-    let (complete, result) = tokio::sync::oneshot::channel();
-    let complete = Arc::new(Mutex::new(Some(complete)));
-    let target_root = destination.clone();
+    let ledger = Ledger::default();
+    let peer = Arc::new(Peer {
+        keys: Keys::new(2),
+        ledger: ledger.clone(),
+        root: destination.clone(),
+    });
+    let (complete, mut results) = tokio::sync::mpsc::unbounded_channel();
     let handler: arca_link::ConnectionHandler = Arc::new(move |connection| {
-        let complete = complete.lock().unwrap().take().unwrap();
-        let root = target_root.clone();
+        let peer = peer.clone();
+        let complete = complete.clone();
         Box::pin(async move {
             let (send, recv) = connection.accept_bi().await.unwrap();
             let mut stream = quic_stream(send, recv);
-            let MigrateFrame::HotStart { request } = stream.recv().await.unwrap() else {
-                panic!("missing hot transfer request");
-            };
-            let disk = create(&root.join("disk"));
-            let memory = create(&root.join(hot_snapshot::MEMORY_FILE));
-            let state = create(&root.join(STATE_FILE));
-            let mut target = Destination {
-                vm: vm(root),
-                aborted: false,
-            };
-            let res = hot_snapshot::receive_snapshot(
-                &mut stream,
-                &request,
-                hot_snapshot::Staging {
-                    disk: &disk,
-                    memory: &memory,
-                    state: &state,
-                },
-                &mut target,
-            )
-            .await;
+            let result = peer.receive(&mut stream).await;
             let (_, mut send) = stream.into_inner().into_inner();
             send.finish().unwrap();
-            let _ = complete.send((res, target.aborted));
+            complete.send(result).unwrap();
+            let _ = send.stopped().await;
             Ok(())
         })
     });
@@ -285,37 +354,50 @@ async fn transfer(case: Case) {
         inner: stream,
         case,
     };
-    let source_vm = vm(source);
-    let fence = Fence {
-        fail_retire: case == Case::RetireFailure,
-        ..Fence::default()
-    };
+    let keys = Keys::new(1);
+    let mut mark = Mark::default();
+    let mut guest = Machine::new(vm(source));
+    guest.fail_stop = case == Case::StopFailure;
     let outcome = hot_snapshot::send_snapshot(
         &mut stream,
         hot_snapshot::Source {
-            vm: &source_vm,
             disk: &disk,
-            workspace: "fixture",
+            workspace: workspace(),
+            migration_id: MigrationId([7; 16]),
+            host: host(),
             guest_address: None,
+            gateway_mac: None,
             rootfs_sha256: None,
             precopy: true,
-            fence: &fence,
+            trust: &|key| {
+                (*key == Keys::new(2).id())
+                    .then_some(())
+                    .ok_or("key".into())
+            },
+        },
+        &mut guest,
+        &mut mark,
+        &Signer {
+            key: keys.id(),
+            auth: &keys,
+            clock: &Now,
         },
     )
     .await;
-    let (target_result, aborted) = result.await.unwrap();
+    conn.close(0u32.into(), b"done");
+    drop(stream);
+    let target_result = results.recv().await.unwrap();
     let target_vm = vm(destination.clone());
     match case {
         Case::Move => {
             let receipt = outcome.unwrap();
             target_result.unwrap();
-            assert!(!aborted);
             assert_eq!(receipt.mode, "snapshot-pause");
             assert_eq!(receipt.memory_bytes, 4 * PAGE as u64);
             assert_eq!(receipt.disk_bytes, 2 * CHUNK);
             assert!(receipt.disk_verified && receipt.target_resumed && !receipt.uffd_used);
             assert_eq!(receipt.source_state, SourceState::Stopped);
-            assert!(fence.retired.load(Ordering::SeqCst));
+            assert!(guest.stopped && matches!(mark.get(), Some(SourceMark::Retired(_))));
             let copied = File::open(destination.join("disk")).unwrap();
             assert_eq!(
                 hot_snapshot::sha256(&disk).await.unwrap(),
@@ -325,81 +407,153 @@ async fn transfer(case: Case) {
             copied.read_exact_at(&mut zero_extent, 0).unwrap();
             assert_eq!(zero_extent, [0; PAGE]);
             assert_eq!(target_vm.state().unwrap(), "Running");
+            assert!(!ledger.fenced());
         }
-        Case::RejectLoad | Case::BadDiskHash => {
+        Case::RejectLoad | Case::BadDiskHash | Case::BadDigest => {
             let error = outcome.unwrap_err();
-            let expected = if case == Case::BadDiskHash {
-                "final disk SHA-256"
-            } else {
-                "injected refusal"
+            let expected = match case {
+                Case::BadDiskHash => "final disk SHA-256",
+                Case::BadDigest => "differs from the copy",
+                _ => "did not load the snapshot",
             };
             assert!(error.cause.contains(expected), "{error:?}");
-            assert!(target_result.is_err() && aborted && !fence.marked.load(Ordering::SeqCst));
+            assert!(target_result.is_err() && mark.get().is_none() && !ledger.fenced());
             assert_eq!(error.source_state, SourceState::Running);
-            assert_eq!(source_vm.state().unwrap(), "Running");
+            assert_eq!(guest.state(), Ok(VmState::Running));
             assert_eq!(target_vm.state().unwrap(), "Not started");
         }
-        Case::RetireFailure => {
+        Case::StopFailure => {
             target_result.unwrap();
             let receipt = outcome.unwrap();
-            assert!(receipt.target_resumed && !aborted && fence.marked.load(Ordering::SeqCst));
-            assert_eq!(
-                receipt.source_cleanup_error.as_deref(),
-                Some("injected retirement failure")
-            );
+            assert!(receipt.target_resumed && receipt.source_cleanup_error.is_some());
             assert_eq!(receipt.source_state, SourceState::PausedFenced);
+            assert!(matches!(mark.get(), Some(SourceMark::Retired(_))));
             assert_eq!(target_vm.state().unwrap(), "Running");
+            guest.fail_stop = false;
         }
-        Case::LostResumed => {
-            target_result.unwrap();
-            assert!(
-                !aborted
-                    && fence.marked.load(Ordering::SeqCst)
-                    && !fence.retired.load(Ordering::SeqCst)
-            );
+        Case::LostActivate | Case::LostOutcome | Case::ForgedOutcome => {
             assert_eq!(outcome.unwrap_err().source_state, SourceState::PausedFenced);
-            assert_eq!(source_vm.state().unwrap(), "Paused");
-            assert_eq!(target_vm.state().unwrap(), "Running");
+            assert!(matches!(mark.get(), Some(SourceMark::Activated(_))));
+            assert_eq!(guest.state(), Ok(VmState::Paused));
+            assert_eq!(target_result.is_ok(), case != Case::LostActivate);
         }
     }
-    conn.close(0u32.into(), b"done");
+
+    // A second stream always finds the one true end.
+    if mark.get().is_some() {
+        let (conn, mut stream) = connect(&sender, "target").await.unwrap();
+        let settled = handover::settle(&mut stream, &mut guest, &mut mark, &keys)
+            .await
+            .unwrap();
+        let _ = results.recv().await.unwrap();
+        conn.close(0u32.into(), b"done");
+        assert_eq!(settled.moved, case != Case::LostActivate);
+        if settled.moved {
+            assert_eq!(settled.source_state, SourceState::Stopped);
+            assert_eq!(target_vm.state().unwrap(), "Running");
+            assert!(matches!(ledger.entry(), Some(LedgerEntry::Resumed(_))));
+        } else {
+            assert_eq!(settled.source_state, SourceState::Running);
+            assert_eq!(target_vm.state().unwrap(), "Not started");
+            assert!(mark.get().is_none() && !ledger.fenced());
+        }
+        assert_eq!(guest.stopped, settled.moved);
+    }
     sender.shutdown().await;
     receiver.shutdown().await;
     source_api.abort();
     target_api.abort();
 }
 
+async fn run(cases: &[Case]) {
+    for case in cases {
+        tokio::time::timeout(support::TIMEOUT, transfer(*case))
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn precopy_and_verified_deltas_over_paired_link() {
-    tokio::time::timeout(support::TIMEOUT, transfer(Case::Move))
-        .await
-        .unwrap();
+    run(&[Case::Move]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn corrupted_disk_rolls_back_before_load() {
-    tokio::time::timeout(support::TIMEOUT, transfer(Case::BadDiskHash))
-        .await
-        .unwrap();
+async fn a_refused_copy_or_load_resumes_the_source() {
+    run(&[Case::BadDiskHash, Case::BadDigest, Case::RejectLoad]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn definitive_load_refusal_clears_the_fence_and_resumes_source() {
-    tokio::time::timeout(support::TIMEOUT, transfer(Case::RejectLoad))
-        .await
-        .unwrap();
+async fn a_lost_or_forged_answer_keeps_the_source_paused_until_settled() {
+    run(&[Case::LostActivate, Case::LostOutcome, Case::ForgedOutcome]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lost_resumed_keeps_source_fenced() {
-    tokio::time::timeout(support::TIMEOUT, transfer(Case::LostResumed))
-        .await
-        .unwrap();
+async fn a_proven_move_survives_a_source_cleanup_failure() {
+    run(&[Case::StopFailure]).await;
 }
 
+/// The target took the guest and then lost power before it saw it running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn confirmed_resume_survives_source_cleanup_failure() {
-    tokio::time::timeout(support::TIMEOUT, transfer(Case::RetireFailure))
-        .await
+async fn an_uncertain_target_decides_nothing_until_its_guest_runs() {
+    let temp = support::Temp::new();
+    let (source, target) = (Keys::new(1), Keys::new(2));
+    let tuple = arca_fc_migrate::v2_core::AttemptTuple {
+        workspace_id: workspace(),
+        migration_id: MigrationId([9; 16]),
+        source_key: source.id(),
+        target_key: target.id(),
+        snapshot_digest: arca_fc_migrate::v2_core::Digest32([3; 32]),
+        not_after_unix_s: arca_fc_migrate::host::unix_now() + 60,
+    };
+    let mut ledger = Ledger::default();
+    ledger
+        .set_dest_fence(&tuple.workspace_id, (&tuple).into())
         .unwrap();
+    ledger
+        .cas(&tuple.migration_id, None, LedgerEntry::Committed(tuple))
+        .unwrap();
+    let query = Certificate::sign(&source, &source.id(), CertKind::QueryOutcome, tuple).unwrap();
+    let forged = Certificate {
+        signature: arca_fc_migrate::v2_core::Signature([1; 64]),
+        ..query
+    };
+    let mut guest = Machine::new(vm(temp.0.clone()));
+    guest.stopped = true;
+    let ask = async |guest: &mut Machine, ledger: &mut Ledger, cert: &Certificate| {
+        let (here, there) = tokio::io::duplex(64 << 10);
+        let mut stream = FramedStream::new(here);
+        let mut reader = FramedStream::new(there);
+        let answered = async {
+            let result = handover::answer(&mut stream, guest, ledger, &target, cert).await;
+            drop(stream);
+            result
+        };
+        let read = async {
+            let frame = reader.recv().await;
+            drop(reader);
+            frame
+        };
+        let (result, frame) = tokio::join!(answered, read);
+        result.map(|()| frame.unwrap())
+    };
+    assert!(ask(&mut guest, &mut ledger, &forged).await.is_err());
+    assert_eq!(ledger.entry(), Some(LedgerEntry::Committed(tuple)));
+    assert_eq!(
+        ask(&mut guest, &mut ledger, &query).await.unwrap(),
+        MigrateFrame::NoProof {
+            reason: NoProof::Uncertain
+        }
+    );
+    assert!(ledger.fenced());
+    // The owner booted the guest there.
+    let api = socket(temp.0.clone(), Some(create(&temp.0.join("disk"))), false);
+    guest.stopped = false;
+    let MigrateFrame::Proof { cert, .. } = ask(&mut guest, &mut ledger, &query).await.unwrap()
+    else {
+        panic!("expected a proof");
+    };
+    assert_eq!(cert.kind, CertKind::Resumed);
+    assert!(!ledger.fenced());
+    api.abort();
 }

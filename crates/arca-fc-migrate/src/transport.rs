@@ -11,7 +11,8 @@ pub const MIGRATE_ALPN: &[u8] = b"arca/fc-migrate/1";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const _: () = assert!(arca_uffd::MAX_PAGE_BYTES as usize <= MAX_CHUNK_BYTES);
-const MAX_HEADER_BYTES: usize = 4096;
+// A move request carries the CPU's feature list.
+const MAX_HEADER_BYTES: usize = 16 << 10;
 const DIGEST_BYTES: usize = 32;
 
 #[derive(Debug)]
@@ -81,6 +82,27 @@ impl Chunk {
     }
 }
 
+/// Why a target cannot prove how an attempt ended. The source changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoProof {
+    Uncertain,
+    Busy,
+    Unknown,
+}
+
+impl fmt::Display for NoProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Uncertain => {
+                "the target took the guest but does not see it running; start it there, then settle the move"
+            }
+            Self::Busy => "the target is still working on this move; settle it again in a moment",
+            Self::Unknown => "the target has no record of this move",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum MigrateFrame {
@@ -91,9 +113,27 @@ pub enum MigrateFrame {
         bytes: u64,
         sha256: [u8; DIGEST_BYTES],
     },
+    /// The target may take the guest and names its key.
+    Accepted {
+        key: crate::v2_core::KeyId,
+    },
+    Attempt {
+        tuple: crate::v2_core::AttemptTuple,
+    },
+    Proof {
+        cert: crate::v2_core::Certificate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    NoProof {
+        reason: NoProof,
+    },
     // Used between the source helper and operator CLI.
     HotResult {
         result: crate::hot_snapshot::Outcome,
+    },
+    SettleResult {
+        result: Result<crate::handover::Settled, String>,
     },
     MemoryHeader {
         bytes: u64,
