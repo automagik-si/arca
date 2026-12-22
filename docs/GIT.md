@@ -70,6 +70,21 @@ Send a change from any clone:
 alex-serve land --repo myrepo --base arca/dev --endpoint http://127.0.0.1:7790 --token-file ~/.local/state/arca-git/myrepo.token
 ```
 
+## Arca's own checks
+
+Arca's `.arca/land.json` runs what its CI runs, except two release builds: the aarch64 one, and the static root helper of Firecracker
+microVMs. The host needs:
+
+- the Rust toolchain that `rust-toolchain.toml` names, in `expose` and first in `path`, followed by `/usr/sbin`;
+- the packages `busybox-static`, `e2fsprogs`, `fdisk`, `attr`, `jq` and a C compiler;
+- a `work_dir` on ext4 or tmpfs. On ZFS, tests that count a sparse file's empty parts fail.
+
+**On Ubuntu 26.04 the checks do not pass yet.** Its AppArmor profile for `bwrap` refuses to start a program that exists only in
+memory, which is how Arca starts a verified plugin. The plugin tests fail there with `Permission denied`.
+
+The box cannot open another box, so `arca-git`'s own sandbox tests skip themselves in it. Run them outside:
+`ARCA_REQUIRE_BWRAP=1 cargo nextest run -p arca-git`.
+
 ## Check it
 
 `arca git verify <repo>` walks from the branch back to the import. Every commit must have a receipt signed by this Lander, in an
