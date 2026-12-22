@@ -4,6 +4,9 @@ use fakes::*;
 mod fakes;
 mod outcomes;
 
+/// The start of the tests' clock: the first second a fresh ledger accepts.
+const T0: u64 = EARLIEST_UNIX_S;
+
 const KINDS: [CertKind; 7] = [
     CertKind::Ready,
     CertKind::Activate,
@@ -21,7 +24,7 @@ fn attempt() -> AttemptTuple {
         source_key: KeyId([2; 32]),
         target_key: KeyId([3; 32]),
         snapshot_digest: Digest32([4; 32]),
-        not_after_unix_s: 100,
+        not_after_unix_s: T0 + 100,
     }
 }
 
@@ -138,7 +141,7 @@ impl Scenario {
         Self {
             tuple: attempt(),
             auth,
-            clock: FakeClock(50),
+            clock: FakeClock(T0 + 50),
             source: CrashableSourceStore::default(),
             target,
             origin: FakeVm::new(VmState::Running),
@@ -565,5 +568,118 @@ fn pause_timeout_rolls_back_but_indeterminate_activation_stays_paused() {
         }
         assert_eq!(s.auth.signatures.get(), 1);
         s.invariants();
+    }
+}
+
+#[test]
+fn window_lapsing_between_pause_and_activation_keeps_the_mark_unsigned() {
+    let mut s = Scenario::new();
+    let ready = admit(&mut s.target, &s.auth, &s.clock, s.tuple).unwrap();
+    // The first reading is the last second of the window, the second one is past it.
+    let clock = TickingClock::from(s.tuple.not_after_unix_s - 1);
+    assert_eq!(
+        activate_source(
+            &mut s.source,
+            &mut s.origin,
+            &s.auth,
+            &clock,
+            s.tuple,
+            &ready
+        ),
+        Err(CoreError::ActivatedUnsigned)
+    );
+    assert_eq!(s.source.mark, Some(SourceMark::Activated(s.tuple)));
+    assert_eq!(s.origin.state, VmState::Paused);
+    assert_eq!(s.origin.resumes, 0);
+    assert_eq!(s.auth.signatures.get(), 1); // Ready only.
+    // No Activate exists, so the target can only answer that it aborted.
+    let QueryReply::Aborted(abort) = s.query().unwrap() else {
+        panic!("an unsigned activation should abort");
+    };
+    apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort).unwrap();
+    assert_eq!(s.origin.state, VmState::Running);
+    s.invariants();
+}
+
+#[test]
+fn only_a_failed_write_undoes_the_pause() {
+    for (error, resumed) in [
+        (StoreError::Unavailable, true),
+        (StoreError::Conflict, false),
+        (StoreError::UnrecognizedState, false),
+        (StoreError::Indeterminate, false),
+    ] {
+        let mut s = Scenario::new();
+        let ready = admit(&mut s.target, &s.auth, &s.clock, s.tuple).unwrap();
+        s.source.refuse_cas = Some(error);
+        assert_eq!(
+            activate_source(
+                &mut s.source,
+                &mut s.origin,
+                &s.auth,
+                &s.clock,
+                s.tuple,
+                &ready
+            ),
+            Err(error.into())
+        );
+        let state = if resumed {
+            VmState::Running
+        } else {
+            VmState::Paused
+        };
+        assert_eq!(s.origin.state, state, "{error:?}");
+        assert_eq!(s.auth.signatures.get(), 1); // Ready only.
+    }
+}
+
+#[test]
+fn a_source_without_a_mark_acknowledges_an_abort_once_the_window_closed() {
+    // The source failed before its first write, or lost the acknowledgement after it cleared the mark.
+    for lost_ack in [false, true] {
+        let mut s = Scenario::new();
+        s.dest.fail_load = true;
+        let abort = if lost_ack {
+            let abort = s.transfer().unwrap();
+            apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort).unwrap();
+            abort
+        } else {
+            s.source.writes.fail_at = Some(1);
+            assert!(s.start().is_err());
+            s.clock.0 = s.tuple.not_after_unix_s + 1;
+            let id = s.tuple.migration_id;
+            expire_admitted(&mut s.target, &mut s.dest, &s.auth, &s.clock, &id).unwrap()
+        };
+        assert_eq!(s.source.mark, None);
+        s.clock.0 = s.tuple.not_after_unix_s;
+        // The same Ready could still activate this source.
+        assert_eq!(
+            acknowledge_unmarked_abort(&s.source, &s.auth, &s.clock, s.tuple, &abort),
+            Err(CoreError::Busy)
+        );
+        s.clock.0 += 1;
+        let mut other = s.tuple;
+        other.migration_id.0[0] ^= 1;
+        for (tuple, cert) in [
+            (s.tuple, proof(CertKind::Ready, s.tuple)),
+            (other, abort),
+            (s.tuple, proof(CertKind::Aborted, other)),
+        ] {
+            assert!(matches!(
+                acknowledge_unmarked_abort(&s.source, &s.auth, &s.clock, tuple, &cert),
+                Err(CoreError::Auth(_))
+            ));
+        }
+        let ack =
+            acknowledge_unmarked_abort(&s.source, &s.auth, &s.clock, s.tuple, &abort).unwrap();
+        handle_rollback_ack(&mut s.target, &s.auth, &ack).unwrap();
+        assert_eq!(gc_aborted(&mut s.target, &s.clock), Ok(1));
+        assert_eq!(s.entry(), None);
+        // A mark of this attempt means its rollback is not finished. Another attempt's mark does not matter.
+        for (mark, refused) in [(s.tuple, true), (other, false)] {
+            s.source.mark = Some(SourceMark::Activated(mark));
+            let result = acknowledge_unmarked_abort(&s.source, &s.auth, &s.clock, s.tuple, &abort);
+            assert_eq!(result == Err(CoreError::InvalidTransition), refused);
+        }
     }
 }

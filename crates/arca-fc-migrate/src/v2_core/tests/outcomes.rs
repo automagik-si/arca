@@ -319,7 +319,7 @@ fn aborted_gc_requires_ack_and_durable_floor_even_after_a_partition() {
         );
         assert_eq!(s.entry(), Some(LedgerEntry::RollbackAcknowledged(s.tuple)));
         assert_eq!(s.target.floor().unwrap(), s.tuple.not_after_unix_s);
-        s.clock.0 = 1;
+        s.clock.0 = T0 + 1;
         assert_eq!(gc_aborted(&mut s.target, &s.clock), Ok(1));
         assert_eq!(s.entry(), None);
         assert_eq!(s.target.floor().unwrap(), s.tuple.not_after_unix_s);
@@ -357,7 +357,7 @@ fn restored_floor_blocks_stale_admission_and_refuses_implausible_clock() {
         assert_eq!(s.target.floor().unwrap(), 0);
         assert_eq!(
             init_or_restore_floor(&mut s.target, &s.clock),
-            Ok(50 + MAX_ACTIVATE_WINDOW_S)
+            Ok(T0 + 50 + MAX_ACTIVATE_WINDOW_S)
         );
         let old = proof(CertKind::Activate, s.tuple);
         assert_eq!(
@@ -365,12 +365,12 @@ fn restored_floor_blocks_stale_admission_and_refuses_implausible_clock() {
             Err(CoreError::Expired)
         );
         assert_eq!(s.dest.loads, 0);
-        s.clock.0 = 5;
+        s.clock.0 = T0 + 5;
         assert_eq!(
             init_or_restore_floor(&mut s.target, &s.clock),
-            Ok(50 + MAX_ACTIVATE_WINDOW_S)
+            Ok(T0 + 50 + MAX_ACTIVATE_WINDOW_S)
         );
-        for bad in [u64::MAX, 365 * 24 * 60 * 60] {
+        for bad in [u64::MAX, T0 + 365 * 24 * 60 * 60] {
             s.clock.0 = bad;
             assert_eq!(
                 init_or_restore_floor(&mut s.target, &s.clock),
@@ -380,7 +380,7 @@ fn restored_floor_blocks_stale_admission_and_refuses_implausible_clock() {
                 gc_aborted(&mut s.target, &s.clock),
                 Err(CoreError::ImplausibleClock)
             );
-            assert_eq!(s.target.floor().unwrap(), 50 + MAX_ACTIVATE_WINDOW_S);
+            assert_eq!(s.target.floor().unwrap(), T0 + 50 + MAX_ACTIVATE_WINDOW_S);
         }
         s.invariants();
     }
@@ -401,7 +401,7 @@ fn retired_gc_requires_exact_source_ack_resumed_entry_and_floor() {
         let auth = FakeAuthority::default();
         let id = tuple.migration_id;
         ledger.entries.insert(id, entry);
-        assert_eq!(gc_aborted(&mut ledger, &FakeClock(99)), Ok(0));
+        assert_eq!(gc_aborted(&mut ledger, &FakeClock(T0 + 99)), Ok(0));
 
         let wrong =
             Certificate::sign(&auth, &tuple.target_key, CertKind::RetiredAck, tuple).unwrap();
@@ -422,12 +422,96 @@ fn retired_gc_requires_exact_source_ack_resumed_entry_and_floor() {
             assert_eq!(ledger.get(&id).unwrap(), Some(entry));
         } else {
             assert_eq!(result, Err(CoreError::Busy));
-            assert_eq!(gc_aborted(&mut ledger, &FakeClock(100)), Ok(0));
+            assert_eq!(gc_aborted(&mut ledger, &FakeClock(T0 + 100)), Ok(0));
             handle_retired_ack(&mut ledger, &auth, &ack).unwrap();
             assert_eq!(ledger.get(&id).unwrap(), None);
         }
+        // Covered by the floor, only an acknowledged rollback may go.
+        if !matches!(entry, LedgerEntry::Resumed(_)) {
+            let acknowledged = matches!(entry, LedgerEntry::RollbackAcknowledged(_));
+            assert_eq!(
+                gc_aborted(&mut ledger, &FakeClock(T0 + 100)),
+                Ok(usize::from(acknowledged))
+            );
+            assert_eq!(ledger.get(&id).unwrap(), (!acknowledged).then_some(entry));
+            if !acknowledged {
+                assert_eq!(
+                    handle_retired_ack(&mut ledger, &auth, &ack),
+                    Err(CoreError::InvalidTransition)
+                );
+                assert_eq!(ledger.get(&id).unwrap(), Some(entry));
+            }
+        }
         assert!(ledger.locks.is_empty());
     }
+}
+
+#[test]
+fn an_idle_target_recovers_its_floor_and_its_orphan_fence() {
+    const DAY: u64 = 24 * 60 * 60;
+    let mut s = Scenario::new();
+    init_or_restore_floor(&mut s.target, &s.clock).unwrap();
+    let idle_from = s.target.floor().unwrap();
+    // 31 idle days later an admission stops between its fence and its ledger entry.
+    s.clock.0 = idle_from + 31 * DAY;
+    s.tuple.not_after_unix_s = s.clock.0 + 100;
+    s.target.writes.fail_at = Some(s.target.writes.count + 2);
+    assert!(s.start().is_err());
+    assert_eq!(s.entry(), None);
+    let ws = s.tuple.workspace_id;
+    s.clock.0 = s.tuple.not_after_unix_s;
+    for _ in 0..2 {
+        assert_eq!(
+            gc_aborted(&mut s.target, &s.clock),
+            Err(CoreError::ImplausibleClock)
+        );
+        assert_eq!(
+            init_or_restore_floor(&mut s.target, &s.clock),
+            Err(CoreError::ImplausibleClock)
+        );
+        assert_eq!(expire_orphan_fence(&mut s.target, ws), Err(CoreError::Busy));
+    }
+    // An attested time is still held to the range a clock can have, and never moves the floor back.
+    for bad in [0, T0 - 1, u64::MAX, idle_from - 1] {
+        assert_eq!(
+            repair_floor(&mut s.target, bad),
+            Err(CoreError::ImplausibleClock)
+        );
+        assert_eq!(s.target.floor().unwrap(), idle_from);
+    }
+    s.target.writes.fail_at = Some(s.target.writes.count + 1);
+    assert_eq!(
+        repair_floor(&mut s.target, s.clock.0),
+        Err(CoreError::Store(StoreError::Unavailable))
+    );
+    assert_eq!(repair_floor(&mut s.target, s.clock.0), Ok(s.clock.0));
+    expire_orphan_fence(&mut s.target, ws).unwrap();
+    assert!(!s.fenced());
+    // The ordinary calls work again, and so does the workspace.
+    s.clock.0 += 1;
+    gc_aborted(&mut s.target, &s.clock).unwrap();
+    s.tuple.migration_id.0[0] ^= 1;
+    s.tuple.not_after_unix_s = s.clock.0 + 100;
+    assert_eq!(s.transfer().unwrap().kind, CertKind::Resumed);
+    s.invariants();
+}
+
+#[test]
+fn a_fresh_ledger_refuses_a_clock_that_was_never_set() {
+    const YEAR: u64 = 365 * 24 * 60 * 60;
+    for bad in [0, T0 - 1, T0 + 74 * YEAR, u64::MAX] {
+        let mut ledger = CrashableTargetLedger::default();
+        for result in [
+            init_or_restore_floor(&mut ledger, &FakeClock(bad)).map(|_| ()),
+            gc_aborted(&mut ledger, &FakeClock(bad)).map(|_| ()),
+        ] {
+            assert_eq!(result, Err(CoreError::ImplausibleClock));
+        }
+        assert_eq!(ledger.floor().unwrap(), 0);
+        assert_eq!(ledger.writes.count, 0);
+    }
+    let mut ledger = CrashableTargetLedger::default();
+    init_or_restore_floor(&mut ledger, &FakeClock(T0 + 5 * YEAR)).unwrap();
 }
 
 #[test]
@@ -601,17 +685,9 @@ fn orphan_expiry_requires_floor_and_workspace_lock() {
 
 #[test]
 fn expiry_after_paused_load_retries_interrupted_abort_cleanup() {
-    struct TickingClock(std::cell::Cell<u64>);
-    impl Clock for TickingClock {
-        fn now_unix_s(&self) -> u64 {
-            let now = self.0.get();
-            self.0.set(now + 1);
-            now
-        }
-    }
     let mut s = Scenario::new();
     let cert = s.start().unwrap();
-    let clock = TickingClock(std::cell::Cell::new(s.tuple.not_after_unix_s));
+    let clock = TickingClock::from(s.tuple.not_after_unix_s);
     assert_eq!(
         activate(&mut s.target, &mut s.dest, &s.auth, &clock, &cert),
         Err(CoreError::Expired)

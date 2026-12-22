@@ -54,6 +54,21 @@ impl Clock for FakeClock {
     }
 }
 
+/// Every reading is one second later than the one before.
+pub(super) struct TickingClock(Cell<u64>);
+
+impl From<u64> for TickingClock {
+    fn from(first: u64) -> Self {
+        Self(Cell::new(first))
+    }
+}
+
+impl Clock for TickingClock {
+    fn now_unix_s(&self) -> u64 {
+        self.0.replace(self.0.get() + 1)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Writes {
     pub count: usize,
@@ -76,6 +91,7 @@ pub(super) struct CrashableSourceStore {
     pub mark: Option<SourceMark>,
     pub legacy: bool,
     pub indeterminate_at: Option<usize>,
+    pub refuse_cas: Option<StoreError>,
 }
 
 impl SourceStore for CrashableSourceStore {
@@ -91,6 +107,9 @@ impl SourceStore for CrashableSourceStore {
         expected: Option<&SourceMark>,
         next: Option<SourceMark>,
     ) -> Result<(), StoreError> {
+        if let Some(error) = self.refuse_cas {
+            return Err(error);
+        }
         if self.load()?.as_ref() != expected {
             return Err(StoreError::Conflict);
         }

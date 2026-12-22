@@ -1,8 +1,9 @@
 //! Target transitions. The workspace lock spans every VM operation and
 //! outcome decision. Ledger writes compare the complete prior entry.
 use super::{
-    AttemptTuple, AuthError, CertKind, Certificate, Clock, CoreError, MAX_ACTIVATE_WINDOW_S,
-    MigrationId, ProofAuthority, StoreError, VmControl, VmError, VmState, WorkspaceId,
+    AttemptTuple, AuthError, CertKind, Certificate, Clock, CoreError, EARLIEST_UNIX_S,
+    MAX_ACTIVATE_WINDOW_S, MigrationId, ProofAuthority, StoreError, VmControl, VmError, VmState,
+    WorkspaceId,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,9 +139,12 @@ fn signed(
     Ok(Certificate::sign(auth, &tuple.target_key, kind, tuple)?)
 }
 
-// An established floor is a persistent clock reference. Require a trusted
-// clock repair on large forward jumps before writing an irreversible value.
+// An established floor is a persistent clock reference. Only an attested time
+// may take it over a large forward jump, because the write is irreversible.
 const MAX_FLOOR_CLOCK_JUMP_S: u64 = 30 * 24 * 60 * 60;
+// A ledger without a floor has no reference, so its first clock reading must
+// at least be a date this release can live to see.
+const LATEST_FIRST_UNIX_S: u64 = EARLIEST_UNIX_S + 20 * 365 * 24 * 60 * 60;
 const LAST_UNIX_S: u64 = 253_402_300_799; // End of civil year 9999.
 
 fn advance_clock_floor(
@@ -149,15 +153,41 @@ fn advance_clock_floor(
     lookahead: u64,
 ) -> Result<u64, CoreError> {
     let now = clock.now_unix_s();
-    let previous = ledger.floor()?;
-    if now > LAST_UNIX_S - MAX_ACTIVATE_WINDOW_S
-        || (previous != 0 && now.saturating_sub(previous) > MAX_FLOOR_CLOCK_JUMP_S)
-    {
+    let plausible = match ledger.floor()? {
+        0 => (EARLIEST_UNIX_S..=LATEST_FIRST_UNIX_S).contains(&now),
+        previous => {
+            now <= LAST_UNIX_S - MAX_ACTIVATE_WINDOW_S
+                && now.saturating_sub(previous) <= MAX_FLOOR_CLOCK_JUMP_S
+        }
+    };
+    if !plausible {
         return Err(CoreError::ImplausibleClock);
     }
     Ok(ledger.advance_floor(now + lookahead)?)
 }
 
+/// Move the floor of a target that was idle for longer than the jump guard
+/// allows. Without this such a target could never expire a fence again.
+///
+/// The time must not come from the wall clock alone, because a wrong value
+/// blocks admissions until real time reaches it. Pass it only when a second
+/// source agrees, such as a kernel that reports its clock as synchronized or
+/// an owner who compared it. A time behind the floor needs no repair.
+pub fn repair_floor(
+    ledger: &mut impl TargetLedger,
+    attested_now_unix_s: u64,
+) -> Result<u64, CoreError> {
+    if !(EARLIEST_UNIX_S..=LAST_UNIX_S - MAX_ACTIVATE_WINDOW_S).contains(&attested_now_unix_s)
+        || attested_now_unix_s < ledger.floor()?
+    {
+        return Err(CoreError::ImplausibleClock);
+    }
+    Ok(ledger.advance_floor(attested_now_unix_s)?)
+}
+
+/// After creating or restoring a ledger. Attempts it may have forgotten end
+/// with the window. Refresh the floor of a kept ledger with [`gc_aborted`]
+/// before each admission, so the jump guard compares with a recent time.
 pub fn init_or_restore_floor(
     ledger: &mut impl TargetLedger,
     clock: &impl Clock,
@@ -166,7 +196,8 @@ pub fn init_or_restore_floor(
 }
 
 /// The caller must supply a fresh attempt ID and authenticate both identities.
-/// Collected records cannot establish uniqueness for a reused ID.
+/// Collected records cannot establish uniqueness for a reused ID, and a
+/// source that accepts a replayed Ready can only be answered Unknown.
 pub fn admit(
     ledger: &mut impl TargetLedger,
     auth: &impl ProofAuthority,
@@ -431,6 +462,8 @@ pub fn handle_rollback_ack(
     })
 }
 
+/// Refresh the floor and collect the acknowledged rollbacks it covers. Entries
+/// without an acknowledgement stay: the source may still ask for the outcome.
 pub fn gc_aborted(ledger: &mut impl TargetLedger, clock: &impl Clock) -> Result<usize, CoreError> {
     let floor = advance_clock_floor(ledger, clock, 0)?;
     Ok(ledger.gc_aborted_up_to(floor)?)

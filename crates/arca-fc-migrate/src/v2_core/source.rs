@@ -94,6 +94,11 @@ impl<V: VmControl> Drop for BeforeActivation<'_, V> {
 
 /// Verify the target's Ready against the caller's independently bound tuple.
 /// Never expose an Activate signature until the durable interlock exists.
+///
+/// A write that surely did not happen (`Unavailable`) undoes the pause. After
+/// `Conflict` or `UnrecognizedState` another writer or version owns the mark,
+/// so exclusive ownership is already broken and the VM stays paused for the
+/// caller to resolve. After `Indeterminate` the mark may exist.
 pub fn activate_source(
     store: &mut impl SourceStore,
     vm: &mut impl VmControl,
@@ -158,6 +163,8 @@ fn rollback_ack(auth: &impl ProofAuthority, tuple: AttemptTuple) -> Result<Certi
     )?)
 }
 
+/// Keep the returned acknowledgement until the target accepted it, or make
+/// another with [`acknowledge_unmarked_abort`] after the window closed.
 pub fn apply_aborted(
     store: &mut impl SourceStore,
     vm: &mut impl VmControl,
@@ -184,6 +191,30 @@ pub fn apply_aborted(
         VmState::Running | VmState::Stopped => return Err(VmError::UnexpectedState.into()),
     }
     store.cas(Some(&verified), None)?;
+    rollback_ack(auth, tuple)
+}
+
+/// Acknowledge an abort for an attempt this source holds no mark for: it failed
+/// before its first write, or the acknowledgement was lost after the mark was
+/// cleared. Without this the target keeps the aborted entry forever. The window
+/// must be over, because until then the same Ready could still activate.
+pub fn acknowledge_unmarked_abort(
+    store: &impl SourceStore,
+    auth: &impl ProofAuthority,
+    clock: &impl Clock,
+    tuple: AttemptTuple,
+    aborted: &Certificate,
+) -> Result<Certificate, CoreError> {
+    aborted.verify(auth, &tuple.target_key, CertKind::Aborted, &tuple)?;
+    if store
+        .load()?
+        .is_some_and(|mark| mark.tuple().migration_id == tuple.migration_id)
+    {
+        return Err(CoreError::InvalidTransition);
+    }
+    if clock.now_unix_s() <= tuple.not_after_unix_s {
+        return Err(CoreError::Busy);
+    }
     rollback_ack(auth, tuple)
 }
 

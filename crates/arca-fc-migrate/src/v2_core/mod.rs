@@ -17,6 +17,9 @@ pub use target::*;
 /// Maximum lifetime of an activation issued by either peer, in seconds.
 pub const MAX_ACTIVATE_WINDOW_S: u64 = 300;
 
+/// This protocol did not exist before 2026-12-01, so an earlier clock was never set.
+pub const EARLIEST_UNIX_S: u64 = 1_796_083_200;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthError {
     SigningFailed,
