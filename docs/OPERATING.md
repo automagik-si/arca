@@ -3510,7 +3510,8 @@ in the update document, so the view compares a node with the newest version repo
 
 Arca OS 2 has no incus-osd. `serve` there builds the same document from the image's own update step,
 `sudo -n /usr/lib/arca-os2/os-update`, and the owner uses the same verbs: `os_update` to read, and `os_update_apply` with
-`stage`, `reboot`, `rollback` or `retry`, each approved with the owner's passkey, here or from a linked host (`node`).
+`stage`, `reboot`, `rollback`, `retry` or `follow`, each approved with the owner's passkey, here or from a linked host
+(`node`).
 
 - **Where updates come from.** Two minutes after start, and every six hours, `serve` reads the signed release list of its
   image and channel: `update.json` and `update.json.sig` of the release `arca-os2-<encryption>-<secure boot>-stable` in the

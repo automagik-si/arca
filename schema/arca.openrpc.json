@@ -5197,7 +5197,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of os_update_apply: Stage, retry, reboot into, or roll back an Arca OS A/B update, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before asking the OS. Every step requires the owner's passkey. Example: {\"step\":\"stage\"}",
+                "description": "The args of os_update_apply: Stage, retry, reboot into, or roll back an Arca OS A/B update, or on Arca OS 2 follow another update source, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before asking the OS. Every step requires the owner's passkey. Example: {\"step\":\"stage\"}",
                 "examples": [
                   {
                     "step": "stage"
@@ -21655,7 +21655,7 @@
           "type": "object"
         }
       },
-      "summary": "Stage, retry, reboot into, or roll back an Arca OS A/B update, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before asking the OS. Every step requires the owner's passkey.",
+      "summary": "Stage, retry, reboot into, or roll back an Arca OS A/B update, or on Arca OS 2 follow another update source, once the owner has approved it as a passkey-signed action proposal. Propose with action_propose (and optional node for a linked host); the proposal binds live currentVersion and targetVersion and re-verifies no drift before asking the OS. Every step requires the owner's passkey.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
