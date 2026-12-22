@@ -146,6 +146,56 @@ fn with<T>(
     .map_err(refused)
 }
 
+/// Whether the helper takes this kernel or root file for a boot. An older helper only says whether it is there.
+fn boot_file(workspace: &Workspace<'_>, file: &str) -> Result<(), LaunchError> {
+    let exists = WorkspaceCommand::RootfsExists(file.into());
+    let answer = workspace.helper.run(&Command::Workspace(exists))?;
+    if answer.trim() == "true" {
+        return Ok(());
+    }
+    Err(LaunchError(format!(
+        "{file} is missing from the Firecracker image folder"
+    )))
+}
+
+/// The root file a start takes: the node's configured one, or the recorded one if the helper does not take that.
+/// The second value then says why.
+fn root_file<'a>(
+    node: &'a NodeConfig,
+    workspace: &Workspace<'_>,
+    recorded: &'a str,
+) -> (&'a str, Option<String>) {
+    let configured = node.kernel.workspace_microvm.as_ref();
+    match configured.map(|cfg| cfg.rootfs.as_str()) {
+        Some(configured) if configured != recorded => match boot_file(workspace, configured) {
+            Ok(()) => (configured, None),
+            Err(why) => (recorded, Some(format!("{configured} was refused: {why}"))),
+        },
+        _ => (recorded, None),
+    }
+}
+
+/// A start that failed with the recorded root file also says why it did not take the configured one.
+fn with_refusal(error: LaunchError, refusal: Option<&String>) -> LaunchError {
+    match refusal {
+        Some(refusal) => LaunchError(format!("{error}; {refusal}")),
+        None => error,
+    }
+}
+
+/// Asked before a restart stops the guest: whether the next start's kernel and root file would be taken.
+pub(crate) fn check_boot_files(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
+    with(node, config, |workspace| {
+        boot_file(&workspace, workspace.kernel)?;
+        // An imported VM's root file is its own disk.
+        let Some(ServiceBackend::Firecracker { rootfs, .. }) = &config.backend else {
+            return Ok(());
+        };
+        let (file, refusal) = root_file(node, &workspace, rootfs);
+        boot_file(&workspace, file).map_err(|error| with_refusal(error, refusal.as_ref()))
+    })
+}
+
 fn state_dir(node: &NodeConfig, config: &ServiceConfig) -> PathBuf {
     node.state_dir
         .join("workspace-microvms")
@@ -521,6 +571,8 @@ fn start_progress(path: &std::path::Path, answers: &str) -> Result<(), CallError
 /// result have been recorded, even while the node's gates are released.
 pub(crate) struct Starting {
     guest: Option<GuestStart>,
+    /// Which root file it started with, and why not with the node's configured one.
+    pub(crate) note: Option<String>,
     _lock: File,
 }
 
@@ -591,7 +643,7 @@ pub(crate) fn start(
         fs::write(dir.join("started"), iso_utc(now_ms())).map_err(refused)?;
         return Ok(Starting {
             guest: None,
-
+            note: None,
             _lock: lock,
         });
     }
@@ -643,41 +695,38 @@ pub(crate) fn start(
     set_intended_running(node, config, &lock, true)?;
     start_progress(&progress, "working")?;
     let result = with(node, config, |workspace| {
-        let current = node
-            .kernel
-            .workspace_microvm
-            .as_ref()
-            .map(|cfg| &cfg.rootfs)
-            .filter(|current| {
-                *current != rootfs
-                    && workspace
-                        .helper
-                        .run(&Command::Workspace(WorkspaceCommand::RootfsExists(
-                            (*current).clone(),
-                        )))
-                        .is_ok_and(|answer| answer.trim() == "true")
-            });
-        let guest = workspace.start(
-            current.unwrap_or(rootfs),
-            rules,
-            identity,
-            WorkspaceStart { settings, secrets },
-            || {
-                fs::write(dir.join("started"), iso_utc(now_ms()))
-                    .map_err(|error| LaunchError(error.to_string()))
-            },
-        )?;
-        Ok((guest, current.cloned()))
+        let (file, refusal) = root_file(node, &workspace, rootfs);
+        let guest = workspace
+            .start(
+                file,
+                rules,
+                identity,
+                WorkspaceStart { settings, secrets },
+                || {
+                    fs::write(dir.join("started"), iso_utc(now_ms()))
+                        .map_err(|error| LaunchError(error.to_string()))
+                },
+            )
+            .map_err(|error| with_refusal(error, refusal.as_ref()))?;
+        let new = (file != rootfs).then(|| file.to_owned());
+        Ok((guest, new, refusal))
     });
     match result {
-        Ok((guest, rootfs)) => Ok(Starting {
-            guest: Some(GuestStart {
-                handle: guest,
-                rootfs,
-                progress,
-            }),
-            _lock: lock,
-        }),
+        Ok((guest, new, refusal)) => {
+            let note = refusal.map(|refusal| format!("started with {rootfs}; {refusal}"));
+            if let Some(note) = &note {
+                eprintln!("arca: workspace {} {note}", config.name);
+            }
+            Ok(Starting {
+                guest: Some(GuestStart {
+                    handle: guest,
+                    rootfs: new,
+                    progress,
+                }),
+                note,
+                _lock: lock,
+            })
+        }
         Err(error) => {
             let _ = start_progress(&progress, "failed");
             Err(error)

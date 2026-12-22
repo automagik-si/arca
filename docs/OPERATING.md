@@ -3698,6 +3698,12 @@ waiting has a `restart_unfinished` line. A frozen instance, or one in an error s
 (`InstanceStateUnsupported`). An instance recreated between the owner check and the change is refused with
 `InstanceChanged`, and nothing is sent to it.
 
+A workspace or an imported VM on Firecracker is not in Incus. Before `instance_restart` stops its guest, Arca asks the root
+helper about the kernel, and for a workspace also about the root file. When one is missing or refused, the call is refused
+with the reason and the guest keeps running. A workspace takes the root file the node is configured with now. When that one
+is missing or refused, it starts with the one it had, and the answer and Arca's log say
+`started with <old>; <new> was refused: <reason>`.
+
 The result is `{project, instance, action, status, changed, message}`: `status` is the state after the call and `message`
 is the sentence a person reads.
 

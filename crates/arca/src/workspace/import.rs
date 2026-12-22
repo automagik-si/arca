@@ -228,16 +228,8 @@ pub(crate) fn cutover(
         };
         with(node, &config, |workspace| {
             // Both, before the source is stopped: the boot refuses either one.
-            for file in [workspace.kernel, rootfs] {
-                let exists = WorkspaceCommand::RootfsExists(file.into());
-                let answer = workspace.helper.run(&Command::Workspace(exists))?;
-                if answer.trim() != "true" {
-                    return Err(LaunchError(format!(
-                        "{file} is missing from the Firecracker image folder"
-                    )));
-                }
-            }
-            Ok(())
+            boot_file(&workspace, workspace.kernel)?;
+            boot_file(&workspace, rootfs)
         })?;
         Ok::<_, CallError>(backend)
     };

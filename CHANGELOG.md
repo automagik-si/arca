@@ -16,7 +16,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   `sudo chown root:root <file>` and `sudo chmod go-w <file>`, and the same for a folder. The error names the file or folder and
   gives these commands.
 - The helper no longer accepts an app image as a guest's kernel or root file. This does not yet guarantee which kernel runs.
-- A workspace import checks the kernel and the root file before it stops the old VM.
+- A workspace import checks the kernel and the root file before it stops the old VM. `instance_restart` of a workspace or an
+  imported VM does the same, and leaves the guest running when a file is refused or missing.
+- When the node's configured root file is refused or missing, a workspace still starts with the one it had. The answer and
+  Arca's log now say so: `started with <old>; <new> was refused: <reason>`.
 
 ## 0.148.0 (2026-12-19)
 
