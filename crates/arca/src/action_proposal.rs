@@ -1704,6 +1704,10 @@ fn service_access_rows(args: &Value) -> Vec<ActionDetail> {
     if let Some(port) = args["kernelAccess"]["port"].as_u64() {
         rows.push(row("Kernel access", &kernel_access_words(port)));
     }
+    // The template asks for whole cards on the host's own kernel. The proposal names them the same way.
+    if let Some(cards) = args.get("gpus") {
+        rows.push(row("NVIDIA cards", &gpus_words(cards)));
+    }
     // The template publishes a port on one host address of this node. The proposal names it (it is filled
     // in when the proposal is made), so the approval binds it and the card says it.
     if let (Some(address), Some(port)) = (
@@ -1727,6 +1731,18 @@ fn service_access_rows(args: &Value) -> Vec<ActionDetail> {
 pub fn kernel_access_words(port: u64) -> String {
     format!(
         "Yes: this service can call this node's kernel from inside, at http://127.0.0.1:{port}/mcp, with whatever token it is given. The token's scope and tool list decide what it may do, and a call without a token is refused."
+    )
+}
+
+/// The `NVIDIA cards` row of a `service_create` for a GPU service, in the owner's words.
+pub fn gpus_words(cards: &Value) -> String {
+    let cards = match cards.as_u64() {
+        Some(1) => "1 whole card".to_string(),
+        Some(n) => format!("{n} whole cards"),
+        None => "every card of this node".to_string(),
+    };
+    format!(
+        "{cards}, held while the service runs. It is a container on this node's own kernel and NVIDIA driver, not a virtual machine: a flaw in either could let it reach the node. It starts cold: no snapshot, no move."
     )
 }
 

@@ -112,7 +112,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn public_dns(address: &Ipv4Addr) -> bool {
+/// Whether an app's network lets it ask this DNS server.
+pub fn public_dns(address: &Ipv4Addr) -> bool {
     // NetUp's destination drops plus IPv4 space reserved for special use.
     !matches!(
         address.octets(),

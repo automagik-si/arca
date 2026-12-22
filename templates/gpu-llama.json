@@ -1,0 +1,14 @@
+{
+  "name": "gpu-llama",
+  "description": "A small model (Qwen3 0.6B) served with CUDA by llama.cpp on one card, on port 8000: the second proof of a node with NVIDIA cards. It downloads 0.8 GB on its first start, and ends its own server once.",
+  "kind": "oci",
+  "runtime": "oci-gpu",
+  "ociGpu": { "nvidia": 1, "uid": 1000, "gid": 1000, "shmSize": "1GiB" },
+  "image": "ghcr.io/ggml-org/llama.cpp",
+  "digest": "sha256:8ea427ae20c168110d9c6cbbcb0bc9f0d4578ca9223d402906aa1910103e69e5",
+  "entrypoint": ["/bin/bash", "-c", { "file": "gpu-llama.sh" }],
+  "ports": [8000],
+  "health": { "port": 8000, "httpPath": "/health" },
+  "data": { "path": "/data", "size": "5GiB" },
+  "limits": { "cpu": "4", "memory": "8GiB" }
+}

@@ -689,6 +689,16 @@ impl GossipCounts {
     }
 }
 
+/// The heartbeat a node with these GPU services sends.
+pub(crate) fn heartbeat_of(gpu: Option<Arc<GpuServices>>) -> Heartbeat {
+    let id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let config = Config {
+        cluster_id: CLUSTER.into(),
+        ..Config::default()
+    };
+    LocalSample::new(&config, "node".into(), id, "boot".into(), None, gpu).into_sample()(1, 1).0
+}
+
 impl TestNode {
     fn new(name: &str) -> Self {
         Self::with_thresholds(
@@ -721,6 +731,7 @@ impl TestNode {
                 cluster_id: CLUSTER.into(),
                 ..Config::default()
             },
+            None,
             None,
             thresholds,
         ))

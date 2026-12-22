@@ -1664,6 +1664,7 @@ mod tests {
             uid_base: 1000,
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
@@ -1735,6 +1736,7 @@ mod tests {
             uid_base: 1000,
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
@@ -1780,6 +1782,7 @@ mod tests {
             uid_base: 1000,
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
@@ -1924,6 +1927,7 @@ mod tests {
             uid_base: 1000,
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";
@@ -1957,6 +1961,7 @@ mod tests {
             uid_base: 1000,
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             gid: 1000,
         };
         let id = "svc_0123456789abcdef0123456789abcdef";

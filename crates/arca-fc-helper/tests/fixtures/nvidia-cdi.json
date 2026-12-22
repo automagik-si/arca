@@ -1,0 +1,358 @@
+{
+ "cdiVersion": "0.5.0",
+ "kind": "nvidia.com/gpu",
+ "devices": [
+  {
+   "name": "0",
+   "containerEdits": {
+    "deviceNodes": [
+     {
+      "path": "/dev/nvidia0"
+     },
+     {
+      "path": "/dev/dri/card1"
+     },
+     {
+      "path": "/dev/dri/renderD128"
+     }
+    ],
+    "hooks": [
+     {
+      "hookName": "createContainer",
+      "path": "/usr/bin/nvidia-cdi-hook",
+      "args": [
+       "nvidia-cdi-hook",
+       "create-symlinks",
+       "--link",
+       "../card1::/dev/dri/by-path/pci-0000:01:00.0-card"
+      ],
+      "env": [
+       "NVIDIA_CTK_DEBUG=false"
+      ]
+     },
+     {
+      "hookName": "createRuntime",
+      "path": "/usr/bin/nvidia-cdi-hook",
+      "args": [
+       "nvidia-cdi-hook",
+       "apply-cuda-memory-limits",
+       "--driver-root",
+       "/",
+       "--gpu-id",
+       "GPU-00000000-0000-0000-0000-000000000000"
+      ],
+      "env": [
+       "NVIDIA_CTK_DEBUG=false"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "1",
+   "containerEdits": {
+    "deviceNodes": [
+     {
+      "path": "/dev/nvidia1"
+     },
+     {
+      "path": "/dev/dri/card2"
+     },
+     {
+      "path": "/dev/dri/renderD129"
+     }
+    ],
+    "hooks": [
+     {
+      "hookName": "createContainer",
+      "path": "/usr/bin/nvidia-cdi-hook",
+      "args": [
+       "nvidia-cdi-hook",
+       "create-symlinks",
+       "--link",
+       "../card2::/dev/dri/by-path/pci-0000:02:00.0-card"
+      ],
+      "env": [
+       "NVIDIA_CTK_DEBUG=false"
+      ]
+     },
+     {
+      "hookName": "createRuntime",
+      "path": "/usr/bin/nvidia-cdi-hook",
+      "args": [
+       "nvidia-cdi-hook",
+       "apply-cuda-memory-limits",
+       "--driver-root",
+       "/",
+       "--gpu-id",
+       "GPU-00000001-0000-0000-0000-000000000000"
+      ],
+      "env": [
+       "NVIDIA_CTK_DEBUG=false"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "GPU-00000001-0000-0000-0000-000000000000",
+   "containerEdits": {
+    "deviceNodes": [
+     {
+      "path": "/dev/nvidia1"
+     },
+     {
+      "path": "/dev/dri/card2"
+     },
+     {
+      "path": "/dev/dri/renderD129"
+     }
+    ],
+    "hooks": [
+     {
+      "hookName": "createContainer",
+      "path": "/usr/bin/nvidia-cdi-hook",
+      "args": [
+       "nvidia-cdi-hook",
+       "create-symlinks",
+       "--link",
+       "../card2::/dev/dri/by-path/pci-0000:02:00.0-card"
+      ],
+      "env": [
+       "NVIDIA_CTK_DEBUG=false"
+      ]
+     },
+     {
+      "hookName": "createRuntime",
+      "path": "/usr/bin/nvidia-cdi-hook",
+      "args": [
+       "nvidia-cdi-hook",
+       "apply-cuda-memory-limits",
+       "--driver-root",
+       "/",
+       "--gpu-id",
+       "GPU-00000001-0000-0000-0000-000000000000"
+      ],
+      "env": [
+       "NVIDIA_CTK_DEBUG=false"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "all",
+   "containerEdits": {
+    "deviceNodes": [
+     {
+      "path": "/dev/nvidia0"
+     },
+     {
+      "path": "/dev/dri/card1"
+     },
+     {
+      "path": "/dev/dri/renderD128"
+     },
+     {
+      "path": "/dev/nvidia1"
+     },
+     {
+      "path": "/dev/dri/card2"
+     },
+     {
+      "path": "/dev/dri/renderD129"
+     }
+    ],
+    "hooks": [
+     {
+      "hookName": "createContainer",
+      "path": "/usr/bin/nvidia-cdi-hook",
+      "args": [
+       "nvidia-cdi-hook",
+       "create-symlinks",
+       "--link",
+       "../card1::/dev/dri/by-path/pci-0000:01:00.0-card",
+       "--link",
+       "../card2::/dev/dri/by-path/pci-0000:02:00.0-card"
+      ],
+      "env": [
+       "NVIDIA_CTK_DEBUG=false"
+      ]
+     },
+     {
+      "hookName": "createRuntime",
+      "path": "/usr/bin/nvidia-cdi-hook",
+      "args": [
+       "nvidia-cdi-hook",
+       "apply-cuda-memory-limits",
+       "--driver-root",
+       "/",
+       "--gpu-id",
+       "GPU-00000000-0000-0000-0000-000000000000",
+       "--gpu-id",
+       "GPU-00000001-0000-0000-0000-000000000000"
+      ],
+      "env": [
+       "NVIDIA_CTK_DEBUG=false"
+      ]
+     }
+    ]
+   }
+  }
+ ],
+ "containerEdits": {
+  "env": [
+   "NVIDIA_CTK_LIBCUDA_DIR=/usr/lib/x86_64-linux-gnu",
+   "NVIDIA_VISIBLE_DEVICES=void"
+  ],
+  "deviceNodes": [
+   {
+    "path": "/dev/nvidia-modeset"
+   },
+   {
+    "path": "/dev/nvidia-uvm"
+   },
+   {
+    "path": "/dev/nvidia-uvm-tools"
+   },
+   {
+    "path": "/dev/nvidiactl"
+   }
+  ],
+  "hooks": [
+   {
+    "hookName": "createContainer",
+    "path": "/usr/bin/nvidia-cdi-hook",
+    "args": [
+     "nvidia-cdi-hook",
+     "create-symlinks",
+     "--link",
+     "libcuda.so.1::/usr/lib/x86_64-linux-gnu/libcuda.so",
+     "--link",
+     "../libnvidia-allocator.so.1::/usr/lib/x86_64-linux-gnu/gbm/nvidia-drm_gbm.so"
+    ],
+    "env": [
+     "NVIDIA_CTK_DEBUG=false"
+    ]
+   },
+   {
+    "hookName": "createContainer",
+    "path": "/usr/bin/nvidia-cdi-hook",
+    "args": [
+     "nvidia-cdi-hook",
+     "enable-cuda-compat",
+     "--host-driver-version=999.88.77"
+    ],
+    "env": [
+     "NVIDIA_CTK_DEBUG=false"
+    ]
+   },
+   {
+    "hookName": "createContainer",
+    "path": "/usr/bin/nvidia-cdi-hook",
+    "args": [
+     "nvidia-cdi-hook",
+     "update-ldcache",
+     "--folder",
+     "/usr/lib/x86_64-linux-gnu",
+     "--folder",
+     "/usr/lib/x86_64-linux-gnu/gbm"
+    ],
+    "env": [
+     "NVIDIA_CTK_DEBUG=false"
+    ]
+   },
+   {
+    "hookName": "createContainer",
+    "path": "/usr/bin/nvidia-cdi-hook",
+    "args": [
+     "nvidia-cdi-hook",
+     "disable-device-node-modification"
+    ],
+    "env": [
+     "NVIDIA_CTK_DEBUG=false"
+    ]
+   },
+   {
+    "hookName": "createContainer",
+    "path": "/usr/bin/nvidia-cdi-hook",
+    "args": [
+     "nvidia-cdi-hook",
+     "update-application-profile"
+    ],
+    "env": [
+     "NVIDIA_CTK_DEBUG=false"
+    ]
+   }
+  ],
+  "mounts": [
+   {
+    "hostPath": "/usr/bin/nvidia-smi",
+    "containerPath": "/usr/bin/nvidia-smi",
+    "options": [
+     "ro",
+     "nosuid",
+     "nodev",
+     "rbind",
+     "rprivate"
+    ]
+   },
+   {
+    "hostPath": "/usr/lib/x86_64-linux-gnu/libcuda.so.999.88.77",
+    "containerPath": "/usr/lib/x86_64-linux-gnu/libcuda.so.999.88.77",
+    "options": [
+     "ro",
+     "nosuid",
+     "nodev",
+     "rbind",
+     "rprivate"
+    ]
+   },
+   {
+    "hostPath": "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.999.88.77",
+    "containerPath": "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.999.88.77",
+    "options": [
+     "ro",
+     "nosuid",
+     "nodev",
+     "rbind",
+     "rprivate"
+    ]
+   },
+   {
+    "hostPath": "/lib/firmware/nvidia/999.88.77/gsp_ga10x.bin",
+    "containerPath": "/lib/firmware/nvidia/999.88.77/gsp_ga10x.bin",
+    "options": [
+     "ro",
+     "nosuid",
+     "nodev",
+     "rbind",
+     "rprivate"
+    ]
+   },
+   {
+    "hostPath": "/run/nvidia-persistenced/socket",
+    "containerPath": "/run/nvidia-persistenced/socket",
+    "options": [
+     "ro",
+     "nosuid",
+     "nodev",
+     "rbind",
+     "rprivate",
+     "noexec"
+    ]
+   },
+   {
+    "hostPath": "/etc/vulkan/icd.d/nvidia_icd.json",
+    "containerPath": "/etc/vulkan/icd.d/nvidia_icd.json",
+    "options": [
+     "ro",
+     "nosuid",
+     "nodev",
+     "rbind",
+     "rprivate"
+    ]
+   }
+  ]
+ }
+}
