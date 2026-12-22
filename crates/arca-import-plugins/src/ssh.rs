@@ -1,5 +1,8 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use std::{
+    collections::HashSet,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,6 +15,19 @@ pub struct Ssh {
 }
 // Fixed, read-only remote queries. The SSH destination and paths never become remote shell text.
 const PROBE: &str = "set -eu; cat /etc/machine-id; uname -m; getconf _NPROCESSORS_ONLN; awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo; sed -n 's/^PRETTY_NAME=//p' /etc/os-release; echo ARCA_MOUNTS; cat /proc/self/mountinfo; echo ARCA_POOLS; d=/var/snap/lxd/common/lxd/storage-pools; if [ -d $d ]; then ls -A $d || echo unreadable; fi; echo ARCA_UNITS; systemctl list-unit-files --no-legend --no-pager --plain";
+/// Runs rsync on the source, and reports every 10 seconds whether it has read data since. With
+/// --checksum it reads up to 1,900 files before it sends anything about them. It needs only sh and
+/// /proc there, and writes no file. A source that hangs reports nothing.
+fn sender() -> String {
+    let script = [
+        // A shell gives a background command an empty input, so keep the connection in 3.
+        "exec 3<&0; rsync \"$@\" <&3 3<&- & p=$!; exec 3<&-; n=",
+        "while sleep 10 </dev/null >/dev/null 2>&1 && s=$n && read -r _ n </proc/$p/io",
+        &format!("do [ \"$n\" = \"$s\" ] || echo {READS} >&2; done >/dev/null & b=$!"),
+        "wait $p; r=$?; kill $b; exit $r",
+    ];
+    format!("sh -c '{}' arca", script.join("; "))
+}
 impl Ssh {
     fn probe(&self, r: &dyn Runner) -> io::Result<String> {
         let mut args = self.transport()?;
@@ -48,7 +64,7 @@ impl Ssh {
             "-oStrictHostKeyChecking=yes".into(),
             format!("-oUserKnownHostsFile={}", self.known_hosts.display()),
             "-oConnectTimeout=15".into(),
-            // The connection is idle while the source reads large files for their checksums.
+            // A dead connection ends after 5 minutes. The text of an earlier copy names this time.
             "-oServerAliveInterval=30".into(),
             "-oServerAliveCountMax=10".into(),
             "-i".into(),
@@ -290,6 +306,25 @@ fn occupied(tree: &Path, path: &Path) -> io::Result<bool> {
     }
     Ok(fs::read_dir(at)?.next().is_some())
 }
+/// Leave one name of every file with several. rsync keeps two names on one file when the source now
+/// has two equal files there, with the mode of only one. It links the names again that belong
+/// together, without a transfer.
+fn separate_links(tree: &Path) -> io::Result<()> {
+    let mut seen = HashSet::new();
+    let mut dirs = vec![tree.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            } else if meta.nlink() > 1 && !seen.insert(meta.ino()) {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
 /// Open the tree and lock it. rsync and its children share the lock, so nothing that a killed
 /// apply left running can still write old data into it.
 fn lock(tree: &Path) -> io::Result<File> {
@@ -303,8 +338,12 @@ fn lock(tree: &Path) -> io::Result<File> {
     // The processes of an apply that was just stopped need a moment to end.
     let started = Instant::now();
     while lock.try_lock().is_err() {
-        if started.elapsed() > Duration::from_secs(2) {
-            return Err(invalid("an earlier copy is still running"));
+        if started.elapsed() > Duration::from_secs(10) {
+            return Err(wire::Refusal {
+                earlier_copy: true,
+                ..Default::default()
+            }
+            .into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -407,6 +446,8 @@ impl Adapter for Ssh {
                 fs::remove_dir_all(&root)?;
                 held = lock(&root)?;
                 carried = false;
+            } else {
+                separate_links(&root)?;
             }
         }
         let ssh = format!("ssh {}", self.transport()?.join(" "));
@@ -418,6 +459,7 @@ impl Adapter for Ssh {
             "--partial".into(),
             "-e".into(),
             ssh,
+            format!("--rsync-path={}", sender()),
         ];
         for name in OMITTED {
             args.push(format!("--exclude=/{name}/***"));

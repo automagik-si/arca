@@ -4,6 +4,13 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- Repeating a large copy with `arca import apply` no longer needs `--max-silence 600`. Reading on the source now counts as moving
+  data, also when the source compares files for hours and sends nothing. A source that hangs is still stopped after 60 minutes.
+- When Arca is stopped during an import, all processes of that copy end with it. If one is still there, the next apply says that
+  an earlier copy is still ending and when to run it again.
+- A repeated copy no longer joins two equal files that were one hard-linked file in the first attempt.
+- Install the new `arca-import-ssh-linux` and its manifest with this release.
+
 - **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
   been stopped halfway could deliver its days-old copy as the last one, with a new plan and without an error. After a dry run
   Arca even told you to use `--resume`, which did the same. Now:
