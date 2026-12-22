@@ -18,6 +18,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   - `arca-fc-helper --version` says which release it is from.
   [Install or update the root helper](docs/RUNNERS.md#install-or-update-the-root-helper) has the details.
 
+## 0.155.0 (2026-12-22)
+
+- feat(runners): let the firecracker engine keep running jails (#627)
+- feat(runners): keep a record of each job machine on disk (#628)
+
 ## 0.154.0 (2026-12-22)
 
 - **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from

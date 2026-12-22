@@ -18,6 +18,7 @@
 //!
 //! Everything that needs root goes through [`helper::Helper`]; `docs/RUNNERS.md` lists its commands.
 
+pub mod admission;
 pub mod api;
 pub mod class;
 pub mod drain;

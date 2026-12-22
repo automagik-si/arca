@@ -377,18 +377,7 @@ fn label_ok(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
-/// A size such as `16GiB`, `512MiB` or `2TiB`, as MiB.
-pub fn parse_mib(text: &str) -> Option<u64> {
-    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit())?);
-    let number: u64 = number.parse().ok()?;
-    let factor = match unit {
-        "MiB" => 1,
-        "GiB" => 1024,
-        "TiB" => 1024 * 1024,
-        _ => return None,
-    };
-    number.checked_mul(factor).filter(|mib| *mib > 0)
-}
+pub use arca_mvm_engine::admission::parse_mib;
 
 fn mib<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let text = String::deserialize(deserializer)?;
