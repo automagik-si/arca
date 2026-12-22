@@ -547,6 +547,28 @@ fn a_check_is_shut_in() {
 }
 
 #[test]
+fn the_checks_see_the_repositorys_tags_and_not_the_changes() {
+    let run = "test \"$(git tag)\" = v1 && test \"$(git show v1:a)\" = one";
+    let policy = serde_json::json!({ "checks": [{ "name": "tags", "run": run }] }).to_string();
+    let Some(w) = world("tags", &policy) else {
+        return;
+    };
+    let agent = w.agent();
+    agent.run(&["tag", "v1"]).unwrap();
+    let url = agent.dir.to_str().unwrap();
+    w.lander.init("copy", url, "dev").unwrap();
+    let copy = Git::new(w.lander.repo_dir("copy"));
+    assert_eq!(copy.line(&["tag"]).unwrap(), "v1", "an import has the tags");
+
+    w.main()
+        .run(&["fetch", "--quiet", url, "refs/tags/v1:refs/tags/v1"])
+        .unwrap();
+    w.commit(&[("a", "two\n")], "Change a");
+    agent.run(&["tag", "v2"]).unwrap();
+    landed(w.land("c1"));
+}
+
+#[test]
 fn a_check_that_hangs_is_stopped_with_everything_it_started() {
     let mark = format!("{}7", std::process::id());
     let run = format!("sleep 9{mark} & sleep 9{mark}");

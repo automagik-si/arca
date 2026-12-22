@@ -127,6 +127,7 @@ impl Lander {
             "--no-tags",
             from,
             &format!("{head}:{head}"),
+            "refs/tags/*:refs/tags/*",
         ])?;
         let config = RepoConfig {
             branch: branch.into(),
@@ -338,7 +339,7 @@ impl Lander {
             logs: state.join("logs"),
         };
         let trial = commit(&git, config, &tree, &[&tip], None, "gate")?;
-        gate.checkout(&git.dir, &trial)?;
+        gate.checkout(&git.dir, &trial, &main.dir)?;
         let toolchain = gate.toolchain()?;
         let checks = self.checked(
             &gate,

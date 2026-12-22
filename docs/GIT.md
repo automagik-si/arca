@@ -139,5 +139,7 @@ own ledger. The old receipts stay in the copy, and `lander.pub` is enough to che
 - **It does not check who made an update.** It takes what the base's URL serves, tests it, and shows it to you.
 - **The box shares the host's kernel.** It is not a virtual machine.
 - **It listens on this machine only.** There is no TLS.
+- **It makes no tags.** `init` imports those that exist, and the checks see them. Fetch or push later ones into the Lander's
+  repository yourself.
 - **A copy holds only the branch**, unless you ask for the receipts too: see [Keep a second copy](#keep-a-second-copy).
 - **Issues, reviews and releases** are not part of it.

@@ -29,8 +29,8 @@ pub struct Gate<'a> {
 }
 
 impl Gate<'_> {
-    /// Checks out `commit` from the repository at `from`.
-    pub fn checkout(&self, from: &Path, commit: &str) -> Result<()> {
+    /// Checks out `commit` from the repository at `from`, with the tags of the Lander's own repository at `main`.
+    pub fn checkout(&self, from: &Path, commit: &str, main: &Path) -> Result<()> {
         let unfinished = self.work.join("not-landed");
         if unfinished.exists() {
             fs::remove_dir_all(&self.work)?;
@@ -40,16 +40,13 @@ impl Gate<'_> {
         }
         File::create(&unfinished)?;
         let tree = Git::init(&self.work.join("tree"), &[])?;
-        let from = from
-            .to_str()
-            .ok_or_else(|| Error::Internal("the path is not UTF-8".into()))?;
-        tree.run(&[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            from,
-            &format!("+{commit}:refs/gate"),
-        ])?;
+        let commit = format!("+{commit}:refs/gate");
+        for (from, refspec) in [(from, commit.as_str()), (main, "+refs/tags/*:refs/tags/*")] {
+            let from = from
+                .to_str()
+                .ok_or_else(|| Error::Internal("the path is not UTF-8".into()))?;
+            tree.run(&["fetch", "--quiet", "--no-tags", "--prune", from, refspec])?;
+        }
         tree.run(&["checkout", "--quiet", "--force", "--detach", "refs/gate"])?;
         let keep: Vec<String> = self
             .policy
