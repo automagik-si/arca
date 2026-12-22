@@ -1,0 +1,84 @@
+# Landing changes without a hosting site
+
+`arca-git` keeps a repository's main branch on your own machine and is the only thing that moves it. An agent or a person sends
+a change; the Lander merges it, tests the merged result, and moves the branch with a signed receipt. A hosting site can still
+hold a copy, but nothing depends on it.
+
+**Status: first version.** One program, one machine, one user account. Read [What it does not do](#what-it-does-not-do) first.
+
+## What happens to a change
+
+1. `alex-serve land` sends a git bundle (contract `alex.land.v1`). Git checks every object of it in a separate, temporary
+   repository. Nothing of a refused change enters the real one.
+2. The Lander merges the change with the branch as it is now. A conflict goes back with the files and their three versions.
+3. It reads the policy, `.arca/land.json`, from the **branch**, never from the change. A change cannot loosen its own checks.
+4. It runs every check on the **merged** result, in a sealed box (bubblewrap): no network, no home folder, no other processes.
+   Only the `prepare` steps have a network, to fetch dependencies.
+5. If the change touches a protected path, it waits for a person: `arca-git approve <repo> <id>`. The approval covers exactly
+   that patch.
+6. It writes one commit and a signed receipt, and moves the branch, the ledger (`refs/arca/ledger`) and the change's own ref in
+   one step, only if the branch is still where the tests started.
+7. It pushes the copies you named and runs your `after_land` command. If either fails, the landing stands and
+   `arca-git verify` shows the problem.
+
+One change lands at a time per repository. Sending the same change id again returns the first answer.
+
+## Set it up
+
+You need Linux with bubblewrap (`bwrap`), and git 2.45 or later. Build it with `cargo build --release -p arca-git`.
+
+```bash
+arca-git init myrepo --from https://example.org/me/myrepo.git --branch dev
+arca-git token myrepo --out ~/.local/state/arca-git/myrepo.token
+arca-git serve          # http://127.0.0.1:7790; run it as a user service
+```
+
+The repository needs `.arca/land.json` on the branch before its first landing:
+
+```json
+{
+  "toolchain": "rustc --version",
+  "prepare": [{ "name": "fetch", "run": "cargo fetch --locked" }],
+  "checks": [{ "name": "test", "run": "cargo test --locked", "timeout_s": 900 }],
+  "keep": ["target"],
+  "protected": ["scripts/release.sh"]
+}
+```
+
+- `keep` names the untracked folders that stay between runs. They, and `/cache`, are deleted after a run that did not land, so
+  a refused change cannot leave anything for the next one.
+- `protected` paths need a person. `.arca/` always does.
+- `toolchain` prints versions. A result is reused only for the same tree, policy and versions.
+
+The host's own settings are in `~/.local/state/arca-git/repos/<repo>.json`. A change cannot reach them.
+
+| Setting | What it is |
+|---|---|
+| `expose` | host folders that the box may read, for toolchains outside `/usr` |
+| `path` | the box's `PATH` |
+| `work_dir` | where checkouts and build output go |
+| `backups` | copies to push after each landing: `url`, and optionally `refspecs` and `credential_helper` |
+| `after_land` | a command to run after each landing, with `ARCA_LAND_BASE` and `ARCA_LAND_COMMIT` set |
+
+Send a change from any clone:
+
+```bash
+alex-serve land --repo myrepo --base arca/dev --endpoint http://127.0.0.1:7790 --token-file ~/.local/state/arca-git/myrepo.token
+```
+
+## Check it
+
+`arca-git verify <repo>` walks from the branch back to the import. Every commit must have a receipt signed by this Lander, in an
+unbroken chain. It fails if anything else moved the branch.
+
+## What it does not do
+
+- **It does not stop a program that runs as you.** The key, the settings and the repository belong to your user account. Such a
+  program can change them. It protects against mistakes, not against a hostile agent. For that, run the Lander as another user or
+  on another machine.
+- **Approval is a typed word at a terminal**, not a passkey. A program that runs as you can type it.
+- **The box shares the host's kernel.** It is not a virtual machine.
+- **It listens on this machine only.** There is no TLS.
+- **A copy holds only the branch**, unless `refspecs` adds `refs/arca/*:refs/arca/*`. If you lose the machine, you lose the
+  receipts that were not copied. Keep a second copy on another machine.
+- **Issues, reviews and releases** are not part of it.
