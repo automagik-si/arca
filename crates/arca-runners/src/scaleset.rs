@@ -499,7 +499,7 @@ impl<A: Access> ScaleSetClient<A> {
     }
 
     /// The next message after `last`, waiting up to [`POLL_TIMEOUT`]. `None` when the poll ended with nothing new.
-    /// `capacity` is how many more runners the scale set can take.
+    /// `capacity` is the most runners the scale set may have in all, the ones it runs now included.
     pub async fn get_message(
         &self,
         session: &Session,
