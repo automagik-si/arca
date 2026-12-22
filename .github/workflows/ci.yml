@@ -52,6 +52,7 @@ jobs:
       ui: ${{ steps.changes.outputs.ui }}
       dsh: ${{ steps.changes.outputs.dsh }}
       brand: ${{ steps.changes.outputs.brand }}
+      desktop: ${{ steps.changes.outputs.desktop }}
     steps:
       - name: Our pool for the events we trust, GitHub's runners for everything else
         id: choose
@@ -119,12 +120,13 @@ jobs:
             echo "ui=$2" >>"$GITHUB_OUTPUT"
             echo "dsh=$3" >>"$GITHUB_OUTPUT"
             echo "brand=$4" >>"$GITHUB_OUTPUT"
-            echo "suites: rust=$1 ui=$2 dsh=$3 brand=$4 ($5)"
+            echo "desktop=$5" >>"$GITHUB_OUTPUT"
+            echo "suites: rust=$1 ui=$2 dsh=$3 brand=$4 desktop=$5 ($6)"
           }
 
           # Non-PR events (push to dev, merge_group, workflow_dispatch) always run every suite.
           if [ "$EVENT_NAME" != "pull_request" ]; then
-            emit true true true true "event=$EVENT_NAME"
+            emit true true true true true "event=$EVENT_NAME"
             exit 0
           fi
 
@@ -136,7 +138,7 @@ jobs:
               || true)
           fi
           if [ -z "$changed" ]; then
-            emit true true true true "fail-open: empty or unavailable diff"
+            emit true true true true true "fail-open: empty or unavailable diff"
             exit 0
           fi
 
@@ -144,6 +146,7 @@ jobs:
           ui=false
           dsh=false
           brand=false
+          desktop=false
 
           while IFS= read -r path; do
             [ -n "$path" ] || continue
@@ -152,7 +155,7 @@ jobs:
               .github/workflows/* | \
               scripts/ci-setup.sh | scripts/version.sh | scripts/build-portable.sh | \
               Cargo.toml | Cargo.lock | rust-toolchain.toml | .cargo/*)
-                rust=true; ui=true; dsh=true; brand=true
+                rust=true; ui=true; dsh=true; brand=true; desktop=true
                 ;;
               # Brand copy: docs/brand/ is also consumed by packages/arca-ui build and tests.
               docs/brand/*)
@@ -182,18 +185,22 @@ jobs:
               docs/OWNERSHIP.md | docs/OPERATING.md | docs/QUICKSTART.md | README.md | CHANGELOG.md)
                 rust=true
                 ;;
+              # Arca Desktop is a standalone package (its own workspace and lock file) that no other suite builds.
+              desktop/arca-desktop/*)
+                desktop=true
+                ;;
               # Explicitly inert paths verified not read by any Rust, UI, dsh, or brand check.
               docs/* | images/firecracker/* | images/github-runner/* | assets/* | \
               LICENSE | NOTICE | AGENTS.md | .gitignore)
                 ;;
               # Any unknown or new root path fails open to all suites.
               *)
-                rust=true; ui=true; dsh=true; brand=true
+                rust=true; ui=true; dsh=true; brand=true; desktop=true
                 ;;
             esac
           done <<<"$changed"
 
-          emit "$rust" "$ui" "$dsh" "$brand" "pull_request path-gating"
+          emit "$rust" "$ui" "$dsh" "$brand" "$desktop" "pull_request path-gating"
 
   fmt:
     name: cargo fmt
@@ -392,6 +399,29 @@ jobs:
       - name: npm test
         run: npm test
 
+  # desktop/arca-desktop: its own workspace, so the root jobs never build it. On Linux this covers the app list, search
+  # and launcher state; the macOS window shell is checked on a Mac (see its README).
+  desktop:
+    name: arca-desktop
+    needs: runners
+    if: needs.runners.outputs.desktop == 'true'
+    runs-on: ${{ fromJSON(needs.runners.outputs.standard) }}
+    timeout-minutes: 10
+    env:
+      CI_SLOT_CPUS: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: scripts/ci-setup.sh build
+      - name: fmt, clippy and test
+        working-directory: desktop/arca-desktop
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
   # The aarch64 release binary, built as the release builds it and checked, and published nowhere: a build that cannot
   # work on the arm64 runner shows here, on the pull request, and not as a release that stops. It runs on GitHub's own
   # arm64 runner, never on our pool (which is x64), whoever caused the event.
@@ -429,7 +459,7 @@ jobs:
   # upstream job failed or was cancelled (or if `runners` did not succeed).
   ci-result:
     name: ci result
-    needs: [runners, fmt, brand, clippy, test, ui, arca-dsh, portable-aarch64]
+    needs: [runners, fmt, brand, clippy, test, ui, arca-dsh, desktop, portable-aarch64]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -441,6 +471,7 @@ jobs:
       RESULT_TEST: ${{ needs.test.result }}
       RESULT_UI: ${{ needs.ui.result }}
       RESULT_DSH: ${{ needs.arca-dsh.result }}
+      RESULT_DESKTOP: ${{ needs.desktop.result }}
       RESULT_AARCH64: ${{ needs.portable-aarch64.result }}
     steps:
       - name: Summarize and gate
@@ -455,6 +486,7 @@ jobs:
             "test:$RESULT_TEST" \
             "ui:$RESULT_UI" \
             "arca-dsh:$RESULT_DSH" \
+            "desktop:$RESULT_DESKTOP" \
             "portable-aarch64:$RESULT_AARCH64"
           do
             name=${pair%%:*}
