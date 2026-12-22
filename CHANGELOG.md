@@ -4,12 +4,16 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
-- Repeating a large copy with `arca import apply` no longer needs `--max-silence 600`. Reading on the source now counts as moving
-  data, also when the source compares files for hours and sends nothing. A source that hangs is still stopped after 60 minutes.
-- When Arca is stopped during an import, all processes of that copy end with it. If one is still there, the next apply says that
-  an earlier copy is still ending and when to run it again.
+- Repeating a large copy with `arca import apply` no longer needs `--max-silence 600`, which 0.152.0 told you to add. Reading on
+  the source now counts as moving data, also when the source compares files for hours and sends nothing. A source that hangs is
+  still stopped after 60 minutes.
+- When Arca ends during an import, all processes of that copy on this machine end at once. rsync on the source ends within about
+  10 seconds after the SSH server there sees that the connection is gone. Before, it read on until it had something to send. If
+  a process here is still there, the next apply says that an earlier copy is still ending and when to run it again.
 - A repeated copy no longer joins two equal files that were one hard-linked file in the first attempt.
 - Install the new `arca-import-ssh-linux` and its manifest with this release.
+
+## 0.152.0 (2026-12-22)
 
 - **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
   been stopped halfway could deliver its days-old copy as the last one, with a new plan and without an error. After a dry run
@@ -33,6 +37,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - Install the new `arca`, the new plugin and its manifest, and make a new plan. Make it while everything on the source still
   runs: Docker unmounts a volume that has its own disk when it stops, and Arca does not see the disk then.
   [Import a Linux VM](docs/IMPORT-PLUGINS.md) has the steps.
+
+- fix(import): copy Docker machines over SSH, and never deliver an old copy (#615)
 
 ## 0.151.0 (2026-12-22)
 
