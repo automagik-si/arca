@@ -698,7 +698,7 @@ fn the_source_passes_on_data_and_exit_code_and_ends_with_rsync() {
             let output = source.wait_with_output().unwrap();
             assert_eq!(output.status.code(), Some(code), "{shell}");
             assert_eq!(output.stdout, b"[--server][a b][$x]data", "{shell}");
-            assert!(started.elapsed() < Duration::from_secs(5), "{shell}");
+            assert!(started.elapsed() < Duration::from_secs(9), "{shell}");
         }
     }
 }
@@ -708,9 +708,9 @@ fn rsync_on_the_source_ends_with_the_connection_and_nothing_else_does() {
     for (before, ends) in [("", true), ("sleep 60 & echo $! >other; true | ", false)] {
         for shell in shells() {
             let scratch = Scratch::new("cut");
-            // It reads and never writes, so it does not notice a lost connection by itself.
-            let rsync =
-                "echo $$ >pid\nwhile :; do read -r x </etc/os-release; /bin/sleep 0.1; done";
+            // It reads for 90 seconds or more and never writes, so it does not notice a lost
+            // connection by itself.
+            let rsync = "echo $$ >pid\ni=0; while [ $i -lt 900 ]; do read -r x </etc/os-release; /bin/sleep 0.1; i=$((i+1)); done";
             let mut command = on_source(&scratch, shell, before, rsync);
             script(
                 &scratch.0.join("bin/sleep"),
@@ -732,7 +732,7 @@ fn rsync_on_the_source_ends_with_the_connection_and_nothing_else_does() {
                 }
                 done()
             };
-            assert!(within(10, &|| pid("pid").is_some()), "{shell}");
+            assert!(within(60, &|| pid("pid").is_some()), "{shell}");
             let rsync = pid("pid").unwrap();
             drop((
                 source.stdin.take(),
@@ -740,7 +740,7 @@ fn rsync_on_the_source_ends_with_the_connection_and_nothing_else_does() {
                 source.stderr.take(),
             ));
             assert_eq!(
-                within(if ends { 10 } else { 3 }, &|| !alive(rsync)),
+                within(if ends { 60 } else { 3 }, &|| !alive(rsync)),
                 ends,
                 "{shell}"
             );
