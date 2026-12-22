@@ -1,6 +1,8 @@
 //! `arca-git`: see `docs/GIT.md`.
 
-use arca_git::land::Lander;
+use arca_git::config::{Base, RepoConfig};
+use arca_git::land::{Lander, Update};
+use arca_git::wire::Outcome;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,9 +11,13 @@ use std::sync::Arc;
 const USAGE: &str = "\
 usage: arca-git [--root <dir>] <command>
   init <repo> --from <path or URL> [--branch dev]   import a repository
+       [--follow]                                   and get its updates from now on
   token <repo> --out <file>                         make the token that may submit changes, replacing the one before
   serve [--listen 127.0.0.1:7790]                   accept changes (alex-serve land)
-  approve <repo> <id>                               let a change to protected paths land; needs a terminal
+  update <repo>                                     get what is new in the base, test it, and offer it
+  waiting <repo>                                    list the changes that wait for a person
+  approve <repo> <id>                               let a waiting change land; needs a terminal
+  refuse <repo> <id>                                do not let it land, and do not offer it again
   verify <repo> [--json]                            check every landing's receipt and list them
 The root is $ARCA_GIT_ROOT, or ~/.local/state/arca-git.";
 
@@ -53,11 +59,35 @@ fn run(mut args: Vec<String>) -> Run {
         .position(|a| a == "--json")
         .map(|at| args.remove(at))
         .is_some();
+    let follow = args
+        .iter()
+        .position(|a| a == "--follow")
+        .map(|at| args.remove(at))
+        .is_some();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["init", repo] => {
             let from = from.ok_or("init needs --from")?;
             let config = lander.init(repo, &from, branch.as_deref().unwrap_or("dev"))?;
-            println!("{} at {}", lander.repo_dir(repo).display(), config.imported);
+            if follow {
+                let base = Base {
+                    url: from,
+                    branch: config.branch.clone(),
+                };
+                let imported = config.imported.clone();
+                lander.save_config(
+                    repo,
+                    &RepoConfig {
+                        base: Some(base),
+                        ..config
+                    },
+                )?;
+                println!(
+                    "{} at {imported}, with updates",
+                    lander.repo_dir(repo).display()
+                );
+            } else {
+                println!("{} at {}", lander.repo_dir(repo).display(), config.imported);
+            }
         }
         ["token", repo] => {
             let out = out.ok_or("token needs --out")?;
@@ -67,6 +97,13 @@ fn run(mut args: Vec<String>) -> Run {
             )?;
         }
         ["serve"] => serve(lander, listen.as_deref().unwrap_or("127.0.0.1:7790"))?,
+        ["update", repo] => report(&lander, repo, &lander.update(repo)?)?,
+        ["waiting", repo] => {
+            for request in lander.waiting(repo)? {
+                println!("{}\n{}\n", request.patch_sha256, visible(&request.subject));
+            }
+        }
+        ["refuse", repo, id] => lander.refuse(repo, id)?,
         ["approve", repo, id] => approve(&lander, repo, id)?,
         ["verify", repo] => {
             let landings = lander.verify(repo)?;
@@ -118,11 +155,13 @@ fn approve(lander: &Lander, repo: &str, id: &str) -> Run {
         return Err("approving needs a person at a terminal".into());
     }
     println!("{}", visible(&String::from_utf8_lossy(&diff)));
-    println!(
-        "\n{}\nchanges what decides about later changes: {}",
-        visible(&request.subject),
-        visible(&request.protected.join(", "))
-    );
+    println!("\n{}", visible(&request.subject));
+    if !request.protected.is_empty() {
+        println!(
+            "changes what decides about later changes: {}",
+            visible(&request.protected.join(", "))
+        );
+    }
     print!("Type `approve` to let exactly this patch land: ");
     std::io::stdout().flush()?;
     let mut line = String::new();
@@ -131,11 +170,70 @@ fn approve(lander: &Lander, repo: &str, id: &str) -> Run {
         return Err("not approved".into());
     }
     lander.approve(repo, id)?;
+    if let Some(commit) = &request.offers {
+        return report(lander, repo, &lander.offer(repo, commit)?);
+    }
     println!(
         "Approved. Submit the change again with the change id {}.",
         request.change_id
     );
     Ok(())
+}
+
+/// Says what became of an update, and copies it if it landed.
+fn report(lander: &Lander, repo: &str, update: &Update) -> Run {
+    match update {
+        Update::Nothing => println!("{repo} already has everything the base has"),
+        Update::Refused => {
+            println!("{repo}: the base has nothing newer than the update you refused")
+        }
+        Update::Offered(Outcome::Landed { commit_sha, .. }) => {
+            println!("{repo}: the update landed as {commit_sha}");
+            for problem in lander.follow_up(repo)? {
+                println!("problem: {}", visible(&problem));
+            }
+        }
+        Update::Offered(Outcome::PendingApproval { approval_id }) => println!(
+            "{repo}: an update passed your checks and waits for you\n  arca-git approve {repo} {approval_id}\n  arca-git refuse {repo} {approval_id}"
+        ),
+        Update::Offered(Outcome::GateFailed { checks, summary }) => {
+            println!(
+                "{repo}: the update does not work here: {}",
+                visible(summary)
+            );
+            for check in checks.iter().filter(|c| !c.passed) {
+                println!(
+                    "  {}: {}",
+                    check.name,
+                    visible(check.summary.as_deref().unwrap_or(""))
+                );
+            }
+            println!("{BY_HAND}");
+        }
+        Update::Offered(Outcome::Conflict { conflicts, .. }) => {
+            println!("{repo}: the update and your own changes touch the same lines:");
+            for conflict in conflicts {
+                println!("  {}", visible(&conflict.path));
+            }
+            println!("{BY_HAND}");
+        }
+    }
+    Ok(())
+}
+
+const BY_HAND: &str = "Nothing changed. To take it anyway, in a clone: fetch and merge refs/base/branch from the Lander's repository, fix it, commit, and land that.";
+
+/// Once a day, looks for updates of every repository that has a base.
+fn look_for_updates(lander: &Lander) {
+    loop {
+        for repo in lander.following() {
+            let done = lander.update(&repo).map_err(Into::into);
+            if let Err(e) = done.and_then(|update| report(lander, &repo, &update)) {
+                eprintln!("{repo}: no update: {e}");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(24 * 60 * 60));
+    }
 }
 
 fn serve(lander: Lander, listen: &str) -> Run {
@@ -146,6 +244,9 @@ fn serve(lander: Lander, listen: &str) -> Run {
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         println!("listening on http://{}", listener.local_addr()?);
+        let lander = Arc::new(lander);
+        let updates = lander.clone();
+        std::thread::spawn(move || look_for_updates(&updates));
         // A landing in progress is finished before the process ends.
         let stop = async {
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -154,7 +255,7 @@ fn serve(lander: Lander, listen: &str) -> Run {
                 _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => {}
             }
         };
-        axum::serve(listener, arca_git::serve::router(Arc::new(lander))).with_graceful_shutdown(stop).await
+        axum::serve(listener, arca_git::serve::router(lander)).with_graceful_shutdown(stop).await
     })?;
     Ok(())
 }

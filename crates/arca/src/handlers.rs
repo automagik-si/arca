@@ -639,6 +639,7 @@ impl<S: TickStore, R: IncusRead> Ticker<S, R> {
         }
         // A node without pools has a known, empty list: the rule is never unknown there.
         inputs.runner_signin = Some(crate::runners::alert_input(self.runners.as_ref(), now_ms));
+        inputs.runner_queue = Some(crate::runners::queue_input(self.runners.as_ref(), now_ms));
         if let Some(dir) = &self.kernel_update {
             inputs.kernel_update = Some(crate::self_update::alert_input(dir, now_ms));
         }

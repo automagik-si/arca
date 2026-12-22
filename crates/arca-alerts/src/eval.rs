@@ -25,7 +25,7 @@ pub const PROBE_MAX_AGE_MS: u64 = 90_000;
 pub const OSD_MAX_AGE_MS: u64 = 900_000;
 /// The newest the root part's status file may be, in milliseconds: three of its minute rereads.
 pub const HOST_NETWORK_MAX_AGE_MS: u64 = 180_000;
-/// The runner pools' sign-in board may be this old, in milliseconds, before it is unknown.
+/// The runner pools' boards, of sign-ins and of waiting classes, may be this old, in milliseconds, before they are unknown.
 pub const RUNNER_SIGNIN_MAX_AGE_MS: u64 = 15_000;
 /// The kernel updater's record may be this old, in milliseconds, before it is unknown. The tick reads the record each
 /// time, so a reading is as old as the tick.
@@ -52,10 +52,11 @@ pub enum RuleId {
     HostNetwork,
     RunnerSignIn,
     KernelUpdateFailed,
+    RunnerQueue,
 }
 
 impl RuleId {
-    pub const ALL: [RuleId; 13] = [
+    pub const ALL: [RuleId; 14] = [
         Self::DiskPoolFull,
         Self::MemPsiHigh,
         Self::CpuHot,
@@ -69,6 +70,7 @@ impl RuleId {
         Self::HostNetwork,
         Self::RunnerSignIn,
         Self::KernelUpdateFailed,
+        Self::RunnerQueue,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -86,6 +88,7 @@ impl RuleId {
             Self::HostNetwork => "host-network-drift",
             Self::RunnerSignIn => "runner-signin",
             Self::KernelUpdateFailed => "kernel-update-failed",
+            Self::RunnerQueue => "runner-queue",
         }
     }
 
@@ -142,7 +145,7 @@ impl Rule {
 pub struct Rules(pub Vec<Rule>);
 
 impl Default for Rules {
-    /// The thirteen defaults. Disk is percent used, `mem-psi-high` the memory `some` avg10, `cpu-hot` °C. The yes-or-no rules
+    /// The fourteen defaults. Disk is percent used, `mem-psi-high` the memory `some` avg10, `cpu-hot` °C. The yes-or-no rules
     /// read 1 when bad, `drift` a count, and `crash-loop` the starts of the last 10 minutes.
     fn default() -> Rules {
         use RuleId as R;
@@ -185,6 +188,17 @@ impl Default for Rules {
             // The kernel's own update failed: a release that did not verify, or one that did not come back healthy and was
             // rolled back. It clears when a later run ends up to date or updated.
             Rule::default_of(R::KernelUpdateFailed, 0.0, 0.0, Warning),
+            // A size class whose jobs have waited for a runner, with the limit that holds them. The pool's board has
+            // already waited five minutes, so three ticks are enough.
+            Rule {
+                id: R::RunnerQueue,
+                enabled: true,
+                threshold: 0.0,
+                for_s: 15,
+                clear_for_s: 120,
+                clear_margin: 0.0,
+                severity: Warning,
+            },
         ])
     }
 }
@@ -232,6 +246,8 @@ pub struct Inputs {
     pub runner_signin: Option<Timed<Vec<RunnerSignInUse>>>,
     /// Whether the kernel updater's last run on this node failed. A node the updater never ran on reads `false`.
     pub kernel_update: Option<Timed<KernelUpdateUse>>,
+    /// The runner classes whose jobs have waited too long, one row each. A node with no pools has a known, empty list.
+    pub runner_queue: Option<Timed<Vec<RunnerQueueUse>>>,
     /// The rules whose reading this node can never provide, such as PSI and CPU temperature on a remote metrics source.
     /// A firing alert of one resolves with `no data` after its clear window; a transient outage never does.
     pub unavailable: BTreeSet<RuleId>,
@@ -312,6 +328,14 @@ pub struct HostNetworkItem {
 pub struct RunnerSignInUse {
     pub pool: String,
     pub reason: Option<String>,
+}
+
+/// One size class whose jobs have waited too long, and the limit that holds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerQueueUse {
+    pub pool: String,
+    pub class: String,
+    pub limit: String,
 }
 
 /// The kernel updater's last result on this node: `failed` when it ended failed or rolled back, with the release it tried.
@@ -653,6 +677,26 @@ fn source_of(id: RuleId, inputs: &Inputs, now: u64) -> Source {
             KERNEL_UPDATE_MAX_AGE_MS,
             now,
             |update| single(Some(bad_as(update.failed))),
+        ),
+        RuleId::RunnerQueue => read(
+            &inputs.runner_queue,
+            RUNNER_SIGNIN_MAX_AGE_MS,
+            now,
+            |classes| {
+                classes
+                    .iter()
+                    .map(|wait| {
+                        (
+                            labels_of([
+                                ("pool", wait.pool.as_str()),
+                                ("class", wait.class.as_str()),
+                                ("limit", wait.limit.as_str()),
+                            ]),
+                            Some(1.0),
+                        )
+                    })
+                    .collect()
+            },
         ),
         RuleId::GpuGone => read(&inputs.gpus_gone, SAMPLE_MAX_AGE_MS, now, |gone| {
             gone.iter()
