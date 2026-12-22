@@ -4,6 +4,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.149.0 (2026-12-22)
+
 - **Check your Firecracker image folder before you install this release's `arca-fc-helper`.** Arca's own update leaves the
   installed helper in place. The new one takes a kernel, a root file or a scratch disk template only when it is root's and
   nobody else may write it. The same goes for every folder on the way to it. Runner jobs, workspaces, imported VMs and apps do
@@ -26,6 +28,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   the new `arca`, which shows that error. Make a new plan: one from the old plugin does not work with the new one.
 - Stop Docker and the other services on the source before the final copy. The plugin does not, and a database that is still
   writing can arrive damaged. [Import a Linux VM](docs/IMPORT-PLUGINS.md) has the commands.
+
+- fix(fc-helper): take kernels, root files and scratch disks only from root's files (#613)
 
 ## 0.148.0 (2026-12-19)
 
