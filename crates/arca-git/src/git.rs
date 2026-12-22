@@ -36,6 +36,10 @@ impl Git {
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ("GIT_ATTR_NOSYSTEM", "1"),
             ("GIT_TERMINAL_PROMPT", "0"),
+            (
+                "GIT_SSH_COMMAND",
+                "ssh -o BatchMode=yes -o ConnectTimeout=20",
+            ),
             ("GIT_NO_REPLACE_OBJECTS", "1"),
             ("GIT_NO_LAZY_FETCH", "1"),
             ("GIT_GRAFT_FILE", "/dev/null"),
@@ -101,6 +105,19 @@ impl Git {
             .output(&["merge-base", "--is-ancestor", old, new])?
             .status
             .success())
+    }
+
+    /// The newest commit both hold, if any.
+    pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
+        let out = self.output(&["merge-base", a, b])?;
+        match out.status.code() {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+            Some(1) => Ok(None),
+            _ => internal(format!(
+                "git merge-base failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        }
     }
 
     /// Runs `args` with `input` on stdin.

@@ -1,7 +1,7 @@
 //! What the Lander promises, on real repositories with the real git and the real sandbox.
 
 use arca_git::git::Git;
-use arca_git::land::{LEDGER, Lander};
+use arca_git::land::{LEDGER, Lander, Update};
 use arca_git::wire::{ConflictKind, Metadata, Outcome, SCHEMA, parse_request};
 use arca_git::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -827,6 +827,325 @@ fn repositories_made_at_once_share_one_key() {
             arca_git::receipt::load_public(&file("lander.pub")).unwrap()
         );
     }
+}
+
+/// A world whose repository is a copy of `base`, with updates.
+fn copy_of_base(name: &str) -> Option<(World, Git)> {
+    let w = world(name, POLICY)?;
+    let base = Git::init(&w.dir.join("base"), &["--initial-branch=dev"]).unwrap();
+    for (key, value) in [("user.name", "Bea"), ("user.email", "bea@example.org")] {
+        base.run(&["config", key, value]).unwrap();
+    }
+    let from = w.dir.join("agent").to_str().unwrap().to_owned();
+    base.run(&["pull", "-q", &from, "dev"]).unwrap();
+    let mut config = w.lander.config("app").unwrap();
+    config.base = Some(arca_git::config::Base {
+        url: base.dir.to_str().unwrap().into(),
+        branch: "dev".into(),
+    });
+    w.lander.save_config("app", &config).unwrap();
+    Some((w, base))
+}
+
+fn improve(base: &Git, path: &str, text: &str, message: &str) -> String {
+    fs::write(base.dir.join(path), text).unwrap();
+    base.run(&["add", "-A"]).unwrap();
+    base.run(&["commit", "-q", "-m", message]).unwrap();
+    base.line(&["rev-parse", "HEAD"]).unwrap()
+}
+
+#[track_caller]
+fn waits(update: Result<Update>) -> String {
+    match update {
+        Ok(Update::Offered(Outcome::PendingApproval { approval_id })) => approval_id,
+        other => panic!("does not wait for a person: {other:?}"),
+    }
+}
+
+#[track_caller]
+fn accept(w: &World, id: &str) -> String {
+    let (request, _) = w.lander.request("app", id).unwrap();
+    w.lander.approve("app", id).unwrap();
+    match w.lander.offer("app", &request.offers.unwrap()) {
+        Ok(Update::Offered(outcome)) => landed(Ok(outcome)).0,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_update_waits_for_a_person_and_the_next_brings_only_what_is_new() {
+    let Some((w, base)) = copy_of_base("update") else {
+        return;
+    };
+    assert_eq!(w.lander.following(), ["app"]);
+    assert_eq!(w.lander.update("app").unwrap(), Update::Nothing);
+    w.commit(&[("b", "mine\n")], "My own b");
+    landed(w.land("c1"));
+    let mine = w.tip();
+
+    let first = improve(&base, "a", "better\n", "Better a");
+    let id = waits(w.lander.update("app"));
+    assert_eq!(w.tip(), mine, "nothing lands without a person");
+    assert_eq!(waits(w.lander.update("app")), id);
+    let waiting = w.lander.waiting("app").unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].protected.is_empty());
+    assert_eq!(
+        waiting[0].subject,
+        format!(
+            "Update from the base, {}\n\nChanges:\n- Better a",
+            &first[..12]
+        )
+    );
+    let landed = accept(&w, &id);
+    assert_eq!((w.show("a"), w.show("b")), ("better".into(), "mine".into()));
+    let parents = w
+        .main()
+        .line(&["log", "-1", "--format=%P", &landed])
+        .unwrap();
+    assert_eq!(parents, format!("{mine} {first}"));
+    assert_eq!(
+        w.lander.verify("app").unwrap()[0].receipt.update,
+        Some(first)
+    );
+    assert_eq!(w.lander.update("app").unwrap(), Update::Nothing);
+    assert!(w.lander.waiting("app").unwrap().is_empty());
+
+    // The same line again: without the second parent this would conflict with the first update.
+    w.fresh();
+    w.commit(&[("b", "mine again\n")], "More of my own");
+    let Ok(Outcome::Landed { .. }) = w.land("c2") else {
+        panic!("an ordinary change needs no person")
+    };
+    improve(&base, "a", "best\n", "Best a");
+    let id = waits(w.lander.update("app"));
+    let (request, diff) = w.lander.request("app", &id).unwrap();
+    assert!(
+        request.subject.ends_with("Changes:\n- Best a"),
+        "{}",
+        request.subject
+    );
+    assert!(String::from_utf8_lossy(&diff).contains("-better\n+best"));
+    accept(&w, &id);
+    assert_eq!(
+        (w.show("a"), w.show("b")),
+        ("best".into(), "mine again".into())
+    );
+    assert_eq!(w.lander.verify("app").unwrap().len(), 4);
+}
+
+#[test]
+fn a_refused_update_is_not_offered_again() {
+    let Some((w, base)) = copy_of_base("refuse") else {
+        return;
+    };
+    let start = w.tip();
+    let first = improve(&base, "a", "two\n", "Two");
+    let id = waits(w.lander.update("app"));
+    w.lander.refuse("app", &id).unwrap();
+    assert_eq!(w.lander.update("app").unwrap(), Update::Refused);
+    assert!(w.lander.waiting("app").unwrap().is_empty());
+    // Nor does it get in as somebody's change.
+    w.agent()
+        .run(&["fetch", "-q", base.dir.to_str().unwrap(), "dev"])
+        .unwrap();
+    w.agent().run(&["reset", "-q", "--hard", &first]).unwrap();
+    assert_eq!(refused(w.land("sneak")).0, 403);
+
+    // A newer one is another question, and holds the refused one too.
+    improve(&base, "b", "two\n", "Two b");
+    let second = waits(w.lander.update("app"));
+    improve(&base, "b", "three\n", "Three b");
+    let third = waits(w.lander.update("app"));
+    assert_ne!(second, third);
+    let waiting = w.lander.waiting("app").unwrap();
+    assert_eq!(waiting.len(), 1, "the newest stands for the older one");
+    assert!(waiting[0].subject.ends_with("- Two\n- Two b\n- Three b"));
+    assert_eq!(w.tip(), start);
+    // Changing one's mind.
+    w.lander.refuse("app", &third).unwrap();
+    accept(&w, &third);
+    assert_eq!((w.show("a"), w.show("b")), ("two".into(), "three".into()));
+}
+
+#[test]
+fn an_update_goes_through_the_copys_own_checks() {
+    let Some((w, base)) = copy_of_base("checks") else {
+        return;
+    };
+    let start = w.tip();
+    fs::write(
+        base.dir.join(".arca/land.json"),
+        r#"{"checks":[{"name":"nothing","run":"true"}]}"#,
+    )
+    .unwrap();
+    improve(&base, "a", "bad\n", "Loosen and break");
+    for _ in 0..2 {
+        match w.lander.update("app").unwrap() {
+            Update::Offered(outcome) => assert_eq!(failed(Ok(outcome))[0], ("words".into(), false)),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(w.tip(), start);
+    assert!(w.lander.waiting("app").unwrap().is_empty());
+}
+
+/// The base's newest commit, submitted by hand as if it were an ordinary change.
+fn submit_by_hand(w: &World, base: &Git, id: &str) -> Result<Outcome> {
+    let from = base.dir.to_str().unwrap();
+    w.agent().run(&["fetch", "-q", from, "dev"]).unwrap();
+    w.agent()
+        .run(&["reset", "-q", "--hard", "FETCH_HEAD"])
+        .unwrap();
+    w.land(id)
+}
+
+#[test]
+fn a_newer_commit_of_the_base_cannot_pass_for_an_ordinary_change() {
+    let Some((w, base)) = copy_of_base("byhand") else {
+        return;
+    };
+    let pending = |outcome| {
+        assert!(
+            matches!(outcome, Ok(Outcome::PendingApproval { .. })),
+            "{outcome:?}"
+        )
+    };
+    // The Lander has never looked at the base.
+    improve(&base, "a", "two\n", "Two");
+    pending(submit_by_hand(&w, &base, "h1"));
+    // It has looked, and the base moved on since.
+    let id = waits(w.lander.update("app"));
+    accept(&w, &id);
+    improve(&base, "a", "three\n", "Three");
+    pending(submit_by_hand(&w, &base, "h2"));
+
+    accept(&w, &waits(w.lander.update("app")));
+
+    // It holds all it knew of the base, which moved on once more and now does not answer. Own changes still land.
+    improve(&base, "a", "four\n", "Four");
+    let mut config = w.lander.config("app").unwrap();
+    config.base.as_mut().unwrap().url = "/nowhere/at/all".into();
+    w.lander.save_config("app", &config).unwrap();
+    pending(submit_by_hand(&w, &base, "h3"));
+    w.fresh();
+    w.commit(&[("b", "mine\n")], "My own");
+    landed(w.land("own"));
+    assert_eq!((w.show("a"), w.show("b")), ("three".into(), "mine".into()));
+}
+
+#[test]
+fn the_same_update_can_be_asked_for_twice_at_once() {
+    let Some((w, base)) = copy_of_base("twice") else {
+        return;
+    };
+    improve(&base, "a", "two\n", "Two");
+    let ids: Vec<String> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..6)
+            .map(|_| s.spawn(|| waits(w.lander.update("app"))))
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(ids.iter().all(|id| *id == ids[0]));
+    assert_eq!(w.lander.waiting("app").unwrap().len(), 1);
+}
+
+#[test]
+fn an_update_that_failed_is_tried_again_when_asked() {
+    let Some((w, base)) = copy_of_base("again") else {
+        return;
+    };
+    let flag = w.dir.join("flag");
+    fs::create_dir_all(&flag).unwrap();
+    let mut config = w.lander.config("app").unwrap();
+    config.expose = vec![flag.clone()];
+    w.lander.save_config("app", &config).unwrap();
+    let run = format!("test -e {}/up", flag.display());
+    let policy = serde_json::json!({ "checks": [{ "name": "luck", "run": run }] }).to_string();
+    fs::write(flag.join("up"), "").unwrap();
+    w.commit(
+        &[(".arca/land.json", &policy)],
+        "A check that depends on luck",
+    );
+    let Ok(Outcome::PendingApproval { approval_id }) = w.land("p") else {
+        panic!()
+    };
+    w.lander.approve("app", &approval_id).unwrap();
+    landed(w.land("p"));
+
+    improve(&base, "a", "two\n", "Two");
+    fs::remove_file(flag.join("up")).unwrap();
+    match w.lander.update("app").unwrap() {
+        Update::Offered(outcome) => assert_eq!(failed(Ok(outcome)), [("luck".into(), false)]),
+        other => panic!("{other:?}"),
+    }
+    fs::write(flag.join("up"), "").unwrap();
+    waits(w.lander.update("app"));
+}
+
+#[test]
+fn a_conflict_with_the_base_is_solved_once() {
+    let Some((w, base)) = copy_of_base("solve") else {
+        return;
+    };
+    w.commit(&[("a", "mine\n")], "My a");
+    landed(w.land("c1"));
+    let theirs = improve(&base, "a", "theirs\n", "Their a");
+    match w.lander.update("app").unwrap() {
+        Update::Offered(Outcome::Conflict { conflicts, .. }) => assert_eq!(conflicts[0].path, "a"),
+        other => panic!("{other:?}"),
+    }
+    w.fresh();
+    let git = w.agent();
+    git.run(&["fetch", "-q", "arca", "refs/base/branch"])
+        .unwrap();
+    git.run(&["merge", "-q", "-s", "ours", "-m", "Keep my a", "FETCH_HEAD"])
+        .unwrap();
+    let Ok(Outcome::PendingApproval { approval_id }) = w.land("solved") else {
+        panic!("what comes from the base waits for a person")
+    };
+    assert_eq!(
+        w.lander.request("app", &approval_id).unwrap().0.offers,
+        None
+    );
+    w.lander.approve("app", &approval_id).unwrap();
+    landed(w.land("solved"));
+    assert_eq!(w.show("a"), "mine");
+    assert_eq!(
+        w.lander.verify("app").unwrap()[0].receipt.update,
+        Some(theirs)
+    );
+    assert_eq!(w.lander.update("app").unwrap(), Update::Nothing);
+    improve(&base, "b", "more\n", "More b");
+    accept(&w, &waits(w.lander.update("app")));
+    assert_eq!((w.show("a"), w.show("b")), ("mine".into(), "more".into()));
+}
+
+#[test]
+fn updates_need_a_base_with_the_same_history() {
+    let Some(w) = world("nobase", POLICY) else {
+        return;
+    };
+    assert!(w.lander.following().is_empty());
+    assert!(matches!(
+        w.lander.update("app"),
+        Err(Error::Refused(400, _))
+    ));
+    let other = Git::init(&w.dir.join("other"), &["--initial-branch=dev"]).unwrap();
+    for (key, value) in [("user.name", "Bea"), ("user.email", "bea@example.org")] {
+        other.run(&["config", key, value]).unwrap();
+    }
+    improve(&other, "x", "x", "Another world");
+    let mut config = w.lander.config("app").unwrap();
+    config.base = Some(arca_git::config::Base {
+        url: other.dir.to_str().unwrap().into(),
+        branch: "dev".into(),
+    });
+    w.lander.save_config("app", &config).unwrap();
+    assert!(matches!(
+        w.lander.update("app"),
+        Err(Error::Refused(409, _))
+    ));
 }
 
 fn request(meta: &Metadata, bundle: &[u8]) -> Vec<u8> {

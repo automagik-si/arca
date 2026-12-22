@@ -712,6 +712,12 @@ sign-in failures: they keep the last state. `alerts_list` names the pool, never 
 (`bad-credentials`, `app-not-installed`, `forbidden`, `no-credential`) is in the kernel's log line for the pool; the
 pool's status verb, a next slice, will show it.
 
+The same board carries the classes whose jobs wait. The rule `runner-queue` (warning) fires for a class whose jobs have
+waited more than five minutes, with the labels `pool`, `class` and `limit`, and resolves when no job of the class waits.
+The `limit` is frozen once the five minutes pass, because an alert whose label changed would be a new alert that starts
+its timer again. What each limit means is in [`OPERATING.md`](OPERATING.md), "Reading a pool". A node without pools has
+an empty board, so the rule is quiet there, never unknown.
+
 ## What is recorded per job
 
 One line per machine in `<state>/runners/<pool>/jobs.jsonl`: runner name, class, repository, workflow reference, run

@@ -11,10 +11,16 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   must keep managing. Restart a guest once before its first move: only then its clock follows and its pause is short.
 - `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
   asks the target for its signed record. Settle any open move with the old release before you update.
+
+## 0.154.0 (2026-12-22)
+
 - **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
   `alex-serve land`, merges it, runs the repository's checks on the merged result in a sealed box, and moves the branch with a
   signed receipt. A change to the checks themselves waits for a person. A hosting site can stay as a copy. It is not in the
-  release files yet: build it from source. [What it does and does not protect against](docs/GIT.md).
+  release files yet: build it from source. A copy of somebody's repository can follow it: each update is merged,
+  tested with your own checks, and waits for your yes. [What it does and does not protect against](docs/GIT.md).
+
+- feat(git): add arca-git, which lands changes on a branch kept on your own machine (#625)
 
 ## 0.153.0 (2026-12-22)
 
