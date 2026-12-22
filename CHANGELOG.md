@@ -4,6 +4,14 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **`service_status` and `service_list` say why a GPU service did not start, or that its removal did not finish**, as
+  `stoppedBecause`. Before, both looked like a service that somebody had stopped. The reason has the exit code or signal, and
+  not what the program wrote: that is in `service_logs`. The answers of a create, a start and a restart no longer have the
+  program's last lines either.
+- `arca call action_approve` waits ten minutes instead of one. When a wait runs out, `arca call` says whether the node got the
+  call and may still be working on it, or nothing was started.
+- The guide has the set-up steps of GPU services for a Linux machine with a shell, and what has run on a real card.
+
 ## 0.157.0 (2026-12-22)
 
 - **A release now has the root helper of Firecracker microVMs**, `arca-fc-helper-<version>-linux-x86_64`, with its checksum in
