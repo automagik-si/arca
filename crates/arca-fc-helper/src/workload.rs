@@ -13,7 +13,7 @@ use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, flock, open, openat, sta
 
 use crate::{
     FileLock, JAIL_USERS, Settings, WORKSPACE_USERS, chown, clone_file, file_ok, jail_uid,
-    lock_jail, start_lock,
+    lock_jail, shipped, start_lock,
 };
 
 pub const WORKLOAD_DATA_DISK: &str = "workload-data.ext4";
@@ -389,7 +389,7 @@ fn data_disk(
 ) -> Result<(), String> {
     match data {
         WorkloadData::Scratch(name) => {
-            let source = settings.images.join(name);
+            let source = shipped(settings, name)?;
             regular(&source)?;
             clone_file(&source, dest, 0o600).map(|_| ())
         }

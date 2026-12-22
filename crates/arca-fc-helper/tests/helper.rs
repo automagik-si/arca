@@ -136,6 +136,33 @@ impl Lab {
     fn store(&self) -> PathBuf {
         self.dir.join("store")
     }
+
+    /// A file as the host's owner puts one in the image folder: nobody else may write it, whatever this test's umask.
+    fn image(&self, name: &str, bytes: &str) -> PathBuf {
+        let path = self.dir.join("images").join(name);
+        fs::write(&path, bytes).expect("image");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).expect("mode");
+        path
+    }
+
+    /// The helper with the lab's own programs only, and `input` to read.
+    fn helper_with(&self, args: &[String], input: &[u8]) -> Output {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        assert!(!rustix::process::geteuid().is_root());
+        let mut helper = Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
+            .env("ARCA_FC_HELPER_SETTINGS", &self.settings)
+            .env("PATH", self.dir.join("bin"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the helper runs");
+        // One that refuses its arguments reads nothing.
+        let _ = helper.stdin.take().expect("stdin").write_all(input);
+        helper.wait_with_output().expect("the helper ends")
+    }
 }
 
 impl Drop for Lab {
@@ -593,8 +620,8 @@ fn prune_deletes_only_the_pools_unlisted_snapshots() {
 #[test]
 fn key_answers_the_key_and_whether_the_store_has_it() {
     let lab = Lab::user();
-    fs::write(lab.dir.join("images/vmlinux"), "kernel").expect("kernel");
-    fs::write(lab.dir.join("images/root.ext4"), "root").expect("root");
+    lab.image("vmlinux", "kernel");
+    lab.image("root.ext4", "root");
     let ask = |boot: &str| {
         let output = lab.helper(&["key", "acme", "vmlinux", "root.ext4", "2", "4096", boot]);
         assert!(output.status.success(), "{output:?}");
@@ -624,7 +651,8 @@ fn class_key_tracks_image_contents_not_mtime() {
 
     let lab = Lab::new();
     let settings = lab.settings();
-    let image = lab.dir.join("images/root.ext4");
+    let image = lab.image("root.ext4", "");
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o644)).unwrap();
     let write_at = |bytes, seconds| {
         fs::write(&image, bytes).unwrap();
         let mtime = UNIX_EPOCH + Duration::from_secs(seconds);
@@ -638,7 +666,7 @@ fn class_key_tracks_image_contents_not_mtime() {
             arca_fc_helper::key_inputs(&settings, "vmlinux", "root.ext4", 2, 4096, BOOT).unwrap();
         key_of(&inputs)
     };
-    fs::write(lab.dir.join("images/vmlinux"), b"kernel").unwrap();
+    lab.image("vmlinux", "kernel");
     write_at(b"image-a", 1_000);
     let original = key();
     let original_metadata = fs::metadata(&image).unwrap();
@@ -665,8 +693,8 @@ fn class_key_tracks_image_contents_not_mtime() {
 #[test]
 fn key_falls_back_when_the_digest_cache_is_unusable() {
     let lab = Lab::user();
-    fs::write(lab.dir.join("images/vmlinux"), b"kernel").unwrap();
-    fs::write(lab.dir.join("images/root.ext4"), b"image").unwrap();
+    lab.image("vmlinux", "kernel");
+    lab.image("root.ext4", "image");
     let key = || {
         let output = lab.helper(&["key", "pool", "vmlinux", "root.ext4", "2", "4096", BOOT]);
         assert!(output.status.success(), "{output:?}");
@@ -695,6 +723,281 @@ fn key_falls_back_when_the_digest_cache_is_unusable() {
     assert_eq!(fs::read(&target).unwrap(), b"target bytes");
 }
 
+const WORKSPACE: &str = "svc_0123456789abcdef0123456789abcdef";
+
+/// Every command that hands a guest a kernel or a root file from the image folder, for these two.
+fn boots(kernel: &str, root: &str) -> Vec<Vec<String>> {
+    let net = r#"{"address":"10.0.0.2","dns":"10.0.0.1","ingress":[],"egress":[]}"#;
+    let ws = WORKSPACE;
+    let digest = "ab".repeat(32);
+    [
+        vec!["key", "acme", kernel, root, "2", "4096", BOOT],
+        vec![
+            "jail-boot",
+            "acme",
+            "acme-0-1",
+            KEY,
+            kernel,
+            root,
+            "10.217.0.0/24",
+            "0",
+            "0",
+        ],
+        vec![
+            "workspace",
+            "snapshot-key",
+            kernel,
+            root,
+            &digest,
+            "2",
+            "4096",
+            "quiet",
+        ],
+        vec!["workspace", "snapshot-boot", KEY, kernel, root],
+        vec!["workspace", "boot", ws, kernel, root, net],
+        vec!["workspace", "boot", ws, kernel, root, net, "local"],
+        vec![
+            "workspace",
+            "boot-device",
+            ws,
+            kernel,
+            root,
+            "/dev/rbd0",
+            net,
+        ],
+        vec!["workspace", "boot-imported", ws, kernel, net, "4096"],
+    ]
+    .map(|words| words.into_iter().map(String::from).collect())
+    .to_vec()
+}
+
+#[test]
+fn an_app_image_is_no_guests_kernel_or_root_file() {
+    let lab = Lab::user();
+    lab.image("vmlinux", "kernel");
+    lab.image("root.ext4", "root");
+    for extension in ["erofs", "squashfs"] {
+        let app = format!("{}.v1.{extension}", "ab".repeat(32));
+        let stored = lab.helper_with(&["publish-workload-image".into(), app.clone()], b"an app");
+        assert!(stored.status.success(), "{stored:?}");
+        assert_eq!(mode(&lab.dir.join("images").join(&app)), 0o444);
+        for args in boots(&app, "root.ext4")
+            .into_iter()
+            .chain(boots("vmlinux", &app))
+        {
+            if !args.contains(&app) {
+                continue;
+            }
+            let why = arca_fc_helper::Command::parse(&args).expect_err(&args.join(" "));
+            assert!(why.contains(&app) && why.contains("app image"), "{why}");
+        }
+        let key = ["key", "acme", &app, "root.ext4", "2", "4096", BOOT];
+        assert_eq!(lab.helper(&key).status.code(), Some(2));
+    }
+    for args in boots("vmlinux-6.18.65", "rootfs-ubuntu24-20261111-370.ext4") {
+        arca_fc_helper::Command::parse(&args).expect("a shipped file's name");
+    }
+}
+
+/// Whether `why` names `path` as one that is not root's alone, and says how to put that right.
+fn says_how_to_fix(why: &str, path: &Path) -> bool {
+    let path = path.display();
+    why.contains(&format!("{path} must be root's"))
+        && why.contains(&format!("sudo chown root:root {path}"))
+        && why.contains(&format!("sudo chmod go-w {path}"))
+}
+
+/// Whether `why` names `folder` as a shared one, such as /tmp, which nobody should close to others.
+fn says_to_move(why: &str, folder: &Path) -> bool {
+    why.contains(&format!("{} is shared with others", folder.display())) && !why.contains("sudo")
+}
+
+/// What each start says of the file it cannot hand out, and that it leaves no jail.
+#[test]
+fn a_guest_is_given_only_files_that_nobody_else_may_write() {
+    let lab = Lab::user();
+    let kernel = lab.image("vmlinux", "kernel");
+    let root = lab.image("root.ext4", "root");
+    let scratch = lab.image("empty.ext4", "scratch");
+    fs::write(
+        lab.dir.join("jails/arca-fc-pool-ranges.json"),
+        r#"{"acme":0}"#,
+    )
+    .unwrap();
+    let created = lab.helper_with(
+        &["workspace", "create", WORKSPACE, "local"].map(String::from),
+        b"",
+    );
+    assert!(created.status.success(), "{created:?}");
+    let run = |args: &[String]| {
+        let output = lab.helper_with(args, b"");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let refused = |file: &Path, why: &str| says_how_to_fix(why, file);
+    let boots = boots("vmlinux", "root.ext4");
+    // The others need a block device or root before they reach the files; they share these ones' code.
+    let started = [0, 1, 2, 5].map(|at: usize| &boots[at]);
+    for file in [&kernel, &root] {
+        for open in [0o464, 0o446] {
+            fs::set_permissions(file, fs::Permissions::from_mode(open)).unwrap();
+            for args in started {
+                let why = run(args);
+                assert!(refused(file, &why), "{args:?} with mode {open:o}: {why}");
+                assert!(!lab.dir.join("jails/firecracker/acme-0-1").exists());
+            }
+        }
+        fs::set_permissions(file, fs::Permissions::from_mode(0o444)).unwrap();
+        for args in started {
+            let why = run(args);
+            assert!(!refused(file, &why), "{args:?}: {why}");
+            let _ = fs::remove_dir_all(lab.dir.join("jails/firecracker/acme-0-1"));
+        }
+    }
+
+    let app = format!("{}.v1.erofs", "ab".repeat(32));
+    lab.helper_with(&["publish-workload-image".into(), app.clone()], b"an app");
+    let jail = lab.jail("acme-0-2", "acme", &[]);
+    fs::write(jail.join("arca-slot"), "0").unwrap();
+    let attach = [
+        "jail-image",
+        "acme",
+        "acme-0-2",
+        &app,
+        "scratch",
+        "empty.ext4",
+    ]
+    .map(String::from);
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o446)).unwrap();
+    let why = run(&attach);
+    assert!(refused(&scratch, &why), "{why}");
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(!refused(&scratch, &run(&attach)));
+}
+
+/// An import asks this before it stops the old VM, so it must not promise a file that the boot refuses.
+#[test]
+fn a_file_exists_for_a_boot_only_if_the_boot_would_take_it() {
+    let lab = Lab::user();
+    let root = lab.image("root.ext4", "root");
+    let ask = |name: &str| lab.helper(&["workspace", "rootfs-exists", name]);
+    assert_eq!(text(&ask("root.ext4")), "true");
+    let missing = ask("missing.ext4");
+    assert!(missing.status.success());
+    assert_eq!(text(&missing), "false");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o464)).unwrap();
+    let refused = ask("root.ext4");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(says_how_to_fix(&why, &root), "{why}");
+}
+
+/// Its root file is its own disk, so only the kernel comes from the image folder.
+#[test]
+fn an_imported_vm_boots_its_own_disk_with_a_shipped_kernel() {
+    let lab = Lab::user();
+    let imports = lab.store().join(".vm-imports");
+    fs::create_dir(&imports).unwrap();
+    fs::set_permissions(&imports, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut disk = vec![0; 4096];
+    disk[1080..1082].copy_from_slice(&[0x53, 0xef]);
+    fs::write(imports.join("linux.ext4"), &disk).unwrap();
+    let adopted = lab.helper_with(
+        &["workspace", "adopt-image", WORKSPACE, "linux.ext4", "4096"].map(String::from),
+        b"",
+    );
+    assert!(adopted.status.success(), "{adopted:?}");
+    let kernel = lab.image("vmlinux", "kernel");
+    let boot = boots("vmlinux", "").pop().unwrap();
+    let why = |output: Output| String::from_utf8_lossy(&output.stderr).into_owned();
+    fs::set_permissions(&kernel, fs::Permissions::from_mode(0o446)).unwrap();
+    let refused = why(lab.helper_with(&boot, b""));
+    assert!(says_how_to_fix(&refused, &kernel), "{refused}");
+    // With a proper one only the next step fails: a test's user cannot give the disk to the jail's.
+    fs::set_permissions(&kernel, fs::Permissions::from_mode(0o444)).unwrap();
+    let next = why(lab.helper_with(&boot, b""));
+    assert!(next.contains("Operation not permitted"), "{next}");
+    assert!(!next.contains("vmlinux"), "{next}");
+}
+
+/// A host's owner may name a kernel or a root file by a link, as long as it leads to a file that is as well kept.
+#[test]
+fn a_link_in_the_image_folder_counts_as_the_file_it_leads_to() {
+    use std::os::unix::fs::symlink;
+    let lab = Lab::user();
+    lab.image("root.ext4", "root");
+    let key = |kernel: &str| lab.helper(&["key", "acme", kernel, "root.ext4", "2", "4096", BOOT]);
+    let link = lab.dir.join("images/vmlinux");
+    let to = |target: &Path| {
+        let _ = fs::remove_file(&link);
+        symlink(target, &link).unwrap();
+        key("vmlinux")
+    };
+    lab.image("vmlinux-6.18.65", "kernel");
+    let named = to(Path::new("vmlinux-6.18.65"));
+    assert!(named.status.success(), "{named:?}");
+    assert_eq!(text(&named), text(&key("vmlinux-6.18.65")));
+
+    let app = format!("{}.v1.erofs", "ab".repeat(32));
+    lab.helper_with(&["publish-workload-image".into(), app.clone()], b"an app");
+    assert!(!to(Path::new(&app)).status.success());
+    assert!(!to(Path::new("missing")).status.success());
+    let folder = to(&lab.store());
+    assert!(
+        String::from_utf8_lossy(&folder.stderr).contains("is not a file"),
+        "{folder:?}"
+    );
+
+    // In a folder that others may write, the file can be replaced.
+    let other = lab.dir.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::copy(
+        lab.dir.join("images/vmlinux-6.18.65"),
+        other.join("vmlinux"),
+    )
+    .unwrap();
+    for (mode, taken) in [(0o755, true), (0o777, false)] {
+        fs::set_permissions(&other, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            to(&other.join("vmlinux")).status.success(),
+            taken,
+            "{mode:o}"
+        );
+    }
+
+    // So can a link on the way, whether to the file itself or to its folder, though the file is well kept.
+    let kept = lab.dir.join("kept");
+    fs::create_dir(&kept).unwrap();
+    fs::copy(lab.dir.join("images/vmlinux-6.18.65"), kept.join("vmlinux")).unwrap();
+    fs::set_permissions(&kept, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("../kept/vmlinux", other.join("file")).unwrap();
+    symlink(&kept, other.join("folder")).unwrap();
+    symlink("other/folder", lab.dir.join("way")).unwrap();
+    for by in ["other/file", "other/folder/vmlinux", "way/vmlinux"] {
+        for (mode, taken) in [(0o755, true), (0o775, false), (0o1777, false)] {
+            fs::set_permissions(&other, fs::Permissions::from_mode(mode)).unwrap();
+            let answer = to(&lab.dir.join(by));
+            assert_eq!(answer.status.success(), taken, "{by} with mode {mode:o}");
+            let why = String::from_utf8_lossy(&answer.stderr);
+            let fix = if mode == 0o1777 {
+                says_to_move(&why, &other)
+            } else {
+                says_how_to_fix(&why, &other)
+            };
+            assert!(taken || fix, "{by}: {why}");
+        }
+    }
+    // Anyone may add a link to /tmp, though only its owner may replace it.
+    let shared = PathBuf::from(format!("/tmp/afh-link-{}", std::process::id()));
+    let _ = fs::remove_file(&shared);
+    symlink(kept.join("vmlinux"), &shared).unwrap();
+    let answer = to(&shared);
+    fs::remove_file(&shared).unwrap();
+    let why = String::from_utf8_lossy(&answer.stderr);
+    assert!(says_to_move(&why, Path::new("/tmp")), "{why}");
+    to(Path::new("vmlinux"));
+    assert!(!key("vmlinux").status.success(), "a link to itself ends");
+}
+
 #[test]
 fn folders_another_user_may_write_are_refused() {
     let lab = Lab::user();
@@ -708,7 +1011,15 @@ fn folders_another_user_may_write_are_refused() {
             Some(2),
             "{folder:?} open to others is refused"
         );
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("close it");
+        let why = String::from_utf8_lossy(&output.stderr);
+        let path = Path::new(path.to_str().unwrap().trim_end_matches('/'));
+        assert!(says_how_to_fix(&why, path), "{why}");
+        // Only root's own shared folder may be above them.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o1777)).expect("share it");
+        let output = lab.helper(&["list", "acme"]);
+        let why = String::from_utf8_lossy(&output.stderr);
+        assert!(says_to_move(&why, path), "{why}");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("close it");
     }
     assert!(lab.helper(&["list", "acme"]).status.success());
 }

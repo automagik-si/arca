@@ -53,6 +53,7 @@ struct World {
     not_ready: u32,
     fail_app_starts: u32,
     drain_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    app_unready: bool,
     app_starts: Vec<(String, AppStart)>,
     workspace_starts: Vec<WorkspaceStart>,
     workspace_update_checks: Vec<String>,
@@ -191,6 +192,11 @@ impl FakeHelper {
     /// The next `count` app starts fail in the guest, as an app whose new version does not come up.
     pub fn fail_app_starts(&self, count: u32) {
         lock(&self.world).fail_app_starts = count;
+    }
+
+    /// While `unready`, a started app does not pass its health check, as one that is still coming up.
+    pub fn app_unready(&self, unready: bool) {
+        lock(&self.world).app_unready = unready;
     }
 
     /// Hold the next guest Drain reply until the sender is dropped.
@@ -619,7 +625,7 @@ impl Guest for FakeAgent {
     }
 
     fn app_health(&self) -> bool {
-        self.state().started
+        self.state().started && !lock(&self.world).app_unready
     }
 
     fn app_drain(&self) -> Result<(), String> {
@@ -731,6 +737,7 @@ impl FakeHelper {
                     .map_err(|e| LaunchError(e.to_string()));
             }
             WorkspaceCommand::Console(_) => return Ok("booting\nready\n".into()),
+            WorkspaceCommand::RootfsExists(_) => return Ok("true".into()),
             WorkspaceCommand::Storage => {
                 return Ok(json!(lock(&self.world).workspace_storage).to_string());
             }

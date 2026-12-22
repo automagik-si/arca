@@ -521,6 +521,12 @@ impl InstanceLifecycle {
     ) -> Result<Done, CallError> {
         use arca_microvm::stop::StopOutcome;
 
+        let mut note = None;
+        let start = |lock| {
+            let mut starting = crate::workspace::start(node, kernel, record, lock)?;
+            note = starting.note.take();
+            finish(starting)
+        };
         let (changed, outcome, shutdown) = match action {
             StateAction::Stop => {
                 let shutdown = crate::workspace::stop_locked(node, record, &lock)?;
@@ -550,12 +556,13 @@ impl InstanceLifecycle {
                         outcome: "already_running",
                     });
                 }
-                finish(crate::workspace::start(node, kernel, record, lock)?)?;
+                start(lock)?;
                 (true, "started", None)
             }
             StateAction::Restart => {
+                crate::workspace::check_boot_files(node, record)?;
                 let shutdown = crate::workspace::stop_locked(node, record, &lock)?;
-                finish(crate::workspace::start(node, kernel, record, lock)?)?;
+                start(lock)?;
                 (true, "restarted", Some(shutdown))
             }
         };
@@ -576,6 +583,10 @@ impl InstanceLifecycle {
                 message.push_str(" after a forced shutdown (Firecracker received SIGKILL)");
             }
             _ => {}
+        }
+        if let Some(note) = note {
+            message.push_str("; ");
+            message.push_str(&note);
         }
         Ok(Done {
             state,
@@ -1661,12 +1672,48 @@ mod tests {
 
     #[test]
     fn workspace_import_prepare_with_local_storage_leaves_the_source_running() {
-        let dir = std::env::temp_dir().join(format!("arca-ws-import-{}", std::process::id()));
-        let helper = r#"case "$2 $3" in
-            'workspace storage') printf '"local"';;
-            'workspace rootfs-exists') printf true;;
-            *) exit 1;;
-        esac"#;
+        assert_import_leaves_the_source_running(
+            "local",
+            r#"case "$2 $3" in
+                'workspace storage') printf '"local"';;
+                'workspace rootfs-exists') printf true;;
+                *) exit 1;;
+            esac"#,
+            "requires workspaceStorage=rbd",
+        );
+    }
+
+    /// Once the source is stopped, it is too late to learn that the workspace cannot boot.
+    #[test]
+    fn workspace_import_prepare_with_a_refused_boot_file_leaves_the_source_running() {
+        for (file, how) in [
+            ("vmlinux", "echo \"vmlinux must be root's\" >&2; exit 1"),
+            (
+                "workspace.ext4",
+                "echo \"workspace.ext4 must be root's\" >&2; exit 1",
+            ),
+            ("vmlinux", "printf false"),
+            ("workspace.ext4", "printf false"),
+        ] {
+            let helper = format!(
+                r#"case "$2 $3 $4" in
+                    'workspace storage ') printf '"rbd"';;
+                    'workspace rootfs-exists {file}') {how};;
+                    'workspace rootfs-exists '*) printf true;;
+                    *) exit 1;;
+                esac"#
+            );
+            let why = if how.ends_with("exit 1") {
+                " must be root's"
+            } else {
+                " is missing"
+            };
+            assert_import_leaves_the_source_running("file", &helper, &format!("{file}{why}"));
+        }
+    }
+
+    fn assert_import_leaves_the_source_running(tag: &str, helper: &str, why: &str) {
+        let dir = std::env::temp_dir().join(format!("arca-ws-import-{}-{tag}", std::process::id()));
         let (incus, mut node, mut kernel, mut record) = workspace_fixture(&dir, helper);
         node.kernel.workspace_microvm = Some(WorkspaceMicrovm {
             tenant: None,
@@ -1726,13 +1773,8 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(
-            error
-                .refusal()
-                .unwrap()
-                .1
-                .contains("requires workspaceStorage=rbd")
-        );
+        let refusal = error.refusal().unwrap().1;
+        assert!(refusal.contains(why), "{refusal}");
         assert!(!dir.join(format!("workspace-import-{id}.json")).exists());
         let source = changer.read(&record.project, &record.instance).unwrap();
         assert_eq!(source.status, "Running");
@@ -1779,8 +1821,14 @@ mod tests {
         );
     }
 
-    fn assert_workspace_rootfs(configured: Option<&str>, expected: &str) {
-        let tag = configured.unwrap_or("stored");
+    /// `note` is what the answer adds to "workspace workspace is running".
+    fn assert_workspace_rootfs(
+        action: StateAction,
+        configured: Option<&str>,
+        expected: &str,
+        note: &str,
+    ) {
+        let tag = format!("{}-{}", action.as_str(), configured.unwrap_or("stored"));
         let dir = std::env::temp_dir().join(format!("arca-ws-{}-{tag}", std::process::id()));
         let helper = r#"
             dir=$1; shift
@@ -1790,6 +1838,10 @@ mod tests {
                     if [ -f "$dir/booted" ]; then running=true; fi
                     printf '{"root":"%s","running":%s}' "$dir" "$running";;
                 'workspace rootfs-exists')
+                    if [ "$3" = refused.ext4 ]; then
+                        printf 'refused.ext4 must belong to root\n' >&2
+                        exit 1
+                    fi
                     if [ -f "$dir/$3" ]; then printf true; else printf false; fi;;
                 'workspace clean')
                     printf 'clean\n' >> "$dir/calls"
@@ -1809,7 +1861,10 @@ mod tests {
             tenant: None,
             rootfs: rootfs.into(),
         });
-        fs::write(dir.join("current.ext4"), []).unwrap();
+        // The stored root file may be gone when the start takes the current one.
+        for file in ["vmlinux", expected] {
+            fs::write(dir.join(file), []).unwrap();
+        }
         fs::write(dir.join("jail"), []).unwrap();
         fs::write(dir.join("volume"), "retained").unwrap();
 
@@ -1897,14 +1952,14 @@ mod tests {
             }
             (gates_were_free, competing)
         });
-        let handler = LifecycleHandler {
-            action: ActionKind::InstanceStart,
-            kernel: Arc::clone(&kernel),
-            clock: Arc::new(now_ms),
-            lifecycle: Some(Arc::clone(&lifecycle)),
-        };
-        let answer = handler
-            .call(
+        let answer = if action == StateAction::Start {
+            let handler = LifecycleHandler {
+                action: ActionKind::InstanceStart,
+                kernel: Arc::clone(&kernel),
+                clock: Arc::new(now_ms),
+                lifecycle: Some(Arc::clone(&lifecycle)),
+            };
+            handler.call(
                 json!({"project": record.project, "instance": record.instance}),
                 &Caller {
                     scope: Scope::Doctor,
@@ -1913,8 +1968,23 @@ mod tests {
                     limits: Default::default(),
                 },
             )
-            .unwrap();
+        } else {
+            // The handler asks for an approval first.
+            lifecycle.run(
+                action,
+                &record.project,
+                &record.instance,
+                "test",
+                None,
+                now_ms(),
+            )
+        }
+        .unwrap();
         assert_eq!(answer["status"], "Running");
+        assert_eq!(
+            answer["message"],
+            format!("workspace workspace is running{note}")
+        );
         api.join().unwrap();
         let (gates_were_free, competing) = agent.join().unwrap();
         assert!(gates_were_free, "readiness must leave both node gates free");
@@ -1925,7 +1995,10 @@ mod tests {
         }
         assert_eq!(
             fs::read_to_string(dir.join("calls")).unwrap(),
-            "clean\nboot\n"
+            match action {
+                StateAction::Restart => "clean\nclean\nboot\n",
+                _ => "clean\nboot\n",
+            }
         );
         assert_eq!(fs::read_to_string(dir.join("volume")).unwrap(), "retained");
         assert_eq!(fs::read_to_string(dir.join("booted")).unwrap(), expected);
@@ -1951,13 +2024,179 @@ mod tests {
 
     #[test]
     fn starting_a_workspace_boots_and_records_the_current_node_image() {
-        assert_workspace_rootfs(Some("current.ext4"), "current.ext4");
+        for action in [StateAction::Start, StateAction::Restart] {
+            assert_workspace_rootfs(action, Some("current.ext4"), "current.ext4", "");
+        }
     }
 
     #[test]
     fn starting_a_workspace_without_a_node_image_uses_its_stored_image() {
-        assert_workspace_rootfs(None, "workspace.ext4");
-        assert_workspace_rootfs(Some("missing.ext4"), "workspace.ext4");
+        for action in [StateAction::Start, StateAction::Restart] {
+            assert_workspace_rootfs(action, None, "workspace.ext4", "");
+        }
+    }
+
+    const MISSING: &str = "started with workspace.ext4; missing.ext4 was refused: \
+         missing.ext4 is missing from the Firecracker image folder";
+    const REFUSED: &str = "started with workspace.ext4; refused.ext4 was refused: \
+         the root helper's workspace failed (exit status: 1): refused.ext4 must belong to root";
+
+    /// Otherwise the owner takes the new image, perhaps a security fix, for the running one.
+    #[test]
+    fn a_start_that_falls_back_to_the_stored_image_says_so_in_its_answer_and_in_the_log() {
+        const CHILD: &str = "ARCA_TEST_FALLBACK_LOG";
+        if std::env::var_os(CHILD).is_some() {
+            for action in [StateAction::Start, StateAction::Restart] {
+                for (file, note) in [("missing.ext4", MISSING), ("refused.ext4", REFUSED)] {
+                    let note = format!("; {note}");
+                    assert_workspace_rootfs(action, Some(file), "workspace.ext4", &note);
+                }
+            }
+            return;
+        }
+        let test = "lifecycle::tests::\
+             a_start_that_falls_back_to_the_stored_image_says_so_in_its_answer_and_in_the_log";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        for note in [MISSING, REFUSED] {
+            let line = format!("arca: workspace workspace {note}\n");
+            assert_eq!(log.matches(&line).count(), 2, "{line}{log}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_restart_with_a_refused_boot_file_leaves_the_guest_running() {
+        for (configured, files, why) in [
+            (None, "workspace.ext4", &["vmlinux is missing"][..]),
+            (
+                None,
+                "refused:vmlinux workspace.ext4",
+                &["vmlinux must belong to root"],
+            ),
+            (None, "vmlinux", &["workspace.ext4 is missing"]),
+            (
+                None,
+                "vmlinux refused:workspace.ext4",
+                &["workspace.ext4 must belong to root"],
+            ),
+            // The stored one is no way out, and the owner has to hear about both.
+            (
+                Some("new.ext4"),
+                "vmlinux refused:new.ext4",
+                &["workspace.ext4 is missing", "new.ext4 must belong to root"],
+            ),
+        ] {
+            let backend = json!({"type": "firecracker", "rootfs": "workspace.ext4"});
+            assert_restart_leaves_the_guest_running(backend, configured, files, why);
+        }
+    }
+
+    #[test]
+    fn an_imported_vms_restart_with_a_refused_kernel_leaves_the_guest_running() {
+        for (files, why) in [
+            ("", "vmlinux is missing"),
+            ("refused:vmlinux", "vmlinux must belong to root"),
+        ] {
+            let backend = json!({
+                "type": "imported", "vcpu": 1, "memMib": 512, "diskImage": "vm.ext4", "bytes": 4096
+            });
+            assert_restart_leaves_the_guest_running(backend, None, files, &[why]);
+        }
+    }
+
+    /// Once the guest is stopped, it is too late to learn that it cannot boot again.
+    fn assert_restart_leaves_the_guest_running(
+        backend: Value,
+        configured: Option<&str>,
+        files: &str,
+        why: &[&str],
+    ) {
+        let kind = backend["type"].as_str().unwrap().to_owned();
+        let dir =
+            std::env::temp_dir().join(format!("arca-ws-restart-{}-{kind}", std::process::id()));
+        let helper = format!(
+            r#"
+            dir=$1; shift
+            case "$1 $2" in
+                'workspace inspect')
+                    running=true
+                    if [ -e "$dir/down" ]; then running=false; fi
+                    printf '{{"root":"%s","running":%s}}' "$dir" "$running";;
+                'workspace rootfs-exists')
+                    case " {files} " in
+                        *" refused:$3 "*) printf '%s must belong to root\n' "$3" >&2; exit 1;;
+                        *" $3 "*) printf true;;
+                        *) printf false;;
+                    esac;;
+                'workspace wait')
+                    touch "$dir/down"
+                    if [ "$4" = 35 ]; then printf true; fi;;
+                'workspace clean') ;;
+                *) exit 1;;
+            esac"#
+        );
+        let (incus, mut node, kernel, mut record) = workspace_fixture(&dir, &helper);
+        node.kernel.workspace_microvm = configured.map(|rootfs| WorkspaceMicrovm {
+            tenant: None,
+            rootfs: rootfs.into(),
+        });
+        record.backend = Some(serde_json::from_value(backend).unwrap());
+        let lock = crate::workspace::start_lock(&node, &record).unwrap();
+        let answer = InstanceLifecycle::workspace_action(
+            &node,
+            &Mutex::new(kernel),
+            StateAction::Restart,
+            &record,
+            lock,
+            |_| panic!("a refused file starts nothing"),
+        );
+        let running = crate::workspace::running(&node, &record).unwrap();
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
+
+        assert!(running, "{kind} {files}: the guest was stopped");
+        let Err(error) = answer else {
+            panic!("{kind} {files}: the restart was not refused");
+        };
+        let refusal = error.refusal().unwrap().1;
+        for why in why {
+            assert!(refusal.contains(why), "{why}: {refusal}");
+        }
+    }
+
+    /// The old image's own trouble must not hide that the new one was refused.
+    #[test]
+    fn a_failed_start_with_the_stored_image_also_says_why_the_new_one_was_refused() {
+        let dir = std::env::temp_dir().join(format!("arca-ws-both-{}", std::process::id()));
+        let helper = r#"case "$2 $3" in
+            'workspace inspect') printf '%s' '{"root":"/jail/root","running":false}';;
+            'workspace rootfs-exists') printf '%s must belong to root\n' "$4" >&2; exit 1;;
+            'workspace clean') ;;
+            'workspace boot') printf '%s is damaged\n' "$6" >&2; exit 1;;
+            *) exit 1;;
+        esac"#;
+        let (incus, mut node, kernel, record) = workspace_fixture(&dir, helper);
+        node.kernel.workspace_microvm = Some(WorkspaceMicrovm {
+            tenant: None,
+            rootfs: "new.ext4".into(),
+        });
+        let lock = crate::workspace::start_lock(&node, &record).unwrap();
+        let answer = crate::workspace::start(&node, &Mutex::new(kernel), &record, lock);
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
+
+        let Err(error) = answer else {
+            panic!("the start was not refused");
+        };
+        let refusal = error.refusal().unwrap().1;
+        for why in ["workspace.ext4 is damaged", "new.ext4 must belong to root"] {
+            assert!(refusal.contains(why), "{why}: {refusal}");
+        }
     }
 
     #[test]
@@ -2189,6 +2428,7 @@ mod tests {
                             running=true
                         fi
                         printf '{"root":"%s","running":%s}' "$dir" "$running";;
+                    'workspace rootfs-exists') printf true;;
                     'workspace wait')
                         test ! -e "$dir/up";;
                     'workspace clean')

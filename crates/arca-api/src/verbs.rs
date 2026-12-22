@@ -6889,7 +6889,7 @@ pub fn service_view_schema() -> Value {
                 "type": "object"
             },
             "note": {
-                "description": "Present when there is something to know about how this row was read: on a node that only looks, an instance of the service project that this node holds no record of is shown as it is and marked \"not recorded by this node\".",
+                "description": "Present when there is something to know about how this row was read: on a node that only looks, an instance of the service project that this node holds no record of is shown as it is and marked \"not recorded by this node\". On a Firecracker app that should always run and is idle: the memory it may use, when the host has less free, so Arca does not start it now.",
                 "maxLength": 200,
                 "type": "string"
             },
@@ -7066,10 +7066,13 @@ pub fn service_view_schema() -> Value {
             },
             "state": {
                 "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd \
-                    did not create, which it leaves alone; starting: a GPU service whose program runs and whose \
-                    health check does not answer yet. For a recorded program: recorded in service_list, where \
-                    nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
-                "enum": ["creating", "starting", "running", "idle", "stopped", "failed", "unknown", "recorded", "up", "down"],
+                    did not create, which it leaves alone. For a recorded program: recorded in service_list, where \
+                    nothing is asked of it; up or down in service_status, by one TCP connect to its address. For a \
+                    Firecracker app: starting, running and stopping while it has a microVM; idle: it has none and \
+                    starts on the next request; stopped: it has none, nothing uses its data volume, and it stays so \
+                    until instance_start. For a GPU service: starting: its program runs and its \
+                     health check does not answer yet.",
+                "enum": ["creating", "starting", "running", "stopping", "idle", "stopped", "failed", "unknown", "recorded", "up", "down"],
                 "type": "string"
             },
             "template": {

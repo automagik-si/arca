@@ -26,6 +26,7 @@ pub mod gpu;
 #[allow(unsafe_code)]
 mod loop_status;
 pub mod raw_image;
+mod shipped;
 mod workload;
 pub mod workspace;
 pub use workload::{WORKLOAD_DATA_DISK, WorkloadData, WorkloadImage, WorkloadImageFormat};
@@ -37,6 +38,7 @@ pub use workspace::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
+use shipped::shipped;
 
 /// Where the helper's settings are.
 pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
@@ -190,7 +192,7 @@ pub struct Settings {
     /// The class snapshots, `<store>/<pool>/<key>/`. On the same file system as `jails`: a job's root is a
     /// copy-on-write copy of a snapshot's and its memory file a hard link.
     pub store: PathBuf,
-    /// The kernels and root files a pool names.
+    /// The kernels and root files a pool names, which must be root's ([`shipped`]), and the app images Arca stores.
     pub images: PathBuf,
     #[serde(default)]
     pub workspace_storage: WorkspaceStorage,
@@ -237,22 +239,8 @@ impl Settings {
             folders.push(&exec);
         }
         for folder in folders {
-            let mut path = Some(folder);
-            while let Some(at) = path {
-                let meta =
-                    fs::metadata(at).map_err(|error| format!("{}: {error}", at.display()))?;
-                // A root-owned sticky folder such as /tmp may be above them, never one of them.
-                let sticky = at != folder && meta.mode() & 0o1000 != 0 && meta.uid() == 0;
-                if !meta.is_dir()
-                    || (meta.uid() != 0 && meta.uid() != me)
-                    || (meta.mode() & 0o022 != 0 && !sticky)
-                {
-                    return Err(format!(
-                        "{} must be a folder of root's (or the helper's user) that nobody else may write",
-                        at.display()
-                    ));
-                }
-                path = at.parent();
+            for at in folder.ancestors() {
+                only_roots(at, at != folder, me)?;
             }
         }
         Ok(())
@@ -275,6 +263,39 @@ impl Settings {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
+}
+
+/// Refuses `folder` unless it is root's or `me`'s and closed to writes by anyone else. One that is only on the way to
+/// what matters may also be a root-owned sticky folder, such as /tmp.
+fn only_roots(folder: &Path, on_the_way: bool, me: u32) -> Result<(), String> {
+    let meta = fs::metadata(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a folder", folder.display()));
+    }
+    let (open, sticky) = (meta.mode() & 0o022 != 0, meta.mode() & 0o1000 != 0);
+    if on_the_way && sticky && meta.uid() == 0 {
+        return Ok(());
+    }
+    if open && sticky {
+        let folder = folder.display();
+        return Err(format!(
+            "{folder} is shared with others: use another folder"
+        ));
+    }
+    if (meta.uid() != 0 && meta.uid() != me) || open {
+        let why = not_only_roots(folder);
+        return Err(format!("{why}, or use another folder"));
+    }
+    Ok(())
+}
+
+/// Says that `path` must be root's alone, and how to make it so.
+fn not_only_roots(path: &Path) -> String {
+    let path = path.display();
+    format!(
+        "{path} must be root's (or the helper's user's), and nobody else may write it; to fix it: \
+         sudo chown root:root {path} && sudo chmod go-w {path}"
+    )
 }
 
 /// A pool's subnet: a private IPv4 range of `/16` to `/28`, one `/30` per job machine.
@@ -578,7 +599,11 @@ pub fn key_ok(key: &str) -> Result<String, String> {
     }
 }
 
+/// The name of a file that the host's owner puts in the image folder, or of a volume: never an app image's.
 fn file_ok(file: &str) -> Result<String, String> {
+    if shipped::is_app_image(file) {
+        return Err(format!("{file} is an app image"));
+    }
     let ok = !file.is_empty()
         && file.len() <= 128
         && !file.starts_with('.')
@@ -1227,8 +1252,8 @@ pub fn key_inputs(
 ) -> Result<KeyInputs, String> {
     let mut cache = digest_cache::DigestCache::open(&settings.store);
     let firecracker = cache.stamp(&settings.firecracker)?;
-    let kernel = cache.stamp(&settings.images.join(kernel))?;
-    let rootfs = cache.stamp(&settings.images.join(rootfs))?;
+    let kernel = cache.stamp(&shipped(settings, kernel)?)?;
+    let rootfs = cache.stamp(&shipped(settings, rootfs)?)?;
     cache.save();
     Ok(KeyInputs {
         firecracker,
@@ -2443,12 +2468,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             slot,
             users,
         } => {
+            let (kernel, rootfs) = (shipped(settings, kernel)?, shipped(settings, rootfs)?);
             // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
             let (root, _lock) = new_runner_jail(settings, pool, name, *users, *slot)?;
             let uid = jail_uid(settings, *users, *slot);
             mark_slot(&settings.jail(name), *slot)?;
-            link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
-            let reflink = clone_file(&settings.images.join(rootfs), &root.join(ROOT_DISK), 0o600)?;
+            link_or_clone(&kernel, &root.join(KERNEL))?;
+            let reflink = clone_file(&rootfs, &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
             chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
             make_tap(pool, subnet, *slot, uid, settings.gid)?;

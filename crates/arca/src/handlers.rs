@@ -1133,7 +1133,9 @@ fn canvas_stats(
                         let status = match row["state"].as_str() {
                             Some("running" | "up") => "Running",
                             Some("stopped" | "down") => "Stopped",
-                            Some("creating") => "Starting",
+                            Some("creating" | "starting") => "Starting",
+                            Some("stopping") => "Stopping",
+                            Some("idle") => "Idle",
                             Some("failed") => "Needs attention",
                             Some("recorded") => "Not checked",
                             _ => "Unknown",
@@ -3997,6 +3999,16 @@ mod tests {
                 "linkedNodes": linked,
             })
         );
+        for (state, label) in [
+            ("starting", "Starting"),
+            ("stopping", "Stopping"),
+            ("idle", "Idle"),
+            ("not a state", "Unknown"),
+        ] {
+            let services = json!({"services": [{"name": "example", "state": state}]});
+            let canvas = canvas_stats(&status, &metrics, Some(&services), None);
+            assert_eq!(canvas["services"][0]["status"], label);
+        }
         let missing = canvas_stats(&status, &json!({"latest": null}), None, None);
         assert_eq!(missing["resources"]["cpuUsedPercent"], Value::Null);
         assert_eq!(missing["services"], Value::Null);

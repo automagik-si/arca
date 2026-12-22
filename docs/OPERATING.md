@@ -1269,7 +1269,8 @@ complete (for example the create's outcome is not known), the refusal says so.
 Templates may also set `limits` with an optional decimal-string `cpu` and/or a size-string `memory` (for example,
 `{"cpu":"4","memory":"4GiB"}`); at least one is required when `limits` is present. These instance settings override the
 shared profile. `cpu`, `memory` and a data `size` must start with a digit 1-9; zero is refused. `autostart` defaults to
-false; true sets `boot.autostart=true`.
+false; true sets `boot.autostart=true`. A Firecracker app with it is started by Arca itself ([Firecracker apps and
+functions](#firecracker-apps-and-functions)).
 
 `noNewPrivileges` defaults to false. With `true` the container runs with no-new-privileges: the kernel's
 `PR_SET_NO_NEW_PRIVS` is set on its init, so a setuid or setcap binary inside it (`su`, `passwd`, `mount`) cannot raise
@@ -3728,6 +3729,12 @@ line, written before it is sent, and the action's `end` line has the outcome `st
 waiting has a `restart_unfinished` line. A frozen instance, or one in an error state, is left as it is
 (`InstanceStateUnsupported`). An instance recreated between the owner check and the change is refused with
 `InstanceChanged`, and nothing is sent to it.
+
+A workspace or an imported VM on Firecracker is not in Incus. Before `instance_restart` stops its guest, Arca asks the root
+helper about the kernel, and for a workspace also about the root file. When one is missing or refused, the call is refused
+with the reason and the guest keeps running. A workspace takes the root file the node is configured with now. When that one
+is missing or refused, it starts with the one it had, and the answer and Arca's log say
+`started with <old>; <new> was refused: <reason>`.
 
 The result is `{project, instance, action, status, changed, message}`: `status` is the state after the call and `message`
 is the sentence a person reads.
@@ -9274,7 +9281,8 @@ and each has a separate name, UID range and private subnet. For example:
 ```
 
 Place the kernel, supervisor ext4 and blank ext4 scratch template in the
-helper's images directory. Build the supervisor with
+helper's images directory. They must be root's, and nobody else may write them:
+`sudo install -o root -g root -m 0444 <file> <images>/`. Build the supervisor with
 `ARCA_WORKLOAD_ROOTFS=1 images/firecracker/rootfs.sh SOURCE workload.ext4 AGENT`
 and systemd 254 or newer. The node builds unprivileged OCI filesystems under
 `stateDir/workload-images`. The helper publishes the read-only backing file
@@ -9299,6 +9307,8 @@ Use the Incus `arca-edge` template for managed ingress. Arca writes Caddy's
 configuration through the Incus file API. Use the Incus `omni-api` template
 for `DATABASE_URL` and `NATS_URL` supplied through service links. Firecracker
 v0 has no support for these mechanisms.
+For an Omni in a microVM of its own, with its database and NATS inside, see
+[STANDALONE-OMNI.md](STANDALONE-OMNI.md).
 
 The same `runtime: "firecracker"` field on a `function_create` card
 selects Firecracker for that function.
@@ -9322,8 +9332,53 @@ the original Host and HTTPS scheme. The router accepts these routes from a
 configured edge peer only. Use `route_remove` to remove both registrations.
 Apps wake on traffic and drain after 30 seconds of inactivity.
 Use `instance_start` to keep an app running, including a connector with no
-HTTP route. An approved stop, restart, or removal gives active streams
-15 seconds to finish before closing them.
+HTTP route. That lasts until Arca restarts, which ends every guest. An app
+whose template sets `autostart` when the app is created needs no request and
+no `instance_start`: Arca starts it at once, after each restart, and again
+when a request to it has failed. After a start that fails it tries again,
+first after 5 seconds and at most 5 minutes apart. `instance_stop`, or a
+create with `start: false`, keeps the app off until `instance_start`. An
+`instance_restart` that fails, or that Arca ends in, does not: Arca starts the
+app again by itself.
+
+**Every other app stays idle after a restart of Arca, an update of Arca
+included,** until a request wakes it or you run `instance_start`. That is each
+app created without `autostart`, and each app that `service_reconfigure` moved
+here from Incus, whatever its `autostart` says. No request reaches a tunnel or
+a Tailscale connector, so one that was moved here **stays down after each
+update of Arca** until you run `instance_start` for it. One that was created
+here from its template comes back by itself.
+
+Before a start that Arca makes by itself, the host must have as much memory
+free (`MemAvailable`) as the app's `limits.memory`, or the start fails and is
+tried again later. Until then the app is `idle`, and the `note` in its
+`service_status` gives both numbers. A guest takes its memory as it uses it,
+so the check does not count what running guests may still take. A start by
+`instance_start`, an update or a request is not checked: the pool counts only
+its instances (`maxInstances`). Keep the sum of the apps' limits under the
+host's memory.
+
+An approved stop, restart, or removal gives active streams 10 seconds to
+finish before closing them. The app then has 10 seconds of its own to stop:
+the guest sends SIGTERM to its entrypoint alone, and SIGKILL to what is left
+after that. It stops at once a start that Arca is making by itself. When Arca
+ends, it stops every app in the same way, one that is still starting too, but
+closes the streams at once: allow 25 seconds in the unit's `TimeoutStopSec`.
+An Arca that crashes or is killed leaves its guests, and its next start ends
+them at once.
+
+`service_status` says `starting`, `running` or `stopping` while an app has a
+microVM. `idle` means that it has none and wakes on traffic, and `stopped`
+that it has none until `instance_start`. Copy or replace a data volume only
+while the app is `stopped`. One that stays `stopping` could not be torn down:
+stop it again.
+
+A data volume is a file as large as `data.size`, and the host gives it only
+the space the app has used. Nothing compares that size with the host's free
+space, not at the create and not later, and the size cannot be changed. When
+the host's disk is full, writes fail in every guest on it. A tenant's disk cap
+(`limits.disk`) counts the whole `data.size` from the create on.
+
 `service_app_control` lets an admin send a fixed signal or select a command
 from the approved template's `firecracker.exec` table.
 
@@ -9433,8 +9488,8 @@ its settings file, and starts and prepares nothing without it:
 Add that key to the others in `/etc/arca/firecracker.json`. Arca needs no restart: a create works at once, and a service
 from before starts within ten minutes.
 
-**Install this release's `arca-fc-helper` before you add the key, and remove the key before you go back to an older
-helper.** A helper from v0.148.0 or before does not know the key. While it is in the file, also as `false`, that helper
+**Install the `arca-fc-helper` of a release with GPU services before you add the key, and remove the key before you go
+back to an older helper.** An older one does not know the key. While it is in the file, also as `false`, that helper
 refuses every command that needs its settings, so no microVM can be started or stopped. If the node's config has
 `workloads` or `gpuServices`, **Arca itself does not start** at its next restart either.
 

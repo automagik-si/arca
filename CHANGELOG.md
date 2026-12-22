@@ -21,6 +21,43 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - `arca templates install` has three new templates for it: `gpu-look`, `gpu-look-all` and `gpu-llama`.
 - An app or function image whose packed layers are already over the 4 GiB limit is refused before the first layer is
   fetched.
+- Arca now keeps a Firecracker app running by itself when the app was created from a template with `autostart`: from its
+  create, after each restart of Arca, and after a request to it has failed. `instance_stop` keeps it off.
+- **Every other Firecracker app stays idle after a restart of Arca, this update included,** until a request wakes it or you run
+  `instance_start`, as before: those created without `autostart`, and all that were moved from Incus, whatever their
+  `autostart` says. No request reaches a tunnel or a Tailscale connector, so one that was moved from Incus stays down after
+  each update until you run `instance_start` for it.
+- `instance_restart` of a Firecracker app keeps the app wanted. When its start fails, or Arca ends during the restart, an app
+  with `autostart` is started again by Arca, and any other by its next request. Before, it was left stopped.
+- A stop of a Firecracker app gives open streams 10 seconds and then the app 10 seconds of its own. Before, they shared 15.
+  `service_status` says `stopping` until the microVM is gone and nothing uses the data volume, and `starting` while it boots.
+- When Arca stops or restarts, it first stops its Firecracker apps cleanly, those that are still starting too. That can take
+  25 seconds.
+- `service_status` says in its `note` when the host has too little free memory for an app that Arca should run, and the overview
+  names the states `starting`, `stopping` and `idle`.
+- With a workload rootfs built from this release, a stop signals an app's entrypoint alone (`KillMode=mixed`), as a container
+  engine does. An entrypoint that starts other processes must pass the signal on.
+
+## 0.149.0 (2026-12-22)
+
+- **Check your Firecracker image folder before you install this release's `arca-fc-helper`.** Arca's own update leaves the
+  installed helper in place. The new one takes a kernel, a root file or a scratch disk template only when it is root's and
+  nobody else may write it. The same goes for every folder on the way to it. Runner jobs, workspaces, imported VMs and apps do
+  not start with:
+  - a file that a user still owns, for example one put there with `sudo mv`, `cp -a` or `rsync -a`;
+  - a file with mode 0664;
+  - a link into a folder that a group or others may write, or through one, `/tmp` included.
+
+  To look, run `sudo namei -l <file>` for each file in the `images` folder of `/etc/arca/firecracker.json`. To fix one, run
+  `sudo chown root:root <file>` and `sudo chmod go-w <file>`, and the same for a folder. The error names the file or folder and
+  gives these commands.
+- The helper no longer accepts an app image as a guest's kernel or root file. This does not yet guarantee which kernel runs.
+- A workspace import checks the kernel and the root file before it stops the old VM. `instance_restart` of a workspace or an
+  imported VM does the same, and leaves the guest running when a file is refused or missing.
+- When the node's configured root file is refused or missing, a workspace still starts with the one it had. The answer and
+  Arca's log now say so: `started with <old>; <new> was refused: <reason>`.
+
+- fix(fc-helper): take kernels, root files and scratch disks only from root's files (#613)
 
 ## 0.148.0 (2026-12-19)
 
