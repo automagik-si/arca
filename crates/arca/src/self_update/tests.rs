@@ -166,13 +166,16 @@ impl Server {
         let binary = program_text(if lie == Lie::Says { "9.9.9" } else { version }).into_bytes();
         let installer = b"#!/bin/sh\necho install\n".to_vec();
         let wrong = "0".repeat(64);
+        // A release also has the root helper, which the updater leaves alone: its file is not served here.
+        let helper = format!("arca-fc-helper-{version}-linux-x86_64");
         let sums = format!(
-            "{}  {asset}\n{}  install.sh\n",
+            "{}  {asset}\n{}  {helper}\n{}  install.sh\n",
             if lie == Lie::Sums {
                 wrong.clone()
             } else {
                 sha256_hex(&binary)
             },
+            "d".repeat(64),
             if lie == Lie::Installer {
                 wrong
             } else {
@@ -182,6 +185,7 @@ impl Server {
         let link = |name: &str| format!("{}/dl/{version}/{name}", self.base);
         let mut assets = vec![
             json!({ "name": asset, "browser_download_url": link(&asset) }),
+            json!({ "name": helper, "browser_download_url": link(&helper) }),
             json!({ "name": "SHA256SUMS", "browser_download_url": link("SHA256SUMS") }),
             json!({ "name": "install.sh", "browser_download_url": link("install.sh") }),
         ];
@@ -1538,11 +1542,28 @@ fn checksums_versions_and_exec_lines_are_read_as_the_release_and_systemd_write_t
     );
     assert_eq!(checksum_of(&sums, "install.sh"), Some("b".repeat(64)));
     assert_eq!(checksum_of(&sums, "arca"), None);
+    // A release's SHA256SUMS as the workflow writes it: every program has its own line, and none is read for another.
+    let sums = format!(
+        "{}  arca-1.0.0-linux-x86_64\n{}  arca-1.0.0-linux-aarch64\n{}  arca-fc-helper-1.0.0-linux-x86_64\n{}  install.sh\n",
+        "a".repeat(64),
+        "b".repeat(64),
+        "c".repeat(64),
+        "d".repeat(64)
+    );
+    for (arch, sum) in [("x86_64", "a"), ("aarch64", "b")] {
+        assert_eq!(
+            checksum_of(&sums, &asset_name("1.0.0", arch)),
+            Some(sum.repeat(64))
+        );
+    }
+    assert_eq!(checksum_of(&sums, "install.sh"), Some("d".repeat(64)));
     assert_eq!(
         said_version("Automagik Arca 0.29.0 (5712f3b2, x86_64-unknown-linux-gnu)").as_deref(),
         Some("0.29.0")
     );
     assert_eq!(said_version("Something 1.0.0"), None);
+    // The root helper's own answer: the updater must never take root's file for an Arca program.
+    assert_eq!(said_version("arca-fc-helper 1.0.0"), None);
     let exec = "{ path=/home/u/.local/lib/arca-routes/arca ; argv[]=/home/u/.local/lib/arca-routes/arca serve --config /home/u/.config/arca/second.json ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }";
     let (path, args) = exec_start(exec).expect("parsed");
     assert_eq!(path, PathBuf::from("/home/u/.local/lib/arca-routes/arca"));
