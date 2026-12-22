@@ -334,7 +334,7 @@ def plain(a, b, guest):
     guest.grows(a, more=100)
     for source, target in ((a, b), (b, a)):
         guest.move(source, target)
-        kind, result = guest.relay(source)
+        kind, result = guest.relay(source, 900)
         if kind != "result" or "Ok" not in result:
             raise AssertionError(f"{kind}: {result}")
         receipt = result["Ok"]
