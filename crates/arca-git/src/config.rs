@@ -28,12 +28,22 @@ pub struct RepoConfig {
     /// Where checkouts and build output go. Default: `<root>/work/<name>`.
     #[serde(default)]
     pub work_dir: Option<PathBuf>,
+    /// The repository this one was copied from. Its updates are offered as changes.
+    #[serde(default)]
+    pub base: Option<Base>,
     /// Second copies, pushed after each landing.
     #[serde(default)]
     pub backups: Vec<Backup>,
     /// A command to run after each landing, with `ARCA_LAND_COMMIT` and `ARCA_LAND_BASE` set.
     #[serde(default)]
     pub after_land: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Base {
+    pub url: String,
+    pub branch: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

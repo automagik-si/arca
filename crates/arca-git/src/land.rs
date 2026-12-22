@@ -4,7 +4,7 @@ use crate::config::{Policy, RepoConfig, valid_change_id, valid_name, write_priva
 use crate::gate::Gate;
 use crate::git::Git;
 use crate::receipt::{self, Approval, Receipt};
-use crate::wire::{CheckResult, Conflict, ConflictKind, Metadata, Outcome, Side};
+use crate::wire::{CheckResult, Conflict, ConflictKind, Metadata, Outcome, SCHEMA, Side};
 use crate::{Error, Result, internal, now, refuse, sha256};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,8 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 pub const LEDGER: &str = "refs/arca/ledger";
+/// The base's branch, as last fetched.
+pub const BASE: &str = "refs/base/branch";
 const TRAILER: &str = "Alex-Receipt-Sha256:";
 
 pub struct Lander {
@@ -33,6 +35,19 @@ pub struct Request {
     pub subject: String,
     pub protected: Vec<String>,
     pub patch_sha256: String,
+    /// The base's commit, when this is an update the Lander itself offers.
+    #[serde(default)]
+    pub offers: Option<String>,
+}
+
+/// What `update` found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Update {
+    /// The branch already holds everything the base has.
+    Nothing,
+    /// A person refused exactly this update.
+    Refused,
+    Offered(Outcome),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +137,7 @@ impl Lander {
             expose: Vec::new(),
             path: "/usr/local/bin:/usr/bin:/bin".into(),
             work_dir: None,
+            base: None,
             backups: Vec::new(),
             after_land: Vec::new(),
         };
@@ -140,17 +156,34 @@ impl Lander {
         Ok(token)
     }
 
-    pub fn knows_token(&self, token_sha256: &str) -> bool {
-        let Ok(files) = fs::read_dir(self.root.join("repos")) else {
-            return false;
-        };
-        files.flatten().any(|file| {
-            let name = file.file_name().to_string_lossy().into_owned();
-            name.strip_suffix(".json").is_some_and(|repo| {
-                self.config(repo)
-                    .is_ok_and(|c| c.token_sha256.as_deref() == Some(token_sha256))
+    /// Every repository with a readable configuration.
+    fn repos(&self) -> Vec<(String, RepoConfig)> {
+        let files = fs::read_dir(self.root.join("repos"));
+        files
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|file| {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let repo = name.strip_suffix(".json")?;
+                Some((repo.to_owned(), self.config(repo).ok()?))
             })
-        })
+            .collect()
+    }
+
+    pub fn knows_token(&self, token_sha256: &str) -> bool {
+        self.repos()
+            .iter()
+            .any(|(_, c)| c.token_sha256.as_deref() == Some(token_sha256))
+    }
+
+    /// The repositories that get updates from a base.
+    pub fn following(&self) -> Vec<String> {
+        self.repos()
+            .into_iter()
+            .filter(|(_, c)| c.base.is_some())
+            .map(|(repo, _)| repo)
+            .collect()
     }
 
     /// One landing at a time per repository, across threads and processes.
@@ -260,7 +293,15 @@ impl Lander {
                 return Ok(Outcome::Conflict { conflicts, next });
             }
         };
-        if tree == git.line(&["rev-parse", &format!("{tip}^{{tree}}")])? {
+        // The newest commit of the base that the change brings in. Landed as a second parent, it lets the next update
+        // merge only what is new.
+        let update = match (&config.base, main.resolve(BASE)?) {
+            (Some(_), Some(base)) => git
+                .merge_base(&base, &meta.head_commit)?
+                .filter(|c| !git.is_ancestor(c, &tip).unwrap_or(false)),
+            _ => None,
+        };
+        if update.is_none() && tree == git.line(&["rev-parse", &format!("{tip}^{{tree}}")])? {
             return refuse(
                 409,
                 format!("the change adds nothing to `{}`", config.branch),
@@ -327,11 +368,18 @@ impl Lander {
             .filter(|path| policy.is_protected(path))
             .collect();
         let mut approvals = Vec::new();
-        if !protected.is_empty() {
+        // The base is somebody else's: what comes from it always waits for a person.
+        if !protected.is_empty() || update.is_some() {
+            if self
+                .approval_file(&meta.repo, &meta.patch_sha256, "refused")
+                .exists()
+            {
+                return refuse(403, "a person refused this change");
+            }
             match self.approval(&meta.repo, &meta.patch_sha256)? {
                 Some(approval) => approvals.push(approval),
                 None => {
-                    self.ask(&git, meta, protected)?;
+                    self.ask(&git, meta, &tip, protected, update.as_deref())?;
                     return Ok(Outcome::PendingApproval {
                         approval_id: meta.patch_sha256.clone(),
                     });
@@ -354,6 +402,7 @@ impl Lander {
                 change_id: meta.change_id.clone(),
                 base: tip.clone(),
                 source_head: meta.head_commit.clone(),
+                update: update.clone(),
                 merged_tree: tree.clone(),
                 patch_sha256: meta.patch_sha256.clone(),
                 policy_sha256,
@@ -369,13 +418,17 @@ impl Lander {
 
         let message = format!(
             "{}\n\n{TRAILER} {receipt_sha256}\n",
-            message(&git, &tip, &meta.head_commit)?
+            message(&git, &tip, &meta.head_commit, update.as_deref())?
         );
+        let parents: Vec<&str> = [Some(tip.as_str()), update.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
         let landed = commit(
             &git,
             config,
             &tree,
-            &[&tip],
+            &parents,
             Some(&meta.head_commit),
             &message,
         )?;
@@ -454,12 +507,33 @@ impl Lander {
         Ok(Some(serde_json::from_slice(&fs::read(file)?)?))
     }
 
-    fn ask(&self, git: &Git, meta: &Metadata, protected: Vec<String>) -> Result<()> {
+    fn ask(
+        &self,
+        git: &Git,
+        meta: &Metadata,
+        tip: &str,
+        protected: Vec<String>,
+        update: Option<&str>,
+    ) -> Result<()> {
+        let offers = update.filter(|u| *u == meta.head_commit).map(str::to_owned);
+        if offers.is_some() {
+            // It holds everything an older update that still waits holds.
+            for old in self.waiting(&meta.repo)? {
+                if old.offers.is_some() {
+                    fs::remove_file(self.approval_file(&meta.repo, &old.patch_sha256, "request"))?;
+                }
+            }
+        }
         let request = Request {
             change_id: meta.change_id.clone(),
-            subject: git.line(&["log", "-1", "--format=%s", &meta.head_commit])?,
+            subject: if update.is_some() {
+                message(git, tip, &meta.head_commit, update)?
+            } else {
+                git.line(&["log", "-1", "--format=%s", &meta.head_commit])?
+            },
             protected,
             patch_sha256: meta.patch_sha256.clone(),
+            offers,
         };
         let diff = git.run(&[
             "diff",
@@ -489,6 +563,118 @@ impl Lander {
         Ok((serde_json::from_slice(&fs::read(file)?)?, diff))
     }
 
+    /// The changes that wait for a person.
+    pub fn waiting(&self, repo: &str) -> Result<Vec<Request>> {
+        self.config(repo)?;
+        let dir = self.state(repo).join("approvals");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut all = Vec::new();
+        for file in fs::read_dir(dir)? {
+            let file = file?.path();
+            if file.extension().is_some_and(|e| e == "request")
+                && !file.with_extension("approved").exists()
+                && !file.with_extension("refused").exists()
+            {
+                all.push(serde_json::from_slice(&fs::read(file)?)?);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Keeps the exact patch `id` from landing or being offered again, until somebody approves it.
+    pub fn refuse(&self, repo: &str, id: &str) -> Result<()> {
+        self.request(repo, id)?;
+        let approved = self.approval_file(repo, id, "approved");
+        if approved.exists() {
+            fs::remove_file(approved)?;
+        }
+        write_private(&self.approval_file(repo, id, "refused"), b"")
+    }
+
+    /// Fetches the base's branch and offers what is new as a change.
+    pub fn update(&self, repo: &str) -> Result<Update> {
+        let config = self.config(repo)?;
+        let Some(base) = &config.base else {
+            return refuse(400, format!("`{repo}` has no base to get updates from"));
+        };
+        let git = Git::new(self.repo_dir(repo));
+        {
+            let _lock = self.lock(repo)?;
+            git.run(&[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                &base.url,
+                &format!("+refs/heads/{}:{BASE}", base.branch),
+            ])?;
+        }
+        self.offer(repo, &git.line(&["rev-parse", "--verify", BASE])?)
+    }
+
+    /// Submits the base's commit `new` as a change: merged, tested, and then waiting for a person.
+    pub fn offer(&self, repo: &str, new: &str) -> Result<Update> {
+        let config = self.config(repo)?;
+        let git = Git::new(self.repo_dir(repo));
+        let tip = git.line(&[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{}", config.branch),
+        ])?;
+        if git.is_ancestor(new, &tip)? {
+            return Ok(Update::Nothing);
+        }
+        let Some(from) = git.merge_base(new, &tip)? else {
+            return refuse(409, "the base and this repository share no history");
+        };
+        let patch_sha256 = sha256(&patch(&git, &from, new)?);
+        if self.approval_file(repo, &patch_sha256, "refused").exists() {
+            return Ok(Update::Refused);
+        }
+        let change_id = format!("base-{}-{}", &new[..16], &tip[..16]);
+        let answer = self
+            .state(repo)
+            .join("answers")
+            .join(format!("{change_id}.json"));
+        if answer.exists() {
+            // Asked again on purpose: a check that failed by chance gets another run.
+            fs::remove_file(answer)?;
+        }
+        let name = format!("refs/alex/land/{change_id}");
+        let file = self.state(repo).join(format!("{change_id}.bundle"));
+        fs::create_dir_all(self.state(repo))?;
+        git.run(&["update-ref", &name, new])?;
+        let bundled = git
+            .run(&[
+                "bundle",
+                "create",
+                "--quiet",
+                &file.to_string_lossy(),
+                &name,
+                &format!("^{from}"),
+            ])
+            .and_then(|_| Ok(fs::read(&file)?));
+        git.run(&["update-ref", "-d", &name])?;
+        let _ = fs::remove_file(&file);
+        let bundle = bundled?;
+        let meta = Metadata {
+            schema: SCHEMA.into(),
+            repo: repo.into(),
+            target_branch: config.branch,
+            change_id,
+            base_commit: from,
+            head_commit: new.into(),
+            head_tree: git.line(&["rev-parse", &format!("{new}^{{tree}}")])?,
+            patch_sha256,
+            bundle_sha256: sha256(&bundle),
+            bundle_bytes: bundle.len() as u64,
+        };
+        Ok(Update::Offered(self.land(&meta, &bundle)?))
+    }
+
     /// Lets the exact patch `id` land. Its author submits it again. An edited patch has another id.
     pub fn approve(&self, repo: &str, id: &str) -> Result<()> {
         let (request, _) = self.request(repo, id)?;
@@ -496,6 +682,10 @@ impl Lander {
             patch_sha256: request.patch_sha256,
             approved_at: now(),
         };
+        let refused = self.approval_file(repo, id, "refused");
+        if refused.exists() {
+            fs::remove_file(refused)?;
+        }
         write_private(
             &self.approval_file(repo, id, "approved"),
             &serde_json::to_vec(&approval)?,
@@ -548,8 +738,11 @@ impl Lander {
                 return wrong("the next receipt names another one before it");
             }
             let facts = git.line(&["log", "-1", "--format=%T %P", &landing.commit])?;
-            if receipt.repo != repo || facts != format!("{} {}", receipt.merged_tree, receipt.base)
-            {
+            let parents = match &receipt.update {
+                Some(update) => format!("{} {update}", receipt.base),
+                None => receipt.base.clone(),
+            };
+            if receipt.repo != repo || facts != format!("{} {parents}", receipt.merged_tree) {
                 return wrong("its receipt is for another change");
             }
             let body = git.line(&["log", "-1", "--format=%B", &landing.commit])?;
@@ -697,24 +890,7 @@ impl Scratch {
         if !git.is_ancestor(&meta.base_commit, &meta.head_commit)? {
             return bad("its commit does not descend from its base");
         }
-        // The definition is the contract's; see the client.
-        let patch = git.run(&[
-            "diff-tree",
-            "-r",
-            "-p",
-            "--full-index",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--no-color",
-            "--unified=3",
-            "--diff-algorithm=myers",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            &meta.base_commit,
-            &meta.head_commit,
-        ])?;
-        if sha256(&patch) != meta.patch_sha256 {
+        if sha256(&patch(&git, &meta.base_commit, &meta.head_commit)?) != meta.patch_sha256 {
             return bad("its patch has another SHA-256");
         }
         Ok(git)
@@ -799,9 +975,33 @@ fn merge(
     Ok(Err(conflicts.collect()))
 }
 
+/// A change's patch as the contract defines it; see the client.
+fn patch(git: &Git, base: &str, head: &str) -> Result<Vec<u8>> {
+    git.run(&[
+        "diff-tree",
+        "-r",
+        "-p",
+        "--full-index",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-color",
+        "--unified=3",
+        "--diff-algorithm=myers",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        base,
+        head,
+    ])
+}
+
 /// The change's own message, or, for several commits, the last one's with the list of all.
-fn message(git: &Git, tip: &str, head: &str) -> Result<String> {
-    let last = git.line(&["log", "-1", "--format=%B", head])?;
+fn message(git: &Git, tip: &str, head: &str, update: Option<&str>) -> Result<String> {
+    let last = if update == Some(head) {
+        format!("Update from the base, {}", &head[..12])
+    } else {
+        git.line(&["log", "-1", "--format=%B", head])?
+    };
     let mut text: Vec<&str> = last.lines().filter(|l| !l.starts_with(TRAILER)).collect();
     let all = git.line(&[
         "log",
@@ -810,7 +1010,7 @@ fn message(git: &Git, tip: &str, head: &str) -> Result<String> {
         "--format=- %s",
         &format!("{tip}..{head}"),
     ])?;
-    if all.lines().count() > 1 {
+    if all.lines().count() > 1 || update == Some(head) {
         text.extend(["", "Changes:"]);
         text.extend(all.lines());
     }

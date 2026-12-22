@@ -103,6 +103,19 @@ impl Git {
             .success())
     }
 
+    /// The newest commit both hold, if any.
+    pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
+        let out = self.output(&["merge-base", a, b])?;
+        match out.status.code() {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+            Some(1) => Ok(None),
+            _ => internal(format!(
+                "git merge-base failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        }
+    }
+
     /// Runs `args` with `input` on stdin.
     pub fn feed(&self, args: &[&str], input: &[u8]) -> Result<String> {
         use std::io::Write;
