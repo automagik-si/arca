@@ -4,6 +4,13 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.156.0 (2026-12-22)
+
+- feat(mvm-engine): compute what a pool may offer in one pure function (#631)
+- fix(fleet): read memory pressure in percent when ranking nodes (#633)
+- feat(git): a copy of a repository gets updates its owner accepts or refuses (#626)
+- feat(alerts): say when ci jobs wait and what holds them (#630)
+
 ## 0.155.0 (2026-12-22)
 
 - feat(runners): let the firecracker engine keep running jails (#627)
