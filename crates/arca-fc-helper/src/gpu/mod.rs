@@ -1274,7 +1274,13 @@ fn probe(host: &Host) -> Result<Readiness, String> {
     })
 }
 
+/// What every command answers on a machine whose root has not turned GPU services on.
+pub const OFF: &str = r#"root has not turned GPU services on for this machine: /etc/arca/firecracker.json needs "gpuServices": true"#;
+
 pub(crate) fn execute(settings: &Settings, command: &GpuCommand) -> Result<String, String> {
+    if !settings.gpu_services {
+        return Err(OFF.into());
+    }
     let host = Host::current();
     match command {
         GpuCommand::Probe => Ok(json!(probe(&host)?).to_string()),

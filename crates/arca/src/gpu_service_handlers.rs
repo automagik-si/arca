@@ -144,6 +144,17 @@ pub(super) fn bind_create(
     Ok(Some(bound))
 }
 
+/// Refuses a create that no approval could make: root has not turned GPU services on. The owner is not asked for it.
+/// A part or a card that is missing now may be there when the approval is used.
+pub(super) fn allowed(kernel: &Mutex<Kernel>, bound: &Value) -> Result<(), CallError> {
+    if bound["runtime"] != json!(Runtime::OciGpu) {
+        return Ok(());
+    }
+    let node = lock(kernel)?.gpu_services.clone();
+    node.map_or(Ok(()), |node| node.allowed())
+        .map_err(service_refused)
+}
+
 fn missing_secrets(cfg: &NodeConfig, record: &ServiceConfig) -> Vec<String> {
     let secrets = cfg.state_dir.join("secrets");
     record

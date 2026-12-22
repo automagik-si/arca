@@ -8536,6 +8536,10 @@ mod tests {
         }
         let named = json!({"tenant":TENANT_A,"name":"linux"});
         let power = json!({"tenant":TENANT_A,"service":"linux"});
+        // An import is made from no template, so it does not matter that Arca chose this node's.
+        let templates = rig.cfg.state_dir.join("templates");
+        fs::create_dir_all(&templates).unwrap();
+        fs::write(templates.join(".offered-by-arca"), "").unwrap();
         let made = rig.result("service_create", args.clone(), &who);
         assert_eq!(made["state"], "running");
         let mut too_large = args.clone();

@@ -523,6 +523,7 @@ mod tests {
             jailer: "jailer".into(),
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             uid_base: 200000,
             gid: 200000,
         };

@@ -526,6 +526,11 @@ impl GpuServices {
             .map_err(|error| format!("the root helper: {error}"))
     }
 
+    /// Whether the root helper does anything for GPU services: its own settings have to turn them on.
+    pub(crate) fn allowed(&self) -> Result<(), String> {
+        self.probe().map(drop)
+    }
+
     /// The cards some program that is not a GPU service computes on. Not being able to tell is a refusal: a card taken
     /// from under a running program would fail both.
     fn busy(&self) -> Result<Vec<String>, String> {

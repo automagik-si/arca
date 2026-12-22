@@ -197,6 +197,9 @@ pub struct Settings {
     /// Maximum bytes accepted in one raw disk import, up to 512 GiB.
     #[serde(default)]
     pub vm_import_max_bytes: Option<u64>,
+    /// Whether this machine may run GPU services: without it the helper does nothing of [`Command::Gpu`].
+    #[serde(default)]
+    pub gpu_services: bool,
     /// The first jail user. Reserve `uidBase` through `uidBase + JAIL_USERS + WORKSPACE_USERS`
     /// for the helper, including the original workspace UID at `uidBase + JAIL_USERS`.
     pub uid_base: u32,
@@ -2379,7 +2382,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             Ok(String::new())
         }
         Command::Reconcile { pools } => {
-            gpu::retire(settings, &gpu::Host::current(), pools)?;
+            // Once root has turned GPU services off, none of them is left either.
+            let kept = if settings.gpu_services {
+                pools
+            } else {
+                &[][..]
+            };
+            gpu::retire(settings, &gpu::Host::current(), kept)?;
             reconcile_pools(
                 settings,
                 pools,
@@ -3088,6 +3097,7 @@ table inet arca_fc_f01f564 {
             uid_base: 200_000,
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             gid: rustix::process::getegid().as_raw(),
         };
         let jail = settings.jail("legacy-job");
@@ -3127,6 +3137,7 @@ table inet arca_fc_f01f564 {
             uid_base: 200_000,
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             gid: rustix::process::getegid().as_raw(),
         };
         reserve_pool(&settings, "original", 0).expect("original reservation");

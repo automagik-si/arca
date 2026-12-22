@@ -11,9 +11,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   can use. On a node that adds tenants later, a tenant's `service_create` is refused until you delete the file
   `.offered-by-arca` in the templates directory. See "Templates on a node without a shell" in `docs/OPERATING.md`.
 - New, and **not yet run on a real card**: a node without Incus can run your own services on its NVIDIA cards, in a container
-  on the host's kernel (`gpuServices` in the node's config). It needs `crun` 1.31 or newer and this release's
-  `arca-fc-helper`, which Arca's own update does not install. If you ran a draft of it, remove its services before you
-  update, because their data volumes are left behind.
+  on the host's kernel. **It is off** until root adds `"gpuServices": true` to `/etc/arca/firecracker.json` and the node's
+  config has `gpuServices`. Install this release's `arca-fc-helper` before you add root's key: Arca's own update does not
+  install it, and an older one refuses the file, so no microVM would start. It also needs `crun` 1.31 or newer. If you
+  ran a draft of it, remove its services before you update, because their data volumes are left behind.
 - `arca templates install` has three new templates for it: `gpu-look`, `gpu-look-all` and `gpu-llama`.
 - An app or function image whose packed layers are already over the 4 GiB limit is refused before the first layer is
   fetched.

@@ -15,8 +15,8 @@ use arca_approval::{
 use arca_kernel::identity::NodeKey;
 use arca_metrics::gpu::{GpuTelemetry, Nvidia, NvidiaError, NvidiaProcess, NvidiaReading};
 use arca_mvm_engine::helper::Command;
-use arca_mvm_engine::helper::gpu::GpuCommand;
 use arca_mvm_engine::helper::gpu::spec::Request;
+use arca_mvm_engine::helper::gpu::{GpuCommand, OFF};
 use arca_mvm_engine::image::{BuiltImage, Cancel, FilesystemBuilder, ImageConfig, ImageFormat};
 use arca_reconcile::PluginSet;
 use sha2::{Digest as _, Sha256};
@@ -58,6 +58,7 @@ fn helper(at: &Path, command: &Command, input: Input) -> Result<String, String> 
     let Command::Gpu(command) = command else {
         return Ok(String::new());
     };
+    refused("gpu")?;
     match command {
         GpuCommand::Probe => return Ok(read("probe")),
         GpuCommand::Publish { bytes, sha256, .. } => {
@@ -1362,6 +1363,51 @@ fn plain(name: &str, digest: char) -> Value {
     plain["secrets"] = json!([]);
     plain["env"] = json!({});
     plain
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_root_keeps_gpu_services_off_says_what_to_change() {
+    let rig = rig();
+    rig.template(&plain("llm", 'a'));
+    let create = json!({"name": "llm", "template": "llm"});
+    let approved = rig
+        .grant(&rig.propose("service_create", &create).unwrap())
+        .unwrap();
+    let off = |on: bool| rig.put("refuse-gpu", if on { "" } else { OFF });
+    let says = |why: &str| {
+        assert!(
+            why.contains(r#"/etc/arca/firecracker.json needs "gpuServices": true"#),
+            "{why}"
+        );
+    };
+    off(false);
+    // The log, from the start of Arca on.
+    says(&rig.node.settle().unwrap_err());
+    // Before the owner is asked, and when an approval from before is used. It is not spent.
+    says(&refusal(rig.propose("service_create", &create)));
+    says(&refusal(rig.run(&approved)));
+    assert!(rig.records().is_empty());
+    rig.node.look();
+    assert!(rig.node.fleet_rows().is_none());
+    off(true);
+    assert_eq!(rig.run(&approved).unwrap()["state"], "running");
+
+    // A service from before says so too, and starts by itself once root allows it.
+    off(false);
+    let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
+    assert_eq!(status["state"], "unknown");
+    says(status["note"].as_str().unwrap());
+    let unit = rig.node.seen(&rig.records()[0]);
+    assert!(unit.cards.is_empty());
+    for unit in fs::read_dir(rig.scratch.0.join("fc/units")).unwrap() {
+        fs::remove_file(unit.unwrap().path()).unwrap();
+    }
+    let retry = || rig.node.retry(&mut 0);
+    retry();
+    off(true);
+    retry();
+    let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
+    assert_eq!(status["state"], "running", "{status}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

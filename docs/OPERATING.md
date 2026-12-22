@@ -1026,6 +1026,8 @@ tenant can create from is for you to choose:
   This also covers a node that got its templates first and its tenants later. To let tenants create from every template
   in the directory, delete the file.
 
+**On Arca OS 2 tenants cannot create from templates yet.** Both steps need a shell, and the owner has none there.
+
 #### Service disk and network limits
 
 A template may add these optional caps beside its existing CPU and memory limits:
@@ -9342,6 +9344,8 @@ and the helper have also run in a disposable Debian 13 virtual machine with a re
 program, but with a made-up driver. Until the [proof on a machine with cards](#proof-on-a-machine-with-cards) is done,
 treat it as unproven.
 
+**It is off until root and the node's config both turn it on.** See [Root's setting](#roots-setting).
+
 **If a node ran an earlier draft of this, remove each GPU service before you update.** The data volumes are in another
 folder now. A service that is kept starts with an empty volume, and its old one stays on the disk (in
 `.workload-data` in the engine's store) after the service is removed, too.
@@ -9380,6 +9384,8 @@ What it is, and what it is not:
 | the CDI hook of the NVIDIA container toolkit | `/usr/bin/nvidia-cdi-hook` |
 | `crun` **1.31 or newer**, better 1.32 | `/usr/bin/crun` |
 | `arca-fc-helper` of this release or newer | as for the Firecracker pools |
+| root's setting `"gpuServices": true` | `/etc/arca/firecracker.json` |
+| `gpuServices` in the node's config, below | such as `/etc/arca/node.json` |
 
 The version of `crun` matters, and Debian 13 ships 1.21, which the node refuses:
 
@@ -9415,6 +9421,40 @@ The name, the subnet (a `/28`, so four services) and the UID range belong to thi
 IPv4 addresses for DNS and HTTPS only. The host reaches the service at its own address, which `service_status` shows,
 and nothing else does.
 
+### Root's setting
+
+Whether a machine runs GPU services at all is for root to say, not for Arca's own config. The root helper reads it from
+its settings file and does no `gpu` command without it:
+
+```json
+{ "gpuServices": true }
+```
+
+Add that key to the others in `/etc/arca/firecracker.json`. **Install this release's `arca-fc-helper` first.** An older
+one refuses a file with a key it does not know, and then no microVM starts either. Arca needs no restart: a create works
+at once, and a service from before starts within ten minutes.
+
+If the node's config has `gpuServices` and root's file does not, Arca starts as usual and runs no GPU service. A proposed
+`service_create` is refused before the owner is asked. That refusal, Arca's log and the `service_status` of a service
+from before all say the same: `root has not turned GPU services on for this machine: /etc/arca/firecracker.json needs
+"gpuServices": true`.
+
+To turn it off again, delete the key and restart Arca. That stops every GPU service and keeps their volumes. Remove the
+services first if the volumes should go too: with the setting off, `service_remove` is refused as well.
+
+**On Arca OS 2 the image decides.** The file comes with it, and the owner has no shell to change it. An image for
+machines with an NVIDIA card must ship all of this:
+
+- the driver with its `uvm` module, loaded before Arca starts
+- the CDI spec, written as JSON to `/run/cdi/nvidia.json` at every boot before Arca starts
+- `/usr/bin/nvidia-cdi-hook`, and `/usr/bin/crun` 1.31 or newer
+- `arca-fc-helper` of this release or newer
+- `"gpuServices": true` in its `/etc/arca/firecracker.json`
+
+An image without the NVIDIA driver leaves the key out, and no config of the owner's turns GPU services on there. The
+owner still puts `gpuServices` in the seed's `node.json` on a machine that should use its cards. If an image with the
+key runs on a machine without a card, the helper starts no service: it looks for the card itself.
+
 ### The template
 
 ```json
@@ -9444,8 +9484,8 @@ stopped, and the refusal carries its last lines without its secrets. A stop asks
 30 seconds.
 
 A start is refused, with every reason, when the node has no card, no CDI spec, no hook or no usable `crun`, or when the
-cards are taken. If `nvidia-smi` cannot say who uses the cards, the start is refused too. A refusal before the create
-leaves the owner's approval usable.
+cards are taken. While root's setting is off, that is the only reason it gives. If `nvidia-smi` cannot say who uses the
+cards, the start is refused too. A refusal before the create leaves the owner's approval usable.
 
 The registry is asked once for each pinned digest. The node keeps the image until the last service that holds it is
 removed, so a stop, a start or a restart works with the registry down. The helper copies the image only if its size and
@@ -9510,8 +9550,8 @@ Arca OS 2 has no shell and no SSH. Every step here is a verb of Arca, and what a
    must be on another disk than the named one. Compare the serial number in the name with the one on the drive or in the
    old system. If you are not sure, copy the folder elsewhere or unplug its drive first. Arca cannot read such a folder
    yet. This proof downloads a small model of its own.
-2. The image has the driver, the CDI spec as JSON, NVIDIA's hook and `crun` 1.31 or newer, and the seed's `node.json`
-   has `gpuServices`.
+2. The image has all that [Root's setting](#roots-setting) lists for Arca OS 2, and the seed's `node.json` has
+   `gpuServices`.
 
 The proof uses three of the shipped templates. Arca puts them on the node when it starts (see "Templates on a node
 without a shell").

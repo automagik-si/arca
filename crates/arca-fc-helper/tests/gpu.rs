@@ -66,7 +66,8 @@ impl Lab {
         fs::write(
             lab.at("settings.json"),
             json!({"firecracker": "/nowhere/firecracker", "jailer": "/nowhere/jailer", "jails": lab.at("jails"),
-                "store": lab.at("store"), "images": lab.at("images"), "uidBase": 200_000, "gid": 200_000})
+                "store": lab.at("store"), "images": lab.at("images"), "uidBase": 200_000, "gid": 200_000,
+                "gpuServices": true})
             .to_string(),
         )
         .unwrap();
@@ -108,6 +109,17 @@ impl Lab {
 
     fn at(&self, path: &str) -> PathBuf {
         self.top.join(path)
+    }
+
+    /// Root's settings, with its switch for GPU services as `on` says. `null` is a file that does not name it.
+    fn allow(&self, on: Value) {
+        let mut settings: Value =
+            serde_json::from_slice(&fs::read(self.at("settings.json")).unwrap()).unwrap();
+        settings.as_object_mut().unwrap().remove("gpuServices");
+        if !on.is_null() {
+            settings["gpuServices"] = on;
+        }
+        fs::write(self.at("settings.json"), settings.to_string()).unwrap();
     }
 
     fn stub(&self, name: &str, body: &str) {
@@ -666,6 +678,59 @@ fn the_network_hook_links_only_a_process_of_its_own_unit() {
             "nsenter -t 4242 -n ip route add default via 10.219.0.5".into(),
         ]
     );
+}
+
+#[test]
+fn no_gpu_command_does_anything_unless_root_allows_it() {
+    let lab = Lab::published();
+    let asked = request(0, json!(1)).to_string();
+    lab.ok("gpu start gpu gpu-a", &asked);
+    lab.enter_unit("gpu-a", "self");
+    let files = || {
+        let mut found = Vec::new();
+        let mut folders = vec![lab.at("store"), lab.at("host/run")];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    folders.push(entry.path());
+                }
+                found.push((entry.path(), entry.metadata().unwrap().len()));
+            }
+        }
+        found.sort();
+        found
+    };
+    let (before, publish) = (files(), publish(&image(), "an image"));
+    lab.calls();
+    for off in [Value::Null, json!(false)] {
+        lab.allow(off);
+        for (words, input) in [
+            ("gpu probe", ""),
+            (&publish, "an image"),
+            ("gpu prune", ""),
+            ("gpu volume gpu new.ext4 1073741824", ""),
+            ("gpu volume-remove gpu two.ext4", ""),
+            ("gpu start gpu gpu-b", &asked),
+            ("gpu stop gpu gpu-a", ""),
+            ("gpu state gpu gpu-a", ""),
+            ("gpu logs gpu gpu-a 5", ""),
+            ("gpu list gpu", ""),
+            ("gpu run gpu gpu-a", ""),
+            ("gpu net gpu gpu-a", r#"{"id":"gpu-a","pid":1}"#),
+        ] {
+            let why = lab.refusal(words, input);
+            // What to change, and where.
+            assert!(
+                why.contains(r#"/etc/arca/firecracker.json needs "gpuServices": true"#),
+                "{words}: {why}"
+            );
+        }
+    }
+    assert_eq!((lab.calls(), files()), (vec![], before));
+    // What ran before root turned it off ends at the next start of Arca, whose config still names the pool.
+    lab.ok("reconcile gpu", "");
+    assert!(!lab.run_folder("gpu-a").exists());
 }
 
 #[test]

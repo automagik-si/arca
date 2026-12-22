@@ -2245,14 +2245,16 @@ impl ToolHandler for ActionPropose {
                 .prepare(&payload, self.postgres_image.as_deref())
                 .map_err(CallError::Invalid)?;
             let entries = lock(&self.kernel)?.entries().to_vec();
-            enrich_service_create(
+            let bound = enrich_service_create(
                 node,
                 &entries,
                 &payload,
                 &mut card_fact,
                 &mut card_uses,
                 now,
-            )?
+            )?;
+            gpu_service_handlers::allowed(&self.kernel, &bound)?;
+            bound
         } else if let (ActionKind::ReachConnect, Some(node)) = (action, &self.node) {
             action.prepare(&payload, None).map_err(CallError::Invalid)?;
             let kernel = lock(&self.kernel)?;
