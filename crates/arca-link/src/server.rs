@@ -6,7 +6,7 @@ use crate::{
     pairing::{self, Request, Response, read_line, write_line},
     path::{self, Hints, Prefer},
     runtime,
-    state::RunningEndpoint,
+    state::{Removed, RunningEndpoint},
 };
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode,
@@ -33,7 +33,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     sync::{Notify, watch},
     task::{JoinHandle, JoinSet},
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, MissedTickBehavior, timeout, timeout_at},
 };
 
 /// Production uses N0 discovery and relays; tests can bind only a local direct socket.
@@ -312,7 +312,8 @@ impl Link {
     }
     pub async fn join(&self, link: &PairLink) -> Result<Peer> {
         let peer = pairing::join(&self.endpoint, &self.state, &self.name, link).await?;
-        self.refresh_peers();
+        swept(&self.state, &self.connections).await;
+        self.refresh.notify_one();
         Ok(peer)
     }
     /// Exchange full membership snapshots; unreachable members never fail a sync.
@@ -322,10 +323,11 @@ impl Link {
     /// Like [`Self::sync_peers`], bounding each per-peer exchange by `peer_timeout`.
     pub async fn sync_peers_within(&self, peer_timeout: Duration) -> Result<()> {
         mesh::sync_within(&self.endpoint, &self.state, &self.named, peer_timeout).await?;
-        self.refresh_peers();
+        swept(&self.state, &self.connections).await;
+        self.refresh.notify_one();
         Ok(())
     }
-    /// Reload membership and revoke removed connections immediately.
+    /// Reload membership and revoke removed connections immediately. It waits for the files on the calling thread.
     pub fn refresh_peers(&self) {
         sweep(&self.state, &self.connections);
         self.refresh.notify_one();
@@ -394,7 +396,7 @@ async fn run(
     listener: UnixListener,
     mut stop: watch::Receiver<bool>,
     refresh: Arc<Notify>,
-    _cleanup: Cleanup,
+    cleanup: Cleanup,
     protocols: Protocols,
     connections: Connections,
     admission: bool,
@@ -402,37 +404,46 @@ async fn run(
     let guard = Guard::default();
     let mut tasks = JoinSet::new();
     let mut poll = tokio::time::interval(Duration::from_secs(2));
+    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut periodic = tokio::time::interval_at(
         Instant::now() + Duration::from_secs(30),
         Duration::from_secs(30),
     );
     let mut syncing = JoinSet::new();
+    let mut looking = JoinSet::new();
     let mut needs_sync = true;
-    let mut last_removed = state.snapshot().ok().map(|s| s.removed);
+    let snapshot = state.blocking(State::snapshot).await;
+    let mut last_removed = snapshot.ok().map(|s| s.removed);
     loop {
         if needs_sync && syncing.is_empty() {
             needs_sync = false;
             let (endpoint, state, refresh) = (endpoint.clone(), state.clone(), refresh.clone());
             let (connections, named) = (connections.clone(), named.clone());
             syncing.spawn(async move {
-                if matches!(mesh::sync(&endpoint, &state, &named).await, Ok(true)) {
+                let changed = matches!(mesh::sync(&endpoint, &state, &named).await, Ok(true));
+                swept(&state, &connections).await;
+                if changed {
                     refresh.notify_one();
                 }
-                sweep(&state, &connections);
             });
         }
         tokio::select! {
             _ = stop.changed() => break,
-            _ = refresh.notified() => { sweep(&state, &connections); needs_sync = true; },
+            // Whoever notifies has swept: a new peer can be dialled only once a sweep let it in.
+            _ = refresh.notified() => needs_sync = true,
             _ = periodic.tick() => needs_sync = true,
             _ = syncing.join_next(), if !syncing.is_empty() => {},
-            _ = poll.tick() => {
-                sweep(&state, &connections);
-                let removed = state.snapshot().ok().map(|s| s.removed);
+            _ = poll.tick(), if looking.is_empty() => {
+                let (endpoint, state, name) = (endpoint.clone(), state.clone(), name.clone());
+                let (connections, named) = (connections.clone(), named.clone());
+                looking.spawn(async move {
+                    let look = move |state: &State| look(&endpoint, state, &name, &named, &connections);
+                    state.blocking(look).await
+                });
+            },
+            Some(looked) = looking.join_next(), if !looking.is_empty() => {
+                let Ok(Ok(removed)) = looked else { break };
                 if removed != last_removed { last_removed = removed; needs_sync = true; }
-                if publish(&state, &endpoint, &name).is_err() { break; }
-                let peers = state.peers().unwrap_or_default();
-                let _ = state.write("paths.json", &path::now(&peers, &named));
             },
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
@@ -452,11 +463,46 @@ async fn run(
             _ = tasks.join_next(), if !tasks.is_empty() => {},
         }
     }
+    looking.abort_all();
+    while looking.join_next().await.is_some() {}
     syncing.abort_all();
     while syncing.join_next().await.is_some() {}
     endpoint.close().await;
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    // An aborted task can leave work on the files behind. The cleanup takes its turn after it, and only then can
+    // another link serve this directory.
+    let clean = move |_: &State| {
+        drop(cleanup);
+        Ok(())
+    };
+    let _ = state.blocking(clean).await;
+}
+
+/// Applies what the files say now, and writes the running link's address and paths. Returns the removals on record.
+fn look(
+    endpoint: &Endpoint,
+    state: &State,
+    name: &str,
+    named: &Hints,
+    connections: &Connections,
+) -> Result<Option<Vec<Removed>>> {
+    sweep(state, connections);
+    let removed = state.snapshot().ok().map(|s| s.removed);
+    publish(state, endpoint, name)?;
+    let peers = state.peers().unwrap_or_default();
+    let _ = state.write("paths.json", &path::now(&peers, named));
+    Ok(removed)
+}
+
+/// [`sweep`] for an async task.
+async fn swept(state: &State, connections: &Connections) {
+    let connections = connections.clone();
+    let sweep = move |state: &State| {
+        sweep(state, &connections);
+        Ok(())
+    };
+    let _ = state.blocking(sweep).await;
 }
 
 fn sweep(state: &State, connections: &Connections) {
@@ -534,7 +580,8 @@ async fn handle(
         let connection = runtime(early.handshake_completed().await)?;
         let is_pair = connection.alpn() == PAIR_ALPN;
         if !is_pair && !admission {
-            if !state.admit(&connection.remote_id().to_string())? {
+            let id = connection.remote_id().to_string();
+            if !state.blocking(move |state| state.admit(&id)).await? {
                 connection.close(1u32.into(), b"not paired");
                 return Err(Error::Runtime("not paired"));
             }
@@ -558,17 +605,14 @@ async fn handle(
         if is_pair {
             let line = read_line(&mut recv).await?;
             let response = match serde_json::from_slice::<Request>(&line) {
-                Ok(request) => state.redeem(
-                    connection.remote_id(),
-                    request,
-                    Some(
-                        EndpointTicket::new(EndpointAddr::from_parts(
-                            connection.remote_id(),
-                            [remote_addr.into()],
-                        ))
-                        .to_string(),
-                    ),
-                )?,
+                Ok(request) => {
+                    let id = connection.remote_id();
+                    let addr = EndpointAddr::from_parts(id, [remote_addr.into()]);
+                    let ticket = EndpointTicket::new(addr).to_string();
+                    state
+                        .blocking(move |state| state.redeem(id, request, Some(ticket)))
+                        .await?
+                }
                 Err(_) => Response::refused("invalid request"),
             };
             if response.ok {
@@ -580,7 +624,7 @@ async fn handle(
                     .expect("connections lock")
                     .insert(id, connection.weak_handle());
                 registered = Some(id);
-                sweep(&state, &connections);
+                swept(&state, &connections).await;
             }
             write_line(&mut send, &response).await?;
             runtime(send.finish())?;
@@ -590,7 +634,7 @@ async fn handle(
             Ok((connection, Session::Reply))
         } else if connection.alpn() == PEERS_ALPN {
             if mesh::receive(&state, &own_id, &mut send, &mut recv).await? {
-                sweep(&state, &connections);
+                swept(&state, &connections).await;
                 refresh.notify_one();
             }
             Ok((connection, Session::Reply))
@@ -746,9 +790,12 @@ async fn control(
         }
         let remove = serde_json::from_slice::<RemoveRequest>(&text).ok();
         let reply = if let Some(request) = remove {
-            match state.remove(&request.remove) {
+            match state
+                .blocking(move |state| state.remove(&request.remove))
+                .await
+            {
                 Ok(count) => {
-                    sweep(&state, &connections);
+                    swept(&state, &connections).await;
                     refresh.notify_one();
                     serde_json::json!({"removed": count})
                 }
@@ -762,13 +809,14 @@ async fn control(
                 Some(link) => pairing::join(&endpoint, &state, &name, &link).await,
                 None => Err(Error::InvalidLink),
             };
-            result
-                .map(|p| {
-                    sweep(&state, &connections);
+            match result {
+                Ok(p) => {
+                    swept(&state, &connections).await;
                     refresh.notify_one();
                     serde_json::json!({"id": p.id, "name": p.name})
-                })
-                .unwrap_or_else(|_| serde_json::json!({"error": "pairing failed"}))
+                }
+                Err(_) => serde_json::json!({"error": "pairing failed"}),
+            }
         };
         write_line(&mut socket, &reply).await?;
         Ok(None)

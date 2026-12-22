@@ -1248,6 +1248,64 @@ async fn path_now_reports_selected_named_path_with_two_open_paths() {
     .expect("the named path must be selected while the backup remains first");
 }
 
+/// Holds the link's files as another process or a busy disk can, until told to let go. It lets go after ten seconds in
+/// any case, so that a runtime that stands still fails its test and does not hang it. Then the thread returns `false`.
+fn hold_files(temp: &Temp) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
+    let lock = fs::File::open(temp.0.join(".link.lock")).unwrap();
+    lock.lock().unwrap();
+    let (let_go, told) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let told = told.recv_timeout(Duration::from_secs(10)).is_ok();
+        drop(lock);
+        told
+    });
+    (let_go, holder)
+}
+
+/// The link looks at its files every two seconds, so after this time it has begun to wait for held ones.
+const LOOKED: Duration = Duration::from_millis(2500);
+
+/// The link once waited for its files on the runtime's own thread, and nothing else in the process ran meanwhile: no
+/// connection, and no heartbeat to the other machines.
+#[tokio::test]
+async fn a_link_that_waits_for_its_files_leaves_the_runtime_free() {
+    let temp = Temp::new();
+    let link = node(&temp, "held", false).await;
+    let (let_go, holder) = hold_files(&temp);
+    tokio::time::sleep(LOOKED).await;
+    let _ = let_go.send(());
+    assert!(
+        holder.join().unwrap(),
+        "the runtime stood still while the link waited for its files"
+    );
+    link.shutdown().await;
+}
+
+/// Work on the files cannot be cut off once it has begun. A link that stops waits for it, so nothing is written later
+/// and the next link finds the directory free.
+#[tokio::test]
+async fn a_link_that_stops_leaves_no_work_on_its_files_behind() {
+    let temp = Temp::new();
+    let link = node(&temp, "stopping", false).await;
+    let (let_go, holder) = hold_files(&temp);
+    tokio::time::sleep(LOOKED).await;
+    let mut stopping = tokio::spawn(link.shutdown());
+    assert!(
+        timeout(Duration::from_millis(500), &mut stopping)
+            .await
+            .is_err(),
+        "the link stopped while a look at its files was still waiting"
+    );
+    let _ = let_go.send(());
+    assert!(holder.join().unwrap());
+    timeout(LOADED, stopping).await.unwrap().unwrap();
+    for name in ["status.json", "paths.json"] {
+        assert!(!temp.0.join(name).exists(), "{name} is left");
+    }
+    let next = node(&temp, "next", false).await;
+    next.shutdown().await;
+}
+
 #[tokio::test]
 async fn gossip_dial_requires_cached_pairing_and_updates_seen() {
     use arca_link::{ConnectionHandler, Handler};

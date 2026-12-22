@@ -113,11 +113,21 @@ pub(crate) struct Pending {
 #[derive(Clone)]
 pub struct State {
     pub(crate) dir: PathBuf,
+    #[cfg(feature = "transport")]
+    turn: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl State {
+    fn at(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            #[cfg(feature = "transport")]
+            turn: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
-        let state = Self { dir: dir.into() };
+        let state = Self::at(dir.into());
         runtime(
             fs::DirBuilder::new()
                 .recursive(true)
@@ -129,7 +139,7 @@ impl State {
 
     /// Opens an existing state directory for reads without creating it.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
-        let state = Self { dir: dir.into() };
+        let state = Self::at(dir.into());
         let metadata = runtime(fs::metadata(&state.dir))?;
         if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::Config("link state directory must have mode 0700"));
@@ -148,6 +158,25 @@ impl State {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(Error::Runtime("cannot read link secret file")),
         }
+    }
+
+    /// Works on the files away from the async threads. The lock waits for other processes and a write waits for the
+    /// disk, each for seconds when the disk is busy, and an async thread that waits with them runs nothing else.
+    ///
+    /// The work of this state and its clones is done one after another, in the order it was asked for, so a disk that
+    /// hangs holds one thread. Work that has begun ends even if the caller is gone, and later work waits for it.
+    #[cfg(feature = "transport")]
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let turn = runtime(self.turn.clone().acquire_owned().await)?;
+        let state = self.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work(&state)
+        });
+        runtime(work.await)?
     }
 
     pub(crate) fn lock(&self) -> Result<File> {
@@ -569,6 +598,48 @@ mod tests {
             seen: paired,
             ticket: None,
         }
+    }
+
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn work_on_the_files_keeps_its_order_even_if_a_caller_is_gone() {
+        let fixture = Fixture::new();
+        let state = &fixture.0;
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (begun, has_begun) = tokio::sync::oneshot::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let work = |number: u8| {
+            let (state, done) = (state.clone(), done.clone());
+            async move {
+                let work = move |_: &State| {
+                    done.lock().unwrap().push(number);
+                    Ok(())
+                };
+                state.blocking(work).await
+            }
+        };
+        let first = tokio::spawn({
+            let (state, done) = (state.clone(), done.clone());
+            async move {
+                let work = move |_: &State| {
+                    let _ = begun.send(());
+                    let _ = wait.recv();
+                    done.lock().unwrap().push(1);
+                    Ok(())
+                };
+                state.blocking(work).await
+            }
+        });
+        has_begun.await.unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let (second, third) = (tokio::spawn(work(2)), tokio::spawn(work(3)));
+        tokio::task::yield_now().await;
+        assert!(done.lock().unwrap().is_empty());
+        go.send(()).unwrap();
+        second.await.unwrap().unwrap();
+        third.await.unwrap().unwrap();
+        assert_eq!(*done.lock().unwrap(), [1, 2, 3]);
     }
 
     #[test]
