@@ -4,6 +4,16 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **`service_status` and `service_list` say why a GPU service did not start, or that its removal did not finish**, as
+  `stoppedBecause`. Before, both looked like a service that somebody had stopped. The reason has the exit code or signal, and
+  not what the program wrote: that is in `service_logs`. The answers of a create, a start and a restart no longer have the
+  program's last lines either.
+- `arca call action_approve` waits ten minutes instead of one. When a wait runs out, `arca call` says whether the node got the
+  call and may still be working on it, or nothing was started.
+- The guide has the set-up steps of GPU services for a Linux machine with a shell, and what has run on a real card.
+
+## 0.157.0 (2026-12-22)
+
 - **A release now has the root helper of Firecracker microVMs**, `arca-fc-helper-<version>-linux-x86_64`, with its checksum in
   `SHA256SUMS`. Until now you had to build it yourself, and hosts kept an old one after an upgrade. On a host that has the
   helper, download the `install.sh` of the release you are going to and type `sudo sh install.sh --fc-helper`, then upgrade
@@ -17,13 +27,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   - Arca says in its log at start, and `install.sh` after an upgrade, when the helper is not the release's.
   - `arca-fc-helper --version` says which release it is from.
   [Install or update the root helper](docs/RUNNERS.md#install-or-update-the-root-helper) has the details.
-- **`service_status` and `service_list` say why a GPU service did not start, or that its removal did not finish**, as
-  `stoppedBecause`. Before, both looked like a service that somebody had stopped. The reason has the exit code or signal, and
-  not what the program wrote: that is in `service_logs`. The answers of a create, a start and a restart no longer have the
-  program's last lines either.
-- `arca call action_approve` waits ten minutes instead of one. When a wait runs out, `arca call` says whether the node got the
-  call and may still be working on it, or nothing was started.
-- The guide has the set-up steps of GPU services for a Linux machine with a shell, and what has run on a real card.
+
+- fix(fc-migrate): keep the runtime alive while a hook of a cluster move blocks (#621)
+- feat(release): ship the Firecracker root helper and let root install it (#623)
 
 ## 0.156.0 (2026-12-22)
 
