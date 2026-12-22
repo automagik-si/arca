@@ -1467,7 +1467,9 @@ pub fn execute(
         .map(|()| String::new())
         .map_err(|e| e.to_string()),
         WorkspaceCommand::HotSettle { id, peer } => migration::settle(settings, cgroups, id, peer),
-        WorkspaceCommand::HotFinish(id) => migration::finish(settings, cgroups, id),
+        WorkspaceCommand::HotFinish(id) => {
+            migration::finish(settings, cgroups, id, Path::new(local::SYS_BLOCK))
+        }
         WorkspaceCommand::HotSend { id, peer, precopy } => {
             migration::send(settings, cgroups, id, peer, *precopy)
         }
@@ -1625,7 +1627,9 @@ pub fn execute(
                 ownership.require_local(id)?;
                 clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
                 if matches!(command, WorkspaceCommand::Remove(..)) {
-                    migration::remove_local(&ownership, || local::remove(settings, id))?;
+                    migration::remove_local(&ownership, || {
+                        local::remove(settings, id, Path::new(local::SYS_BLOCK))
+                    })?;
                     serial::remove(settings, id)?;
                 } else if let Some(disk) = local::Disk::open(settings, id, None)? {
                     disk.restore()?;

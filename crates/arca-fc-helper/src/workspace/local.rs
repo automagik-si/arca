@@ -207,14 +207,17 @@ impl Disk {
     }
 }
 
-pub(super) fn remove(settings: &Settings, id: &str) -> Result<(), String> {
+pub(super) const SYS_BLOCK: &str = "/sys/block";
+
+/// `sys_block` lists the block devices, as [`SYS_BLOCK`] does: none of them may still use the disk.
+pub(super) fn remove(settings: &Settings, id: &str, sys_block: &Path) -> Result<(), String> {
     let dir = directory(settings);
     if private_dir(&dir)? {
         clear_staging(&open_volume_dir(&dir)?, id).map_err(|error| error.to_string())?;
         remove_volume(
             &dir,
             &format!("ws-{id}.img"),
-            Path::new("/sys/block"),
+            sys_block,
             crate::loop_status::backing_identity,
         )?;
     }

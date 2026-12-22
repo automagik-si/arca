@@ -179,7 +179,12 @@ pub(super) fn remove_local(
 }
 
 /// After the guest moved: remove the stopped copy it left on this host.
-pub(super) fn finish(settings: &Settings, cgroups: &Path, id: &str) -> Result<String, String> {
+pub(super) fn finish(
+    settings: &Settings,
+    cgroups: &Path,
+    id: &str,
+    sys_block: &Path,
+) -> Result<String, String> {
     let owner = DiskOwnership::lock_with(settings, id, true)?;
     let mark = MarkFile::open(&owner.marker)?
         .load()
@@ -189,7 +194,7 @@ pub(super) fn finish(settings: &Settings, cgroups: &Path, id: &str) -> Result<St
         return Err("this host holds no copy that a finished move left behind".into());
     }
     clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
-    remove_local(&owner, || local::remove(settings, id))?;
+    remove_local(&owner, || local::remove(settings, id, sys_block))?;
     serial::remove(settings, id)?;
     Ok(String::new())
 }
@@ -1357,7 +1362,7 @@ mod tests {
         let owner = DiskOwnership::lock(settings, ID).unwrap();
         assert!(remove_local(&owner, || panic!("removal of a fenced disk")).is_err());
         drop(owner);
-        assert!(finish(settings, &settings.store, ID).is_err());
+        assert!(finish(settings, &settings.store, ID, &settings.store).is_err());
     }
 
     #[test]
@@ -1474,8 +1479,14 @@ mod tests {
         assert!(remove_local(&owner, || Err("removal failed".into())).is_err());
         assert!(require_unfenced(&owner).is_err());
         drop(owner);
-        assert!(finish(&target.0, &target.0.store, ID).is_err());
-        finish(&source.0, &source.0.store, ID).unwrap();
+        // The devices of this machine are not the test's to read: an empty folder stands for them.
+        let devices = source.0.store.join("block-devices");
+        let error = finish(&source.0, &source.0.store, ID, &devices).unwrap_err();
+        assert!(error.contains("could not verify"), "{error}");
+        assert!(require_unfenced(&DiskOwnership::lock(&source.0, ID).unwrap()).is_err());
+        fs::create_dir(&devices).unwrap();
+        assert!(finish(&target.0, &target.0.store, ID, &devices).is_err());
+        finish(&source.0, &source.0.store, ID, &devices).unwrap();
         require_unfenced(&DiskOwnership::lock(&source.0, ID).unwrap()).unwrap();
         local::refuse_existing(&source.0, ID).unwrap();
         local::create(&source.0, ID).unwrap();
