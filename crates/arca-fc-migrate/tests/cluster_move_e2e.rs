@@ -38,28 +38,30 @@ const BLOCK: usize = 4096;
 const SIZE: usize = BLOCK * 8;
 type Image = Arc<Mutex<Vec<u8>>>;
 
-/// Counts up by the runtime's own timer. A hook that waits for the next beat proves that sockets and timers are still
-/// served while it blocks.
-#[derive(Clone)]
-struct Pulse(Arc<AtomicUsize>);
-impl Pulse {
-    fn start() -> Self {
-        let beats = Arc::new(AtomicUsize::new(0));
-        let count = Arc::downgrade(&beats);
-        tokio::spawn(async move {
-            while let Some(beats) = count.upgrade() {
-                beats.fetch_add(1, Ordering::Release);
-                drop(beats);
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        });
-        Self(beats)
+/// Makes one hook wait for the runtime's own timer, so the runtime must be served meanwhile. `block_on` panics on a
+/// thread that still counts as a worker, so a hook that holds one is caught each time and not only by chance.
+#[derive(Clone, Default)]
+struct Slow {
+    hook: &'static str,
+    delay: Duration,
+    waited: Arc<AtomicUsize>,
+}
+impl Slow {
+    fn new(hook: &'static str) -> Self {
+        Self {
+            hook,
+            delay: Duration::from_millis(1),
+            ..Self::default()
+        }
     }
-    fn beats_during(&self, hook: &str) {
-        let (before, start) = (self.0.load(Ordering::Acquire), Instant::now());
-        while self.0.load(Ordering::Acquire) == before {
-            assert!(start.elapsed() < TIMEOUT, "{hook} stops the runtime");
-            std::thread::sleep(Duration::from_millis(1));
+    fn wait(&self, hook: &str) {
+        if self.hook == hook {
+            tokio::runtime::Handle::current().block_on(async {
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+            });
+            self.waited.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -74,7 +76,7 @@ struct MockVolume {
     live: Image,
     snapshots: BTreeMap<String, Vec<u8>>,
     kind: Backend,
-    pulse: Pulse,
+    slow: Slow,
 }
 
 impl BlockDeltaSource for MockVolume {
@@ -83,7 +85,7 @@ impl BlockDeltaSource for MockVolume {
     }
 
     fn snapshot_create(&mut self, name: &str) -> io::Result<()> {
-        self.pulse.beats_during("snapshot_create");
+        self.slow.wait("snapshot_create");
         assert!(
             self.snapshots
                 .insert(name.into(), self.live.lock().unwrap().clone())
@@ -93,7 +95,7 @@ impl BlockDeltaSource for MockVolume {
     }
 
     fn extents(&mut self, previous: Option<&str>, snapshot: &str) -> io::Result<Vec<BlockExtent>> {
-        self.pulse.beats_during("extents");
+        self.slow.wait("extents");
         let now = &self.snapshots[snapshot];
         let before = previous.map(|x| &self.snapshots[x]);
         let mut ceph = Vec::new();
@@ -127,14 +129,14 @@ impl BlockDeltaSource for MockVolume {
     }
 
     fn read_exact_at(&mut self, name: &str, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-        self.pulse.beats_during("source read");
+        self.slow.wait("source read");
         let offset = offset as usize;
         bytes.copy_from_slice(&self.snapshots[name][offset..offset + bytes.len()]);
         Ok(())
     }
 
     fn snapshot_remove(&mut self, name: &str) -> io::Result<()> {
-        self.pulse.beats_during("snapshot_remove");
+        self.slow.wait("snapshot_remove");
         assert!(self.snapshots.remove(name).is_some());
         Ok(())
     }
@@ -144,18 +146,26 @@ struct Staging {
     image: Image,
     device: Option<&'static str>,
     checksum_delay: Duration,
-    pulse: Pulse,
+    open: bool,
+    closed: Arc<AtomicUsize>,
+    slow: Slow,
+}
+/// As the Ceph target does it.
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
 }
 impl BlockDeltaTarget for Staging {
     fn staged_device(&self) -> Option<&Path> {
         self.device.map(Path::new)
     }
     fn total_bytes(&mut self) -> io::Result<u64> {
-        self.pulse.beats_during("total_bytes");
+        self.slow.wait("total_bytes");
         Ok(self.image.lock().unwrap().len() as u64)
     }
     fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-        self.pulse.beats_during("staging read");
+        self.slow.wait("staging read");
         if !self.checksum_delay.is_zero() {
             std::thread::sleep(self.checksum_delay);
         }
@@ -164,17 +174,26 @@ impl BlockDeltaTarget for Staging {
         Ok(())
     }
     fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        self.pulse.beats_during("write_all_at");
+        self.slow.wait("write_all_at");
         let start = offset as usize;
         self.image.lock().unwrap()[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
+    fn zero(&mut self, offset: u64, len: u64) -> io::Result<()> {
+        self.slow.wait("zero");
+        let start = offset as usize;
+        self.image.lock().unwrap()[start..start + len as usize].fill(0);
+        Ok(())
+    }
     fn sync(&mut self) -> io::Result<()> {
-        self.pulse.beats_during("sync");
+        self.slow.wait("sync");
         Ok(())
     }
     fn finish(&mut self) -> io::Result<()> {
-        self.pulse.beats_during("finish");
+        if std::mem::take(&mut self.open) {
+            self.slow.wait("finish");
+            self.closed.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 }
@@ -216,11 +235,12 @@ struct SourceCutover {
     route: Arc<AtomicUsize>,
     ownership: Arc<Mutex<Ownership>>,
     fail_freeze: bool,
-    pulse: Pulse,
+    staging_closed: Arc<AtomicUsize>,
+    slow: Slow,
 }
 impl GuestQuiesce for SourceCutover {
     fn fsfreeze(&self) -> Result<(), String> {
-        self.pulse.beats_during("fsfreeze");
+        self.slow.wait("fsfreeze");
         if self.fail_freeze {
             return Err("injected freeze failure".into());
         }
@@ -229,7 +249,7 @@ impl GuestQuiesce for SourceCutover {
         Ok(())
     }
     fn fsthaw(&self) -> Result<(), String> {
-        self.pulse.beats_during("fsthaw");
+        self.slow.wait("fsthaw");
         assert!(!self.fail_freeze, "thaw after failed freeze");
         self.route.store(1, Ordering::Release);
         Ok(())
@@ -237,7 +257,9 @@ impl GuestQuiesce for SourceCutover {
 }
 impl ClusterMoveSource for SourceCutover {
     fn fence_source(&self) -> Result<(), SourceFenceError> {
-        self.pulse.beats_during("fence_source");
+        self.slow.wait("fence_source");
+        // The target is ready only once it has closed its staging.
+        assert_eq!(self.staging_closed.load(Ordering::Acquire), 1);
         self.ownership.lock().unwrap().primary = None;
         Ok(())
     }
@@ -248,12 +270,12 @@ struct TargetCutover {
     device: &'static str,
     boot_delay: Duration,
     fail_launch: bool,
-    pulse: Pulse,
+    slow: Slow,
 }
 impl ClusterMoveTarget for TargetCutover {
     fn launch(&self, device: &Path) -> Result<(), String> {
         assert_eq!(device, Path::new(self.device));
-        self.pulse.beats_during("launch");
+        self.slow.wait("launch");
         if self.fail_launch {
             return Err("injected launch failure".into());
         }
@@ -263,7 +285,7 @@ impl ClusterMoveTarget for TargetCutover {
         Ok(())
     }
     fn drain_retry_proxy(&self) -> Result<(), String> {
-        self.pulse.beats_during("drain_retry_proxy");
+        self.slow.wait("drain_retry_proxy");
         let start = Instant::now();
         while self.retries.load(Ordering::Acquire) == 0 && start.elapsed() < Duration::from_secs(2)
         {
@@ -274,7 +296,7 @@ impl ClusterMoveTarget for TargetCutover {
         Ok(())
     }
     fn stop(&self) -> Result<(), String> {
-        self.pulse.beats_during("stop");
+        self.slow.wait("stop");
         assert_ne!(
             self.route.load(Ordering::Acquire),
             2,
@@ -284,7 +306,7 @@ impl ClusterMoveTarget for TargetCutover {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
     None,
     Checksum,
@@ -302,6 +324,16 @@ async fn move_image(
     a: impl MigrationStream + 'static,
     b: impl MigrationStream + 'static,
 ) {
+    move_with_slow_hook(kind, fault, &Slow::default(), a, b).await;
+}
+
+async fn move_with_slow_hook(
+    kind: Backend,
+    fault: Fault,
+    slow: &Slow,
+    a: impl MigrationStream + 'static,
+    b: impl MigrationStream + 'static,
+) {
     let mut b = FinalAckStream::new(
         b,
         (fault == Fault::AckLost).then_some(MigrateFrame::MigrationDone),
@@ -309,12 +341,12 @@ async fn move_image(
     let mut initial = vec![0; SIZE];
     initial[..BLOCK].fill(42);
     let live = Arc::new(Mutex::new(initial));
-    let pulse = Pulse::start();
+    let closed = Arc::new(AtomicUsize::new(0));
     let mut source = MockVolume {
         live: live.clone(),
         snapshots: BTreeMap::new(),
         kind,
-        pulse: pulse.clone(),
+        slow: slow.clone(),
     };
     let result = Arc::new(Mutex::new(vec![0xff; SIZE]));
     let ownership = Arc::new(Mutex::new(Ownership {
@@ -340,7 +372,9 @@ async fn move_image(
         image: result.clone(),
         device: staging_device,
         checksum_delay: slow_delay,
-        pulse: pulse.clone(),
+        open: true,
+        closed: closed.clone(),
+        slow: slow.clone(),
     };
     let storage = Storage {
         owner: ownership.clone(),
@@ -348,12 +382,17 @@ async fn move_image(
         dev: device,
     };
     let traffic = Traffic::start().await;
+    if !slow.hook.is_empty() {
+        // The other tests check that a client retries. Here the drain must not depend on how fast one does.
+        traffic.retries.store(1, Ordering::Release);
+    }
     let source_cutover = SourceCutover {
         live: live.clone(),
         route: traffic.route.clone(),
         ownership: ownership.clone(),
         fail_freeze: fault == Fault::Freeze,
-        pulse: pulse.clone(),
+        staging_closed: closed.clone(),
+        slow: slow.clone(),
     };
     let target_cutover = TargetCutover {
         route: traffic.route.clone(),
@@ -361,7 +400,7 @@ async fn move_image(
         device,
         boot_delay: slow_delay,
         fail_launch: fault == Fault::Launch,
-        pulse,
+        slow: slow.clone(),
     };
     let id = VolumeId::new("workspace").unwrap();
     let witness = || Ok(lease("target"));
@@ -421,6 +460,7 @@ async fn move_image(
         (s, r)
     };
     assert!(source.snapshots.is_empty());
+    assert_eq!(closed.load(Ordering::Acquire), 1);
     let ownership = ownership.lock().unwrap();
     if fault == Fault::DrbdBackingLv {
         assert!(
@@ -551,18 +591,134 @@ async fn thin_to_ceph_over_arca_link_quic() {
     server.shutdown().await;
 }
 
-/// One worker, so that a hook which holds it stops everything, each time and not only by chance.
+/// One slow hook at a time: an earlier one in the same poll would already have moved the runtime to another thread.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn no_hook_of_a_move_stops_the_runtime_while_it_blocks() {
-    for fault in [Fault::None, Fault::Checksum, Fault::Launch] {
+    for (hook, fault) in [
+        ("snapshot_create", Fault::None),
+        ("extents", Fault::None),
+        ("source read", Fault::None),
+        ("snapshot_remove", Fault::None),
+        ("fsfreeze", Fault::None),
+        ("fsthaw", Fault::Checksum),
+        ("fence_source", Fault::None),
+        ("total_bytes", Fault::None),
+        ("write_all_at", Fault::None),
+        ("zero", Fault::None),
+        ("sync", Fault::None),
+        ("staging read", Fault::None),
+        ("finish", Fault::None),
+        // The same hook, but run by the drop of the staging target.
+        ("finish", Fault::Checksum),
+        ("finish", Fault::Freeze),
+        ("finish", Fault::DrbdBackingLv),
+        ("launch", Fault::None),
+        ("drain_retry_proxy", Fault::None),
+        ("stop", Fault::Launch),
+    ] {
         let (a, b) = tcp_pair().await;
-        move_image(
+        let slow = Slow::new(hook);
+        println!("{hook}, {fault:?}");
+        move_with_slow_hook(
             Backend::Ceph,
             fault,
+            &slow,
             FramedStream::new(a),
             FramedStream::new(b),
         )
         .await;
+        assert!(slow.waited.load(Ordering::Acquire) > 0, "{hook} never ran");
+    }
+}
+
+/// A source that connects and then says nothing.
+struct SilentStream(std::sync::mpsc::Sender<()>);
+impl MigrationStream for SilentStream {
+    async fn send(&mut self, _: MigrateFrame) -> Result<(), TransportError> {
+        unreachable!()
+    }
+    async fn recv(&mut self) -> Result<MigrateFrame, TransportError> {
+        self.0.send(()).unwrap();
+        std::future::pending().await
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    BeforeFirstPoll,
+    Abort,
+    Shutdown,
+}
+
+#[test]
+fn a_dropped_move_closes_its_staging_once_and_off_the_worker() {
+    for end in [End::BeforeFirstPoll, End::Abort, End::Shutdown] {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut slow = Slow::new("finish");
+        if end == End::Shutdown {
+            // The timers are gone by then. `block_on` still tells a worker from another thread.
+            slow.delay = Duration::ZERO;
+        }
+        let closed = Arc::new(AtomicUsize::new(0));
+        let staging = Staging {
+            image: Arc::new(Mutex::new(vec![0; SIZE])),
+            device: None,
+            checksum_delay: Duration::ZERO,
+            open: true,
+            closed: closed.clone(),
+            slow,
+        };
+        let (listening, listens) = std::sync::mpsc::channel();
+        let task = runtime.spawn(async move {
+            let storage = Storage {
+                owner: Arc::default(),
+                side: "target",
+                dev: "/dev/rbd9",
+            };
+            let cutover = TargetCutover {
+                route: Arc::default(),
+                retries: Arc::default(),
+                device: "/dev/rbd9",
+                boot_delay: Duration::ZERO,
+                fail_launch: false,
+                slow: Slow::default(),
+            };
+            let id = VolumeId::new("workspace").unwrap();
+            let witness = || Ok(lease("target"));
+            let mut stream = SilentStream(listening);
+            let receiving = receive_cluster_move(
+                &mut stream,
+                staging,
+                ClusterTarget {
+                    storage: &storage,
+                    volume: &id,
+                    lease: &witness,
+                    cutover: &cutover,
+                    config: ClusterMoveConfig::default(),
+                    expected_device: None,
+                },
+            );
+            if end == End::BeforeFirstPoll {
+                drop(receiving);
+            } else {
+                let _ = receiving.await;
+            }
+        });
+        match end {
+            End::BeforeFirstPoll => runtime.block_on(task).unwrap(),
+            End::Abort => {
+                listens.recv().unwrap();
+                task.abort();
+                assert!(runtime.block_on(task).unwrap_err().is_cancelled());
+            }
+            End::Shutdown => listens.recv().unwrap(),
+        }
+        drop(runtime);
+        assert_eq!(closed.load(Ordering::Acquire), 1, "{end:?}");
     }
 }
 

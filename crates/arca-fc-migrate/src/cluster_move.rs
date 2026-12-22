@@ -119,10 +119,36 @@ impl ClusterMoveError {
 /// Run a hook that may wait for a disk, a program or a guest. Tokio lets one worker at a time watch every socket and
 /// timer, and a hook that held that worker would stop them all. On a multi-thread runtime another thread takes over
 /// meanwhile; a current-thread one has no other. The hooks borrow from the caller, so `spawn_blocking` cannot take them.
+/// Inside a `LocalSet` on a multi-thread runtime this panics, because tokio allows no `block_in_place` there.
 fn blocking<T>(hook: impl FnOnce() -> T) -> T {
     match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(hook),
         _ => hook(),
+    }
+}
+
+/// Owns the staging target, so that every way out of a move closes it exactly once and through `blocking`: an error, a
+/// cancelled move and a runtime that shuts down as well. Closing may run a program, such as `rbd unmap`. It stays on the
+/// thread that drops the move, because a runtime that shuts down would never start it as a task of its own.
+struct Staging<T: BlockDeltaTarget>(Option<T>);
+
+impl<T: BlockDeltaTarget> Staging<T> {
+    fn target(&mut self) -> &mut T {
+        self.0.as_mut().expect("taken only to close it")
+    }
+
+    /// Finish the target and drop it.
+    fn finish(mut self) -> io::Result<()> {
+        let mut target = self.0.take().expect("taken only to close it");
+        blocking(move || target.finish())
+    }
+}
+
+impl<T: BlockDeltaTarget> Drop for Staging<T> {
+    fn drop(&mut self) {
+        if let Some(target) = self.0.take() {
+            blocking(move || drop(target));
+        }
     }
 }
 
@@ -394,21 +420,33 @@ impl<S: MigrationStream> RoundSender<'_, S> {
     }
 }
 
-pub async fn receive_cluster_move(
+/// Stage a volume, then serve it. A move that is dropped, even before its first poll, still closes `staging`.
+pub fn receive_cluster_move(
     stream: &mut impl MigrationStream,
-    mut staging: impl BlockDeltaTarget,
+    staging: impl BlockDeltaTarget,
+    target: ClusterTarget<'_>,
+) -> impl Future<Output = Result<ServingStatus, ClusterMoveError>> {
+    let staging = Staging(Some(staging));
+    async move { receive(stream, staging, target).await }
+}
+
+async fn receive(
+    stream: &mut impl MigrationStream,
+    mut staging: Staging<impl BlockDeltaTarget>,
     target: ClusterTarget<'_>,
 ) -> Result<ServingStatus, ClusterMoveError> {
-    if staging.staged_device() != target.expected_device {
+    if staging.target().staged_device() != target.expected_device {
         return Err(ClusterMoveError::new(
             "staging device differs from the planned cutover device",
             false,
         ));
     }
-    stage(stream, &mut staging, target.config)
+    stage(stream, staging.target(), target.config)
         .await
         .map_err(|cause| ClusterMoveError::new(cause, false))?;
-    blocking(move || staging.finish()).map_err(|cause| ClusterMoveError::new(cause, false))?;
+    staging
+        .finish()
+        .map_err(|cause| ClusterMoveError::new(cause, false))?;
     send(stream, target.config.io_timeout, MigrateFrame::Ready)
         .await
         .map_err(|cause| ClusterMoveError::new(cause, false))?;
