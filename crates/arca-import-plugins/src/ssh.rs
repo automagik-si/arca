@@ -13,6 +13,11 @@ pub struct Ssh {
 // Fixed, read-only remote queries. The SSH destination and paths never become remote shell text.
 const PROBE: &str = "set -eu; cat /etc/machine-id; uname -m; getconf _NPROCESSORS_ONLN; awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo; sed -n 's/^PRETTY_NAME=//p' /etc/os-release; echo ARCA_MOUNTS; cat /proc/self/mountinfo; echo ARCA_POOLS; d=/var/snap/lxd/common/lxd/storage-pools; if [ -d $d ]; then ls -A $d || echo unreadable; fi; echo ARCA_UNITS; systemctl list-unit-files --no-legend --no-pager --plain";
 impl Ssh {
+    fn probe(&self, r: &dyn Runner) -> io::Result<String> {
+        let mut args = self.transport()?;
+        args.extend([self.host.clone(), PROBE.into()]);
+        String::from_utf8(r.run("ssh", &args)?).map_err(|_| invalid("invalid Linux inventory"))
+    }
     fn transport(&self) -> io::Result<Vec<String>> {
         if self.host.is_empty()
             || self.host.starts_with('-')
@@ -43,6 +48,9 @@ impl Ssh {
             "-oStrictHostKeyChecking=yes".into(),
             format!("-oUserKnownHostsFile={}", self.known_hosts.display()),
             "-oConnectTimeout=15".into(),
+            // The connection is idle while the source reads large files for their checksums.
+            "-oServerAliveInterval=30".into(),
+            "-oServerAliveCountMax=10".into(),
             "-i".into(),
             self.identity_file.display().to_string(),
         ])
@@ -247,8 +255,74 @@ impl<'a> Mounts<'a> {
                 format!("{} ({why})", m.target.display())
             }))
             .collect();
-        Err(wire::Refusal { uncopied_mounts }.into())
+        Err(wire::Refusal {
+            uncopied_mounts,
+            ..Default::default()
+        }
+        .into())
     }
+    /// Does a tree from an earlier copy have files where a mount is now? rsync -x sends such a
+    /// directory without its content and leaves what the receiver has there, with exit code 0.
+    fn hide_old_files(&self, tree: &Path) -> io::Result<bool> {
+        for m in &self.0 {
+            if m.target == Path::new("/") || omitted(&m.target) || self.root_bind(m) {
+                continue;
+            }
+            if occupied(tree, &m.target)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+/// Is `path` a directory with content in the tree? It never follows a link of the guest: rsync
+/// replaces a link with the directory that the source has now.
+fn occupied(tree: &Path, path: &Path) -> io::Result<bool> {
+    let mut at = tree.to_owned();
+    for part in path.components().skip(1) {
+        at.push(part);
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(fs::read_dir(at)?.next().is_some())
+}
+/// Open the tree and lock it. rsync and its children share the lock, so nothing that a killed
+/// apply left running can still write old data into it.
+fn lock(tree: &Path) -> io::Result<File> {
+    if !tree.exists() {
+        fs::create_dir(tree)?;
+    }
+    if !fs::symlink_metadata(tree)?.is_dir() {
+        return Err(invalid("invalid snapshot tree"));
+    }
+    let lock = File::open(tree)?;
+    // The processes of an apply that was just stopped need a moment to end.
+    let started = Instant::now();
+    while lock.try_lock().is_err() {
+        if started.elapsed() > Duration::from_secs(2) {
+            return Err(invalid("an earlier copy is still running"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(lock)
+}
+/// A probe output's mount table, LXD pools and units.
+fn sections(rest: &str) -> io::Result<(Mounts<'_>, &str, &str)> {
+    let (mounts, units) = rest
+        .split_once("\nARCA_UNITS\n")
+        .ok_or_else(|| invalid("missing unit inventory"))?;
+    let (mounts, pools) = mounts
+        .split_once("\nARCA_POOLS")
+        .ok_or_else(|| invalid("missing pool inventory"))?;
+    Ok((
+        Mounts::parse(mounts)?,
+        pools.trim_start_matches('\n'),
+        units,
+    ))
 }
 enum Data {
     /// No data, or data that the copy reads elsewhere.
@@ -257,6 +331,9 @@ enum Data {
     Known,
     /// Data that would be missing, with the reason when the type does not tell it.
     Missed(&'static str),
+}
+fn exit_code(e: &io::Error) -> Option<i32> {
+    Some(e.get_ref()?.downcast_ref::<Exit>()?.0)
 }
 impl Adapter for Ssh {
     fn name(&self) -> &str {
@@ -268,26 +345,17 @@ impl Adapter for Ssh {
         {
             return Err(invalid("invalid ext4 capacity"));
         }
-        let mut args = self.transport()?;
-        args.extend([self.host.clone(), PROBE.into()]);
-        let probe = r.run("ssh", &args)?;
-        let probe = std::str::from_utf8(&probe).map_err(|_| invalid("invalid Linux inventory"))?;
+        let probe = self.probe(r)?;
         let (meta, rest) = probe
             .split_once("\nARCA_MOUNTS\n")
             .ok_or_else(|| invalid("missing mount inventory"))?;
-        let (mounts, units) = rest
-            .split_once("\nARCA_UNITS\n")
-            .ok_or_else(|| invalid("missing unit inventory"))?;
-        let (mounts, pools) = mounts
-            .split_once("\nARCA_POOLS")
-            .ok_or_else(|| invalid("missing pool inventory"))?;
+        let (mounts, pools, units) = sections(rest)?;
         let [machine, arch, cpu, ram, os] = meta
             .lines()
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| invalid("invalid Linux metadata"))?;
-        let mounts = Mounts::parse(mounts)?;
-        let known = mounts.validate(pools.trim_start_matches('\n'))?;
+        let known = mounts.validate(pools)?;
         let mut identity = serde_json::to_vec(self)?;
         identity.extend(machine.as_bytes());
         // The plan digest covers the fingerprint, so a change of these mounts needs a new plan.
@@ -322,17 +390,24 @@ impl Adapter for Ssh {
         .to_vec();
         Ok(i)
     }
-    fn materialize(&self, r: &dyn Runner, work: &Path) -> io::Result<PathBuf> {
+    fn materialize(&self, r: &dyn Runner, work: &Path, rehearsal: bool) -> io::Result<PathBuf> {
+        let root = work.join("tree");
+        let mut held = lock(&root)?;
         let image = work.join("linux.ext4");
         if image.is_file() {
             return Ok(image);
         }
-        let root = work.join("tree");
-        if !root.exists() {
-            fs::create_dir(&root)?;
-        }
-        if !fs::symlink_metadata(&root)?.is_dir() {
-            return Err(invalid("invalid snapshot tree"));
+        let mut carried = fs::read_dir(&root)?.next().is_some();
+        if carried {
+            let probe = self.probe(r)?;
+            let (_, rest) = probe
+                .split_once("\nARCA_MOUNTS\n")
+                .ok_or_else(|| invalid("missing mount inventory"))?;
+            if sections(rest)?.0.hide_old_files(&root)? {
+                fs::remove_dir_all(&root)?;
+                held = lock(&root)?;
+                carried = false;
+            }
         }
         let ssh = format!("ssh {}", self.transport()?.join(" "));
         let mut args = vec![
@@ -352,8 +427,37 @@ impl Adapter for Ssh {
             format!("{}:/", self.host),
             root.display().to_string(),
         ]);
-        r.run("rsync", &args)?;
-        r.run("rsync", &args)?;
+        let mut last = args.clone();
+        if carried {
+            // By default rsync skips a file with the same size and the same second of change. An
+            // earlier copy may have such a file with other content, so compare the content.
+            last.insert(0, "--checksum".into());
+        }
+        let vanished = work.join(wire::VANISHED);
+        if vanished.exists() {
+            fs::remove_file(&vanished)?;
+        }
+        let mut gone = false;
+        for pass in [&args, &last] {
+            gone = match r.run_locked(&held, "rsync", pass) {
+                Ok(_) => false,
+                // Files disappeared between the listing and the copy, and nothing else failed.
+                Err(e) if exit_code(&e) == Some(24) => {
+                    if !rehearsal {
+                        return Err(wire::Refusal {
+                            source_changed: true,
+                            ..Default::default()
+                        }
+                        .into());
+                    }
+                    true
+                }
+                Err(e) => return Err(e),
+            };
+        }
+        if gone {
+            File::create(&vanished)?;
+        }
         // rsync preserves the root directory mode. The enclosing snapshot directory remains private.
         for dir in OMITTED {
             let p = root.join(dir);
@@ -372,7 +476,8 @@ impl Adapter for Ssh {
             fs::remove_file(&temp)?;
         }
         arca_import_normalize::disk::fresh(&temp)?.set_len(self.expected_bytes)?;
-        r.run(
+        r.run_locked(
+            &held,
             "mkfs.ext4",
             &[
                 "-q".into(),

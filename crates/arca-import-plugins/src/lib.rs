@@ -12,48 +12,183 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
+    os::unix::process::parent_id,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
+
+/// How often a long step tells the host that it moves. Shorter steps say nothing.
+const BEAT: Duration = Duration::from_secs(30);
 
 pub use block::Block;
 pub use ssh::Ssh;
 
 pub trait Runner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<Vec<u8>>;
+    /// Run a command that shares `lock`, so that it stays locked until the last process of the
+    /// command is gone, even when this one is killed first.
+    fn run_locked(&self, _lock: &File, program: &str, args: &[String]) -> io::Result<Vec<u8>> {
+        self.run(program, args)
+    }
 }
+/// The exit code of a source command that failed.
+#[derive(Debug)]
+pub struct Exit(pub i32);
+impl std::fmt::Display for Exit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "source command failed with exit code {}", self.0)
+    }
+}
+impl std::error::Error for Exit {}
+
+/// Runs short commands.
 pub struct System;
 impl Runner for System {
     fn run(&self, program: &str, args: &[String]) -> io::Result<Vec<u8>> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .stdin(Stdio::null())
-            .spawn()?;
-        let mut output = vec![];
-        let result = child
-            .stdout
-            .take()
-            .unwrap()
+        supervise(program, args, Stdio::null(), |_| Ok(()))
+    }
+}
+/// Runs commands that may take hours. It calls `beat` at most once per `every`, and only when the
+/// command has read or written data since, so a command that hangs stays silent. It stops the
+/// command when the host that started this plugin is gone.
+pub struct Active<F> {
+    every: Duration,
+    beat: F,
+    host: u32,
+}
+impl<F: Fn()> Active<F> {
+    pub fn new(every: Duration, beat: F) -> Self {
+        Self {
+            every,
+            beat,
+            host: parent_id(),
+        }
+    }
+    fn supervise(&self, program: &str, args: &[String], input: Stdio) -> io::Result<Vec<u8>> {
+        let (mut checked, mut seen) = (Instant::now(), 0);
+        supervise(program, args, input, |pid| {
+            if parent_id() != self.host {
+                return Err(invalid("the import host is gone"));
+            }
+            if checked.elapsed() >= self.every {
+                checked = Instant::now();
+                let bytes = io_bytes(pid);
+                if bytes != seen {
+                    seen = bytes;
+                    (self.beat)();
+                }
+            }
+            Ok(())
+        })
+    }
+}
+impl<F: Fn()> Runner for Active<F> {
+    fn run(&self, program: &str, args: &[String]) -> io::Result<Vec<u8>> {
+        self.supervise(program, args, Stdio::null())
+    }
+    fn run_locked(&self, lock: &File, program: &str, args: &[String]) -> io::Result<Vec<u8>> {
+        // No command here reads its input. It carries the lock to every child process.
+        self.supervise(program, args, lock.try_clone()?.into())
+    }
+}
+/// Bytes that a process and its children have read and written so far. ssh does not count: its
+/// keepalive traffic says that the connection lives, not that the copy moves.
+fn io_bytes(pid: u32) -> u64 {
+    let read = |file: &str| fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
+    let own = if read("comm").trim_end() == "ssh" {
+        0
+    } else {
+        read("io")
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("rchar: ")
+                    .or(line.strip_prefix("wchar: "))
+            })
+            .filter_map(|n| n.parse::<u64>().ok())
+            .sum()
+    };
+    let children = fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+        .flat_map(|pids| {
+            pids.split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+                .collect::<Vec<u32>>()
+        });
+    children.map(io_bytes).fold(own, u64::wrapping_add)
+}
+fn supervise(
+    program: &str,
+    args: &[String],
+    input: Stdio,
+    mut idle: impl FnMut(u32) -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(input)
+        .spawn()?;
+    let output = child.stdout.take().unwrap();
+    // Past the bound the pipe closes, which ends the command.
+    let reader = std::thread::spawn(move || {
+        let mut bytes = vec![];
+        output
             .take(wire::FRAME as u64 + 1)
-            .read_to_end(&mut output);
-        if result.is_err() || output.len() > wire::FRAME {
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    });
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Err(e) = idle(child.id()) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(invalid("source command exceeded output bound"));
+            return Err(e);
         }
-        if !child.wait()?.success() {
-            return Err(invalid("source command failed"));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(200));
+    };
+    let output = reader
+        .join()
+        .map_err(|_| invalid("source command output lost"))??;
+    if output.len() > wire::FRAME {
+        return Err(invalid("source command exceeded output bound"));
+    }
+    match status.code() {
+        Some(0) => Ok(output),
+        Some(code) => Err(io::Error::other(Exit(code))),
+        None => Err(invalid("source command was killed")),
+    }
+}
+/// Passes on what it reads and beats while it does.
+struct Beating<R, F> {
+    inner: R,
+    beat: F,
+    last: Instant,
+}
+impl<R: Read, F: Fn()> Read for Beating<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.last.elapsed() >= BEAT {
+            self.last = Instant::now();
+            (self.beat)();
         }
-        Ok(output)
+        self.inner.read(buf)
     }
 }
 pub trait Adapter {
     fn inspect(&self, runner: &dyn Runner) -> io::Result<Inventory>;
     fn name(&self) -> &str;
-    /// Return a read-only local artifact. Any plugin-owned files live under work.
-    fn materialize(&self, runner: &dyn Runner, work: &Path) -> io::Result<PathBuf>;
+    /// Return a read-only local artifact. Any plugin-owned files live under work. A finished
+    /// artifact in work is from this apply or one that the operator resumed: the host removes it
+    /// before a new copy.
+    fn materialize(&self, runner: &dyn Runner, work: &Path, rehearsal: bool)
+    -> io::Result<PathBuf>;
 }
 fn inventory(bytes: u64, fingerprint: String, cpu: u32, ram: u64) -> Inventory {
     Inventory {
@@ -109,6 +244,7 @@ struct State<A> {
     digest: Option<String>,
     source: Option<File>,
     final_hash: Option<String>,
+    rehearsal: bool,
 }
 impl<A: Adapter> State<A> {
     fn extract(&mut self, params: &Value) -> io::Result<Chunk> {
@@ -127,7 +263,8 @@ impl<A: Adapter> State<A> {
         if self.source.is_none() {
             let work = Path::new("snapshot");
             wire::staging::private_dir(work)?;
-            let path = self.adapter.materialize(&System, work)?;
+            let runner = Active::new(BEAT, progress);
+            let path = self.adapter.materialize(&runner, work, self.rehearsal)?;
             let file = File::open(path)?;
             if file.metadata()?.len() != disk.expected_bytes {
                 return Err(invalid("source capacity changed"));
@@ -141,7 +278,11 @@ impl<A: Adapter> State<A> {
         let next = offset + data.len() as u64;
         if next == disk.expected_bytes {
             file.rewind()?;
-            self.final_hash = Some(wire::hash_reader(file)?);
+            self.final_hash = Some(wire::hash_reader(Beating {
+                inner: file,
+                beat: progress,
+                last: Instant::now(),
+            })?);
         } else {
             self.final_hash = None;
         }
@@ -162,6 +303,43 @@ impl<A: Adapter> State<A> {
             && self.adapter.inspect(&System)?.source_fingerprint
                 == self.inventory.source_fingerprint)
     }
+}
+/// Remove everything but the directory that the next copy compares with the source.
+fn discard_finished(work: &Path) -> io::Result<()> {
+    let kept = Path::new(wire::KEPT).file_name();
+    let mut empty = true;
+    let entries = match fs::read_dir(work) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            fs::remove_file(entry.path())?;
+        } else if Some(entry.file_name().as_os_str()) == kept {
+            empty = false;
+        } else {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    if empty {
+        fs::remove_dir(work)?;
+    }
+    Ok(())
+}
+fn send(message: &Value) -> io::Result<()> {
+    let bytes = serde_json::to_vec(message)?;
+    if bytes.len() + 1 > wire::FRAME {
+        return Err(invalid("response exceeds frame bound"));
+    }
+    let mut output = io::stdout().lock();
+    output.write_all(&bytes)?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+/// A host that is gone is noticed elsewhere.
+fn progress() {
+    let _ = send(&json!({"jsonrpc":"2.0","method":"progress"}));
 }
 fn dispatch<A: Adapter + serde::de::DeserializeOwned>(
     state: &mut Option<State<A>>,
@@ -186,6 +364,7 @@ fn dispatch<A: Adapter + serde::de::DeserializeOwned>(
             digest: None,
             source: None,
             final_hash: None,
+            rehearsal: false,
         });
         return Ok(result);
     }
@@ -195,7 +374,8 @@ fn dispatch<A: Adapter + serde::de::DeserializeOwned>(
             if params["inventory"] != serde_json::to_value(&s.inventory)? {
                 return Err(invalid("inventory changed"));
             }
-            let _: wire::Options = serde_json::from_value(params["options"].clone())?;
+            let options: wire::Options = serde_json::from_value(params["options"].clone())?;
+            s.rehearsal = options.rehearsal;
             let p = plan(&s.inventory, s.adapter.name())?;
             s.digest = Some(p.digest()?);
             Ok(serde_json::to_value(p)?)
@@ -203,6 +383,13 @@ fn dispatch<A: Adapter + serde::de::DeserializeOwned>(
         "extract" => Ok(serde_json::to_value(s.extract(params)?)?),
         "verify" => Ok(serde_json::to_value(Evidence {
             ok: s.verified(params)?,
+            warnings: if Path::new("snapshot").join(wire::VANISHED).exists() {
+                vec![Warning {
+                    code: wire::VANISHED.into(),
+                }]
+            } else {
+                vec![]
+            },
         })?),
         "rollback" => {
             let r: Receipt = serde_json::from_value(params["receipt"].clone())?;
@@ -212,9 +399,7 @@ fn dispatch<A: Adapter + serde::de::DeserializeOwned>(
                 return Err(invalid("unknown receipt"));
             }
             s.source = None;
-            if Path::new("snapshot").exists() {
-                fs::remove_dir_all("snapshot")?;
-            }
+            discard_finished(Path::new("snapshot"))?;
             Ok(json!({"ok":true}))
         }
         _ => Err(invalid("unknown method")),
@@ -230,7 +415,6 @@ pub fn serve<A: Adapter + serde::de::DeserializeOwned>(name: &str) -> io::Result
         return Ok(());
     }
     let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
     let mut state = None;
     loop {
         let mut line = vec![];
@@ -256,7 +440,7 @@ pub fn serve<A: Adapter + serde::de::DeserializeOwned>(name: &str) -> io::Result
             Err(invalid("invalid request"))
         };
         // No command output, source descriptor, or arbitrary error string crosses the wire.
-        // A refusal names the mounts it is about.
+        // A refusal says what the operator has to change on the source.
         let reply = match result {
             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
             Err(e) => {
@@ -267,12 +451,6 @@ pub fn serve<A: Adapter + serde::de::DeserializeOwned>(name: &str) -> io::Result
                 json!({"jsonrpc":"2.0","id":id,"error":error})
             }
         };
-        let bytes = serde_json::to_vec(&reply)?;
-        if bytes.len() + 1 > wire::FRAME {
-            return Err(invalid("response exceeds frame bound"));
-        }
-        output.write_all(&bytes)?;
-        output.write_all(b"\n")?;
-        output.flush()?;
+        send(&reply)?;
     }
 }

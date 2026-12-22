@@ -7,11 +7,16 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
   been stopped halfway could deliver its days-old copy as the last one, with a new plan and without an error. After a dry run
   Arca even told you to use `--resume`, which did the same. Now:
-  - without `--resume`, Arca first checks that the source answers, then deletes the earlier copy and copies again;
+  - without `--resume`, Arca first checks that the source answers, then deletes the earlier image and makes a new one. The SSH
+    plugin keeps the files it already has, transfers what differs, and then compares the checksum of every file;
   - `--resume` says how old the copy is, and is refused with `--source-fenced`, because Arca cannot tell whether the source was
-    already stopped then. If the upload of a last copy fails, run apply again without `--resume`, which copies again;
+    already stopped then. If the upload of a last copy fails, run apply again without `--resume`;
   - the result has `copy` with `started_at`, `age_seconds` and `reused`, and a failed apply names its folder;
   - `plan`, `apply` and the error about `--source-fenced` say what to stop on the source before the last copy.
+- A copy may take longer than an hour. It is now stopped after 60 minutes in which no data moves, instead of 60 minutes in
+  all. `arca import apply --max-silence <minutes>` allows more.
+- When files disappear on the source during the copy, as they do on a machine that runs, a rehearsal goes on and says so. A
+  last copy stops and says that something on the source still writes.
 - `arca-import-ssh-linux` now copies a machine that runs Docker or has snaps. It took their mounts for more data disks and
   refused. It still refuses a second disk or partition, NFS, FUSE and a Docker volume on its own disk, and the error now names
   them: `the source has filesystems that the import does not copy: /data (ext4)`.

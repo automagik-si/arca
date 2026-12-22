@@ -3,10 +3,8 @@
 import base64
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
-import signal
 import sys
 
 digest = lambda b: hashlib.sha256(b).hexdigest()
@@ -29,15 +27,23 @@ for line in sys.stdin:
     elif method == "extract":
         copy = Path("snapshot/disk")
         if not copy.exists():
-            copy.parent.mkdir()
-            shutil.copyfile(source, copy)
+            tree = copy.with_name("tree")
             with source.with_suffix(".copies").open("a") as copies:
-                copies.write("copy\n")
+                copies.write("copy kept\n" if tree.exists() else "copy fresh\n")
+            tree.mkdir(parents=True, exist_ok=True)
+            changed = source.with_suffix(".changed")
+            if changed.exists():
+                changed.unlink()
+                error = dict(code=-32000, message="private", data=dict(source_changed=True))
+                print(json.dumps(dict(jsonrpc="2.0", id=req["id"], error=error)), flush=True)
+                continue
+            shutil.copyfile(source, copy)
         pos = p["cursor"]
         kill = source.with_suffix(".kill")
         if pos and kill.exists():
-            kill.unlink()
-            os.kill(os.getppid(), signal.SIGKILL)
+            # Halfway. The test ends the arca process that it started; a parent ID could be anyone's by then.
+            kill.rename(source.with_suffix(".halfway"))
+            sys.stdin.read()
             sys.exit(1)
         data = copy.read_bytes()
         chunk = data[pos:pos + 1024*1024]
@@ -46,6 +52,8 @@ for line in sys.stdin:
                       sha256=digest(chunk), final_sha256=digest(data) if end == len(data) else None)
     else:
         if method == "rollback":
-            shutil.rmtree("snapshot", ignore_errors=True)
+            Path("snapshot/disk").unlink(missing_ok=True)
         result = {"ok": True}
+        if method == "verify" and source.with_suffix(".vanished").exists():
+            result["warnings"] = [{"code": "source-files-vanished"}]
     print(json.dumps(dict(jsonrpc="2.0", id=req["id"], result=result)), flush=True)

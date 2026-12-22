@@ -4,7 +4,7 @@ use arca_import::{
     self as wire, Evidence, ImportPlan, Inventory, Options, Receipt, SavedPlan,
     discovery::{self, Verified},
     invalid,
-    rpc::Session,
+    rpc::{SILENCE, Session},
     staging,
 };
 use arca_import_normalize::{Identity, OfflineImage, normalize};
@@ -15,6 +15,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Arca cannot see whether a source still writes, so it says this at every step.
@@ -119,6 +120,7 @@ pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
             &[
                 "plugin-dir",
                 "plan",
+                "max-silence",
                 "peer",
                 "tenant",
                 "token-file",
@@ -227,11 +229,22 @@ async fn open(plugin: &Verified, s: &SavedPlan, dir: &Path, mode: Identity) -> i
     }
     Ok(client)
 }
-/// Remove everything an earlier apply left, except the lock this apply holds.
+/// Remove what an earlier apply left, except the lock this apply holds and the plugin's directory
+/// that the new copy compares with the source.
 fn clear(work: &Path) -> io::Result<()> {
+    let plugin = work.join("plugin");
+    // A new folder, because a plugin that outlived its apply still runs in the old one.
+    let next = Scratch::new(work)?;
+    let tree = plugin.join(wire::KEPT);
+    let kept = fs::symlink_metadata(&tree).is_ok_and(|m| m.is_dir());
+    if kept {
+        let to = next.0.join(wire::KEPT);
+        staging::private_dir(to.parent().expect("a folder in the plugin's folder"))?;
+        fs::rename(&tree, to)?;
+    }
     for entry in fs::read_dir(work)? {
         let entry = entry?;
-        if entry.file_name() == "lock" {
+        if entry.file_name() == "lock" || entry.path() == next.0 {
             continue;
         }
         if entry.file_type()?.is_dir() {
@@ -240,7 +253,17 @@ fn clear(work: &Path) -> io::Result<()> {
             fs::remove_file(entry.path())?;
         }
     }
+    if kept {
+        fs::rename(&next.0, plugin)?;
+    }
     Ok(())
+}
+/// A stable warning code of a plugin in plain words.
+fn explain(code: &str) -> String {
+    match code {
+        wire::VANISHED => "Files disappeared on the source during the copy. A running machine does that, and a rehearsal accepts it. A last copy does not: stop everything that writes first.".into(),
+        code => code.escape_debug().to_string(),
+    }
 }
 
 /// Returns the receipt, when its copy was begun, and whether an earlier apply began it.
@@ -250,6 +273,7 @@ async fn prepare(
     work: &Path,
     mode: Identity,
     resume: bool,
+    silence: Duration,
 ) -> io::Result<(Value, Copied, bool)> {
     let plugin_dir = work.join("plugin");
     let output = work.join("prepared");
@@ -264,7 +288,7 @@ async fn prepare(
         })?;
         if mode == Identity::FencedCutover {
             return Err(io::Error::other(format!(
-                "--resume would continue with {}. Arca cannot tell that the source was already stopped then, so this is not a last copy. Run apply without --resume to copy again. {STOP}",
+                "--resume would continue with {}. Arca cannot tell that the source was already stopped then, so this is not a last copy. Run apply without --resume: it keeps the files copied so far and brings them up to date. {STOP}",
                 copied.told()
             )));
         }
@@ -287,6 +311,7 @@ async fn prepare(
         copied
     };
     let mut client = open(plugin, s, &plugin_dir, mode).await?;
+    client.allow_silence(silence);
     let disk_path = output.join("root.ext4");
     if output.exists() {
         let record: Value = read(&output.join("receipt.json"))?;
@@ -327,7 +352,7 @@ async fn prepare(
     let rows = normalize(&mut image, mode)?;
     let path = image.artifact();
     let record = json!({"plan_digest":s.plan_digest,"source_sha256":receipt.sha256,"sha256":wire::hash_reader(File::open(&path)?)?,
-        "bytes":fs::metadata(&path)?.len(),"passes":rows});
+        "bytes":fs::metadata(&path)?.len(),"passes":rows,"warnings":ok.warnings});
     let cleanup: Evidence = client.call("rollback", json!({"receipt":receipt})).await?;
     if !cleanup.ok {
         return Err(invalid("plugin cleanup failed"));
@@ -361,6 +386,15 @@ fn apply(
             )));
         }
     };
+    let silence = match f.value("max-silence") {
+        None => SILENCE,
+        Some(text) => text
+            .parse()
+            .ok()
+            .filter(|minutes| (1..=10_080).contains(minutes))
+            .map(|minutes: u64| Duration::from_secs(minutes * 60))
+            .ok_or_else(|| Failure::Usage("--max-silence takes minutes, from 1 to 10080".into()))?,
+    };
     if !f.switch("dry-run") {
         f.required("peer")?;
         f.required("token-file")?;
@@ -386,7 +420,7 @@ fn apply(
     } else {
         eprintln!("A rehearsal is not the last copy. {STOP}");
     }
-    deliver(rt, f, &plugin, &s, &work, mode)
+    deliver(rt, f, &plugin, &s, &work, mode, silence)
         .inspect_err(|_| eprintln!("The files of this import are in {}", work.display()))
 }
 fn deliver(
@@ -396,6 +430,7 @@ fn deliver(
     s: &SavedPlan,
     work: &Path,
     mode: Identity,
+    silence: Duration,
 ) -> Result<Value, Failure> {
     let (_, name, vcpu, mem_mib) = s.plan.vm().map_err(failed)?;
     staging::private_dir(work).map_err(failed)?;
@@ -403,7 +438,7 @@ fn deliver(
     lock.try_lock()
         .map_err(|_| failed(invalid("another apply holds the staging directory")))?;
     let (record, copied, reused) = rt
-        .block_on(prepare(plugin, s, work, mode, f.switch("resume")))
+        .block_on(prepare(plugin, s, work, mode, f.switch("resume"), silence))
         .map_err(failed)?;
     let hash = record["sha256"]
         .as_str()
@@ -415,7 +450,17 @@ fn deliver(
         create["tenant"] = tenant.into();
     }
     let path = work.join("prepared/root.ext4");
-    let copy = json!({"started_at":copied.at(),"age_seconds":copied.age(),"reused":reused});
+    let mut copy = json!({"started_at":copied.at(),"age_seconds":copied.age(),"reused":reused});
+    let warnings: Vec<_> = record["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w["code"].as_str().map(explain))
+        .collect();
+    if !warnings.is_empty() {
+        eprintln!("{}", warnings.join("\n"));
+        copy["warnings"] = json!(warnings);
+    }
     let mut result = json!({"artifact":record,"copy":copy,"path":path,"actions":[{"command":"vm-import push","resume":true,"name":disk_name},{"verb":"service_create","arguments":create}]});
     if f.switch("dry-run") {
         return Ok(result);
@@ -457,5 +502,12 @@ fn deliver(
     ];
     call.extend(config);
     result["service"] = crate::cmd_call::call(&call)?.unwrap_or(Value::Null);
+    // Delivered, so no later apply needs the files to compare.
+    let kept = work.join("plugin");
+    if kept.exists()
+        && let Err(e) = fs::remove_dir_all(&kept)
+    {
+        eprintln!("Remove {} by hand: {e}", kept.display());
+    }
     Ok(result)
 }

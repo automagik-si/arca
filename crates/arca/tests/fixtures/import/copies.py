@@ -56,7 +56,14 @@ with tempfile.TemporaryDirectory() as directory:
     assert "--source-fenced" in said and "docker" in said, said
     # Killed during extraction. Two days later a new plan and a plain apply.
     disk.with_suffix(".kill").touch()
-    cli(*apply, "--source-fenced", code=-9)
+    with subprocess.Popen([arca, "import", *apply, "--source-fenced", "--plugin-dir", plugins],
+                          env=dict(os.environ, XDG_STATE_HOME=str(root/"state")),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as running:
+        deadline = time.monotonic() + 60
+        while not disk.with_suffix(".halfway").exists():
+            assert running.poll() is None and time.monotonic() < deadline, running.returncode
+            time.sleep(0.01)
+        running.kill()
     assert list((root / "state").rglob("source.part"))
     day(3)
     apply = plan("day3.json")
@@ -67,6 +74,19 @@ with tempfile.TemporaryDirectory() as directory:
     taken = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(before))
     assert result["copy"]["started_at"] >= taken, (result["copy"], taken)
     assert "docker" in said, said
+    # Only the files that the plugin compares with the source again outlive the killed apply.
+    assert disk.with_suffix(".copies").read_text().split("\n")[:2] == ["copy fresh", "copy kept"]
+
+    # A last copy that ran while files disappeared fails in plain words, and keeps the files too.
+    disk.with_suffix(".changed").touch()
+    _, said = cli(*apply, "--source-fenced", code=1)
+    assert "still writes" in said and "stop" in said and "private" not in said, said
+    result, _ = cli(*apply, "--source-fenced", "--max-silence", "90")
+    assert delivered(result) == "3" and "warnings" not in result["copy"]
+    assert disk.with_suffix(".copies").read_text().split("\n")[2:4] == ["copy kept", "copy kept"]
+    for wrong in ("0", "x", "100000"):
+        _, said = cli(*apply, "--source-fenced", "--max-silence", wrong, code=2)
+        assert "--max-silence" in said, said
 
     # A finished dry run is copied again too, and an unreachable source does not cost the old copy.
     day(4)
@@ -98,5 +118,9 @@ with tempfile.TemporaryDirectory() as directory:
     (Path(first["path"]).parent.parent / "copy.json").unlink()
     _, said = cli(*rehearsal, "--resume", code=1)
     assert "without --resume" in said, said
-    result, _ = cli(*rehearsal)
+    disk.with_suffix(".vanished").touch()
+    result, said = cli(*rehearsal)
     assert delivered(result) == "6"
+    assert "disappeared" in result["copy"]["warnings"][0] and "disappeared" in said, (result["copy"], said)
+    again, _ = cli(*rehearsal, "--resume")
+    assert again["copy"]["warnings"] == result["copy"]["warnings"]

@@ -143,7 +143,7 @@ const USAGE: &str = concat!("usage: arca <command>
 ", provider_usage!(), "  import plugins [--plugin-dir <dir>]
   import inspect --plugin <name> --source <ref> [--plugin-dir <dir>]
   import plan --plugin <name> --source <ref> [--rehearsal] [--out <file>] [--plugin-dir <dir>]
-  import apply --plan <file> [--plugin-dir <dir>] [--rehearsal | --source-fenced] [--dry-run] [--resume] [--peer <name> --token-file <file>] [--tenant <id>] [--config <file>]
+  import apply --plan <file> [--plugin-dir <dir>] [--rehearsal | --source-fenced] [--dry-run] [--resume] [--max-silence <minutes>] [--peer <name> --token-file <file>] [--tenant <id>] [--config <file>]
   vm-import push <peer> <local-path> --name <name> [--resume] [--config <file>]
   vm-import pull <peer> <workspace-id> <output-path> [--resume] [--config <file>]
   vm-import list [--config <file>]

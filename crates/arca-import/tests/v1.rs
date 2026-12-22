@@ -98,6 +98,33 @@ capabilities = ["inspect", "plan", "extract", "verify", "rollback"]
 }
 
 #[test]
+fn a_silent_copy_ends_in_plain_words() {
+    let script = b"#!/bin/sh\nread -r request\nsleep 30\n";
+    let scratch = install("silent", script);
+    let manifest = scratch.0.join("sample.json");
+    fs::write(&manifest, MANIFEST.replace("HASH", &sha(script))).unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    let plugin = Verified::load(&scratch.0, "sample").unwrap();
+    let text = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut session = Session::start(&plugin, &scratch.0).unwrap();
+            session.allow_silence(std::time::Duration::from_millis(100));
+            session
+                .call::<serde_json::Value>("extract", json!({}))
+                .await
+                .unwrap_err()
+                .to_string()
+        });
+    assert!(
+        text.contains("no progress") && text.contains("--max-silence"),
+        "{text}"
+    );
+}
+
+#[test]
 fn refusal_is_redacted_and_rollback_can_still_run() {
     let script = br#"#!/bin/sh
 read -r request
