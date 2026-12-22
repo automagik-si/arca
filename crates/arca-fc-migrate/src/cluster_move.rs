@@ -16,6 +16,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 const BLOCK_CHUNK: usize = 1024 * 1024;
 const MAX_VOLUME_BYTES: u64 = 64 << 40;
@@ -115,6 +116,16 @@ impl ClusterMoveError {
     }
 }
 
+/// Run a hook that may wait for a disk, a program or a guest. Tokio lets one worker at a time watch every socket and
+/// timer, and a hook that held that worker would stop them all. On a multi-thread runtime another thread takes over
+/// meanwhile; a current-thread one has no other. The hooks borrow from the caller, so `spawn_blocking` cannot take them.
+fn blocking<T>(hook: impl FnOnce() -> T) -> T {
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(hook),
+        _ => hook(),
+    }
+}
+
 struct SourceSnapshots<'a, S: BlockDeltaSource> {
     source: &'a mut S,
     snapshots: Vec<String>,
@@ -122,27 +133,28 @@ struct SourceSnapshots<'a, S: BlockDeltaSource> {
 
 impl<S: BlockDeltaSource> SourceSnapshots<'_, S> {
     fn create(&mut self, name: &str) -> io::Result<()> {
-        self.source.snapshot_create(name)?;
+        blocking(|| self.source.snapshot_create(name))?;
         self.snapshots.push(name.into());
         Ok(())
     }
 
     fn remove(&mut self, name: &str) -> io::Result<()> {
-        self.source.snapshot_remove(name)?;
+        blocking(|| self.source.snapshot_remove(name))?;
         self.snapshots.retain(|snapshot| snapshot != name);
         Ok(())
     }
 
     fn cleanup(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
-        self.snapshots
-            .retain(|name| match self.source.snapshot_remove(name) {
+        self.snapshots.retain(
+            |name| match blocking(|| self.source.snapshot_remove(name)) {
                 Ok(()) => false,
                 Err(error) => {
                     errors.push(format!("removing snapshot {name}: {error}"));
                     true
                 }
-            });
+            },
+        );
         errors
     }
 }
@@ -163,7 +175,7 @@ impl SourceQuiesce<'_> {
     fn thaw(&mut self) -> Result<(), String> {
         if self.frozen && !self.fenced {
             self.frozen = false;
-            self.source.fsthaw()?;
+            blocking(|| self.source.fsthaw())?;
         }
         Ok(())
     }
@@ -226,7 +238,7 @@ pub async fn execute_cluster_move(
         }
 
         let started = Instant::now();
-        cutover.fsfreeze()?;
+        blocking(|| cutover.fsfreeze())?;
         quiesce.frozen = true;
         let name = format!("{}-final", plan.snapshot_prefix);
         source.create(&name).map_err(display)?;
@@ -259,7 +271,7 @@ pub async fn execute_cluster_move(
             MigrateFrame::Ready,
         )
         .await?;
-        match cutover.fence_source() {
+        match blocking(|| cutover.fence_source()) {
             Ok(()) => quiesce.fenced = true,
             Err(SourceFenceError::StillPrimary(error)) => return Err(error),
             Err(SourceFenceError::Unknown(error)) => {
@@ -314,7 +326,7 @@ impl<S: MigrationStream> RoundSender<'_, S> {
         round: u32,
         final_round: bool,
     ) -> Result<u64, String> {
-        let extents = source.extents(previous, snapshot).map_err(display)?;
+        let extents = blocking(|| source.extents(previous, snapshot)).map_err(display)?;
         validate_extents(&extents, self.bytes).map_err(display)?;
         send(
             self.stream,
@@ -343,9 +355,7 @@ impl<S: MigrationStream> RoundSender<'_, S> {
             while next < cursor {
                 let len = (cursor - next).min(BLOCK_CHUNK as u64);
                 let page = &mut buffer[..len as usize];
-                source
-                    .read_exact_at(snapshot, next, page)
-                    .map_err(display)?;
+                blocking(|| source.read_exact_at(snapshot, next, page)).map_err(display)?;
                 if page.iter().all(|&b| b == 0) {
                     self.zero(next, len).await?;
                 } else {
@@ -398,10 +408,7 @@ pub async fn receive_cluster_move(
     stage(stream, &mut staging, target.config)
         .await
         .map_err(|cause| ClusterMoveError::new(cause, false))?;
-    staging
-        .finish()
-        .map_err(|cause| ClusterMoveError::new(cause, false))?;
-    drop(staging);
+    blocking(move || staging.finish()).map_err(|cause| ClusterMoveError::new(cause, false))?;
     send(stream, target.config.io_timeout, MigrateFrame::Ready)
         .await
         .map_err(|cause| ClusterMoveError::new(cause, false))?;
@@ -413,7 +420,7 @@ pub async fn receive_cluster_move(
     .await
     .map_err(|cause| ClusterMoveError::new(cause, false))?;
 
-    let result = (|| {
+    let result = blocking(|| {
         let device = target
             .storage
             .attach_primary(target.volume, &target.lease.current()?)
@@ -434,17 +441,17 @@ pub async fn receive_cluster_move(
         }
         target.cutover.launch(&device)?;
         target.cutover.drain_retry_proxy()
-    })();
+    });
     if let Err(cause) = result {
         let mut error = ClusterMoveError::new(cause, true);
-        match target.cutover.stop() {
+        blocking(|| match target.cutover.stop() {
             Ok(()) => {
                 if let Err(demote) = target.storage.demote_secondary(target.volume) {
                     error.cleanup.push(format!("demoting target: {demote}"));
                 }
             }
             Err(stop) => error.cleanup.push(format!("stopping target: {stop}")),
-        }
+        });
         return Err(error);
     }
     // Once routing has moved, a disconnected source must not stop the healthy target.
@@ -468,7 +475,7 @@ async fn stage(
     config: ClusterMoveConfig,
 ) -> Result<(), String> {
     let timeout = config.io_timeout;
-    let bytes = target.total_bytes().map_err(display)?;
+    let bytes = blocking(|| target.total_bytes()).map_err(display)?;
     if !(1..=MAX_VOLUME_BYTES).contains(&bytes) {
         return Err("invalid destination size".into());
     }
@@ -500,11 +507,10 @@ async fn stage(
             }
             cursor = checked_end(offset, len, cursor, bytes).map_err(display)?;
             if let Some(chunk) = data {
-                target
-                    .write_all_at(offset, &chunk.decode().map_err(display)?)
-                    .map_err(display)?;
+                let data = chunk.decode().map_err(display)?;
+                blocking(|| target.write_all_at(offset, &data)).map_err(display)?;
             } else {
-                target.zero(offset, len).map_err(display)?;
+                blocking(|| target.zero(offset, len)).map_err(display)?;
             }
         }
         if round == 0 && cursor != bytes {
@@ -519,7 +525,7 @@ async fn stage(
     if !final_seen {
         return Err("missing final extent round".into());
     }
-    target.sync().map_err(display)?;
+    blocking(|| target.sync()).map_err(display)?;
     let staged_hash = checksum(bytes, |offset, buf| target.read_exact_at(offset, buf))
         .await
         .map_err(display)?;
@@ -531,7 +537,7 @@ async fn stage(
         return Err("expected final volume checksum".into());
     };
     if total_bytes != bytes
-        || target.total_bytes().map_err(display)? != bytes
+        || blocking(|| target.total_bytes()).map_err(display)? != bytes
         || staged_hash != sha256
     {
         return Err("final volume length or checksum mismatch".into());
@@ -548,8 +554,11 @@ async fn checksum(
     let mut offset = 0;
     while offset < bytes {
         let len = (bytes - offset).min(buf.len() as u64) as usize;
-        read(offset, &mut buf[..len])?;
-        hash.update(&buf[..len]);
+        blocking(|| {
+            read(offset, &mut buf[..len])?;
+            hash.update(&buf[..len]);
+            io::Result::Ok(())
+        })?;
         offset += len as u64;
         tokio::task::yield_now().await;
     }

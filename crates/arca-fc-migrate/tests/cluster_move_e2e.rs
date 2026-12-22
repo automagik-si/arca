@@ -38,6 +38,32 @@ const BLOCK: usize = 4096;
 const SIZE: usize = BLOCK * 8;
 type Image = Arc<Mutex<Vec<u8>>>;
 
+/// Counts up by the runtime's own timer. A hook that waits for the next beat proves that sockets and timers are still
+/// served while it blocks.
+#[derive(Clone)]
+struct Pulse(Arc<AtomicUsize>);
+impl Pulse {
+    fn start() -> Self {
+        let beats = Arc::new(AtomicUsize::new(0));
+        let count = Arc::downgrade(&beats);
+        tokio::spawn(async move {
+            while let Some(beats) = count.upgrade() {
+                beats.fetch_add(1, Ordering::Release);
+                drop(beats);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        Self(beats)
+    }
+    fn beats_during(&self, hook: &str) {
+        let (before, start) = (self.0.load(Ordering::Acquire), Instant::now());
+        while self.0.load(Ordering::Acquire) == before {
+            assert!(start.elapsed() < TIMEOUT, "{hook} stops the runtime");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Backend {
     Ceph,
@@ -48,6 +74,7 @@ struct MockVolume {
     live: Image,
     snapshots: BTreeMap<String, Vec<u8>>,
     kind: Backend,
+    pulse: Pulse,
 }
 
 impl BlockDeltaSource for MockVolume {
@@ -56,6 +83,7 @@ impl BlockDeltaSource for MockVolume {
     }
 
     fn snapshot_create(&mut self, name: &str) -> io::Result<()> {
+        self.pulse.beats_during("snapshot_create");
         assert!(
             self.snapshots
                 .insert(name.into(), self.live.lock().unwrap().clone())
@@ -65,6 +93,7 @@ impl BlockDeltaSource for MockVolume {
     }
 
     fn extents(&mut self, previous: Option<&str>, snapshot: &str) -> io::Result<Vec<BlockExtent>> {
+        self.pulse.beats_during("extents");
         let now = &self.snapshots[snapshot];
         let before = previous.map(|x| &self.snapshots[x]);
         let mut ceph = Vec::new();
@@ -98,12 +127,14 @@ impl BlockDeltaSource for MockVolume {
     }
 
     fn read_exact_at(&mut self, name: &str, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.pulse.beats_during("source read");
         let offset = offset as usize;
         bytes.copy_from_slice(&self.snapshots[name][offset..offset + bytes.len()]);
         Ok(())
     }
 
     fn snapshot_remove(&mut self, name: &str) -> io::Result<()> {
+        self.pulse.beats_during("snapshot_remove");
         assert!(self.snapshots.remove(name).is_some());
         Ok(())
     }
@@ -113,15 +144,18 @@ struct Staging {
     image: Image,
     device: Option<&'static str>,
     checksum_delay: Duration,
+    pulse: Pulse,
 }
 impl BlockDeltaTarget for Staging {
     fn staged_device(&self) -> Option<&Path> {
         self.device.map(Path::new)
     }
     fn total_bytes(&mut self) -> io::Result<u64> {
+        self.pulse.beats_during("total_bytes");
         Ok(self.image.lock().unwrap().len() as u64)
     }
     fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.pulse.beats_during("staging read");
         if !self.checksum_delay.is_zero() {
             std::thread::sleep(self.checksum_delay);
         }
@@ -130,11 +164,17 @@ impl BlockDeltaTarget for Staging {
         Ok(())
     }
     fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.pulse.beats_during("write_all_at");
         let start = offset as usize;
         self.image.lock().unwrap()[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
     fn sync(&mut self) -> io::Result<()> {
+        self.pulse.beats_during("sync");
+        Ok(())
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        self.pulse.beats_during("finish");
         Ok(())
     }
 }
@@ -176,9 +216,11 @@ struct SourceCutover {
     route: Arc<AtomicUsize>,
     ownership: Arc<Mutex<Ownership>>,
     fail_freeze: bool,
+    pulse: Pulse,
 }
 impl GuestQuiesce for SourceCutover {
     fn fsfreeze(&self) -> Result<(), String> {
+        self.pulse.beats_during("fsfreeze");
         if self.fail_freeze {
             return Err("injected freeze failure".into());
         }
@@ -187,6 +229,7 @@ impl GuestQuiesce for SourceCutover {
         Ok(())
     }
     fn fsthaw(&self) -> Result<(), String> {
+        self.pulse.beats_during("fsthaw");
         assert!(!self.fail_freeze, "thaw after failed freeze");
         self.route.store(1, Ordering::Release);
         Ok(())
@@ -194,6 +237,7 @@ impl GuestQuiesce for SourceCutover {
 }
 impl ClusterMoveSource for SourceCutover {
     fn fence_source(&self) -> Result<(), SourceFenceError> {
+        self.pulse.beats_during("fence_source");
         self.ownership.lock().unwrap().primary = None;
         Ok(())
     }
@@ -203,16 +247,23 @@ struct TargetCutover {
     retries: Arc<AtomicUsize>,
     device: &'static str,
     boot_delay: Duration,
+    fail_launch: bool,
+    pulse: Pulse,
 }
 impl ClusterMoveTarget for TargetCutover {
     fn launch(&self, device: &Path) -> Result<(), String> {
         assert_eq!(device, Path::new(self.device));
+        self.pulse.beats_during("launch");
+        if self.fail_launch {
+            return Err("injected launch failure".into());
+        }
         if !self.boot_delay.is_zero() {
             std::thread::sleep(self.boot_delay);
         }
         Ok(())
     }
     fn drain_retry_proxy(&self) -> Result<(), String> {
+        self.pulse.beats_during("drain_retry_proxy");
         let start = Instant::now();
         while self.retries.load(Ordering::Acquire) == 0 && start.elapsed() < Duration::from_secs(2)
         {
@@ -223,6 +274,7 @@ impl ClusterMoveTarget for TargetCutover {
         Ok(())
     }
     fn stop(&self) -> Result<(), String> {
+        self.pulse.beats_during("stop");
         assert_ne!(
             self.route.load(Ordering::Acquire),
             2,
@@ -237,6 +289,7 @@ enum Fault {
     None,
     Checksum,
     Freeze,
+    Launch,
     AckLost,
     SlowCutover,
     DrbdDirect,
@@ -246,7 +299,7 @@ enum Fault {
 async fn move_image(
     kind: Backend,
     fault: Fault,
-    a: impl MigrationStream,
+    a: impl MigrationStream + 'static,
     b: impl MigrationStream + 'static,
 ) {
     let mut b = FinalAckStream::new(
@@ -256,10 +309,12 @@ async fn move_image(
     let mut initial = vec![0; SIZE];
     initial[..BLOCK].fill(42);
     let live = Arc::new(Mutex::new(initial));
+    let pulse = Pulse::start();
     let mut source = MockVolume {
         live: live.clone(),
         snapshots: BTreeMap::new(),
         kind,
+        pulse: pulse.clone(),
     };
     let result = Arc::new(Mutex::new(vec![0xff; SIZE]));
     let ownership = Arc::new(Mutex::new(Ownership {
@@ -285,6 +340,7 @@ async fn move_image(
         image: result.clone(),
         device: staging_device,
         checksum_delay: slow_delay,
+        pulse: pulse.clone(),
     };
     let storage = Storage {
         owner: ownership.clone(),
@@ -297,12 +353,15 @@ async fn move_image(
         route: traffic.route.clone(),
         ownership: ownership.clone(),
         fail_freeze: fault == Fault::Freeze,
+        pulse: pulse.clone(),
     };
     let target_cutover = TargetCutover {
         route: traffic.route.clone(),
         retries: traffic.retries.clone(),
         device,
         boot_delay: slow_delay,
+        fail_launch: fault == Fault::Launch,
+        pulse,
     };
     let id = VolumeId::new("workspace").unwrap();
     let witness = || Ok(lease("target"));
@@ -316,7 +375,8 @@ async fn move_image(
     if fault == Fault::SlowCutover {
         config.io_timeout = Duration::from_millis(150);
     }
-    let sending = async {
+    // Both halves run on the runtime's workers, as they do under a server.
+    let sending = tokio::spawn(async move {
         let result = execute_cluster_move(
             &mut a,
             &mut source,
@@ -330,8 +390,8 @@ async fn move_image(
         )
         .await;
         drop(a);
-        result
-    };
+        (result, source)
+    });
     let receiving = tokio::spawn(async move {
         receive_cluster_move(
             &mut b,
@@ -347,9 +407,12 @@ async fn move_image(
         )
         .await
     });
-    let (sent, received) = if matches!(
+    // A half that panics ends the test at once. The client below would go on asking for ever.
+    let sending = async { sending.await.unwrap() };
+    let receiving = async { receiving.await.unwrap() };
+    let ((sent, source), received) = if matches!(
         fault,
-        Fault::Checksum | Fault::Freeze | Fault::DrbdBackingLv
+        Fault::Checksum | Fault::Freeze | Fault::Launch | Fault::DrbdBackingLv
     ) {
         tokio::join!(sending, receiving)
     } else {
@@ -357,7 +420,6 @@ async fn move_image(
         let (s, r, ()) = tokio::join!(sending, receiving, traffic.across_cutover());
         (s, r)
     };
-    let received = received.unwrap();
     assert!(source.snapshots.is_empty());
     let ownership = ownership.lock().unwrap();
     if fault == Fault::DrbdBackingLv {
@@ -389,6 +451,15 @@ async fn move_image(
         assert!(received.is_err());
         assert_eq!(ownership.primary, Some("source"));
         assert_eq!(ownership.target_attaches, 0);
+        return;
+    }
+    if fault == Fault::Launch {
+        let error = received.unwrap_err();
+        assert_eq!(error.cause, "injected launch failure");
+        assert!(error.source_may_be_fenced && error.cleanup.is_empty());
+        assert!(sent.unwrap_err().source_may_be_fenced);
+        assert_eq!(ownership.primary, None);
+        assert_eq!(ownership.target_demotes, 1);
         return;
     }
     if fault == Fault::AckLost {
@@ -478,6 +549,21 @@ async fn thin_to_ceph_over_arca_link_quic() {
     completed.notify_one();
     client.shutdown().await;
     server.shutdown().await;
+}
+
+/// One worker, so that a hook which holds it stops everything, each time and not only by chance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn no_hook_of_a_move_stops_the_runtime_while_it_blocks() {
+    for fault in [Fault::None, Fault::Checksum, Fault::Launch] {
+        let (a, b) = tcp_pair().await;
+        move_image(
+            Backend::Ceph,
+            fault,
+            FramedStream::new(a),
+            FramedStream::new(b),
+        )
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
