@@ -8,6 +8,9 @@
 //! holds the newest metadata of a channel, and `<source>/<origin>-<version>/` a release with its files. `<origin>` is the
 //! image's signed origin with its slashes as dashes, such as `arca-os2-tpm2-required`. GitHub serves its release assets this
 //! way, and so does any static file server.
+//!
+//! The owner approves one release: its version and the SHA-256 of its `update.json`, which names every file with its own
+//! digest. Exactly that release is fetched and handed to the root step, or nothing is.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -17,14 +20,16 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use arca_incus::{IncusError, IncusOsUpdate, NextBootVersion};
+use arca_incus::{IncusError, IncusOsUpdate, NamedRelease, NextBootVersion, ReleaseStep};
 use arca_metrics::sysupdate::{Systemd, SysupdateSource};
+use arca_store::{Opened, Store, StoreError};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
-use crate::config::{NodeConfig, OsUpdateConfig};
+use crate::config::{NodeConfig, OsUpdateConfig, check_os_update};
 use crate::handlers::{Clock, OsUpdatePublished, now_ms};
 use crate::self_update::{Fetch, Http, run_for, sha256_file, signed_by};
 
@@ -32,6 +37,8 @@ use crate::self_update::{Fetch, Http, run_for, sha256_file, signed_by};
 pub const HELPER: &str = "/usr/lib/arca-os2/os-update";
 /// The result of the last look, in the state directory.
 pub const RECORD_FILE: &str = "os-update-state.json";
+/// The source and channel the owner chose with an approval, in the state directory. They replace the node config's.
+pub const SOURCE_FILE: &str = "os-update-source.json";
 /// Where a release is downloaded, in the state directory.
 const DOWNLOADS: &str = "os-update";
 
@@ -42,6 +49,8 @@ const MAX_METADATA: usize = 1 << 20;
 const RESERVE: u64 = 512 << 20;
 /// Tries in a row that bring no new byte before a download is given up.
 const IDLE_TRIES: u32 = 3;
+/// A newest release older than this may mean that updates no longer reach the machine.
+const OLD_RELEASE_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 
 const CHECKING: &str = "Checking for OS updates";
 const NOTHING_NEW: &str = "OS update check completed";
@@ -54,13 +63,55 @@ struct Status {
     schema: u64,
     version: String,
     origin: String,
-    key: String,
+    /// The keys that may sign a release, each good on its own.
+    keys: Vec<String>,
     trying: bool,
     #[serde(default)]
     tries_done: u64,
     pending: Option<String>,
+    pending_digest: Option<String>,
     previous: Option<String>,
-    failed: Option<String>,
+    /// The newest version that ever ran healthy here. Nothing older is installed again.
+    confirmed: Option<String>,
+    /// Newer versions that did not start or did not pass their trial.
+    #[serde(default)]
+    failed: Vec<Attempt>,
+    /// Why nothing can be staged now, and what to do.
+    blocked: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Attempt {
+    version: String,
+    #[serde(default)]
+    digest: String,
+    #[serde(default)]
+    reason: String,
+}
+
+impl Status {
+    fn failure(&self, version: &str) -> Option<&Attempt> {
+        self.failed.iter().find(|failed| failed.version == version)
+    }
+
+    /// Why the root step would refuse to stage `version`, if it would.
+    fn refusal(&self, version: &str) -> Option<String> {
+        if version <= self.version.as_str() {
+            Some(format!(
+                "the newest release this node knows is {version}, and it runs {}",
+                self.version
+            ))
+        } else if self.pending.as_deref() == Some(version) {
+            Some(format!("version {version} is already staged"))
+        } else if self.confirmed.as_deref().is_some_and(|c| version < c) {
+            Some(format!(
+                "the source offers version {version}, which is older than {} that already ran on this node",
+                self.confirmed.as_deref().unwrap_or_default()
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +119,8 @@ struct Release {
     format: String,
     version: String,
     origin: String,
+    #[serde(default)]
+    channels: Vec<String>,
     #[serde(default)]
     files: Vec<ReleaseFile>,
 }
@@ -106,6 +159,32 @@ struct Signed {
     signature: Vec<u8>,
 }
 
+impl Signed {
+    fn name(&self) -> NamedRelease {
+        NamedRelease {
+            version: self.release.version.clone(),
+            digest: hex(&Sha256::digest(&self.raw)),
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// When a version was made, in epoch milliseconds: versions are `YYYYMMDDHHMM` in UTC.
+fn made_at(version: &str) -> Option<u64> {
+    let part = |range: std::ops::Range<usize>| version.get(range);
+    arca_metrics::rfc3339_ms(&format!(
+        "{}-{}-{}T{}:{}:00Z",
+        part(0..4)?,
+        part(4..6)?,
+        part(6..8)?,
+        part(8..10)?,
+        part(10..12)?
+    ))
+}
+
 /// Why a look or a step failed: one of the kinds `os_update` reports, and words for the log.
 #[derive(Debug)]
 struct Problem {
@@ -132,8 +211,7 @@ impl Problem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     Look,
-    Stage,
-    Retry(String),
+    Install { release: NamedRelease, retry: bool },
 }
 
 struct Inner {
@@ -234,6 +312,30 @@ impl Os2Updates {
             .unwrap_or(Value::Null)
     }
 
+    /// The source and channel in use: the owner's choice when there is one, or the node config's.
+    fn config(&self) -> OsUpdateConfig {
+        let mut config = self.0.config.clone();
+        let chosen = fs::read(self.0.state_dir.join(SOURCE_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or(Value::Null);
+        if let (Some(source), Some(channel)) =
+            (chosen["source"].as_str(), chosen["channel"].as_str())
+        {
+            config.source = source.into();
+            config.channel = channel.into();
+            if check_os_update(&config).is_err() {
+                return self.0.config.clone();
+            }
+        }
+        config
+    }
+
+    /// Whether the running version still has to prove itself. A version that cannot say counts as one that does.
+    pub fn on_trial(&self) -> bool {
+        self.status().map_or(true, |status| status.trying)
+    }
+
     fn running(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
         self.0
             .running
@@ -246,7 +348,11 @@ impl Os2Updates {
         let started = *self.running();
         let status = self.status()?;
         let record = self.record();
+        let config = self.config();
         let available = record["available_version"].as_str().unwrap_or_default();
+        let newest = available.max(status.version.as_str());
+        let release_old =
+            made_at(newest).map(|made| (self.0.clock)().saturating_sub(made) > OLD_RELEASE_MS);
         let last_check = started.or_else(|| record["last_check"].as_u64());
         let result = match started {
             Some(_) => CHECKING,
@@ -259,10 +365,21 @@ impl Os2Updates {
             "previous_version": status.previous,
             "last_result": "good",
         });
-        if let Some(failed) = &status.failed {
-            health["failed_versions"] = json!({ failed: "" });
+        if !status.failed.is_empty() {
+            health["failed_versions"] = status
+                .failed
+                .iter()
+                .map(|failed| (failed.version.clone(), json!("")))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+        }
+        // Another version in the inactive slot means that something worked since.
+        if let Some(failed) = status.failed.last()
+            && status.pending.is_none()
+            && status.previous.is_none()
+        {
             health["last_result"] = json!("rolled_back");
-            health["last_reason"] = json!("boot marked bad");
+            health["last_reason"] = json!(failed.reason);
         }
         if status.trying {
             health["last_result"] = json!("baking");
@@ -275,7 +392,7 @@ impl Os2Updates {
         }
         Ok(json!({
             "config": {
-                "channel": self.0.config.channel,
+                "channel": config.channel,
                 "check_frequency": format!("{}s", self.0.config.check_every_seconds),
                 "auto_updates_off": true,
             },
@@ -284,8 +401,9 @@ impl Os2Updates {
                 "last_check": last_check.map(arca_runners::time::format_rfc3339),
                 "last_error_kind": started.is_none().then(|| record["last_error_kind"].clone()),
                 "available_version": available,
-                "update_available": available > status.version.as_str()
-                    && status.pending.as_deref() != Some(available),
+                "update_available": status.refusal(available).is_none()
+                    && status.failure(available).is_none(),
+                "release_old": release_old,
                 "needs_reboot": status.pending.is_some(),
                 "health": health,
             },
@@ -318,9 +436,7 @@ impl Os2Updates {
     }
 
     fn finish(&self, step: &Step, started: u64) {
-        let mut available = self.record()["available_version"]
-            .as_str()
-            .map(str::to_string);
+        let mut available = self.available();
         let result = self.work(step, &mut available);
         let (words, kind) = match result {
             Ok(Some(version)) => (
@@ -334,12 +450,13 @@ impl Os2Updates {
             }
         };
         let record = json!({
-            "channel": self.0.config.channel,
+            "channel": self.config().channel,
             "automatic": false,
             "last_check": started,
             "last_result": words,
             "last_error_kind": kind,
-            "available_version": available,
+            "available_version": available.as_ref().map(|release| &release.version),
+            "available_digest": available.as_ref().map(|release| &release.digest),
         });
         if let Err(error) = write_whole(&self.0.state_dir.join(RECORD_FILE), &record) {
             eprintln!("arca: the OS update result could not be stored: {error}");
@@ -352,65 +469,84 @@ impl Os2Updates {
         }
     }
 
-    /// The version this step staged, if any. `available` becomes the newest signed version of the channel.
-    fn work(&self, step: &Step, available: &mut Option<String>) -> Result<Option<String>, Problem> {
+    /// The newest signed release the last look found.
+    fn available(&self) -> Option<NamedRelease> {
+        let record = self.record();
+        Some(NamedRelease {
+            version: record["available_version"].as_str()?.into(),
+            digest: record["available_digest"].as_str()?.into(),
+        })
+    }
+
+    /// The version this step staged, if any. A look sets `available` to the newest signed release of the channel.
+    fn work(
+        &self,
+        step: &Step,
+        available: &mut Option<NamedRelease>,
+    ) -> Result<Option<String>, Problem> {
         let status = self
             .status()
             .map_err(|words| Problem::new("other", words))?;
-        let http =
-            Http::new(&self.0.config.source).map_err(|words| Problem::new("other", words))?;
-        let channel = self.address(&status, &self.0.config.channel);
-        let Some(newest) = self.signed(&http, &channel, &status)? else {
-            *available = None;
+        let config = self.config();
+        let http = Http::new(&config.source).map_err(|words| Problem::new("other", words))?;
+        let at = |name: &str| {
+            format!(
+                "{}/{}-{name}",
+                config.source,
+                status.origin.replace('/', "-")
+            )
+        };
+        let Step::Install { release, retry } = step else {
+            *available = self
+                .signed(&http, &at(&config.channel), &status, &config.channel)?
+                .map(|newest| newest.name());
             return Ok(None);
         };
-        let version = newest.release.version.clone();
-        *available = Some(version.clone());
-        let failed = status.failed.as_deref() == Some(version.as_str());
-        let wanted = match step {
-            Step::Look => false,
-            Step::Stage => !failed,
-            // A version published after the failed one replaces it.
-            Step::Retry(retried) => !failed || *retried == version,
-        };
-        if !wanted || version <= status.version || status.pending.as_deref() == Some(&version) {
-            return Ok(None);
-        }
-        let files = self.download(&http, &status, &newest)?;
-        self.hand_over(if failed { "retry" } else { "stage" }, &newest, &files)?;
+        let from = at(&release.version);
+        let signed = self
+            .signed(&http, &from, &status, &config.channel)?
+            .filter(|signed| signed.name() == *release)
+            .ok_or_else(|| {
+                Problem::new("trust", "the source no longer has the approved release")
+            })?;
+        let files = self.download(&http, &from, &signed)?;
+        let verb = if *retry { "retry" } else { "stage" };
+        let args = [verb, &release.version, &config.channel, &release.digest];
+        self.hand_over(&args, &signed, &files)?;
         let _ = fs::remove_dir_all(self.0.state_dir.join(DOWNLOADS));
-        Ok(Some(version))
+        Ok(Some(release.version.clone()))
     }
 
-    fn address(&self, status: &Status, name: &str) -> String {
-        format!(
-            "{}/{}-{name}",
-            self.0.config.source,
-            status.origin.replace('/', "-")
-        )
-    }
-
-    /// The signed metadata of a channel, or `None` when nothing was published for this kind of image.
-    fn signed(&self, http: &Http, at: &str, status: &Status) -> Result<Option<Signed>, Problem> {
+    /// The signed metadata at an address, or `None` when nothing was published there.
+    fn signed(
+        &self,
+        http: &Http,
+        at: &str,
+        status: &Status,
+        channel: &str,
+    ) -> Result<Option<Signed>, Problem> {
         let fetch = |name: &str| match http.get(&format!("{at}/{name}"), MAX_METADATA) {
             Ok(body) => Ok(Some(body)),
             Err(Fetch::NotFound) => Ok(None),
             Err(Fetch::Failed(words)) => Err(Problem::new("network", words)),
         };
-        let key: [u8; 32] = STANDARD
-            .decode(&status.key)
-            .ok()
-            .and_then(|key| key.try_into().ok())
-            .ok_or_else(|| Problem::new("trust", "this image has no update key"))?;
+        let keys: Vec<[u8; 32]> = status
+            .keys
+            .iter()
+            .filter_map(|key| STANDARD.decode(key).ok()?.try_into().ok())
+            .collect();
+        if keys.is_empty() {
+            return Err(Problem::new("trust", "this image has no update key"));
+        }
         let Some(raw) = fetch("update.json")? else {
             return Ok(None);
         };
         let signature = fetch("update.json.sig")?
             .ok_or_else(|| Problem::new("signature", "the release has no signature"))?;
-        if !signed_by(&[key], &raw, &signature) {
+        if !signed_by(&keys, &raw, &signature) {
             return Err(Problem::new(
                 "signature",
-                "the release is not signed by the key in this image",
+                "the release is not signed by a key this image trusts",
             ));
         }
         let release: Release = serde_json::from_slice(&raw)
@@ -431,6 +567,12 @@ impl Os2Updates {
                 "the release is for another kind of image",
             ));
         }
+        if !release.channels.iter().any(|named| named == channel) {
+            return Err(Problem::new(
+                "trust",
+                format!("the release is not for the {channel} channel"),
+            ));
+        }
         Ok(Some(Signed {
             release,
             raw,
@@ -439,12 +581,7 @@ impl Os2Updates {
     }
 
     /// Downloads the parts of `signed`, continuing what an earlier try left. Every file matches its signed size and digest.
-    fn download(
-        &self,
-        http: &Http,
-        status: &Status,
-        signed: &Signed,
-    ) -> Result<Vec<PathBuf>, Problem> {
+    fn download(&self, http: &Http, from: &str, signed: &Signed) -> Result<Vec<PathBuf>, Problem> {
         let parts: Vec<&ReleaseFile> = signed
             .release
             .files
@@ -483,7 +620,6 @@ impl Os2Updates {
                 ),
             ));
         }
-        let from = self.address(status, &signed.release.version);
         parts
             .into_iter()
             .map(|file| {
@@ -542,11 +678,11 @@ impl Os2Updates {
     }
 
     /// Streams the release to the root step, which trusts none of the checks above and repeats them on its own copy.
-    fn hand_over(&self, verb: &str, signed: &Signed, files: &[PathBuf]) -> Result<(), Problem> {
+    fn hand_over(&self, args: &[&str], signed: &Signed, files: &[PathBuf]) -> Result<(), Problem> {
         let failed =
             |e: std::io::Error| Problem::new("other", format!("the OS update step failed: {e}"));
         let mut child = self
-            .command(&[verb, &signed.release.version])
+            .command(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -576,6 +712,7 @@ impl Os2Updates {
         let answer: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
         let kind = match answer["error"].as_str() {
             Some("signature") => "signature",
+            Some("version") => "trust",
             Some("metadata" | "input") => "parse",
             _ => "other",
         };
@@ -596,28 +733,126 @@ impl IncusOsUpdate for Os2Updates {
     }
 
     fn check_os_only(&self) -> Result<(), IncusError> {
-        self.start(Step::Stage)
+        self.start(Step::Look)
     }
 
-    fn retry_version(&self, version: &str) -> Result<(), IncusError> {
-        self.start(Step::Retry(version.to_string()))
+    fn retry_version(&self, _version: &str) -> Result<(), IncusError> {
+        Err(IncusError::Refused("a retry names its release".into()))
     }
 
+    /// Only the rollback goes by its place. The staged version is started by its name, with [`Self::apply`].
     fn reboot(&self, next: NextBootVersion) -> Result<(), IncusError> {
         let status = self.status().map_err(IncusError::Decode)?;
-        let (verb, version) = match next {
-            NextBootVersion::Newest => ("reboot", status.pending),
-            NextBootVersion::Oldest => ("rollback", status.previous),
-            NextBootVersion::Current => ("reboot", None),
+        match (next, status.previous) {
+            (NextBootVersion::Oldest, Some(previous)) => self.restart("rollback", &previous),
+            _ => Err(IncusError::Refused("no such version is installed".into())),
+        }
+    }
+
+    fn release(
+        &self,
+        step: ReleaseStep,
+        version: Option<&str>,
+    ) -> Option<Result<NamedRelease, String>> {
+        let status = match self.status() {
+            Ok(status) => status,
+            Err(words) => return Some(Err(words)),
         };
-        let version =
-            version.ok_or_else(|| IncusError::Refused("no such version is installed".into()))?;
+        let named = |version: &str, digest: &str| NamedRelease {
+            version: version.into(),
+            digest: digest.into(),
+        };
+        // Nothing is approved without a name, so a look starts and the owner is asked again.
+        let look = || {
+            let _ = self.look();
+            "this node knows no newer release yet and is looking now. Read os_update in a minute, and propose the step again"
+                .to_string()
+        };
+        let known = self.available();
+        Some(match step {
+            ReleaseStep::Reboot => match (&status.pending, &status.pending_digest) {
+                (Some(version), Some(digest)) => Ok(named(version, digest)),
+                _ => Err("no staged release is known here: stage it again".into()),
+            },
+            ReleaseStep::Stage | ReleaseStep::Retry if status.blocked.is_some() => {
+                Err(status.blocked.unwrap_or_default())
+            }
+            ReleaseStep::Retry => {
+                let version = version.unwrap_or_default();
+                known
+                    .filter(|release| release.version == version)
+                    .or_else(|| {
+                        let failed = status.failure(version)?;
+                        (!failed.digest.is_empty()).then(|| named(version, &failed.digest))
+                    })
+                    .ok_or_else(look)
+            }
+            ReleaseStep::Stage => match known {
+                None => Err(look()),
+                Some(release) => match status.refusal(&release.version) {
+                    Some(words) => {
+                        let _ = self.look();
+                        Err(format!("{words}. It is looking for a newer one now"))
+                    }
+                    None if status.failure(&release.version).is_some() => Err(format!(
+                        "version {} failed on this node. Propose a retry of it, or wait for a newer release",
+                        release.version
+                    )),
+                    None => Ok(release),
+                },
+            },
+        })
+    }
+
+    fn apply(&self, step: ReleaseStep, release: &NamedRelease) -> Result<(), IncusError> {
+        match step {
+            ReleaseStep::Stage | ReleaseStep::Retry => self.start(Step::Install {
+                release: release.clone(),
+                retry: step == ReleaseStep::Retry,
+            }),
+            ReleaseStep::Reboot => self.restart("reboot", &release.version),
+        }
+    }
+
+    fn follow(&self, source: Option<&str>, channel: Option<&str>) -> Result<(), IncusError> {
+        let mut config = self.config();
+        if let Some(source) = source {
+            config.source = source.into();
+        }
+        if let Some(channel) = channel {
+            config.channel = channel.into();
+        }
+        check_os_update(&config).map_err(|error| IncusError::Refused(error.to_string()))?;
+        if self.running().is_some() {
+            return Err(IncusError::Refused(
+                "another OS update step is running".into(),
+            ));
+        }
+        let chosen = json!({ "source": config.source, "channel": config.channel });
+        write_whole(&self.0.state_dir.join(SOURCE_FILE), &chosen)
+            .map_err(|_| IncusError::Refused("the choice could not be stored".into()))?;
+        // What the earlier source offered is not an offer of this one.
+        let _ = fs::remove_file(self.0.state_dir.join(RECORD_FILE));
+        self.look()
+    }
+}
+
+impl Os2Updates {
+    /// The root step looks at the network first, for up to half a minute, so that the other version can be compared with it.
+    fn restart(&self, verb: &str, version: &str) -> Result<(), IncusError> {
         match run_for(
-            &mut self.command(&[verb, &version]),
-            Duration::from_secs(60),
+            &mut self.command(&[verb, version]),
+            Duration::from_secs(120),
         ) {
             Ok((true, _, _)) => Ok(()),
-            Ok(_) => Err(IncusError::Refused("the OS refused the restart".into())),
+            Ok((false, out, _)) => {
+                let answer: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+                let words = match (answer["error"].as_str(), answer["message"].as_str()) {
+                    (Some("state" | "busy"), Some(words)) => words,
+                    _ => "the OS refused the restart",
+                };
+                Err(IncusError::Refused(words.into()))
+            }
             Err(words) => Err(IncusError::Decode(words)),
         }
     }
@@ -638,6 +873,20 @@ impl SysupdateSource for Os2Updates {
 
     fn update_document(&self) -> Option<Value> {
         self.document().ok()
+    }
+}
+
+/// Opens the store. Nothing in it changes for good before the running OS version is confirmed, since the version before it
+/// must still be able to open it when this one fails.
+pub fn open_store(
+    updates: Option<&Os2Updates>,
+    state_dir: &Path,
+    now_ms: u64,
+) -> Result<Opened, StoreError> {
+    if updates.is_some_and(Os2Updates::on_trial) {
+        Store::open_held(state_dir, now_ms)
+    } else {
+        Store::open(state_dir, now_ms)
     }
 }
 

@@ -3140,6 +3140,7 @@ fn os_update_enriched_result_and_os_update_apply_proposal_schema() {
         "trust": null,
         "availableVersion": "202611080000",
         "updateAvailable": true,
+        "releaseOld": true,
         "needsOwner": false,
         "failedVersions": ["202611050000"],
         "bake": {
@@ -3158,13 +3159,14 @@ fn os_update_enriched_result_and_os_update_apply_proposal_schema() {
     assert!(summary.contains("202611010000"));
     assert!(summary.contains("pending 202611080000"));
     assert!(summary.contains("baking 202611010000"));
+    assert!(summary.contains("more than 90 days old"));
 
     let apply = verb("os_update_apply").expect("os_update_apply");
     assert!(apply.writes && apply.destructive && !apply.takes_node());
     assert_eq!(apply.min_scope, Scope::Doctor);
     assert_eq!(
         kernel_filled("os_update_apply"),
-        &["currentVersion", "targetVersion"]
+        &["currentVersion", "targetVersion", "targetDigest"]
     );
 
     let propose = (verb("action_propose").expect("action_propose").params)();
@@ -3173,6 +3175,7 @@ fn os_update_enriched_result_and_os_update_apply_proposal_schema() {
         json!({ "action": "os_update_apply", "args": { "step": "reboot" }, "node": "node-b" }),
         json!({ "action": "os_update_apply", "args": { "step": "rollback" } }),
         json!({ "action": "os_update_apply", "args": { "step": "retry", "version": "202611050000" } }),
+        json!({ "action": "os_update_apply", "args": { "step": "follow", "channel": "testing" } }),
     ] {
         conforms(&propose, &ok).unwrap_or_else(|why| panic!("{ok}: {why}"));
     }
@@ -3180,6 +3183,7 @@ fn os_update_enriched_result_and_os_update_apply_proposal_schema() {
         json!({ "action": "os_update_apply", "args": {} }),
         json!({ "action": "os_update_apply", "args": { "step": "invalid" } }),
         json!({ "action": "os_update_apply", "args": { "step": "retry", "version": "bad version" } }),
+        json!({ "action": "os_update_apply", "args": { "step": "follow", "channel": "nightly" } }),
     ] {
         assert!(conforms(&propose, &bad).is_err(), "{bad}");
     }

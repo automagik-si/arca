@@ -984,7 +984,7 @@ fn check_update(update: &UpdateConfig) -> Result<(), ConfigError> {
 }
 
 /// The rules of the `osUpdate` key.
-fn check_os_update(update: &OsUpdateConfig) -> Result<(), ConfigError> {
+pub(crate) fn check_os_update(update: &OsUpdateConfig) -> Result<(), ConfigError> {
     if !(600..=604_800).contains(&update.check_every_seconds) {
         return Err(ConfigError::Update(
             "osUpdate.checkEverySeconds must be a whole number of seconds from 600 to 604800",

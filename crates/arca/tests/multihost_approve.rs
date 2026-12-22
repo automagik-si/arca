@@ -146,8 +146,8 @@ const STAGED: &str = "202611080000";
 fn staged_os(scratch: &Scratch, clock: &Clock) -> Os2Updates {
     let helper = scratch.path("os-update");
     let status = json!({
-        "schema": 1, "version": "202611010000", "origin": "arca-os2/tpm2/required", "key": "", "trying": false,
-        "pending": STAGED,
+        "schema": 1, "version": "202611010000", "origin": "arca-os2/tpm2/required", "keys": [], "trying": false,
+        "pending": STAGED, "pending_digest": "5".repeat(64),
     });
     let script = format!(
         "#!/bin/sh\n[ \"$1\" != status ] || exec echo '{status}'\necho \"$*\" >>\"$0.log\"\n"
@@ -1493,6 +1493,7 @@ fn an_os_update_on_a_linked_node_is_approved_on_this_page_and_restarts_only_that
 
     let card = pair.row(id, Some("beta")).expect("beta's card");
     assert!(card.to_string().contains(STAGED), "{card}");
+    assert!(card.to_string().contains(&"5".repeat(64)), "{card}");
     let statement = card["statement"].as_str().expect("a statement");
     let body = json!({ "plan": id, "approval": approval(&fleet.owner, statement), "host": "beta" });
     let (status, answer) = pair.request("POST", "/approve/approve", Some(body));

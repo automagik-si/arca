@@ -303,7 +303,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
 
     // The store opens before anything listens, so a store that refuses its pragmas stops the start with exit 1. The sampler
     // thread is its only writer; the handlers read it on their own read-only connection.
-    let opened = Store::open(&cfg.state_dir, now_ms()).map_err(store_failure)?;
+    let trial = crate::os2_update::Os2Updates::installed(&cfg, None);
+    let opened = crate::os2_update::open_store(trial.as_ref(), &cfg.state_dir, now_ms())
+        .map_err(store_failure)?;
     let reader = Store::open_read_only(&cfg.state_dir).map_err(store_failure)?;
     let engine = Engine::start(
         opened.store,
@@ -1988,7 +1990,7 @@ mod tests {
                 "lastUpdatedVersion": null, "lastUpdatedAt": null, "needsReboot": true,
                 "pendingVersion": "202611030000", "previousVersion": null, "goodVersion": "202611020000",
                 "lastResult": "success", "lastReason": null, "lastErrorKind": null, "trust": null,
-                "availableVersion": null, "updateAvailable": null, "needsOwner": null,
+                "availableVersion": null, "updateAvailable": null, "releaseOld": null, "needsOwner": null,
                 "failedVersions": null, "bake": null,
             })
         );

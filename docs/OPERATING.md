@@ -3516,24 +3516,54 @@ Arca OS 2 has no incus-osd. `serve` there builds the same document from the imag
   image and channel: `update.json` and `update.json.sig` of the release `arca-os2-<encryption>-<secure boot>-stable` in the
   source, which is the release downloads of Arca OS on GitHub by default. A look reads only those two files. A source with
   nothing published is a completed check with no version, not an error.
-- **Approving `stage`** downloads the newest version into `<stateDir>/os-update` (about 500 MB, continued after a cut, never
-  below 512 MiB of free space), checks the signature with the public key in the running image and every digest, and hands
-  the files to the update step as one stream. The update step runs as root and trusts none of that: it checks the signature,
-  the image kind, the version, every size and every digest again on its own copy, and writes only the slot that is not
-  running. Data partitions are not touched. Nothing restarts, but a staged version also starts when the machine restarts for
-  any other reason, such as a power cut.
-- **Approving `reboot`** starts the staged version. It has three tries to start healthy, and `lastResult` is `baking` until it
-  does. Then it is `good`, or the previous version starts again and `lastResult` is `rolled_back`, with the version in
-  `failedVersions`. That version is staged again only with `retry`.
+- **Which releases count.** One signed by a key that the running image holds, made for this kind of image, and signed for the
+  channel this node follows. An image holds two keys: one signs releases, and one stays offline for the day the first is
+  lost or stolen. A release older than one that already ran healthy here is refused; only the owner's rollback goes back.
+- **The approval names one release.** The card shows the version and the SHA-256 of its signed `update.json`, which holds the
+  digest of every file. Exactly that release is fetched and installed, or none: when the source has another one by then,
+  the step fails with `trust` and is proposed again. When the node knows no newer release yet, the proposal is refused, a
+  look starts, and the step can be proposed a minute later.
+- **Approving `stage`** downloads the release into `<stateDir>/os-update` (about 500 MB, continued after a cut, never below
+  512 MiB of free space), checks the signature and every digest, and hands the files to the update step as one stream. The
+  update step runs as root and trusts none of that: it checks the signature, the approved digest, the image kind, the
+  channel, the version, every size and every digest again on its own copy, reads back what it wrote, and writes only the
+  slot that is not running. Data partitions are not touched. Nothing restarts, and the staged version does not start before
+  the restart is approved, not even after a power cut.
+- **Approving `reboot`** starts the staged version. **Every microVM, VM and container stops at each restart**, and a version
+  that fails means up to four restarts, which can take an hour. The version has three tries. It is confirmed only when Arca
+  answers and the machine is as reachable as it was right before the restart: the gateway answers, the default route is
+  there, the ports that were open in the perimeter are open, and one of the paired machines has connected over Arca Link.
+  What did not work before is not asked for. The check waits three minutes and asks no outside host. A network fault during
+  the trial can therefore cause a fallback that was not needed; keep the linked machines on.
+- **After the trial** `lastResult` is `good`, or the version before runs again and `lastResult` is `rolled_back`, with the
+  reason in `lastReason` and the version in `failedVersions`. That version is offered again only as `retry`, with a card of
+  its own.
 - **Approving `rollback`** starts the previous version, while its slot still holds it. There is no other way to an older
   version.
+- **Old releases.** `releaseOld` is `true` when the newest release this node knows was made more than 90 days ago: updates
+  may no longer reach it. Nothing expires, and such a release can still be installed.
 - `automatic` is always `false`, and the OS never restarts by itself to update.
 
-A mirror or another channel is the `osUpdate` key of the node config. The signature is checked in the same way.
+A mirror or another channel is approved like an update: `os_update_apply` with the step `follow` and a `source`, a `channel`
+or both. The choice is kept in `<stateDir>/os-update-source.json` and replaces the `osUpdate` key of the node config, which
+only the first start of a machine can set. Signatures are checked in the same way.
 
 ```json
 { "osUpdate": { "source": "https://mirror.example/arca-os", "channel": "testing", "checkEverySeconds": 21600 } }
 ```
+
+**Stored data stays readable for the version before.** While an OS version is on trial, `serve` opens `arca.db` without
+migrating it, because the version before may start again and refuses a newer schema. For everybody who changes stored data
+in this repository, this gives three rules. `crates/arca-store/tests/store.rs` fails when a start on trial changes a file of
+the first schema, cannot work with it, or makes a new file with another one; the third rule is for the reviewer:
+
+1. A new schema is a new step in `MIGRATIONS`. The first schema and the steps that shipped never change.
+2. The program works on the schema of the release before as well, until its first start after the confirmation.
+3. A step ships only when the release before can already read what it makes, or the owner's rollback finds a file that the
+   older Arca refuses. So a change takes two releases: one that can read it, then one that makes it.
+
+The same holds for the JSON files in the state directory: a version on trial may add a field that the version before
+ignores, and never rewrites a file in a form it cannot read.
 
 Images whose `/usr/lib/arca-os2/os-update` is missing cannot update themselves, and `os_update` says nothing is known. They
 need one step at the machine first: see "Updates and rehearsal" in `os2/README.md` of the arca-os repository.

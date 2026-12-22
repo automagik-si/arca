@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arca::config::OsUpdateConfig;
-use arca::os2_update::{Os2Updates, RECORD_FILE};
+use arca::os2_update::{Os2Updates, RECORD_FILE, open_store};
 use arca_incus::IncusOsUpdate;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -115,6 +115,10 @@ impl Feed {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 struct Release {
     metadata: Value,
     files: Vec<(String, Vec<u8>)>,
@@ -151,7 +155,7 @@ impl Release {
             .map(|((name, body), kind)| {
                 json!({
                     "architecture": "x86_64", "component": "os", "filename": format!("x86_64/{name}"), "type": kind,
-                    "sha256": Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect::<String>(), "size": body.len(),
+                    "sha256": hex(&Sha256::digest(body)), "size": body.len(),
                 })
             })
             .collect();
@@ -164,6 +168,11 @@ impl Release {
             metadata: json!({ "format": "1.0", "version": version, "origin": ORIGIN, "channels": ["stable"], "files": listed }),
             files,
         }
+    }
+
+    /// What the owner approves.
+    fn digest(&self) -> String {
+        hex(&Sha256::digest(self.metadata.to_string()))
     }
 
     /// Publishes the release and points the channel at it. Returns what the root step must receive.
@@ -189,6 +198,7 @@ struct Machine {
     updates: Os2Updates,
     feed: Feed,
     key: SigningKey,
+    offline: SigningKey,
     os: PathBuf,
 }
 
@@ -230,6 +240,7 @@ impl Machine {
             updates,
             feed,
             key: SigningKey::from_bytes(&[7; 32]),
+            offline: SigningKey::from_bytes(&[9; 32]),
             os,
         };
         machine.status("status", json!({ "previous": OLD }));
@@ -237,9 +248,11 @@ impl Machine {
     }
 
     fn status(&self, file: &str, fields: Value) {
+        let keys =
+            [&self.offline, &self.key].map(|key| STANDARD.encode(key.verifying_key().to_bytes()));
         let mut status = json!({
             "schema": 1, "version": RUNNING, "origin": ORIGIN, "trying": false, "tries_done": 0, "busy": false,
-            "key": STANDARD.encode(self.key.verifying_key().to_bytes()),
+            "keys": keys,
         });
         for (name, value) in fields.as_object().unwrap() {
             status[name] = value.clone();
@@ -263,6 +276,15 @@ impl Machine {
         self.rig.read_cached_os_update()
     }
 
+    /// Waits for a look that a refused proposal started.
+    fn updates_settle(&self) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.updates.get_update().unwrap()["state"]["status"] == "Checking for OS updates" {
+            assert!(Instant::now() < until, "the look ends");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn look(&self) -> Value {
         self.rig.set_now(self.rig.now() + 1000);
         self.updates.look().unwrap();
@@ -276,6 +298,14 @@ impl Machine {
         self.rig.approve_passkey(&proposal).expect("the approval")
     }
 
+    /// Publishes a release and finds it, so that a step can name it.
+    fn offer(&self, release: &Release) -> Vec<u8> {
+        let stream = release.publish(&self.feed, &self.key);
+        self.look();
+        self.feed.asked();
+        stream
+    }
+
     fn downloads(&self) -> bool {
         self.rig.dir.join("os-update").exists()
     }
@@ -284,7 +314,9 @@ impl Machine {
 #[test]
 fn a_new_version_is_found_staged_booted_and_rolled_back_like_on_the_old_machines() {
     let machine = Machine::new();
-    let expected = Release::new(NEW).publish(&machine.feed, &machine.key);
+    let release = Release::new(NEW);
+    let expected = release.publish(&machine.feed, &machine.key);
+    let digest = release.digest();
 
     // Looking alone downloads and changes nothing.
     let found = machine.look();
@@ -300,14 +332,17 @@ fn a_new_version_is_found_staged_booted_and_rolled_back_like_on_the_old_machines
     // The connection breaks during the largest file. The download continues where it stopped.
     let usr = format!("/{TREE}-{NEW}/ArcaOS_{NEW}.usr-x86-64.c.raw.gz");
     machine.feed.served.lock().unwrap().cut.push(usr.clone());
-    machine.status("after", json!({ "pending": NEW }));
+    machine.status(
+        "after",
+        json!({ "pending": NEW, "pending_digest": digest, "previous": null }),
+    );
     machine.approve(json!({ "step": "stage" }));
     let staged = machine.settled();
     assert_eq!(staged["pendingVersion"], NEW);
     assert_eq!(staged["needsReboot"], true);
     assert_eq!(staged["updateAvailable"], false);
     assert_eq!(staged["lastUpdatedVersion"], NEW);
-    assert_eq!(machine.calls(), format!("stage {NEW}\n"));
+    assert_eq!(machine.calls(), format!("stage {NEW} stable {digest}\n"));
     assert_eq!(fs::read(machine.os.join("stream")).unwrap(), expected);
     let asked = machine.feed.asked();
     let again: Vec<&String> = asked.iter().filter(|line| line.starts_with(&usr)).collect();
@@ -320,7 +355,7 @@ fn a_new_version_is_found_staged_booted_and_rolled_back_like_on_the_old_machines
     let answer = machine.approve(json!({ "step": "reboot" }));
     assert_eq!(answer["rebootInitiated"], true);
     assert_eq!(answer["targetVersion"], NEW);
-    assert_eq!(machine.calls(), format!("stage {NEW}\nreboot {NEW}\n"));
+    assert!(machine.calls().ends_with(&format!("\nreboot {NEW}\n")));
 
     // The new version runs on trial, where it cannot be left yet, and is then confirmed.
     machine.status(
@@ -347,28 +382,218 @@ fn a_new_version_is_found_staged_booted_and_rolled_back_like_on_the_old_machines
 #[test]
 fn a_version_that_failed_to_boot_is_reported_and_needs_the_owners_retry() {
     let machine = Machine::new();
-    Release::new(NEW).publish(&machine.feed, &machine.key);
-    machine.status("status", json!({ "failed": NEW }));
+    let release = Release::new(NEW);
+    release.publish(&machine.feed, &machine.key);
+    let failed =
+        |reason: &str| json!([{ "version": NEW, "digest": release.digest(), "reason": reason }]);
+    let reason = "the network gateway does not answer";
+    machine.status("status", json!({ "failed": failed(reason) }));
     let fell_back = machine.look();
     assert_eq!(fell_back["version"], RUNNING);
     assert_eq!(fell_back["lastResult"], "rolled_back");
-    assert_eq!(fell_back["lastReason"], "boot marked bad");
+    assert_eq!(fell_back["lastReason"], reason);
     assert_eq!(fell_back["failedVersions"], json!([NEW]));
+    assert_eq!(fell_back["updateAvailable"], false);
+    assert_eq!(
+        refusal_code(machine.rig.propose(json!({ "step": "stage" }))),
+        "OsUpdatePreconditionFailed"
+    );
 
-    machine.approve(json!({ "step": "stage" }));
-    assert_eq!(machine.settled()["pendingVersion"], Value::Null);
-    assert_eq!(machine.calls(), "");
-
-    machine.status("after", json!({ "pending": NEW }));
+    // The channel moved on. The retry still installs the version it names.
+    let newer = Release::new("202611150000");
+    newer.publish(&machine.feed, &machine.key);
+    machine.look();
+    machine.status(
+        "after",
+        json!({ "pending": NEW, "pending_digest": release.digest() }),
+    );
     machine.approve(json!({ "step": "retry", "version": NEW }));
     assert_eq!(machine.settled()["pendingVersion"], NEW);
-    assert_eq!(machine.calls(), format!("retry {NEW}\n"));
+    assert_eq!(
+        machine.calls(),
+        format!("retry {NEW} stable {}\n", release.digest())
+    );
+
+    // What failed earlier does not block the way back to a version that is still installed.
+    machine.status(
+        "status",
+        json!({ "failed": failed("it did not start"), "previous": OLD }),
+    );
+    let good = machine.look();
+    assert_eq!(good["lastResult"], "good");
+    assert_eq!(good["failedVersions"], json!([NEW]));
+    machine.approve(json!({ "step": "rollback" }));
+    assert!(machine.calls().ends_with(&format!("rollback {OLD}\n")));
+}
+
+#[test]
+fn the_card_names_the_release_and_only_that_release_is_installed() {
+    let machine = Machine::new();
+
+    // Nothing is known yet, so nothing can be approved. The node looks at once.
+    let refused = machine.rig.propose(json!({ "step": "stage" }));
+    assert_eq!(refusal_code(refused), "OsUpdatePreconditionFailed");
+    machine.updates_settle();
+
+    let release = Release::new(NEW);
+    machine.offer(&release);
+    let proposal = machine
+        .rig
+        .propose(json!({ "step": "stage", "targetDigest": "0".repeat(64) }))
+        .expect("the proposal");
+    let card = proposal.to_string();
+    for fact in [NEW, &release.digest(), RUNNING] {
+        assert!(card.contains(fact), "{fact} is on the card: {card}");
+    }
+
+    // The source changes the release after the owner read the card: the same version with other content.
+    let mut other = Release::new(NEW);
+    other.metadata["channels"] = json!(["stable", "testing"]);
+    other.publish(&machine.feed, &machine.key);
+    machine
+        .rig
+        .approve_passkey(&proposal)
+        .expect("the approval");
+    assert_eq!(machine.settled()["lastErrorKind"], "trust");
+    assert_eq!(machine.calls(), "");
+
+    // A newer release does not change what was approved either.
+    release.publish(&machine.feed, &machine.key);
+    machine.look();
+    machine.rig.set_now(machine.rig.now() + 1000);
+    let proposal = machine
+        .rig
+        .propose(json!({ "step": "stage" }))
+        .expect("the proposal");
+    Release::new("202611150000").publish(&machine.feed, &machine.key);
+    machine
+        .rig
+        .approve_passkey(&proposal)
+        .expect("the approval");
+    machine.settled();
+    assert_eq!(
+        machine.calls(),
+        format!("stage {NEW} stable {}\n", release.digest())
+    );
+
+    // The staged release was replaced between the card and the approval of the restart.
+    machine.status(
+        "status",
+        json!({ "pending": NEW, "pending_digest": release.digest() }),
+    );
+    machine.rig.set_now(machine.rig.now() + 1000);
+    let proposal = machine
+        .rig
+        .propose(json!({ "step": "reboot" }))
+        .expect("the proposal");
+    assert!(proposal.to_string().contains(&release.digest()));
+    machine.status(
+        "status",
+        json!({ "pending": NEW, "pending_digest": other.digest() }),
+    );
+    assert_eq!(
+        refusal_code(machine.rig.approve_passkey(&proposal)),
+        "OsUpdateDrifted"
+    );
+    assert!(!machine.calls().contains("reboot"));
+}
+
+#[test]
+fn a_release_older_than_a_confirmed_one_is_not_offered_and_an_old_one_is_called_old() {
+    let machine = Machine::new();
+    machine.status("status", json!({ "confirmed": "202611100000" }));
+    machine.offer(&Release::new(NEW));
+    let state = machine.look();
+    assert_eq!(state["availableVersion"], NEW);
+    assert_eq!(state["updateAvailable"], false);
+    assert_eq!(
+        refusal_code(machine.rig.propose(json!({ "step": "stage" }))),
+        "OsUpdatePreconditionFailed"
+    );
+    machine.updates_settle();
+
+    let made = arca_metrics::rfc3339_ms("2026-11-08T00:00:00Z").unwrap();
+    for (days, old) in [(89, false), (91, true)] {
+        machine.rig.set_now(made + days * 24 * 60 * 60 * 1000);
+        assert_eq!(machine.look()["releaseOld"], old, "{days} days");
+    }
+
+    // The root step says why nothing can be staged, and the owner reads that.
+    let words = "the running version is not confirmed yet: wait ten minutes";
+    machine.status("status", json!({ "blocked": words }));
+    let refused = format!("{:?}", machine.rig.propose(json!({ "step": "stage" })));
+    assert!(refused.contains(words), "{refused}");
+}
+
+#[test]
+fn either_key_signs_a_release() {
+    let machine = Machine::new();
+    let release = Release::new(NEW);
+    release.publish(&machine.feed, &machine.offline);
+    assert_eq!(machine.look()["availableVersion"], NEW);
+}
+
+#[test]
+fn the_owner_moves_the_node_to_another_source_and_channel() {
+    let machine = Machine::new();
+    machine.offer(&Release::new(NEW));
+    let mirror = Feed::start();
+    let mut release = Release::new("202611150000");
+    release.metadata["channels"] = json!(["testing"]);
+    release.publish(&mirror, &machine.key);
+    let raw = mirror.served.lock().unwrap().files[&format!("/{TREE}-stable/update.json")].clone();
+    let sig =
+        mirror.served.lock().unwrap().files[&format!("/{TREE}-stable/update.json.sig")].clone();
+    mirror.put(format!("/{TREE}-testing/update.json"), raw);
+    mirror.put(format!("/{TREE}-testing/update.json.sig"), sig);
+
+    for bad in [
+        json!({ "step": "follow" }),
+        json!({ "step": "stage", "source": "https://mirror.example" }),
+        json!({ "step": "follow", "channel": "nightly" }),
+    ] {
+        assert!(machine.rig.propose(bad.clone()).is_err(), "{bad}");
+    }
+    // An address without encryption is refused when it runs, and nothing changes.
+    let refused = machine
+        .rig
+        .propose(json!({ "step": "follow", "source": "http://mirror.example" }))
+        .map(|proposal| machine.rig.approve_passkey(&proposal));
+    assert!(!matches!(refused, Ok(Ok(_))));
+    assert_eq!(machine.look()["availableVersion"], NEW);
+
+    machine.approve(json!({ "step": "follow", "source": mirror.address, "channel": "testing" }));
+    let state = machine.settled();
+    assert_eq!(state["channel"], "testing");
+    assert_eq!(state["availableVersion"], "202611150000");
+    machine.approve(json!({ "step": "stage" }));
+    machine.settled();
+    assert_eq!(
+        machine.calls(),
+        format!("stage 202611150000 testing {}\n", release.digest())
+    );
+}
+
+#[test]
+fn a_version_on_trial_changes_no_stored_data_for_good() {
+    let machine = Machine::new();
+    let held = || {
+        let dir = machine.rig.dir.join("store");
+        let _ = fs::create_dir(&dir);
+        open_store(Some(&machine.updates), &dir, NOW).unwrap().held
+    };
+    assert!(!held());
+    machine.status("status", json!({ "trying": true }));
+    assert!(held());
+    // An OS that cannot say whether it is on trial may be on trial.
+    fs::write(machine.os.join("status"), "").unwrap();
+    assert!(held());
 }
 
 #[test]
 fn nothing_untrusted_reaches_the_root_step() {
     type Change = fn(&Machine, &mut Release);
-    let cases: [(&str, &str, Change); 7] = [
+    let cases: [(&str, &str, Change); 8] = [
         ("another key", "signature", |machine, release| {
             release.publish(&machine.feed, &SigningKey::from_bytes(&[8; 32]));
         }),
@@ -384,6 +609,10 @@ fn nothing_untrusted_reaches_the_root_step() {
         }),
         ("another profile", "trust", |machine, release| {
             release.metadata["origin"] = json!("arca-os2/no-tpm2-opt-in/required");
+            release.publish(&machine.feed, &machine.key);
+        }),
+        ("another channel", "trust", |machine, release| {
+            release.metadata["channels"] = json!(["testing"]);
             release.publish(&machine.feed, &machine.key);
         }),
         ("a wrong digest", "signature", |machine, release| {
@@ -415,15 +644,19 @@ fn nothing_untrusted_reaches_the_root_step() {
     for (name, kind, change) in cases {
         let machine = Machine::new();
         change(&machine, &mut Release::new(NEW));
-        machine.approve(json!({ "step": "stage" }));
-        let state = machine.settled();
+        let mut state = machine.look();
+        if state["lastErrorKind"].is_null() {
+            machine.approve(json!({ "step": "stage" }));
+            state = machine.settled();
+        }
         assert_eq!(state["lastErrorKind"], kind, "{name}");
         assert_eq!(state["pendingVersion"], Value::Null, "{name}");
-        assert_eq!(state["lastSuccessAt"], Value::Null, "{name}");
+        assert_ne!(state["lastSuccessAt"], json!(machine.rig.now()), "{name}");
         assert_eq!(machine.calls(), "", "{name}");
 
         // The next approval starts over and works.
         Release::new(NEW).publish(&machine.feed, &machine.key);
+        machine.look();
         machine.status("after", json!({ "pending": NEW }));
         machine.approve(json!({ "step": "stage" }));
         assert_eq!(machine.settled()["pendingVersion"], NEW, "{name}");
@@ -440,12 +673,16 @@ fn an_older_version_an_empty_feed_and_a_refusal_of_the_root_step_change_nothing(
 
     for version in [OLD, RUNNING] {
         Release::new(version).publish(&machine.feed, &machine.key);
-        machine.approve(json!({ "step": "stage" }));
-        assert_eq!(machine.settled()["updateAvailable"], false);
+        assert_eq!(machine.look()["updateAvailable"], false);
+        assert_eq!(
+            refusal_code(machine.rig.propose(json!({ "step": "stage" }))),
+            "OsUpdatePreconditionFailed"
+        );
+        machine.updates_settle();
         assert_eq!(machine.calls(), "");
     }
 
-    Release::new(NEW).publish(&machine.feed, &machine.key);
+    machine.offer(&Release::new(NEW));
     fs::write(
         machine.os.join("refuse"),
         r#"{"error":"space","message":"the root volume is full"}"#,

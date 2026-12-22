@@ -5204,6 +5204,14 @@
                   }
                 ],
                 "properties": {
+                  "channel": {
+                    "description": "For follow, on Arca OS 2: the channel to take releases from.",
+                    "enum": [
+                      "stable",
+                      "testing"
+                    ],
+                    "type": "string"
+                  },
                   "confirm": {
                     "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
                     "type": "boolean"
@@ -5211,18 +5219,28 @@
                   "currentVersion": {
                     "description": "The running OS version observed when the proposal was made. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
                   },
+                  "source": {
+                    "description": "For follow, on Arca OS 2: the https address releases are served at from now on.",
+                    "maxLength": 300,
+                    "minLength": 1,
+                    "type": "string"
+                  },
                   "step": {
-                    "description": "The OS update operation to run: stage (fetch, verify, and stage an OS-only update into the inactive slot), reboot (reboot into the staged pendingVersion), rollback (reboot into previousVersion), or retry (clear a failed version and re-check).",
+                    "description": "The OS update operation to run: stage (fetch, verify, and stage an OS-only update into the inactive slot), reboot (reboot into the staged pendingVersion), rollback (reboot into previousVersion), retry (clear a failed version and re-check), or follow (on Arca OS 2: take releases from another source or channel).",
                     "enum": [
                       "stage",
                       "reboot",
                       "rollback",
-                      "retry"
+                      "retry",
+                      "follow"
                     ],
                     "type": "string"
                   },
+                  "targetDigest": {
+                    "description": "SHA-256 of the signed metadata of the release the proposal binds, on Arca OS 2. Exactly this release is installed. The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                  },
                   "targetVersion": {
-                    "description": "The target OS version bound by the proposal (pendingVersion for reboot, previousVersion for rollback, version for retry). The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
+                    "description": "The target OS version bound by the proposal (pendingVersion for reboot, previousVersion for rollback, version for retry, and the release to install for stage on Arca OS 2). The kernel fills it in when the proposal is made, so it may be left out; a value sent here is replaced."
                   },
                   "version": {
                     "description": "For retry: the failed OS version to clear and re-check. Omitted for other steps.",
@@ -21087,6 +21105,12 @@
                 "null"
               ]
             },
+            "releaseOld": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "trust": {
               "properties": {
                 "embeddedCaFingerprint": {
@@ -21160,6 +21184,7 @@
             "trust",
             "availableVersion",
             "updateAvailable",
+            "releaseOld",
             "needsOwner",
             "failedVersions",
             "bake"
@@ -21191,12 +21216,25 @@
           "name": "step",
           "required": true,
           "schema": {
-            "description": "The OS update operation to run: stage (fetch, verify, and stage an OS-only update into the inactive slot), reboot (reboot into the staged pendingVersion), rollback (reboot into previousVersion), or retry (clear a failed version and re-check).",
+            "description": "The OS update operation to run: stage (fetch, verify, and stage an OS-only update into the inactive slot), reboot (reboot into the staged pendingVersion), rollback (reboot into previousVersion), retry (clear a failed version and re-check), or follow (on Arca OS 2: take releases from another source or channel).",
             "enum": [
               "stage",
               "reboot",
               "rollback",
-              "retry"
+              "retry",
+              "follow"
+            ],
+            "type": "string"
+          }
+        },
+        {
+          "name": "channel",
+          "required": false,
+          "schema": {
+            "description": "For follow, on Arca OS 2: the channel to take releases from.",
+            "enum": [
+              "stable",
+              "testing"
             ],
             "type": "string"
           }
@@ -21221,10 +21259,29 @@
           }
         },
         {
+          "name": "source",
+          "required": false,
+          "schema": {
+            "description": "For follow, on Arca OS 2: the https address releases are served at from now on.",
+            "maxLength": 300,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        {
+          "name": "targetDigest",
+          "required": false,
+          "schema": {
+            "description": "SHA-256 of the signed metadata of the release the proposal binds, on Arca OS 2. Exactly this release is installed.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        {
           "name": "targetVersion",
           "required": false,
           "schema": {
-            "description": "The target OS version bound by the proposal (pendingVersion for reboot, previousVersion for rollback, version for retry).",
+            "description": "The target OS version bound by the proposal (pendingVersion for reboot, previousVersion for rollback, version for retry, and the release to install for stage on Arca OS 2).",
             "maxLength": 64,
             "minLength": 1,
             "pattern": "^[A-Za-z0-9._+-]{1,64}$",
@@ -21480,6 +21537,12 @@
                     "null"
                   ]
                 },
+                "releaseOld": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "trust": {
                   "properties": {
                     "embeddedCaFingerprint": {
@@ -21553,6 +21616,7 @@
                 "trust",
                 "availableVersion",
                 "updateAvailable",
+                "releaseOld",
                 "needsOwner",
                 "failedVersions",
                 "bake"
@@ -21567,7 +21631,8 @@
                 "stage",
                 "reboot",
                 "rollback",
-                "retry"
+                "retry",
+                "follow"
               ],
               "type": "string"
             },
