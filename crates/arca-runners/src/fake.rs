@@ -1,15 +1,16 @@
 //! A fake GitHub for tests, and a fake launcher whose machines run the fake's jobs.
 //!
 //! [`FakeGitHub`] serves the calls of `docs/RUNNERS.md` over HTTP on a loopback port and plays GitHub's part with a
-//! queue of jobs: a job whose labels a scale set has is offered to it (`JobAvailable`), assigned once acquired
-//! (`JobAssigned`), started on an idle runner of the scale set that registered with a configuration the fake minted
-//! (`JobStarted`), and completed when the machine running it says so (`JobCompleted`). It checks every credential, can
-//! answer as an uninstalled App or a bad key, and records every call.
+//! queue of jobs: a job is offered (`JobAvailable`) to a scale set that has its labels and room for it under the
+//! capacity of its last poll, assigned once acquired (`JobAssigned`), started on an idle runner of the scale set that
+//! registered with a configuration the fake minted (`JobStarted`), and completed when the machine running it says so
+//! (`JobCompleted`). It checks every credential, can answer as an uninstalled App or a bad key, and records every call.
 //!
 //! [`FakeLauncher`] keeps machines in memory. Each has its own disk, a set of paths, empty when it is made. A job may
 //! write paths there and may require paths to be absent: the state-leak test. [`FakeLauncher::reuse_disks`] makes a
 //! new machine inherit the disk of the last one destroyed, as a fixed slot does, so the test can be seen to fail.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +48,13 @@ enum JobState {
     Done,
 }
 
+impl JobState {
+    /// The job takes room on its scale set.
+    fn held(self) -> bool {
+        matches!(self, Self::Offered | Self::Assigned | Self::Running)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FakeJob {
     id: i64,
@@ -77,6 +85,8 @@ struct FakeScaleSet {
     group: u64,
     labels: Vec<String>,
     session: Option<FakeSession>,
+    /// The most jobs the set may hold at once, as the newest poll of the open session told.
+    capacity: Option<u32>,
     queue: VecDeque<(i64, Vec<Value>)>,
     next_message: i64,
 }
@@ -126,6 +136,7 @@ struct World {
     removed_runners: Vec<String>,
     minted: Vec<(String, String)>,
     next_id: u64,
+    peak_held: usize,
     calls: Vec<Call>,
     poll: Duration,
     faults: Vec<Fault>,
@@ -254,7 +265,7 @@ impl FakeGitHub {
         self.lock().admin_tokens.clear();
     }
 
-    /// Queues a job. It is offered at once to the scale set with its labels, or when one is made.
+    /// Queues a job. It is offered at once to a scale set with its labels and room for it, or when one polls with room.
     pub fn queue_job(&self, spec: JobSpec) -> i64 {
         let mut world = self.lock();
         let id = i64::try_from(world.next_id).unwrap_or(i64::MAX);
@@ -318,6 +329,26 @@ impl FakeGitHub {
             .values()
             .map(|set| (set.name.clone(), set.labels.clone()))
             .collect()
+    }
+
+    /// The capacity the newest poll of the open session on the scale set of that name told: `None` with no session
+    /// open, before its first poll, or when that poll told none.
+    pub fn capacity_of(&self, label: &str) -> Option<u32> {
+        self.lock()
+            .scale_sets
+            .values()
+            .find(|set| set.name == label && set.session.is_some())
+            .and_then(|set| set.capacity)
+    }
+
+    /// The most jobs that were offered, assigned or running at once, over all scale sets.
+    pub fn peak_held(&self) -> usize {
+        self.lock().peak_held
+    }
+
+    /// How long a message poll is held while there is nothing to answer it with.
+    pub fn poll_time(&self, poll: Duration) {
+        self.lock().poll = poll;
     }
 
     /// Whether a session is open on the scale set of that name.
@@ -402,19 +433,28 @@ impl FakeGitHub {
     }
 }
 
-/// Offers each queued job to the scale set whose labels hold all of the job's.
+/// Offers each queued job to a scale set with an open session, all of the job's labels and room: fewer jobs offered,
+/// assigned or running than the capacity of its last poll. Of several the one with the most room takes it, then the one
+/// with the lowest id. A job no set has room for stays queued, and a capacity that drops takes no job back.
 fn offer(world: &mut World) {
-    let sets: Vec<(u64, Vec<String>, bool)> = world
+    let mut sets: Vec<(u64, Vec<String>, usize)> = world
         .scale_sets
         .values()
+        .filter(|set| set.session.is_some())
         .map(|set| {
+            let held = world
+                .jobs
+                .values()
+                .filter(|job| job.scale_set == Some(set.id) && job.state.held())
+                .count();
             (
                 set.id,
                 set.labels
                     .iter()
                     .map(|label| label.to_ascii_lowercase())
                     .collect(),
-                set.session.is_some(),
+                set.capacity
+                    .map_or(0, |capacity| (capacity as usize).saturating_sub(held)),
             )
         })
         .collect();
@@ -430,10 +470,14 @@ fn offer(world: &mut World) {
             .iter()
             .map(|label| label.to_ascii_lowercase())
             .collect();
-        if let Some((set, _, _)) = sets
-            .iter()
-            .find(|(_, labels, open)| *open && wanted.iter().all(|label| labels.contains(label)))
+        if let Some((set, _, room)) = sets
+            .iter_mut()
+            .filter(|(_, labels, room)| {
+                *room > 0 && wanted.iter().all(|label| labels.contains(label))
+            })
+            .max_by_key(|(id, _, room)| (*room, Reverse(*id)))
         {
+            *room -= 1;
             job.state = JobState::Offered;
             job.scale_set = Some(*set);
             pushes.push((*set, job_message("JobAvailable", job, None)));
@@ -442,6 +486,9 @@ fn offer(world: &mut World) {
     for (set, message) in pushes {
         push(world, set, vec![message]);
     }
+    // Only an offer makes a job take room, so the peak is read here.
+    let held = world.jobs.values().filter(|job| job.state.held()).count();
+    world.peak_held = world.peak_held.max(held);
 }
 
 /// Starts each assigned job on an idle online runner of its scale set.
@@ -522,6 +569,7 @@ fn statistics(world: &World, set: u64) -> Value {
             .count()
     };
     let assigned = count(JobState::Assigned) + count(JobState::Running);
+    // What GitHub counts here for a job no set has room for is not known; the fake counts offered jobs only.
     let runners: Vec<&FakeRunner> = world
         .runners
         .values()
@@ -639,7 +687,13 @@ async fn handle(
         .and_then(|value| value.parse().ok());
     // A message poll is held until a message is there or the poll time passes, as GitHub's long poll is.
     if method == Method::GET && path.starts_with("/queue/") {
-        let poll = world.lock().map(|world| world.poll).unwrap_or_default();
+        let poll = {
+            let mut world = world
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            poll_arrived(&mut world, &path, &headers, capacity);
+            world.poll
+        };
         let until = Instant::now() + poll;
         loop {
             let ready = {
@@ -705,6 +759,26 @@ async fn handle(
         status,
     });
     response
+}
+
+/// A message poll of the open session tells its set's capacity, so queued jobs may have room now. A poll a fault
+/// answers, or one with a token that does not work, tells nothing.
+fn poll_arrived(world: &mut World, path: &str, headers: &HeaderMap, capacity: Option<u32>) {
+    let faulted = world.faults.iter().any(|fault| {
+        fault.left > 0 && fault.method == Method::GET.as_str() && path.contains(&fault.path)
+    });
+    let Some(set) = path
+        .strip_prefix("/queue/")
+        .and_then(|rest| rest.parse::<u64>().ok())
+        .and_then(|id| world.scale_sets.get_mut(&id))
+    else {
+        return;
+    };
+    if faulted || !queue_token_ok(set, headers) {
+        return;
+    }
+    set.capacity = capacity;
+    offer(world);
 }
 
 fn queue_ready(world: &World, path: &str, query: &str) -> bool {
@@ -898,6 +972,7 @@ fn service(
                 group: body["runnerGroupId"].as_u64().unwrap_or(0),
                 labels: labels_of(&body),
                 session: None,
+                capacity: None,
                 queue: VecDeque::new(),
                 next_message: 0,
             };
@@ -944,6 +1019,7 @@ fn service(
                 queue_token: format!("queue-{}", random_hex()),
             };
             set.session = Some(session.clone());
+            set.capacity = None;
             offer(world);
             reply(
                 StatusCode::OK,
@@ -980,6 +1056,7 @@ fn service(
                     .is_some_and(|session| session.id == *sid)
             {
                 set.session = None;
+                set.capacity = None;
             }
             empty(StatusCode::NO_CONTENT)
         }
