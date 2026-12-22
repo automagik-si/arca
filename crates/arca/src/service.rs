@@ -790,6 +790,12 @@ fn validate_mounts(
 }
 
 impl ServiceConfig {
+    /// Whether this record was made for an Incus instance, which a runtime change keeps for the way back. A record made
+    /// as a Firecracker app names no Incus storage pool and no bridge.
+    pub(crate) fn made_for_incus(&self) -> bool {
+        !self.pool.is_empty() || !self.bridge.is_empty()
+    }
+
     pub(crate) fn validate_ephemeral_mounts(&self) -> Result<(), String> {
         validate_mounts(
             self.runtime == Runtime::Firecracker
