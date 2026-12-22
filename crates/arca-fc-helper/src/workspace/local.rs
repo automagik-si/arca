@@ -247,13 +247,9 @@ mod tests {
     fn cold_export_resumes_and_preserves_the_source() {
         let dir = std::env::temp_dir().join(format!("arca-ws-export-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
+        let _cleanup = std::mem::DropGuard::new(dir.clone(), |dir| {
+            fs::remove_dir_all(dir).unwrap();
+        });
         let settings = Settings {
             store: dir.clone(),
             images: dir.clone(),
@@ -437,13 +433,9 @@ mod tests {
     fn local_workspace_disk_lifecycle_and_loop_guards() {
         let dir = std::env::temp_dir().join(format!("arca-ws-disk-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
+        let _cleanup = std::mem::DropGuard::new(dir.clone(), |dir| {
+            fs::remove_dir_all(dir).unwrap();
+        });
         let settings: Settings = serde_json::from_value(json!({
             "store": dir, "images": dir, "jails":dir, "firecracker":"firecracker",
             "jailer":"jailer", "uidBase":200000, "gid":200000

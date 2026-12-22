@@ -46,7 +46,8 @@ use crate::handlers::{
     ActionExecutor, ActionSlot, AlertsExport, AlertsHandler, AlertsPublished, ApprovalStatus,
     Clock, JournalListHandler, MetricsExport, MetricsHandler, OntologyQuery, OsUpdateHandler,
     OsUpdatePublished, Published, SAMPLE_INTERVAL, StatusHandler, Ticker, TokenListHandler,
-    WatchHandler, absent_incus_handler, new_sampler, now_ms, plan_handlers_served, spawn_watcher,
+    WatchHandler, absent_incus_handler, new_sampler, now_ms, plan_handlers_with_os_update,
+    spawn_watcher,
 };
 use crate::kernel::Kernel;
 use crate::{Failure, Flags};
@@ -417,7 +418,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         .handle(
             "os_update",
             Arc::new(OsUpdateHandler {
-                published: os_update,
+                published: os_update.clone(),
             }),
         )
         .handle(
@@ -814,7 +815,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         None
     };
     let action_handlers: Vec<(&'static str, Arc<dyn arca_mcp::ToolHandler>)> =
-        plan_handlers_served(
+        plan_handlers_with_os_update(
             Arc::clone(&kernel),
             clock.clone(),
             cfg.kernel.postgres_image.clone(),
@@ -823,6 +824,8 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             lifecycle,
             Arc::clone(&action_slot),
             Some(Arc::new(cfg.clone())),
+            Arc::new(crate::image_version::VersionLookup::ghcr()),
+            Some(os_update),
         )
         .into_iter()
         .chain(crate::handlers::postgres_handlers(
@@ -1976,6 +1979,8 @@ mod tests {
                 "lastUpdatedVersion": null, "lastUpdatedAt": null, "needsReboot": true,
                 "pendingVersion": "202611030000", "previousVersion": null, "goodVersion": "202611020000",
                 "lastResult": "success", "lastReason": null, "lastErrorKind": null, "trust": null,
+                "availableVersion": null, "updateAvailable": null, "needsOwner": null,
+                "failedVersions": null, "bake": null,
             })
         );
 

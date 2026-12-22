@@ -10,6 +10,8 @@
 //! check frequency, automatic flag, check and update times, the health versions, and the OS's own error kind and trust
 //! fields, passed through as the OS classified them. The raw `last_error` text is never read.
 
+use std::collections::BTreeSet;
+
 use arca_incus::{IncusError, IncusRead};
 use serde::Serialize;
 use serde_json::Value;
@@ -23,6 +25,18 @@ pub const OS_PATH: &str = "/os/1.0";
 
 /// The error kinds incus-osd's update check reports in `state.last_error_kind`. Any other text is not passed on.
 const ERROR_KINDS: [&str; 5] = ["network", "parse", "signature", "trust", "other"];
+
+/// Closed privacy-safe categories for `state.health.bake.last_failure`. Raw failure text (which may include host IPs or
+/// project/instance names) is never kept or returned.
+pub const BAKE_FAILURE_KINDS: [&str; 7] = [
+    "network",
+    "incus",
+    "nvidia",
+    "application",
+    "not_ready",
+    "boot",
+    "other",
+];
 
 /// With no successful check for this long, in milliseconds, the update is failed (14 days).
 pub const STALE_CHECK_MS: u64 = 14 * 24 * 60 * 60 * 1000;
@@ -92,15 +106,27 @@ pub struct OsUpdate {
     pub pending_version: Option<String>,
     pub previous_version: Option<String>,
     pub good_version: Option<String>,
-    /// `state.health.last_result`, verbatim.
+    /// `state.health.last_result`, classified into a closed privacy-safe status token.
     pub last_result: Option<String>,
-    /// `state.health.last_reason`, verbatim.
+    /// `state.health.last_reason`, classified into a closed privacy-safe category or fixed phrase.
     pub last_reason: Option<String>,
     /// `state.last_error_kind` as the OS classified it: one of network, parse, signature, trust or other. `null` when absent,
     /// empty or any other text; the kernel never classifies an error itself.
     pub last_error_kind: Option<String>,
     /// The update CA trust fields, `null` when the OS reports none of them.
     pub trust: Option<UpdateTrust>,
+    /// `state.available_version`: the channel's newest OS version from the last valid check.
+    pub available_version: Option<String>,
+    /// `state.update_available`: whether the last check found a newer OS version not yet applied.
+    pub update_available: Option<bool>,
+    /// Whether `state.health.needs_owner` is non-empty (automatic recovery stopped and owner action is needed).
+    /// The raw reason text is never passed through, as it may embed host IPs or instance names.
+    pub needs_owner: Option<bool>,
+    /// Validated OS version tokens from `state.health.failed_versions`, sorted and deduplicated.
+    /// Raw failure messages are never passed through.
+    pub failed_versions: Option<Vec<String>>,
+    /// `state.health.bake`: health-bake status of a newly booted OS version, `null` when absent.
+    pub bake: Option<UpdateBake>,
 }
 
 /// The update CA trust fields of the update document, passed through. A fingerprint is kept only in its SHA-256 form (hex
@@ -113,6 +139,20 @@ pub struct UpdateTrust {
     /// Consecutive checks whose update server key was not trusted.
     pub failures: Option<u64>,
     pub escalated: Option<bool>,
+}
+
+/// Health-bake progress for a newly booted OS version (`state.health.bake`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateBake {
+    pub version: Option<String>,
+    pub previous: Option<String>,
+    pub started: Option<String>,
+    pub boots: Option<u64>,
+    pub passes: Option<u64>,
+    pub strikes: Option<u64>,
+    pub rollback: Option<bool>,
+    pub last_failure: Option<String>,
 }
 
 impl OsUpdate {
@@ -137,6 +177,11 @@ impl OsUpdate {
             last_reason: None,
             last_error_kind: None,
             trust: None,
+            available_version: None,
+            update_available: None,
+            needs_owner: None,
+            failed_versions: None,
+            bake: None,
         }
     }
 }
@@ -200,18 +245,22 @@ pub(crate) fn read<R: IncusRead>(
 }
 
 /// The update state the update document and, when given, the `/os/1.0` document say at `at`, with the success and update
-/// times `memory` carries. A body that is not an object is not known.
+/// times `memory` carries. A body that is not an object containing a `state` object is not known.
 pub fn update_state(
     update: &Value,
     os: Option<&Value>,
     at: u64,
     memory: &UpdateMemory,
 ) -> OsUpdate {
-    if !update.is_object() {
+    if !update.is_object() || !update.get("state").is_some_and(Value::is_object) {
         return OsUpdate::unknown(at);
     }
     let version = text_at(update, "/state/health/current_version")
-        .or_else(|| os.and_then(|os| text_at(os, "/environment/os_version")));
+        .and_then(|v| plain_version(&v))
+        .or_else(|| {
+            os.and_then(|os| text_at(os, "/environment/os_version"))
+                .and_then(|v| plain_version(&v))
+        });
     let automatic = update
         .pointer("/config")
         .filter(|config| config.is_object())
@@ -256,14 +305,158 @@ pub fn update_state(
         needs_reboot: update
             .pointer("/state/needs_reboot")
             .and_then(Value::as_bool),
-        pending_version: text_at(update, "/state/health/pending_version"),
-        previous_version: text_at(update, "/state/health/previous_version"),
-        good_version: text_at(update, "/state/health/good_version"),
-        last_result: text_at(update, "/state/health/last_result"),
-        last_reason: text_at(update, "/state/health/last_reason"),
+        pending_version: text_at(update, "/state/health/pending_version")
+            .and_then(|v| plain_version(&v)),
+        previous_version: text_at(update, "/state/health/previous_version")
+            .and_then(|v| plain_version(&v)),
+        good_version: text_at(update, "/state/health/good_version").and_then(|v| plain_version(&v)),
+        last_result: text_at(update, "/state/health/last_result")
+            .and_then(|s| classify_health_result(&s)),
+        last_reason: text_at(update, "/state/health/last_reason")
+            .and_then(|s| classify_health_reason(&s)),
         last_error_kind,
         trust,
+        available_version: text_at(update, "/state/available_version")
+            .and_then(|v| plain_version(&v)),
+        update_available: update
+            .pointer("/state/update_available")
+            .and_then(Value::as_bool),
+        needs_owner: needs_owner_at(update),
+        failed_versions: failed_versions_at(update, "/state/health/failed_versions"),
+        bake: bake_at(update, "/state/health/bake"),
     }
+}
+
+/// Whether `state.health.needs_owner` is set. Returns `None` when `state.health` is absent or not an object.
+fn needs_owner_at(document: &Value) -> Option<bool> {
+    let health = document.pointer("/state/health")?.as_object()?;
+    match health.get("needs_owner") {
+        None | Some(Value::Null) => Some(false),
+        Some(Value::String(s)) => Some(!s.is_empty()),
+        Some(_) => None,
+    }
+}
+
+/// Reads `state.health.failed_versions` keys as sorted, deduplicated plain OS version tokens.
+/// Raw failure messages are discarded so host IPs and instance names never reach viewers.
+fn failed_versions_at(document: &Value, pointer: &str) -> Option<Vec<String>> {
+    let map = document.pointer(pointer)?.as_object()?;
+    let mut versions = BTreeSet::new();
+    for version in map.keys() {
+        if let Some(valid) = plain_version(version) {
+            versions.insert(valid);
+        }
+    }
+    (!versions.is_empty()).then(|| versions.into_iter().collect())
+}
+
+/// Classifies `state.health.last_result` into a closed privacy-safe token so raw `incus-osd` or sysupdate text
+/// (which can embed host IPs or `project/instance` names via `Needs you: <reason>`) never reaches viewers.
+pub(crate) fn classify_health_result(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let kind = match trimmed {
+        "ok" | "baking" | "good" | "bad" | "clean" | "dirty" | "indeterminate" | "success"
+        | "failed" | "restarting" | "rolled_back" | "rejected" | "needs_owner" => trimmed,
+        _ if trimmed.starts_with("Needs you:") => "needs_owner",
+        _ if trimmed.starts_with("Rolled back to ") || trimmed.contains("going back to ") => {
+            "rolled_back"
+        }
+        _ if trimmed.contains("passed its health check") => "good",
+        _ if trimmed.contains(" has been updated to version ") => "success",
+        _ if trimmed.starts_with("Checking for ") => "checking",
+        _ if trimmed.starts_with("Restarting into ") => "restarting",
+        _ if trimmed.contains("was not installed") => "rejected",
+        _ if trimmed.to_ascii_lowercase().contains("failed") => "failed",
+        _ => "other",
+    };
+    Some(kind.to_string())
+}
+
+/// Classifies `state.health.last_reason` into a closed privacy-safe category or fixed phrase so raw diagnostics
+/// (which can embed host IPs or `project/instance` names) never reach viewers.
+pub(crate) fn classify_health_reason(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "waiting for the bake time" | "boot marked bad" | "update installed" => {
+            Some(trimmed.to_string())
+        }
+        _ => classify_bake_failure(trimmed),
+    }
+}
+
+/// Classifies `state.health.bake.last_failure` into a closed privacy-safe category from [`BAKE_FAILURE_KINDS`].
+/// Raw text (which can include host IPs or `project/instance` names) is never kept.
+fn classify_bake_failure(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let kind = if trimmed.contains("address ") && trimmed.contains(" is missing") {
+        "network"
+    } else if (trimmed.contains("instance ") && trimmed.contains(" is not running"))
+        || trimmed.contains("Incus API")
+        || trimmed.contains("Incus instances")
+    {
+        "incus"
+    } else if trimmed.contains("NVIDIA") {
+        "nvidia"
+    } else if trimmed.contains("application is not running") {
+        "application"
+    } else if trimmed.contains("not ready") || trimmed.contains("did not get ready") {
+        "not_ready"
+    } else if trimmed.contains("boot") || trimmed.contains("restarted unexpectedly") {
+        "boot"
+    } else {
+        "other"
+    };
+    Some(kind.to_string())
+}
+
+/// Reads `state.health.bake` into [`UpdateBake`], returning `None` when absent, non-object, or empty.
+fn bake_at(document: &Value, pointer: &str) -> Option<UpdateBake> {
+    let bake = document.pointer(pointer)?.as_object()?;
+    let version = bake
+        .get("version")
+        .and_then(Value::as_str)
+        .and_then(plain_version);
+    let previous = bake
+        .get("previous")
+        .and_then(Value::as_str)
+        .and_then(plain_version);
+    let started = bake
+        .get("started")
+        .and_then(Value::as_str)
+        .filter(|s| rfc3339_ms(s).is_some())
+        .map(str::to_string);
+    let last_failure = bake
+        .get("last_failure")
+        .and_then(Value::as_str)
+        .and_then(classify_bake_failure);
+    let parsed = UpdateBake {
+        version,
+        previous,
+        started,
+        boots: bake.get("boots").and_then(Value::as_u64),
+        passes: bake.get("passes").and_then(Value::as_u64),
+        strikes: bake.get("strikes").and_then(Value::as_u64),
+        rollback: bake.get("rollback").and_then(Value::as_bool),
+        last_failure,
+    };
+    let any = parsed.version.is_some()
+        || parsed.previous.is_some()
+        || parsed.started.is_some()
+        || parsed.boots.is_some()
+        || parsed.passes.is_some()
+        || parsed.strikes.is_some()
+        || parsed.rollback.is_some()
+        || parsed.last_failure.is_some();
+    any.then_some(parsed)
 }
 
 /// The non-empty string at `pointer`. incus-osd omits or empties a field it has no value for, so both are `None`.
@@ -293,7 +486,7 @@ fn updated_version(status: &str) -> Option<String> {
     plain_version(version)
 }
 
-pub(crate) fn plain_version(version: &str) -> Option<String> {
+pub fn plain_version(version: &str) -> Option<String> {
     let plain = !version.is_empty()
         && version.len() <= 64
         && version
@@ -324,6 +517,27 @@ pub(crate) fn error_kind_at(document: &Value, pointer: &str) -> Option<String> {
 }
 
 impl UpdateMemory {
+    /// Seeds a memory from a previously published [`OsUpdate`] so a live refresh never wipes historical timestamps.
+    pub fn from_state(state: &OsUpdate) -> Self {
+        Self {
+            failed: None,
+            last_success_ms: state.last_success_at,
+            updated: state
+                .last_updated_version
+                .clone()
+                .map(|v| (v, state.last_updated_at)),
+        }
+    }
+
+    /// Advances memory from a live `/os/1.0/system/update` document's `state.status` and `state.last_check`.
+    pub fn observe_document(&mut self, update: &Value) {
+        let Some(status) = update.pointer("/state/status").and_then(Value::as_str) else {
+            return;
+        };
+        let last_check_ms = check_time(update);
+        self.observe(classify(status), updated_version(status), last_check_ms);
+    }
+
     pub(crate) fn observe_status(&mut self, status: &str, last_check_ms: Option<u64>) {
         let kind = match status {
             "success" => StatusKind::Success,
@@ -1148,6 +1362,11 @@ mod tests {
             "lastReason",
             "lastErrorKind",
             "trust",
+            "availableVersion",
+            "updateAvailable",
+            "needsOwner",
+            "failedVersions",
+            "bake",
         ] {
             assert_eq!(
                 value.get(key),
@@ -1155,6 +1374,189 @@ mod tests {
                 "{key} is present and null"
             );
         }
+    }
+
+    #[test]
+    fn running_version_redacts_non_plain_text_from_both_health_and_os_fallback() {
+        let canary = "192.0.2.55 secret-proj/secret-vm";
+        let mut doc = arca_update("OS update check completed");
+        doc["state"]["health"]["current_version"] = json!(canary);
+        let state = update_state(&doc, None, AT, &UpdateMemory::default());
+        assert_eq!(state.version, None);
+        let serialized = serde_json::to_string(&state).unwrap();
+        assert!(!serialized.contains("192.0.2.55"));
+        assert!(!serialized.contains("secret-proj/secret-vm"));
+
+        // Fallback `/environment/os_version` is also validated with plain_version().
+        doc["state"]["health"]
+            .as_object_mut()
+            .unwrap()
+            .remove("current_version");
+        let os_doc = json!({ "environment": { "os_version": canary } });
+        let fallback_state = update_state(&doc, Some(&os_doc), AT, &UpdateMemory::default());
+        assert_eq!(fallback_state.version, None);
+        let fallback_serialized = serde_json::to_string(&fallback_state).unwrap();
+        assert!(!fallback_serialized.contains("192.0.2.55"));
+        assert!(!fallback_serialized.contains("secret-proj/secret-vm"));
+    }
+
+    #[test]
+    fn enriched_update_fields_parse_and_redact_runtime_identifiers() {
+        let mut doc = arca_update("OS update check completed");
+        doc["state"]["available_version"] = json!("202611100000");
+        doc["state"]["update_available"] = json!(true);
+        doc["state"]["health"]["needs_owner"] =
+            json!("after rollback, 3 health checks failed, last: address 192.0.2.55 is missing");
+        doc["state"]["health"]["good_version"] =
+            json!("202611010000 on 192.0.2.55 secret-proj/secret-vm");
+        doc["state"]["health"]["last_result"] =
+            json!("Needs you: instance secret-proj/secret-vm is not running on 192.0.2.55");
+        doc["state"]["health"]["last_reason"] =
+            json!("3 health checks failed, last: address 192.0.2.55 is missing");
+        doc["state"]["health"]["failed_versions"] = json!({
+            "202611060000": "instance secret-proj/secret-vm is not running",
+            "202611050000": "address 192.0.2.55 is missing",
+            "bad version with spaces": "ignored",
+        });
+        doc["state"]["health"]["bake"] = json!({
+            "version": "202611010000",
+            "previous": "202610150000",
+            "started": "2026-11-01T09:50:00Z",
+            "boots": 1,
+            "passes": 4,
+            "strikes": 1,
+            "rollback": false,
+            "last_failure": "instance secret-proj/secret-vm is not running",
+        });
+        let state = update_state(&doc, None, AT, &UpdateMemory::default());
+        assert_eq!(state.available_version.as_deref(), Some("202611100000"));
+        assert_eq!(state.update_available, Some(true));
+        assert_eq!(state.needs_owner, Some(true));
+        assert_eq!(state.good_version, None);
+        assert_eq!(state.last_result.as_deref(), Some("needs_owner"));
+        assert_eq!(state.last_reason.as_deref(), Some("network"));
+        assert_eq!(
+            state.failed_versions,
+            Some(vec!["202611050000".to_string(), "202611060000".to_string()])
+        );
+        assert_eq!(
+            state.bake,
+            Some(UpdateBake {
+                version: Some("202611010000".to_string()),
+                previous: Some("202610150000".to_string()),
+                started: Some("2026-11-01T09:50:00Z".to_string()),
+                boots: Some(1),
+                passes: Some(4),
+                strikes: Some(1),
+                rollback: Some(false),
+                last_failure: Some("incus".to_string()),
+            })
+        );
+        let serialized = serde_json::to_string(&state).expect("serializes");
+        let debug = format!("{state:?}");
+        for shown in [&serialized, &debug] {
+            assert!(!shown.contains("192.0.2.55"), "IP leaked: {shown}");
+            assert!(!shown.contains("secret-proj"), "project leaked: {shown}");
+            assert!(!shown.contains("secret-vm"), "instance leaked: {shown}");
+        }
+
+        for (raw, expected) in [
+            ("address 198.51.100.7 is missing", "network"),
+            ("instance p/v is not running", "incus"),
+            ("the Incus API does not answer", "incus"),
+            ("the NVIDIA driver no longer runs: Xid 79", "nvidia"),
+            ("the arca application is not running", "application"),
+            ("incus-osd did not get ready within 10m", "not_ready"),
+            (
+                "the machine restarted unexpectedly during the health check",
+                "boot",
+            ),
+            ("unexpected diagnostic detail", "other"),
+        ] {
+            assert_eq!(
+                classify_bake_failure(raw).as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_or_malformed_update_documents_fail_closed() {
+        let os = json!({ "environment": { "os_name": "Arca OS", "os_version": "202611010000" } });
+        assert!(
+            !update_state(&json!({}), Some(&os), AT, &UpdateMemory::default()).known,
+            "empty object must not be treated as known"
+        );
+        assert!(
+            !update_state(
+                &json!({ "config": {} }),
+                Some(&os),
+                AT,
+                &UpdateMemory::default()
+            )
+            .known,
+            "missing state object must not be treated as known"
+        );
+        assert!(
+            !update_state(
+                &json!({ "state": "bad" }),
+                Some(&os),
+                AT,
+                &UpdateMemory::default()
+            )
+            .known,
+            "non-object state must not be treated as known"
+        );
+    }
+
+    #[test]
+    fn malformed_or_empty_enriched_fields_fall_back_to_none() {
+        let mut doc = arca_update("OS update check completed");
+        doc["state"]["available_version"] = json!("");
+        doc["state"]["update_available"] = json!("yes");
+        doc["state"]["health"]["needs_owner"] = json!("");
+        doc["state"]["health"]["failed_versions"] = json!({ "": "ignored", "bad ver": "ignored" });
+        doc["state"]["health"]["bake"] = json!({ "started": "not-rfc3339", "version": "bad ver" });
+        let state = update_state(&doc, None, AT, &UpdateMemory::default());
+        assert_eq!(state.available_version, None);
+        assert_eq!(state.update_available, None);
+        assert_eq!(state.needs_owner, Some(false));
+        assert_eq!(state.failed_versions, None);
+        assert_eq!(state.bake, None);
+
+        doc["state"]["health"]["failed_versions"] = json!("not-an-object");
+        doc["state"]["health"]["bake"] = json!(123);
+        let state = update_state(&doc, None, AT, &UpdateMemory::default());
+        assert_eq!(state.failed_versions, None);
+        assert_eq!(state.bake, None);
+    }
+
+    #[test]
+    fn update_memory_from_state_preserves_and_advances_history() {
+        let mut prev = OsUpdate::unknown(AT);
+        prev.known = true;
+        prev.last_success_at = Some(AT);
+        prev.last_updated_version = Some("202611010000".to_string());
+        prev.last_updated_at = Some(AT - DAY);
+
+        let mut memory = UpdateMemory::from_state(&prev);
+        let in_progress = update("Checking for OS updates", "2026-11-02T10:00:00Z");
+        memory.observe_document(&in_progress);
+        let state = update_state(&in_progress, None, AT + DAY, &memory);
+        assert_eq!(state.last_success_at, Some(AT));
+        assert_eq!(state.last_updated_version.as_deref(), Some("202611010000"));
+        assert_eq!(state.last_updated_at, Some(AT - DAY));
+
+        let updated = update(
+            "Arca OS has been updated to version 202611020000",
+            "2026-11-02T10:00:00Z",
+        );
+        memory.observe_document(&updated);
+        let state = update_state(&updated, None, AT + DAY, &memory);
+        assert_eq!(state.last_success_at, Some(AT + DAY));
+        assert_eq!(state.last_updated_version.as_deref(), Some("202611020000"));
+        assert_eq!(state.last_updated_at, Some(AT + DAY));
     }
 
     #[test]

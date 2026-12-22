@@ -38,7 +38,7 @@ pub(crate) const IMAGE_BUILD: Duration = Duration::from_secs(300);
 /// An app's root image, fetched and built, with the OCI config its start reads.
 pub(crate) type Prepared = (BuiltImage, ImageConfig);
 type ImageBuild = Pin<Box<dyn Future<Output = Result<Prepared, String>> + Send>>;
-/// Where an app's root image comes from: the registry build, or a test's fixture.
+/// Where a workload's root image comes from: the registry build, a local OCI layout, or a test's fixture.
 pub(crate) type ImageSource = Arc<dyn Fn(String, PathBuf, Instant) -> ImageBuild + Send + Sync>;
 
 fn registry_images() -> ImageSource {
@@ -47,6 +47,23 @@ fn registry_images() -> ImageSource {
             crate::oci_image::build_registry_workload(&reference, platform(), dir, deadline)
                 .await
                 .map_err(|err| err.0)
+        })
+    })
+}
+
+fn local_images(layout_dir: PathBuf) -> ImageSource {
+    Arc::new(move |reference, dir, deadline| {
+        let layout_dir = layout_dir.clone();
+        Box::pin(async move {
+            crate::oci_image::build_local_workload(
+                &layout_dir,
+                &reference,
+                platform(),
+                dir,
+                deadline,
+            )
+            .await
+            .map_err(|err| err.0)
         })
     })
 }
@@ -92,6 +109,8 @@ pub struct Config {
     pub listen: SocketAddr,
     #[serde(default)]
     pub edge_peers: BTreeSet<IpAddr>,
+    #[serde(default)]
+    pub local_oci_dir: Option<PathBuf>,
     pub app: Option<ConfiguredPool>,
     pub function: Option<ConfiguredPool>,
 }
@@ -123,6 +142,14 @@ impl Config {
         }
         if self.listen.port() == 0 || (self.app.is_none() && self.function.is_none()) {
             return Err("a listen address and at least one workload pool are required".into());
+        }
+        if let Some(dir) = &self.local_oci_dir
+            && (!dir.is_absolute()
+                || dir
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)))
+        {
+            return Err("workloads.localOciDir must be an absolute path without '..'".into());
         }
         let runners = cfg
             .runners
@@ -356,7 +383,10 @@ impl Workloads {
             listen: config.listen,
             router: Router::new(Arc::new(Activate(weak.clone())))
                 .with_edge_peers(config.edge_peers.clone()),
-            images: registry_images(),
+            images: config
+                .local_oci_dir
+                .as_ref()
+                .map_or_else(registry_images, |dir| local_images(dir.clone())),
         });
         service.load_suppressed();
         service.sync();
@@ -1268,14 +1298,7 @@ impl Workloads {
             .ok_or("the node has no function pool")?;
         let secrets = read_secrets(&self.state, &config.entry_id(), &function.secrets, &[])?;
         let reference = format!("{}@{}", function.image, function.digest);
-        let (image, oci) = crate::oci_image::build_registry_workload(
-            &reference,
-            platform(),
-            self.state.join("workload-images"),
-            deadline,
-        )
-        .await
-        .map_err(|err| err.0)?;
+        let (image, oci) = self.image(&reference, deadline).await?;
         let (entrypoint, args) = command(&function.command, &oci)?;
         let (uid, gid) = image_ids(&oci.user)?;
         let mut env = image_env(&oci);
@@ -1664,6 +1687,7 @@ mod tests {
         let mut config = Config {
             listen: "127.0.0.1:8088".parse().unwrap(),
             edge_peers: BTreeSet::new(),
+            local_oci_dir: None,
             app: None,
             function: Some(ConfiguredPool {
                 name: "functions".into(),
@@ -2358,5 +2382,48 @@ mod tests {
             ("/healthz", 8080, "/data")
         );
         assert_eq!(volume(&record).unwrap(), Some(10 << 30));
+    }
+
+    #[test]
+    fn local_oci_dir_validation() {
+        let default_cfg: Config =
+            serde_json::from_value(json!({ "listen": "127.0.0.1:8088" })).unwrap();
+        assert_eq!(default_cfg.local_oci_dir, None);
+
+        let parsed: Config = serde_json::from_value(json!({
+            "listen": "127.0.0.1:8088",
+            "localOciDir": "/var/lib/arca/oci",
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.local_oci_dir,
+            Some(PathBuf::from("/var/lib/arca/oci"))
+        );
+
+        let cfg: NodeConfig = serde_json::from_value(json!({
+            "stateDir":"/tmp/arca-workload-config","kernel":{"projects":[],"droiddProjects":[]},
+            "listen":{"unix":"/tmp/arca-workload-config/sock"},
+            "tokens":{"hashDir":"/tmp/arca-workload-config/tokens"}
+        }))
+        .unwrap();
+        let make = |dir: Option<&str>| Config {
+            listen: "127.0.0.1:8088".parse().unwrap(),
+            edge_peers: BTreeSet::new(),
+            local_oci_dir: dir.map(PathBuf::from),
+            app: None,
+            function: Some(ConfiguredPool {
+                name: "functions".into(),
+                settings: pool_settings("10.218.0.0/28"),
+            }),
+        };
+        assert!(make(Some("/var/lib/arca/oci")).check(&cfg).is_ok());
+        assert_eq!(
+            make(Some("oci")).check(&cfg).unwrap_err(),
+            "workloads.localOciDir must be an absolute path without '..'"
+        );
+        assert_eq!(
+            make(Some("/tmp/../etc")).check(&cfg).unwrap_err(),
+            "workloads.localOciDir must be an absolute path without '..'"
+        );
     }
 }

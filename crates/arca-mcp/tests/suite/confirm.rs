@@ -188,6 +188,20 @@ fn cases() -> Vec<(&'static str, Value, Value, &'static str)> {
             "confirm is false: nothing was disconnected and no approval was spent",
         ),
         (
+            "os_update_apply",
+            json!({ "step": "stage", "currentVersion": "202611010000", "approval": "x.y" }),
+            json!({
+                "step": "stage",
+                "currentVersion": "202611010000",
+                "targetVersion": null,
+                "nextBootVersion": null,
+                "rebootInitiated": false,
+                "state": null,
+                "message": "OS update check triggered"
+            }),
+            "confirm is false: nothing was applied and no approval was spent",
+        ),
+        (
             "instance_import_undo",
             json!({ "project": "people", "name": "web-1", "approval": "x.y" }),
             json!({ "instance": "web-1", "project": "people", "removed": ["the instance web-1"], "left": [], "note": "removed" }),

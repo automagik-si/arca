@@ -1,6 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use axum::body::HttpBody as _;
 use axum::http::Version;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;

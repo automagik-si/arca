@@ -97,6 +97,7 @@ impl Firecracker {
             users: config.uid_range,
             dns_only: false,
             egress: config.egress.clone(),
+            host_destinations: vec![],
         };
         Command::parse(&net.args()).map_err(LaunchError)?;
         let mut classes = BTreeSet::new();
@@ -151,6 +152,7 @@ impl Firecracker {
             users: self.config.uid_range,
             dns_only: false,
             egress: self.config.egress.clone(),
+            host_destinations: vec![],
         })?;
         Ok(())
     }

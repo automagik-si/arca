@@ -455,7 +455,7 @@ mod hex_array {
             return Err(bad());
         }
         let mut out = [0u8; N];
-        for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        for (slot, pair) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
             let hi = nibble(pair[0]).ok_or_else(bad)?;
             let lo = nibble(pair[1]).ok_or_else(bad)?;
             *slot = (hi << 4) | lo;

@@ -13,7 +13,7 @@ use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, flock, open, openat, sta
 
 use crate::{
     FileLock, JAIL_USERS, Settings, WORKSPACE_USERS, chown, clone_file, file_ok, jail_uid,
-    lock_jail, start_lock,
+    lock_jail, shipped, start_lock,
 };
 
 pub const WORKLOAD_DATA_DISK: &str = "workload-data.ext4";
@@ -365,7 +365,7 @@ fn data_disk(
 ) -> Result<(), String> {
     match data {
         WorkloadData::Scratch(name) => {
-            let source = settings.images.join(name);
+            let source = shipped(settings, name)?;
             regular(&source)?;
             clone_file(&source, dest, 0o600).map(|_| ())
         }
@@ -488,13 +488,9 @@ mod tests {
             COUNT.fetch_add(1, Ordering::Relaxed),
         ));
         fs::create_dir(&lab).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let _cleanup = Cleanup(lab.clone());
+        let _cleanup = std::mem::DropGuard::new(lab.clone(), |dir| {
+            fs::remove_dir_all(dir).unwrap();
+        });
         let settings = Settings {
             images: lab.join("images"),
             store: lab.join("store"),

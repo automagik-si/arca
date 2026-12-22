@@ -132,7 +132,7 @@ mod tests {
             helper::WorkspaceStorage::Local,
         )
         .unwrap();
-        assert_eq!(vm.0.lock().unwrap()[0].2["track_dirty_pages"], true);
+        assert_eq!(vm.calls.lock().unwrap()[0].2["track_dirty_pages"], true);
 
         let args = vm.boot_args();
         let words: Vec<&str> = args.split_whitespace().collect();

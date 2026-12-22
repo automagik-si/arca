@@ -3495,12 +3495,14 @@ and has its own contract.
 | `lastCheckAt` | `state.last_check`, when it is a usable RFC 3339 time. |
 | `lastSuccessAt` | The check time of the newest check this kernel saw complete (the same memory the update alert uses). |
 | `lastUpdatedVersion`, `lastUpdatedAt` | The version a completed `… has been updated to version V` status named, kept only when it is a plain version token, and the check time read with it. |
-| `needsReboot`, `pendingVersion`, `previousVersion`, `goodVersion`, `lastResult`, `lastReason` | `state.needs_reboot` and `state.health.*`, verbatim. |
+| `needsReboot`, `pendingVersion`, `previousVersion`, `goodVersion` | `state.needs_reboot` and plain version tokens from `state.health.*`. |
+| `lastResult`, `lastReason` | `state.health.last_result` and `state.health.last_reason`, classified into closed privacy-safe tokens or fixed phrases so raw diagnostics (host IPs or instance names) never reach viewers. |
 | `lastErrorKind` | `state.last_error_kind` as the OS classified it: `network`, `parse`, `signature`, `trust` or `other`; `null` when absent or empty. The kernel never classifies an error. |
 | `trust` | `embeddedCaFingerprint`, `presentedCaFingerprint` (SHA-256, hex pairs joined by colons), `failures` and `escalated` from `state.embedded_ca_fingerprint`, `state.presented_ca_fingerprint`, `state.trust_failures` and `state.trust_escalated`; `null` when the OS reports none of them. |
 
-Every field is present, and `null` when unknown. The raw `state.last_error` text is never read, and the status text is not
-kept beyond the version token. `lastResult` and `lastReason` are the OS's own words, so the verb is marked `untrusted`.
+Every field is present, and `null` when unknown. The raw `state.last_error` text is never read, the status text is not
+kept beyond the version token, and `lastResult` and `lastReason` are classified into closed privacy-safe tokens rather
+than echoed verbatim; the verb remains marked `untrusted` because its inputs originate from the OS update document.
 The canvas's Fleet view reads this verb on every configured host. The update server's newest version for a channel is not
 in the update document, so the view compares a node with the newest version reported on the fleet's own nodes.
 
@@ -3695,6 +3697,12 @@ line, written before it is sent, and the action's `end` line has the outcome `st
 waiting has a `restart_unfinished` line. A frozen instance, or one in an error state, is left as it is
 (`InstanceStateUnsupported`). An instance recreated between the owner check and the change is refused with
 `InstanceChanged`, and nothing is sent to it.
+
+A workspace or an imported VM on Firecracker is not in Incus. Before `instance_restart` stops its guest, Arca asks the root
+helper about the kernel, and for a workspace also about the root file. When one is missing or refused, the call is refused
+with the reason and the guest keeps running. A workspace takes the root file the node is configured with now. When that one
+is missing or refused, it starts with the one it had, and the answer and Arca's log say
+`started with <old>; <new> was refused: <reason>`.
 
 The result is `{project, instance, action, status, changed, message}`: `status` is the state after the call and `message`
 is the sentence a person reads.
@@ -9241,7 +9249,8 @@ and each has a separate name, UID range and private subnet. For example:
 ```
 
 Place the kernel, supervisor ext4 and blank ext4 scratch template in the
-helper's images directory. Build the supervisor with
+helper's images directory. They must be root's, and nobody else may write them:
+`sudo install -o root -g root -m 0444 <file> <images>/`. Build the supervisor with
 `ARCA_WORKLOAD_ROOTFS=1 images/firecracker/rootfs.sh SOURCE workload.ext4 AGENT`
 and systemd 254 or newer. The node builds unprivileged OCI filesystems under
 `stateDir/workload-images`. The helper publishes the read-only backing file
@@ -9765,7 +9774,7 @@ from a fork.
 
 A fifth, `runners`, comes first and only decides where those four run (below).
 
-The Rust toolchain is the one `rust-toolchain.toml` names (1.97.1, with clippy and rustfmt), installed by rustup
+The Rust toolchain is the one `rust-toolchain.toml` names (1.100.1, with clippy and rustfmt), installed by rustup
 1.29.3, which `scripts/ci-setup.sh` fetches and checks by SHA-256. Node is pinned to 24.11.0. The two actions, `actions/checkout` (v7.0.1) and `actions/setup-node` (v7.1.0), are named by
 commit, with the version in a comment beside it; to move one, change both together. The workflow's token can read the
 repository's contents and nothing else, and a job that passes its time limit is stopped. A newer push to a pull

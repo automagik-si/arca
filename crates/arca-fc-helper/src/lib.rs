@@ -9,11 +9,11 @@
 //! directories so the sampler can still locate a store that has vanished. The helper is a
 //! crate of its own so the program that runs as root is small and builds static.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
@@ -25,6 +25,7 @@ mod digest_cache;
 #[allow(unsafe_code)]
 mod loop_status;
 pub mod raw_image;
+mod shipped;
 mod workload;
 pub mod workspace;
 pub use workload::{WORKLOAD_DATA_DISK, WorkloadData, WorkloadImage, WorkloadImageFormat};
@@ -36,6 +37,7 @@ pub use workspace::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
+use shipped::shipped;
 
 /// Where the helper's settings are.
 pub const SETTINGS_PATH: &str = "/etc/arca/firecracker.json";
@@ -189,7 +191,7 @@ pub struct Settings {
     /// The class snapshots, `<store>/<pool>/<key>/`. On the same file system as `jails`: a job's root is a
     /// copy-on-write copy of a snapshot's and its memory file a hard link.
     pub store: PathBuf,
-    /// The kernels and root files a pool names.
+    /// The kernels and root files a pool names, which must be root's ([`shipped`]), and the app images Arca stores.
     pub images: PathBuf,
     #[serde(default)]
     pub workspace_storage: WorkspaceStorage,
@@ -233,22 +235,8 @@ impl Settings {
             folders.push(&exec);
         }
         for folder in folders {
-            let mut path = Some(folder);
-            while let Some(at) = path {
-                let meta =
-                    fs::metadata(at).map_err(|error| format!("{}: {error}", at.display()))?;
-                // A root-owned sticky folder such as /tmp may be above them, never one of them.
-                let sticky = at != folder && meta.mode() & 0o1000 != 0 && meta.uid() == 0;
-                if !meta.is_dir()
-                    || (meta.uid() != 0 && meta.uid() != me)
-                    || (meta.mode() & 0o022 != 0 && !sticky)
-                {
-                    return Err(format!(
-                        "{} must be a folder of root's (or the helper's user) that nobody else may write",
-                        at.display()
-                    ));
-                }
-                path = at.parent();
+            for at in folder.ancestors() {
+                only_roots(at, at != folder, me)?;
             }
         }
         Ok(())
@@ -271,6 +259,39 @@ impl Settings {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
+}
+
+/// Refuses `folder` unless it is root's or `me`'s and closed to writes by anyone else. One that is only on the way to
+/// what matters may also be a root-owned sticky folder, such as /tmp.
+fn only_roots(folder: &Path, on_the_way: bool, me: u32) -> Result<(), String> {
+    let meta = fs::metadata(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a folder", folder.display()));
+    }
+    let (open, sticky) = (meta.mode() & 0o022 != 0, meta.mode() & 0o1000 != 0);
+    if on_the_way && sticky && meta.uid() == 0 {
+        return Ok(());
+    }
+    if open && sticky {
+        let folder = folder.display();
+        return Err(format!(
+            "{folder} is shared with others: use another folder"
+        ));
+    }
+    if (meta.uid() != 0 && meta.uid() != me) || open {
+        let why = not_only_roots(folder);
+        return Err(format!("{why}, or use another folder"));
+    }
+    Ok(())
+}
+
+/// Says that `path` must be root's alone, and how to make it so.
+fn not_only_roots(path: &Path) -> String {
+    let path = path.display();
+    format!(
+        "{path} must be root's (or the helper's user's), and nobody else may write it; to fix it: \
+         sudo chown root:root {path} && sudo chmod go-w {path}"
+    )
 }
 
 /// A pool's subnet: a private IPv4 range of `/16` to `/28`, one `/30` per job machine.
@@ -330,6 +351,80 @@ impl std::fmt::Display for Subnet {
     }
 }
 
+/// Maximum number of host IPv4 TCP destinations a workload pool may allow.
+pub const MAX_HOST_DESTINATIONS: usize = 16;
+
+/// One host IPv4 TCP endpoint a Firecracker workload pool may reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostDestination {
+    pub address: Ipv4Addr,
+    pub port: u16,
+}
+
+/// Returns why `destination` cannot be opened as a host destination, or `None` when it is valid.
+pub fn host_destination_refusal(destination: HostDestination) -> Option<&'static str> {
+    if destination.port == 0 {
+        return Some("each host destination port must be a TCP port from 1 to 65535");
+    }
+    let octets = destination.address.octets();
+    if matches!(octets, [100, 100, 100, 100 | 200]) {
+        return Some("100.100.100.100 and 100.100.100.200 are never opened as host destinations");
+    }
+    if !matches!(
+        octets,
+        [10, ..] | [172, 16..=31, ..] | [192, 168, ..] | [100, 64..=127, ..]
+    ) {
+        return Some("each host destination address must be inside RFC 1918 or 100.64.0.0/10");
+    }
+    None
+}
+
+fn check_host_destinations(destinations: &[HostDestination]) -> Result<(), String> {
+    if destinations.len() > MAX_HOST_DESTINATIONS {
+        return Err(format!(
+            "at most {MAX_HOST_DESTINATIONS} host destinations may be configured"
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for destination in destinations {
+        if let Some(reason) = host_destination_refusal(*destination) {
+            return Err(reason.into());
+        }
+        if !seen.insert(*destination) {
+            return Err("duplicate host destination".into());
+        }
+    }
+    Ok(())
+}
+
+fn parse_host_destinations(words: &[&str]) -> Result<Vec<HostDestination>, String> {
+    if !words.len().is_multiple_of(2) {
+        return Err("each --host flag requires an <ipv4>:<port> destination".into());
+    }
+    let count = words.len() / 2;
+    if count > MAX_HOST_DESTINATIONS {
+        return Err(format!(
+            "at most {MAX_HOST_DESTINATIONS} host destinations may be configured"
+        ));
+    }
+    let mut destinations = Vec::with_capacity(count);
+    for pair in words.as_chunks::<2>().0 {
+        if pair[0] != "--host" {
+            return Err(format!("unexpected host destination flag {:?}", pair[0]));
+        }
+        let addr: SocketAddrV4 = pair[1]
+            .parse()
+            .map_err(|_| format!("invalid host destination {:?}", pair[1]))?;
+        destinations.push(HostDestination {
+            address: *addr.ip(),
+            port: addr.port(),
+        });
+    }
+    check_host_destinations(&destinations)?;
+    Ok(destinations)
+}
+
 /// Seven hex digits of a pool's name hashed: its taps' and its nftables table's names carry them.
 pub fn pool_tag(pool: &str) -> String {
     let digest = Sha256::digest(pool.as_bytes());
@@ -369,6 +464,7 @@ pub enum Command {
         pool: String,
         subnet: Subnet,
         users: u32,
+        host_destinations: Vec<HostDestination>,
     },
     /// A CX pool may forward to its configured IPv4 destinations only.
     CxNetUp {
@@ -377,6 +473,7 @@ pub enum Command {
         users: u32,
         egress: Vec<Ipv4Addr>,
         dns_only: bool,
+        host_destinations: Vec<HostDestination>,
     },
     /// Deletes the pool's table.
     NetDown {
@@ -496,7 +593,11 @@ pub fn key_ok(key: &str) -> Result<String, String> {
     }
 }
 
+/// The name of a file that the host's owner puts in the image folder, or of a volume: never an app image's.
 fn file_ok(file: &str) -> Result<String, String> {
+    if shipped::is_app_image(file) {
+        return Err(format!("{file} is an app image"));
+    }
     let ok = !file.is_empty()
         && file.len() <= 128
         && !file.starts_with('.')
@@ -552,27 +653,43 @@ impl Command {
                 subnet: Subnet::parse(subnet)?,
                 users: users_ok(users)?,
             },
-            ["app-net-up", pool, subnet, users] => Self::AppNetUp {
+            ["app-net-up", pool, subnet, users, rest @ ..] => Self::AppNetUp {
                 pool: pool_ok(pool)?,
                 subnet: Subnet::parse(subnet)?,
                 users: users_ok(users)?,
+                host_destinations: parse_host_destinations(rest)?,
             },
             [
                 mode @ ("cx-net-up" | "function-net-up"),
                 pool,
                 subnet,
                 users,
-                egress @ ..,
-            ] if egress.len() <= 64 => Self::CxNetUp {
-                pool: pool_ok(pool)?,
-                subnet: Subnet::parse(subnet)?,
-                users: users_ok(users)?,
-                dns_only: *mode == "function-net-up",
-                egress: egress
-                    .iter()
-                    .map(|ip| ip.parse().map_err(|_| "invalid CX IPv4 destination"))
-                    .collect::<Result<_, _>>()?,
-            },
+                rest @ ..,
+            ] => {
+                let (egress_words, host_words) = match rest.iter().position(|w| *w == "--host") {
+                    Some(i) => rest.split_at(i),
+                    None => (rest, &[][..]),
+                };
+                if egress_words.len() > 64 {
+                    return Err("at most 64 CX IPv4 destinations may be configured".into());
+                }
+                let host_destinations = parse_host_destinations(host_words)?;
+                let dns_only = *mode == "function-net-up";
+                if dns_only && !host_destinations.is_empty() {
+                    return Err("function pools cannot configure host destinations".into());
+                }
+                Self::CxNetUp {
+                    pool: pool_ok(pool)?,
+                    subnet: Subnet::parse(subnet)?,
+                    users: users_ok(users)?,
+                    dns_only,
+                    egress: egress_words
+                        .iter()
+                        .map(|ip| ip.parse().map_err(|_| "invalid CX IPv4 destination"))
+                        .collect::<Result<_, _>>()?,
+                    host_destinations,
+                }
+            }
             ["net-down", pool] => Self::NetDown {
                 pool: pool_ok(pool)?,
             },
@@ -723,18 +840,27 @@ impl Command {
                 pool,
                 subnet,
                 users,
-            } => vec![
-                "app-net-up".into(),
-                pool.clone(),
-                subnet.to_string(),
-                users.to_string(),
-            ],
+                host_destinations,
+            } => {
+                let mut words = vec![
+                    "app-net-up".into(),
+                    pool.clone(),
+                    subnet.to_string(),
+                    users.to_string(),
+                ];
+                for dest in host_destinations {
+                    words.push("--host".into());
+                    words.push(format!("{}:{}", dest.address, dest.port));
+                }
+                words
+            }
             Self::CxNetUp {
                 pool,
                 subnet,
                 users,
                 egress,
                 dns_only,
+                host_destinations,
             } => {
                 let mode = if *dns_only {
                     "function-net-up"
@@ -748,6 +874,10 @@ impl Command {
                     users.to_string(),
                 ];
                 words.extend(egress.iter().map(ToString::to_string));
+                for dest in host_destinations {
+                    words.push("--host".into());
+                    words.push(format!("{}:{}", dest.address, dest.port));
+                }
                 words
             }
             Self::NetDown { pool } => vec!["net-down".into(), pool.clone()],
@@ -859,10 +989,13 @@ pub fn nft_rules(pool: &str, subnet: &Subnet) -> String {
 
 enum PoolNetwork<'a> {
     Runner,
-    App,
+    App {
+        host_destinations: &'a [HostDestination],
+    },
     Cx {
         egress: &'a [Ipv4Addr],
         dns_only: bool,
+        host_destinations: &'a [HostDestination],
     },
 }
 
@@ -878,20 +1011,30 @@ fn pool_rules(pool: &str, subnet: &Subnet, network: PoolNetwork<'_>) -> String {
         .map(|slot| format!("\"{}\" . {}", tap_name(pool, slot), subnet.guest(slot)))
         .collect::<Vec<_>>()
         .join(", ");
-    let forward = match network {
-        PoolNetwork::Runner => format!(
-            "\x20   iifname \"{taps}\" ip daddr {{ {BLOCKED_DESTINATIONS} }} drop\n\
-         \x20   iifname \"{taps}\" accept\n\
+    let (forward, host_destinations) = match network {
+        PoolNetwork::Runner => (
+            format!(
+                "\x20   iifname \"{taps}\" ip daddr {{ {BLOCKED_DESTINATIONS} }} drop\n\
+             \x20   iifname \"{taps}\" accept\n\
 "
+            ),
+            &[][..],
         ),
-        PoolNetwork::App => format!(
-            "\x20   iifname \"{taps}\" ip daddr {{ {BLOCKED_DESTINATIONS}, {APP_BLOCKED_DESTINATIONS} }} drop\n\
-         \x20   iifname \"{taps}\" meta l4proto {{ udp, tcp }} th dport 53 accept\n\
-         \x20   iifname \"{taps}\" tcp dport 443 accept\n\
-         \x20   iifname \"{taps}\" drop\n\
+        PoolNetwork::App { host_destinations } => (
+            format!(
+                "\x20   iifname \"{taps}\" ip daddr {{ {BLOCKED_DESTINATIONS}, {APP_BLOCKED_DESTINATIONS} }} drop\n\
+             \x20   iifname \"{taps}\" meta l4proto {{ udp, tcp }} th dport 53 accept\n\
+             \x20   iifname \"{taps}\" tcp dport 443 accept\n\
+             \x20   iifname \"{taps}\" drop\n\
 "
+            ),
+            host_destinations,
         ),
-        PoolNetwork::Cx { egress, dns_only } => {
+        PoolNetwork::Cx {
+            egress,
+            dns_only,
+            host_destinations,
+        } => {
             let mut rules = String::new();
             if !egress.is_empty() {
                 let ips = egress
@@ -909,7 +1052,8 @@ fn pool_rules(pool: &str, subnet: &Subnet, network: PoolNetwork<'_>) -> String {
                 ));
             }
             rules.push_str(&format!("  iifname \"{taps}\" drop\n"));
-            rules
+            let host_destinations = if dns_only { &[][..] } else { host_destinations };
+            (rules, host_destinations)
         }
     };
     let host_reply = if matches!(network, PoolNetwork::Runner) {
@@ -917,6 +1061,14 @@ fn pool_rules(pool: &str, subnet: &Subnet, network: PoolNetwork<'_>) -> String {
     } else {
         format!("  iifname \"{taps}\" ct state established,related accept\n")
     };
+    let mut host_allow = String::new();
+    let sorted: BTreeSet<HostDestination> = host_destinations.iter().copied().collect();
+    for dest in sorted {
+        host_allow.push_str(&format!(
+            "    iifname \"{taps}\" ip daddr {} tcp dport {} accept\n",
+            dest.address, dest.port
+        ));
+    }
     format!(
         "table inet {table} {{}}\n\
          delete table inet {table}\n\
@@ -928,6 +1080,7 @@ fn pool_rules(pool: &str, subnet: &Subnet, network: PoolNetwork<'_>) -> String {
          \x20 }}\n\
          \x20 chain input {{ type filter hook input priority -10; policy accept;\n\
          {host_reply}\
+         {host_allow}\
          \x20   iifname \"{taps}\" drop\n\
          \x20 }}\n\
          \x20 chain forward {{ type filter hook forward priority -10; policy accept;\n\
@@ -1091,8 +1244,8 @@ pub fn key_inputs(
 ) -> Result<KeyInputs, String> {
     let mut cache = digest_cache::DigestCache::open(&settings.store);
     let firecracker = cache.stamp(&settings.firecracker)?;
-    let kernel = cache.stamp(&settings.images.join(kernel))?;
-    let rootfs = cache.stamp(&settings.images.join(rootfs))?;
+    let kernel = cache.stamp(&shipped(settings, kernel)?)?;
+    let rootfs = cache.stamp(&shipped(settings, rootfs)?)?;
     cache.save();
     Ok(KeyInputs {
         firecracker,
@@ -2214,13 +2367,21 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             pool,
             subnet,
             users,
-        } => net_up(settings, pool, subnet, *users, PoolNetwork::App),
+            host_destinations,
+        } => net_up(
+            settings,
+            pool,
+            subnet,
+            *users,
+            PoolNetwork::App { host_destinations },
+        ),
         Command::CxNetUp {
             pool,
             subnet,
             users,
             egress,
             dns_only,
+            host_destinations,
         } => net_up(
             settings,
             pool,
@@ -2229,6 +2390,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             PoolNetwork::Cx {
                 egress,
                 dns_only: *dns_only,
+                host_destinations,
             },
         ),
         Command::NetDown { pool } => {
@@ -2280,12 +2442,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             slot,
             users,
         } => {
+            let (kernel, rootfs) = (shipped(settings, kernel)?, shipped(settings, rootfs)?);
             // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
             let (root, _lock) = new_runner_jail(settings, pool, name, *users, *slot)?;
             let uid = jail_uid(settings, *users, *slot);
             mark_slot(&settings.jail(name), *slot)?;
-            link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
-            let reflink = clone_file(&settings.images.join(rootfs), &root.join(ROOT_DISK), 0o600)?;
+            link_or_clone(&kernel, &root.join(KERNEL))?;
+            let reflink = clone_file(&rootfs, &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
             chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
             make_tap(pool, subnet, *slot, uid, settings.gid)?;
@@ -2488,6 +2651,7 @@ mod pool_tests {
             pool: "pool-fixture".into(),
             subnet: Subnet::parse("172.16.0.0/28").unwrap(),
             users: 0,
+            host_destinations: vec![],
         };
         assert_eq!(Command::parse(&args).unwrap(), command);
         assert_eq!(command.args(), args);
@@ -2503,7 +2667,13 @@ mod pool_tests {
     fn app_pool_rules_allow_public_dns_https_and_host_replies() {
         let subnet = Subnet::parse("172.16.0.0/28").unwrap();
         assert_eq!(
-            pool_rules("pool-fixture", &subnet, PoolNetwork::App),
+            pool_rules(
+                "pool-fixture",
+                &subnet,
+                PoolNetwork::App {
+                    host_destinations: &[],
+                },
+            ),
             r#"table inet arca_fc_f01f564 {}
 delete table inet arca_fc_f01f564
 table inet arca_fc_f01f564 {
@@ -2575,6 +2745,7 @@ table inet arca_fc_f01f564 {
                 PoolNetwork::Cx {
                     egress: &egress,
                     dns_only: false,
+                    host_destinations: &[],
                 },
             ),
             r#"table inet arca_fc_f01f564 {}
@@ -2614,6 +2785,7 @@ table inet arca_fc_f01f564 {
             users: 1,
             egress: dns.to_vec(),
             dns_only: true,
+            host_destinations: vec![],
         };
         assert_eq!(command.args()[0], "function-net-up");
         assert_eq!(Command::parse(&command.args()).unwrap(), command);
@@ -2623,6 +2795,7 @@ table inet arca_fc_f01f564 {
             PoolNetwork::Cx {
                 egress: &dns,
                 dns_only: true,
+                host_destinations: &[],
             },
         );
         let dns_rules = rules
@@ -2649,8 +2822,269 @@ table inet arca_fc_f01f564 {
                 users: 17,
                 egress,
                 dns_only: false,
+                host_destinations: vec![],
             };
             assert_eq!(Command::parse(&command.args()).unwrap(), command);
+        }
+    }
+
+    fn host_dest(address: &str, port: u16) -> HostDestination {
+        HostDestination {
+            address: address.parse().unwrap(),
+            port,
+        }
+    }
+
+    #[test]
+    fn app_and_cx_net_up_round_trip_host_destinations_and_reject_function_pools() {
+        let subnet = Subnet::parse("172.16.0.0/28").unwrap();
+        let destinations = vec![host_dest("10.218.0.1", 8765), host_dest("100.64.0.1", 9000)];
+
+        let empty_app = Command::AppNetUp {
+            pool: "pool-fixture".into(),
+            subnet,
+            users: 0,
+            host_destinations: vec![],
+        };
+        assert!(!empty_app.args().iter().any(|arg| arg == "--host"));
+        assert_eq!(Command::parse(&empty_app.args()).unwrap(), empty_app);
+
+        let app = Command::AppNetUp {
+            pool: "pool-fixture".into(),
+            subnet,
+            users: 0,
+            host_destinations: destinations.clone(),
+        };
+        assert_eq!(
+            app.args(),
+            [
+                "app-net-up",
+                "pool-fixture",
+                "172.16.0.0/28",
+                "0",
+                "--host",
+                "10.218.0.1:8765",
+                "--host",
+                "100.64.0.1:9000",
+            ]
+        );
+        assert_eq!(Command::parse(&app.args()).unwrap(), app);
+
+        let empty_cx = Command::CxNetUp {
+            pool: "pool-fixture".into(),
+            subnet,
+            users: 2,
+            egress: vec![Ipv4Addr::new(192, 0, 2, 53)],
+            dns_only: false,
+            host_destinations: vec![],
+        };
+        assert!(!empty_cx.args().iter().any(|arg| arg == "--host"));
+        assert_eq!(Command::parse(&empty_cx.args()).unwrap(), empty_cx);
+
+        let cx = Command::CxNetUp {
+            pool: "pool-fixture".into(),
+            subnet,
+            users: 2,
+            egress: vec![Ipv4Addr::new(192, 0, 2, 53)],
+            dns_only: false,
+            host_destinations: destinations,
+        };
+        assert_eq!(Command::parse(&cx.args()).unwrap(), cx);
+
+        let func_args = [
+            "function-net-up",
+            "pool-fixture",
+            "172.16.0.0/28",
+            "1",
+            "192.0.2.53",
+            "--host",
+            "10.218.0.1:8765",
+        ]
+        .map(String::from);
+        let err = Command::parse(&func_args).unwrap_err();
+        assert!(err.contains("function pools"), "unexpected error: {err}");
+
+        let mixed_args = [
+            "cx-net-up",
+            "pool-fixture",
+            "172.16.0.0/28",
+            "1",
+            "--host",
+            "10.218.0.1:8765",
+            "192.0.2.53",
+        ]
+        .map(String::from);
+        assert!(Command::parse(&mixed_args).is_err());
+
+        let mut at_limit: Vec<String> = ["cx-net-up", "pool-fixture", "172.16.0.0/28", "1"]
+            .map(String::from)
+            .to_vec();
+        at_limit.extend((1..=64).map(|i| format!("192.0.2.{i}")));
+        at_limit.extend(["--host".to_string(), "10.218.0.1:8765".to_string()]);
+        assert!(Command::parse(&at_limit).is_ok());
+
+        let mut over_limit: Vec<String> = ["cx-net-up", "pool-fixture", "172.16.0.0/28", "1"]
+            .map(String::from)
+            .to_vec();
+        over_limit.extend((1..=65).map(|i| format!("192.0.2.{i}")));
+        assert!(Command::parse(&over_limit).is_err());
+    }
+
+    #[test]
+    fn parse_host_destinations_validates_syntax_ranges_duplicates_and_limit() {
+        let valid = [
+            "--host",
+            "10.218.0.1:8765",
+            "--host",
+            "172.16.0.1:9000",
+            "--host",
+            "192.168.1.1:8080",
+            "--host",
+            "100.64.0.1:8765",
+        ];
+        assert_eq!(
+            parse_host_destinations(&valid).unwrap(),
+            vec![
+                host_dest("10.218.0.1", 8765),
+                host_dest("172.16.0.1", 9000),
+                host_dest("192.168.1.1", 8080),
+                host_dest("100.64.0.1", 8765),
+            ]
+        );
+
+        let invalid_cases: &[&[&str]] = &[
+            &["--host"],
+            &["--other", "10.218.0.1:8765"],
+            &["--host", "10.218.0.1:8765", "--host"],
+            &["--host", "[::1]:80"],
+            &["--host", "10.218.0.1:0"],
+            &["--host", "127.0.0.1:8080"],
+            &["--host", "0.0.0.0:8080"],
+            &["--host", "169.254.169.254:80"],
+            &["--host", "8.8.8.8:443"],
+            &["--host", "224.0.0.1:80"],
+            &["--host", "255.255.255.255:80"],
+            &["--host", "100.100.100.100:53"],
+            &["--host", "100.100.100.200:80"],
+            &["--host", "172.15.255.255:80"],
+            &["--host", "172.32.0.0:80"],
+            &["--host", "100.63.255.255:80"],
+            &["--host", "100.128.0.0:80"],
+            &["--host", "10.218.0.1:8765", "--host", "10.218.0.1:8765"],
+        ];
+        for case in invalid_cases {
+            assert!(
+                parse_host_destinations(case).is_err(),
+                "expected rejection for {case:?}"
+            );
+        }
+
+        let too_many_owned: Vec<String> = (1..=(MAX_HOST_DESTINATIONS + 1))
+            .flat_map(|i| ["--host".to_string(), format!("10.218.0.{i}:8765")])
+            .collect();
+        let too_many: Vec<&str> = too_many_owned.iter().map(String::as_str).collect();
+        assert!(parse_host_destinations(&too_many[..MAX_HOST_DESTINATIONS * 2]).is_ok());
+        assert!(parse_host_destinations(&too_many).is_err());
+    }
+
+    #[test]
+    fn pool_rules_place_host_destinations_only_in_sorted_input_chain() {
+        fn chain_body<'a>(rules: &'a str, name: &str) -> &'a str {
+            let start = rules
+                .find(&format!("chain {name} {{"))
+                .expect("chain present");
+            let rest = &rules[start..];
+            let end = rest.find("\n  }\n").expect("chain closing brace");
+            &rest[..end]
+        }
+
+        let subnet = Subnet::parse("172.16.0.0/28").unwrap();
+        let destinations = [
+            host_dest("100.64.0.1", 8765),
+            host_dest("10.218.0.1", 9000),
+            host_dest("10.218.0.1", 8765),
+        ];
+        let egress = [Ipv4Addr::new(192, 0, 2, 53)];
+        let networks = [
+            PoolNetwork::App {
+                host_destinations: &destinations,
+            },
+            PoolNetwork::Cx {
+                egress: &egress,
+                dns_only: false,
+                host_destinations: &destinations,
+            },
+        ];
+
+        let can_check_nft = std::process::Command::new("unshare")
+            .args(["-rn", "nft", "--version"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !can_check_nft {
+            eprintln!("skipping live nft -c check: unprivileged network namespace unavailable");
+        }
+
+        for network in networks {
+            let rules = pool_rules("pool-fixture", &subnet, network);
+            let input = chain_body(&rules, "input");
+            let forward = chain_body(&rules, "forward");
+            let established = input
+                .find("ct state established,related accept")
+                .expect("established rule");
+            let first = input
+                .find("    iifname \"fcf01f564*\" ip daddr 10.218.0.1 tcp dport 8765 accept\n")
+                .expect("first host destination");
+            let second = input
+                .find("    iifname \"fcf01f564*\" ip daddr 10.218.0.1 tcp dport 9000 accept\n")
+                .expect("second host destination");
+            let third = input
+                .find("    iifname \"fcf01f564*\" ip daddr 100.64.0.1 tcp dport 8765 accept\n")
+                .expect("third host destination");
+            let drop_pos = input
+                .find("    iifname \"fcf01f564*\" drop")
+                .expect("input drop");
+            assert!(established < first && first < second && second < third && third < drop_pos);
+            for needle in ["10.218.0.1", "100.64.0.1", "8765", "9000"] {
+                assert!(
+                    !forward.contains(needle),
+                    "forward chain leaked {needle}:\n{forward}"
+                );
+            }
+
+            if can_check_nft {
+                let mut nft = std::process::Command::new("unshare")
+                    .args(["-rn", "nft", "-c", "-f", "-"])
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("nft");
+                nft.stdin
+                    .take()
+                    .expect("stdin")
+                    .write_all(rules.as_bytes())
+                    .expect("rules");
+                let output = nft.wait_with_output().expect("nft");
+                assert!(
+                    output.status.success(),
+                    "nft -c: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+
+        let dns_only_rules = pool_rules(
+            "pool-fixture",
+            &subnet,
+            PoolNetwork::Cx {
+                egress: &egress,
+                dns_only: true,
+                host_destinations: &destinations,
+            },
+        );
+        for needle in ["10.218.0.1", "100.64.0.1", "8765", "9000"] {
+            assert!(!dns_only_rules.contains(needle));
         }
     }
 

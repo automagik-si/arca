@@ -14,6 +14,9 @@ mod adopt;
 #[path = "suite/function_run.rs"]
 mod function_run;
 #[cfg(feature = "write")]
+#[path = "suite/os_update.rs"]
+mod os_update;
+#[cfg(feature = "write")]
 #[path = "suite/runner_vm.rs"]
 mod runner_vm;
 #[cfg(feature = "write")]
