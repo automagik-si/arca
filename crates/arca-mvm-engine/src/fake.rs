@@ -945,6 +945,7 @@ impl FakeHelper {
             }
             Command::List { .. } => Ok(json!(self.jails()).to_string()),
             Command::PublishWorkloadImage(_) => Ok(String::new()),
+            Command::Gpu(_) => Err(LaunchError("this fake runs no GPU service".into())),
             Command::WorkloadVolume { pool, name, .. } => {
                 let dir = self.store().join(".workload-data").join(pool);
                 fs::create_dir_all(&dir).map_err(|err| refused(err.to_string()))?;

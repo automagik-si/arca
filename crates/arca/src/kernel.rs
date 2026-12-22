@@ -95,6 +95,7 @@ impl RouteRecovery {
 /// action proposals an owner may approve with a passkey.
 pub struct Kernel {
     pub(crate) workloads: Option<Arc<crate::workloads::Workloads>>,
+    pub(crate) gpu_services: Option<Arc<crate::gpu_services::GpuServices>>,
     http_routes: Option<crate::http_ingress::Routes>,
     /// Standalone route transactions whose signed state or workspace firewall was not confirmed.
     pub(crate) unresolved_routes: std::collections::BTreeMap<PendingRoute, RouteRecovery>,
@@ -312,6 +313,7 @@ impl Kernel {
         );
         Ok(Kernel {
             workloads: None,
+            gpu_services: None,
             http_routes: None,
             unresolved_routes,
             state_dir: state_dir.to_path_buf(),

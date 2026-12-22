@@ -25,6 +25,7 @@ use tokio::{
     time::{MissedTickBehavior, interval},
 };
 
+use crate::gpu_services::GpuServices;
 use crate::handlers::now_ms;
 use heartbeat::{
     Cap, CapacityState, Class, Classes, Cpu, Engine, Heartbeat, Mem, Os, Pool, Vmm, Warm,
@@ -93,6 +94,7 @@ pub(crate) struct Fleet {
     directory: Mutex<Directory>,
     hub: Hub,
     cx: Option<Arc<arca_cx::Manager>>,
+    gpu: Option<Arc<GpuServices>>,
     #[cfg(test)]
     gossip_counts: tests::GossipCounts,
     #[cfg(test)]
@@ -111,19 +113,25 @@ impl Drop for Running {
 }
 
 impl Fleet {
-    pub(crate) fn new(config: Config, cx: Option<Arc<arca_cx::Manager>>) -> Self {
-        Self::with_thresholds(config, cx, Thresholds::default())
+    pub(crate) fn new(
+        config: Config,
+        cx: Option<Arc<arca_cx::Manager>>,
+        gpu: Option<Arc<GpuServices>>,
+    ) -> Self {
+        Self::with_thresholds(config, cx, gpu, Thresholds::default())
     }
 
     fn with_thresholds(
         config: Config,
         cx: Option<Arc<arca_cx::Manager>>,
+        gpu: Option<Arc<GpuServices>>,
         thresholds: Thresholds,
     ) -> Self {
         Self {
             directory: Mutex::new(Directory::new(config.cluster_id.clone(), thresholds)),
             config,
             cx,
+            gpu,
             hub: Hub::default(),
             #[cfg(test)]
             gossip_counts: tests::GossipCounts::default(),
@@ -184,6 +192,7 @@ impl Fleet {
             key.public(),
             boot,
             self.cx.clone(),
+            self.gpu.clone(),
         );
         let gossip = Gossip::builder();
         #[cfg(test)]
@@ -494,6 +503,7 @@ struct LocalSample {
     boot: String,
     jail_path: Option<PathBuf>,
     cx: Option<Arc<arca_cx::Manager>>,
+    gpu: Option<Arc<GpuServices>>,
     cpu: Option<CpuTotals>,
 }
 
@@ -504,6 +514,7 @@ impl LocalSample {
         id: EndpointId,
         boot: String,
         cx: Option<Arc<arca_cx::Manager>>,
+        gpu: Option<Arc<GpuServices>>,
     ) -> Self {
         let read = |file: &str| {
             fs::read_to_string(file)
@@ -584,6 +595,7 @@ impl LocalSample {
             boot,
             jail_path: config.jail_path.clone(),
             cx,
+            gpu,
             cpu: read_cpu(Path::new("/proc")).totals,
         }
     }
@@ -667,6 +679,11 @@ impl LocalSample {
                     .and_then(|path| rustix::fs::statvfs(path).ok())
                     .map_or(0, |stat| stat.f_bavail.saturating_mul(stat.f_frsize) >> 20);
             }
+            // Only while the last look found every part a GPU service needs.
+            if let Some(gpus) = self.gpu.as_ref().and_then(|gpu| gpu.fleet_rows()) {
+                hb.caps.insert(Cap::Nvidia);
+                hb.gpus = gpus;
+            }
             let classes: Vec<_> = classes.into_values().take(heartbeat::MAX_CLASSES).collect();
             (hb, classes)
         }
@@ -674,4 +691,4 @@ impl LocalSample {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

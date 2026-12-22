@@ -9302,6 +9302,131 @@ Approve the same action with `runtime: "incus"` to return to the retained
 Incus instance while it is available. Each runtime keeps its own volume.
 A newly created Firecracker app has no previous Incus instance.
 
+## GPU services
+
+On a node without Incus, a service can use the node's NVIDIA cards from a container. Arca OS 2 loads the driver and
+installs `crun`. The root helper, `arca-fc-helper gpu`, reads the driver's CDI spec, builds the container's OCI
+configuration, and runs it with `crun` in a systemd unit of its own.
+
+**No real card has run this yet.** The tests use a synthetic CDI spec, device files and stub programs. Until the
+[proof on a machine with cards](#proof-on-a-machine-with-cards) is done, treat it as unproven.
+
+What it is, and what it is not:
+
+- **The container shares the host's kernel and NVIDIA driver.** It is weaker isolation than a microVM. It is for the
+  owner's own services. A tenant is always refused, and every `service_create` needs the owner's approval, the same class
+  as `gpu_attach`. The card has an `NVIDIA cards` row that says so.
+- **Cold start only.** A stop or a restart loads the model again. There is no snapshot and no move to another node.
+- **Whole cards.** Two services never share a card. A card another program computes on is not taken.
+- `service_update`, `service_reconfigure`, routes and links are refused for these services for now. To change one, remove
+  it and create it again. **Removing it deletes its data volume.**
+- An image may hold 4 GiB unpacked, the limit every app image has. Keep models, and a large Python environment, on the
+  data volume.
+
+### What the node needs
+
+| Part | Where |
+|------|-------|
+| the NVIDIA driver, with its `uvm` module | `/proc/driver/nvidia`, `/dev/nvidiactl`, `/dev/nvidia-uvm` |
+| a CDI spec, as JSON | `/run/cdi/nvidia.json` |
+| the CDI hook of the NVIDIA container toolkit | `/usr/bin/nvidia-cdi-hook` |
+| `crun` | `/usr/bin/crun` |
+| `arca-fc-helper` of this release or newer | as for the Firecracker pools |
+
+The spec is JSON, because the program that reads it runs as root and already has a JSON parser. `nvidia-ctk` picks the
+format from the file's extension: `nvidia-ctk cdi generate --output=/run/cdi/nvidia.json`.
+
+```json
+{
+  "gpuServices": {
+    "name": "gpu",
+    "subnet": "10.219.0.0/28",
+    "uidRange": 22,
+    "dns": ["1.1.1.1"],
+    "helper": ["sudo", "-n", "arca-fc-helper"]
+  }
+}
+```
+
+The name, the subnet (a `/28`, so four services) and the UID range belong to this pool alone. A service reaches public
+IPv4 addresses for DNS and HTTPS only. The host reaches the service at its own address, which `service_status` shows, and
+nothing else does.
+
+### The template
+
+```json
+{
+  "name": "llm",
+  "description": "A model server.",
+  "kind": "oci",
+  "runtime": "oci-gpu",
+  "ociGpu": { "nvidia": 1, "uid": 1000, "gid": 1000, "shmSize": "8GiB" },
+  "image": "registry.example/models/llm",
+  "digest": "sha256:<64 hex digits>",
+  "entrypoint": ["/usr/bin/server", "--port", "8000"],
+  "ports": [8000],
+  "health": { "port": 8000, "httpPath": "/health" },
+  "data": { "path": "/data", "size": "200GiB" },
+  "limits": { "cpu": "8", "memory": "56GiB" }
+}
+```
+
+`nvidia` is a number of whole cards, or `"all"`. `shmSize` is `/dev/shm`, 1 GiB when left out, and counts against the
+memory limit. A key a GPU service cannot honour is refused, not ignored.
+
+`service_create`, `service_status`, `service_logs`, `service_secret_set`, `service_remove`, `service_list`,
+`instance_start`, `instance_stop` and `instance_restart` work as for other services. A start waits three minutes for the
+health check. A program that still loads after that is left running and its state is `starting`. A program that ends is
+stopped, and the refusal carries its last lines without its secrets.
+
+A start is refused, with every reason, when the node has no card, no CDI spec, no hook or no `crun`, or when the cards are
+taken. If `nvidia-smi` cannot say who uses the cards, the start is refused too. A refusal before the create leaves the
+owner's approval usable.
+
+The service's systemd unit does not stop with Arca. `systemctl list-units 'arca-gpu-*'` shows it, and its name ends in the
+service's stable ID. When Arca starts, it leaves a running service alone, starts one that should run and does not, and
+stops one that should not run. If a program fails, systemd starts it again, at most five times in ten minutes.
+
+With `fleet.enabled`, the node advertises `oci.gpu.nvidia` and its cards while all the parts above are present and
+`nvidia-smi` answers. It looks once a minute.
+
+### What the container may do
+
+The caller never gives the helper a container configuration. It gives a small closed request, and the helper builds the
+rest: no capabilities, no new privileges, a user namespace of its own, a read-only root filesystem, a seccomp allowlist,
+masked kernel paths, memory without swap, CPU and process limits, and a systemd device rule for its own cards only.
+
+The CDI spec and the image are untrusted input to the helper:
+
+- Every path in the spec is absolute, has no `..`, and is under the driver's own folders. A host path that leaves them
+  through a link is refused. One bad entry refuses the whole spec.
+- The only hook program is `/usr/bin/nvidia-cdi-hook`, with the subcommands and arguments Arca knows. Any other hook
+  refuses the spec. The hook that would run as the host's root is left out.
+- Display, modesetting and management devices and sockets are left out. This is compute only.
+- The image is mounted read-only, without devices or set-user-ID programs.
+
+### Proof on a machine with cards
+
+Do these in order and keep each output. Stop at the first that differs.
+
+1. On any Linux machine with the helper installed, `crun`, systemd and no card, run `arca-fc-helper gpu probe` as root. It
+   says `"ready":false` and names the driver as missing.
+2. On the machine with the cards, `nvidia-ctk cdi generate --output=/run/cdi/nvidia.json`, then
+   `arca-fc-helper gpu probe` as root. It says `"ready":true` and lists every card with `"heldBy":null`.
+3. From any glibc image, create a service whose entrypoint is `["/usr/bin/nvidia-smi", "-L"]`, with `"nvidia": 1` and no
+   `health`. The program ends at once, so the answer says it did not start, and its last lines (or `service_logs`) name
+   exactly one card. This also proves the user namespace: a driver that refuses it prints an NVML error here.
+4. Create a model server with a small model on its data volume. `service_status` goes from `starting` to `running`. Ask it
+   for one short answer at `http://<its ipv4>:<port>` from the node, and see its process in `nvidia-smi` on the host.
+5. On the host as root, take the server's process ID from `nvidia-smi`. `/proc/<pid>/status` shows
+   `CapEff: 0000000000000000`, `NoNewPrivs: 1` and `Seccomp: 2`, `/proc/<pid>/uid_map` maps its user 0 to a host user that
+   is not 0, and `/proc/<pid>/root/dev` holds only its own `/dev/nvidia<N>`.
+6. Ask for more cards than are free. The refusal names the holder.
+7. Restart Arca. The unit's start time (`systemctl show <unit> -p ActiveEnterTimestamp`) has not changed, and the model
+   still answers.
+8. Reboot the machine. The service comes back by itself and answers, with its data still on the volume.
+9. `instance_stop`, then `nvidia-smi` on the host: no process, and the card's memory is free.
+
 ## A registry that asks for a credential
 
 A service's or a function's image may be on a registry that gives nothing without a login. Arca reads no vault:

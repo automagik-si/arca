@@ -1298,6 +1298,7 @@ fn source_template(kind: &str, image: &str, digest: Option<&str>) -> service::Te
     service::Template {
         runtime: service::Runtime::Incus,
         firecracker: None,
+        oci_gpu: None,
         ephemeral_mounts: Vec::new(),
         name: "probe".into(),
         kind: kind.into(),

@@ -1,0 +1,517 @@
+//! `arca-fc-helper gpu` through the real binary, on a synthetic NVIDIA host. The programs it runs are stubs that write
+//! down what they were asked, and they are the whole `PATH`: no test reaches the machine's own systemd, network or
+//! mounts. What only a machine with a card can show is in `docs/OPERATING.md`, "GPU services".
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _, symlink};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde_json::{Value, json};
+
+#[path = "support/gpu_host.rs"]
+mod gpu_host;
+
+struct Lab {
+    top: PathBuf,
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.top);
+    }
+}
+
+impl Lab {
+    fn new() -> Self {
+        assert!(
+            !rustix::process::geteuid().is_root(),
+            "as root the binary acts on the machine's own settings and host"
+        );
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let top = std::env::temp_dir().join(format!("arca-gpu-lab-{}-{n}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&top).unwrap();
+        let lab = Self { top };
+        for folder in [
+            "bin",
+            "units",
+            "host",
+            "jails",
+            "store/.workload-data/gpu",
+            "images",
+        ] {
+            fs::create_dir_all(lab.at(folder)).unwrap();
+        }
+        for folder in [
+            "",
+            "jails",
+            "store",
+            "store/.workload-data",
+            "images",
+            "host",
+        ] {
+            fs::set_permissions(lab.at(folder), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        gpu_host::make(&lab.at("host"));
+        fs::write(lab.at("jails/arca-fc-pool-ranges.json"), r#"{"gpu":3}"#).unwrap();
+        for volume in ["one.ext4", "two.ext4"] {
+            fs::write(lab.at("store/.workload-data/gpu").join(volume), "volume").unwrap();
+        }
+        fs::write(
+            lab.at("settings.json"),
+            json!({"firecracker": "/nowhere/firecracker", "jailer": "/nowhere/jailer", "jails": lab.at("jails"),
+                "store": lab.at("store"), "images": lab.at("images"), "uidBase": 200_000, "gid": 200_000})
+            .to_string(),
+        )
+        .unwrap();
+        let top = lab.top.display();
+        for program in ["modprobe", "mount", "ip", "nsenter", "nft", "journalctl"] {
+            lab.stub(program, "");
+        }
+        lab.stub(
+            "systemctl",
+            &format!(
+                "if [ \"$1\" = show ]; then\n\
+                 \x20 if [ -e {top}/units/$2 ]; then while read -r line; do echo \"$line\"; done < {top}/units/$2\n\
+                 \x20 else echo LoadState=not-found; echo ActiveState=inactive; fi\n\
+                 elif [ \"$1\" = stop ]; then /bin/rm -f {top}/units/$2; fi\n"
+            ),
+        );
+        lab.stub(
+            "systemd-run",
+            &format!(
+                "for word in \"$@\"; do case $word in --unit=*) unit=${{word#--unit=}};; esac; done\n\
+                 [ -e {top}/refuse-units ] && {{ echo 'no more units' >&2; exit 1; }}\n\
+                 echo LoadState=loaded > {top}/units/$unit; echo ActiveState=active >> {top}/units/$unit\n\
+                 echo SubState=running >> {top}/units/$unit\n"
+            ),
+        );
+        gpu_host::put(
+            &lab.at("host"),
+            "/usr/bin/crun",
+            &format!("#!/bin/sh\necho \"crun $*\" >> {top}/calls\n"),
+            0o755,
+        );
+        lab
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.top.join(path)
+    }
+
+    fn stub(&self, name: &str, body: &str) {
+        let calls = self.at("calls");
+        let text = format!(
+            "#!/bin/sh\necho \"{name} $*\" >> {}\n{body}",
+            calls.display()
+        );
+        let bin = self.at("bin").join(name);
+        fs::write(&bin, text).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn calls(&self) -> Vec<String> {
+        let calls = fs::read_to_string(self.at("calls")).unwrap_or_default();
+        let _ = fs::remove_file(self.at("calls"));
+        calls.lines().map(String::from).collect()
+    }
+
+    fn host(&self, path: &str, text: &str) {
+        gpu_host::put(&self.at("host"), path, text, 0o644);
+    }
+
+    fn output(&self, words: &str, input: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_arca-fc-helper"))
+            .args(words.split(' '))
+            .env_clear()
+            .env("PATH", self.at("bin"))
+            .env("ARCA_FC_HELPER_SETTINGS", self.at("settings.json"))
+            .env("ARCA_FC_HELPER_HOST_ROOT", self.at("host"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A refusal may come before the input is read.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
+    fn ok(&self, words: &str, input: &str) -> String {
+        let output = self.output(words, input);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{words}: {error}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn json(&self, words: &str, input: &str) -> Value {
+        serde_json::from_str(&self.ok(words, input)).unwrap()
+    }
+
+    fn refusal(&self, words: &str, input: &str) -> String {
+        let output = self.output(words, input);
+        assert!(!output.status.success(), "{words} was not refused");
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    fn published() -> Self {
+        let lab = Self::new();
+        lab.ok(&format!("gpu publish {}", image()), "an image");
+        lab
+    }
+
+    fn run_folder(&self, name: &str) -> PathBuf {
+        self.at("host/run/arca-gpu").join(name)
+    }
+
+    /// The unit's own view of `/proc`, as the process `id` of the service `name` has it.
+    fn enter_unit(&self, name: &str, id: &str) {
+        self.host(
+            &format!("/proc/{id}/cgroup"),
+            &format!("0::/system.slice/arca-gpu-{name}.service\n"),
+        );
+    }
+}
+
+fn image() -> String {
+    format!("{}.v1.erofs", "a".repeat(64))
+}
+
+fn request(slot: u32, cards: Value) -> Value {
+    json!({
+        "image": image(), "args": ["/usr/bin/server"], "env": {"API_KEY": "do-not-log-me"}, "cwd": "/",
+        "uid": 1000, "gid": 1000, "cards": cards, "memoryBytes": 8_u64 << 30, "cpus": 4,
+        "shmBytes": 1 << 30, "subnet": "10.219.0.0/28", "slot": slot, "users": 3, "dns": ["1.1.1.1"],
+    })
+}
+
+#[test]
+fn a_start_makes_one_limited_unit_and_a_stop_leaves_nothing() {
+    let lab = Lab::published();
+    let mut asked = request(1, json!(1));
+    asked["data"] = json!({"file": "one.ext4", "path": "/data"});
+    let state = lab.json("gpu start gpu gpu-a", &asked.to_string());
+    assert_eq!(
+        (&state["state"], &state["cards"][0]["minor"]),
+        (&json!("running"), &json!(0))
+    );
+    let calls = lab.calls();
+    assert!(
+        !calls.join("\n").contains("do-not-log-me"),
+        "a secret in an argument: {calls:?}"
+    );
+    let unit = calls
+        .iter()
+        .find(|call| call.starts_with("systemd-run"))
+        .unwrap();
+    for part in [
+        "--unit=arca-gpu-gpu-a.service",
+        "--property=PrivateMounts=yes",
+        "--property=MemoryMax=8589934592",
+        "--property=MemorySwapMax=0",
+        "--property=CPUQuota=400%",
+        "--property=Restart=on-failure",
+        "--property=DevicePolicy=closed",
+        "--property=DeviceAllow=/dev/nvidia0 rw",
+        "gpu run gpu gpu-a",
+    ] {
+        assert!(unit.contains(part), "{part}: {unit}");
+    }
+    assert!(!unit.contains("/dev/nvidia1"), "the other card: {unit}");
+
+    let folder = lab.run_folder("gpu-a");
+    let mode = |file: &str| fs::metadata(folder.join(file)).unwrap().mode() & 0o777;
+    assert_eq!(
+        (mode(""), mode("config.json"), mode("claim.json")),
+        (0o750, 0o640, 0o600)
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(folder.join("config.json")).unwrap()).unwrap();
+    // Slot 1 of UID range 3: 200000 + 3 * 16384 + 1 * 4096.
+    assert_eq!(config["linux"]["uidMappings"][0]["hostID"], 253_248);
+    let claim: Value =
+        serde_json::from_slice(&fs::read(folder.join("claim.json")).unwrap()).unwrap();
+    assert_eq!(claim["data"], "one.ext4");
+
+    let probe = lab.json("gpu probe", "");
+    assert_eq!(
+        (&probe["ready"], &probe["cards"][0]["heldBy"]),
+        (&json!(true), &json!("gpu-a"))
+    );
+    assert_eq!(probe["cards"][1]["heldBy"], Value::Null);
+
+    lab.ok("gpu stop gpu gpu-a", "");
+    assert!(
+        lab.calls()
+            .iter()
+            .any(|call| call == "systemctl stop arca-gpu-gpu-a.service")
+    );
+    assert!(!folder.exists());
+    assert_eq!(lab.json("gpu state gpu gpu-a", "")["state"], "stopped");
+    lab.ok("gpu stop gpu gpu-a", "");
+}
+
+#[test]
+fn cards_slots_and_volumes_have_one_holder_until_it_stops() {
+    let lab = Lab::published();
+    let volume = |mut asked: Value, file: &str| {
+        asked["data"] = json!({"file": file, "path": "/data"});
+        asked.to_string()
+    };
+    lab.ok(
+        "gpu start gpu gpu-a",
+        &volume(request(0, json!(1)), "one.ext4"),
+    );
+    let one = |slot: u32| request(slot, json!(1)).to_string();
+    assert!(
+        lab.refusal("gpu start gpu gpu-a", &one(0))
+            .contains("already running")
+    );
+    assert!(
+        lab.refusal("gpu start gpu gpu-b", &one(0))
+            .contains("holds slot 0")
+    );
+    let same = volume(request(1, json!(1)), "one.ext4");
+    assert!(
+        lab.refusal("gpu start gpu gpu-b", &same)
+            .contains("holds the data volume")
+    );
+    let all = request(1, json!("all")).to_string();
+    let refusal = lab.refusal("gpu start gpu gpu-b", &all);
+    assert!(
+        refusal.contains("needs 2 NVIDIA cards and 1 are free: card 0 is held by service gpu-a"),
+        "{refusal}"
+    );
+    // The node says which cards other programs compute on, and the free one is among them.
+    let mut busy = request(1, json!(1));
+    busy["busy"] = json!(["0000:02:00.0"]);
+    let refusal = lab.refusal("gpu start gpu gpu-b", &busy.to_string());
+    assert!(
+        refusal.contains("0 are free")
+            && refusal
+                .contains("card 0 is held by service gpu-a, card 1 is held by another program"),
+        "{refusal}"
+    );
+    let second = lab.json("gpu start gpu gpu-b", &one(1));
+    assert_eq!(second["cards"][0]["minor"], 1);
+    assert!(
+        lab.refusal("gpu start gpu gpu-c", &one(2))
+            .contains("0 are free")
+    );
+
+    // A unit waiting to start again still holds its card. One that failed for good does not.
+    let unit = lab.at("units/arca-gpu-gpu-a.service");
+    fs::write(
+        &unit,
+        "LoadState=loaded\nActiveState=activating\nSubState=auto-restart\nNRestarts=2\n",
+    )
+    .unwrap();
+    let state = lab.json("gpu state gpu gpu-a", "");
+    assert_eq!(
+        (&state["state"], &state["restarts"]),
+        (&json!("restarting"), &json!(2))
+    );
+    assert!(
+        lab.refusal("gpu start gpu gpu-c", &one(2))
+            .contains("0 are free")
+    );
+    fs::write(
+        &unit,
+        "LoadState=loaded\nActiveState=failed\nResult=oom-kill\nExecMainStatus=137\n",
+    )
+    .unwrap();
+    let state = lab.json("gpu state gpu gpu-a", "");
+    assert_eq!(
+        (&state["result"], &state["exit"]),
+        (&json!("oom-kill"), &json!(137))
+    );
+    assert_eq!(
+        lab.json("gpu start gpu gpu-c", &one(2))["cards"][0]["minor"],
+        0
+    );
+    assert_eq!(lab.json("gpu list gpu", "").as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_node_that_lacks_a_part_says_which_and_starts_nothing() {
+    for (gone, why) in [
+        ("run/cdi/nvidia.json", "no NVIDIA CDI spec"),
+        ("usr/bin/crun", "no container runtime"),
+        ("usr/bin/nvidia-cdi-hook", "no NVIDIA container hook"),
+        ("proc/driver/nvidia/gpus", "no NVIDIA card"),
+    ] {
+        let lab = Lab::published();
+        let gone = lab.at("host").join(gone);
+        if gone.is_dir() {
+            fs::remove_dir_all(gone).unwrap();
+        } else {
+            fs::remove_file(gone).unwrap();
+        }
+        let refusal = lab.refusal("gpu start gpu gpu-a", &request(0, json!("all")).to_string());
+        assert!(refusal.contains(why), "{refusal}");
+        let probe = lab.json("gpu probe", "");
+        assert_eq!(probe["ready"], false);
+        assert!(probe["missing"].to_string().contains(why), "{probe}");
+        assert!(
+            !lab.calls()
+                .iter()
+                .any(|call| call.starts_with("systemd-run"))
+        );
+    }
+}
+
+#[test]
+fn a_start_that_fails_leaves_no_claim_on_a_card() {
+    let lab = Lab::new();
+    let asked = request(0, json!("all"));
+    assert!(
+        lab.refusal("gpu start gpu gpu-a", &asked.to_string())
+            .contains(".gpu"),
+        "no image store"
+    );
+    lab.ok(&format!("gpu publish {}", image()), "an image");
+    let mut other = asked.clone();
+    other["image"] = json!(image().replace('a', "b"));
+    assert!(
+        lab.refusal("gpu start gpu gpu-a", &other.to_string())
+            .contains("not published")
+    );
+    let mut other = asked.clone();
+    other["data"] = json!({"file": "gone.ext4", "path": "/data"});
+    assert!(
+        lab.refusal("gpu start gpu gpu-a", &other.to_string())
+            .contains("volume is missing")
+    );
+    let mut other = asked.clone();
+    other["users"] = json!(4);
+    assert!(
+        lab.refusal("gpu start gpu gpu-a", &other.to_string())
+            .contains("does not hold UID range 4")
+    );
+    fs::write(lab.at("refuse-units"), "").unwrap();
+    assert!(
+        lab.refusal("gpu start gpu gpu-a", &asked.to_string())
+            .contains("no more units")
+    );
+    assert!(!lab.run_folder("gpu-a").exists());
+    assert_eq!(lab.json("gpu probe", "")["cards"][0]["heldBy"], Value::Null);
+}
+
+#[test]
+fn the_units_process_mounts_and_becomes_crun_only_inside_its_unit() {
+    let lab = Lab::published();
+    let mut asked = request(1, json!(1));
+    asked["data"] = json!({"file": "one.ext4", "path": "/data"});
+    lab.ok("gpu start gpu gpu-a", &asked.to_string());
+    lab.calls();
+    lab.host("/proc/self/cgroup", "0::/system.slice/arca.service\n");
+    assert!(
+        lab.refusal("gpu run gpu gpu-a", "")
+            .contains("only inside the service's own unit")
+    );
+    lab.enter_unit("gpu-a", "self");
+    for process in ["self", "1"] {
+        fs::create_dir_all(lab.at("host/proc").join(process).join("ns")).unwrap();
+        symlink("mnt:[1]", lab.at("host/proc").join(process).join("ns/mnt")).unwrap();
+    }
+    assert!(
+        lab.refusal("gpu run gpu gpu-a", "")
+            .contains("no mount namespace of its own")
+    );
+    assert!(lab.calls().is_empty(), "nothing was mounted");
+    let own = lab.at("host/proc/self/ns/mnt");
+    fs::remove_file(&own).unwrap();
+    symlink("mnt:[2]", &own).unwrap();
+    lab.ok("gpu run gpu gpu-a", "");
+    let calls = lab.calls();
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    assert!(
+        calls[0]
+            .starts_with("mount -t erofs -o loop,ro,nodev,nosuid,X-mount.idmap=b:0:253248:4096 "),
+        "{calls:?}"
+    );
+    assert!(
+        calls[2].contains("overlay") && calls[2].contains("nodev,nosuid"),
+        "{calls:?}"
+    );
+    assert!(
+        calls[3]
+            .starts_with("mount -t ext4 -o loop,rw,nodev,nosuid,X-mount.idmap=b:0:253248:4096 "),
+        "{calls:?}"
+    );
+    assert!(
+        calls[4].starts_with("crun --root ") && calls[4].ends_with(" gpu-a"),
+        "{calls:?}"
+    );
+    assert!(
+        calls[4].contains("--cgroup-manager=disabled run --bundle"),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn the_network_hook_links_only_a_process_of_its_own_unit() {
+    let lab = Lab::published();
+    lab.ok("gpu start gpu gpu-a", &request(1, json!(1)).to_string());
+    lab.calls();
+    lab.enter_unit("gpu-a", "self");
+    lab.host("/proc/4242/cgroup", "0::/system.slice/sshd.service\n");
+    let state = json!({"ociVersion": "1.1.0", "id": "gpu-a", "pid": 4242}).to_string();
+    assert!(
+        lab.refusal("gpu net gpu gpu-a", &state)
+            .contains("only inside")
+    );
+    assert!(
+        lab.refusal("gpu net gpu gpu-a", r#"{"pid":1}"#)
+            .contains("names no process")
+    );
+    assert!(lab.calls().is_empty(), "no link was made");
+    lab.enter_unit("gpu-a", "4242");
+    lab.ok("gpu net gpu gpu-a", &state);
+    let link = arca_fc_helper::tap_name("gpu", 1);
+    let mac = arca_fc_helper::GUEST_MAC;
+    assert_eq!(
+        lab.calls(),
+        [
+            format!("ip link del {link}"),
+            format!("ip link add {link} type veth peer name eth0 address {mac} netns 4242"),
+            format!("ip addr add 10.219.0.5/30 dev {link}"),
+            format!("ip link set {link} up"),
+            "nsenter -t 4242 -n ip addr add 10.219.0.6/30 dev eth0".into(),
+            "nsenter -t 4242 -n ip link set lo up".into(),
+            "nsenter -t 4242 -n ip link set eth0 up".into(),
+            "nsenter -t 4242 -n ip route add default via 10.219.0.5".into(),
+        ]
+    );
+}
+
+#[test]
+fn a_pool_that_left_the_config_loses_its_services_and_no_other_does() {
+    let lab = Lab::published();
+    lab.ok("gpu start gpu gpu-a", &request(0, json!(1)).to_string());
+    lab.ok("reconcile gpu apps", "");
+    assert_eq!(lab.json("gpu state gpu gpu-a", "")["state"], "running");
+    lab.ok("reconcile apps", "");
+    assert_eq!(lab.json("gpu state gpu gpu-a", "")["state"], "stopped");
+    assert!(!lab.run_folder("gpu-a").exists());
+}
+
+#[test]
+fn only_an_image_no_service_holds_is_pruned() {
+    let lab = Lab::published();
+    let named = |letter: &str| format!("{}.v1.erofs", letter.repeat(64));
+    lab.ok(&format!("gpu publish {}", named("b")), "another");
+    lab.ok("gpu start gpu gpu-a", &request(0, json!(1)).to_string());
+    lab.ok("gpu prune", "");
+    let store = lab.at("store/.gpu/images");
+    let left = |letter: &str| store.join(named(letter)).exists();
+    assert_eq!((left("a"), left("b")), (true, false));
+    assert_eq!(fs::metadata(&store).unwrap().mode() & 0o777, 0o700);
+    assert!(
+        lab.refusal(&format!("gpu publish {}", named("d")), "")
+            .contains("invalid image size")
+    );
+}

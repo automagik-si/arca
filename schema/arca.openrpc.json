@@ -3199,6 +3199,20 @@
                     "pattern": "^sha256:[0-9a-f]{64}$",
                     "type": "string"
                   },
+                  "gpus": {
+                    "anyOf": [
+                      {
+                        "const": "all",
+                        "type": "string"
+                      },
+                      {
+                        "maximum": 64,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    ],
+                    "description": "Filled in by the node when the create of a GPU service is proposed: how many whole NVIDIA cards the template asks for, or all. The owner's card shows it and the approval binds it. A caller leaves it out; one that states it must state the template's own."
+                  },
                   "image": {
                     "description": "Filled in by the node when a create is proposed: the image the template names, <image>@sha256:<digest> when it gives a digest and the bare name when it gives none; a virtual machine that names a version adds \" running <version>\". The owner's card shows it and the approval binds it. A caller leaves it out; one that states it must state the node's own.",
                     "maxLength": 1024,
@@ -3262,10 +3276,11 @@
                     "type": "string"
                   },
                   "runtime": {
-                    "description": "Execution runtime selected by the owner approval.",
+                    "description": "Execution runtime selected by the owner approval. oci-gpu, a container with NVIDIA cards on the host's own kernel, is what a template with ociGpu requires, on a node without Incus.",
                     "enum": [
                       "incus",
-                      "firecracker"
+                      "firecracker",
+                      "oci-gpu"
                     ],
                     "type": "string"
                   },
@@ -6987,6 +7002,24 @@
           }
         },
         {
+          "name": "gpus",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "const": "all",
+                "type": "string"
+              },
+              {
+                "maximum": 64,
+                "minimum": 1,
+                "type": "integer"
+              }
+            ],
+            "description": "Filled in by the node when the create of a GPU service is proposed: how many whole NVIDIA cards the template asks for, or all. The owner's card shows it and the approval binds it. A caller leaves it out; one that states it must state the template's own."
+          }
+        },
+        {
           "name": "image",
           "required": false,
           "schema": {
@@ -7071,10 +7104,11 @@
           "name": "runtime",
           "required": false,
           "schema": {
-            "description": "Execution runtime selected by the owner approval.",
+            "description": "Execution runtime selected by the owner approval. oci-gpu, a container with NVIDIA cards on the host's own kernel, is what a template with ociGpu requires, on a node without Incus.",
             "enum": [
               "incus",
-              "firecracker"
+              "firecracker",
+              "oci-gpu"
             ],
             "type": "string"
           }
@@ -7162,6 +7196,58 @@
             "follow": {
               "description": "service_status only, on a container made from Automagik's server image by digest: whether the node moves it to Automagik's newest published server image by itself. service_update with follow sets it.",
               "type": "boolean"
+            },
+            "gpu": {
+              "additionalProperties": false,
+              "description": "Only for a GPU service (runtime oci-gpu), a container with NVIDIA cards on the host's own kernel and driver: what it was approved for and the whole cards it holds now. It starts cold: a stop or restart loads everything again, and there is no snapshot and no move.",
+              "properties": {
+                "cards": {
+                  "description": "The cards it holds now; empty while it is stopped.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "model": {
+                        "maxLength": 128,
+                        "type": "string"
+                      },
+                      "pci": {
+                        "maxLength": 32,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "pci",
+                      "model"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "coldStartOnly": {
+                  "const": true,
+                  "type": "boolean"
+                },
+                "nvidia": {
+                  "anyOf": [
+                    {
+                      "const": "all",
+                      "type": "string"
+                    },
+                    {
+                      "maximum": 64,
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "nvidia",
+                "cards",
+                "coldStartOnly"
+              ],
+              "type": "object"
             },
             "health": {
               "description": "Present only on a recorded program recorded with one: the name of a tool it answers, a label.",
@@ -7365,14 +7451,16 @@
             "runtime": {
               "enum": [
                 "incus",
-                "firecracker"
+                "firecracker",
+                "oci-gpu"
               ],
               "type": "string"
             },
             "state": {
-              "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd did not create, which it leaves alone. For a recorded program: recorded in service_list, where nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
+              "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd did not create, which it leaves alone; starting: a GPU service whose program runs and whose health check does not answer yet. For a recorded program: recorded in service_list, where nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
               "enum": [
                 "creating",
+                "starting",
                 "running",
                 "idle",
                 "stopped",
@@ -7555,6 +7643,58 @@
                   "follow": {
                     "description": "service_status only, on a container made from Automagik's server image by digest: whether the node moves it to Automagik's newest published server image by itself. service_update with follow sets it.",
                     "type": "boolean"
+                  },
+                  "gpu": {
+                    "additionalProperties": false,
+                    "description": "Only for a GPU service (runtime oci-gpu), a container with NVIDIA cards on the host's own kernel and driver: what it was approved for and the whole cards it holds now. It starts cold: a stop or restart loads everything again, and there is no snapshot and no move.",
+                    "properties": {
+                      "cards": {
+                        "description": "The cards it holds now; empty while it is stopped.",
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "model": {
+                              "maxLength": 128,
+                              "type": "string"
+                            },
+                            "pci": {
+                              "maxLength": 32,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "pci",
+                            "model"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 64,
+                        "type": "array"
+                      },
+                      "coldStartOnly": {
+                        "const": true,
+                        "type": "boolean"
+                      },
+                      "nvidia": {
+                        "anyOf": [
+                          {
+                            "const": "all",
+                            "type": "string"
+                          },
+                          {
+                            "maximum": 64,
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "nvidia",
+                      "cards",
+                      "coldStartOnly"
+                    ],
+                    "type": "object"
                   },
                   "health": {
                     "description": "Present only on a recorded program recorded with one: the name of a tool it answers, a label.",
@@ -7800,7 +7940,8 @@
                   "runtime": {
                     "enum": [
                       "incus",
-                      "firecracker"
+                      "firecracker",
+                      "oci-gpu"
                     ],
                     "type": "string"
                   },
@@ -7812,9 +7953,10 @@
                     ]
                   },
                   "state": {
-                    "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd did not create, which it leaves alone. For a recorded program: recorded in service_list, where nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
+                    "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd did not create, which it leaves alone; starting: a GPU service whose program runs and whose health check does not answer yet. For a recorded program: recorded in service_list, where nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
                     "enum": [
                       "creating",
+                      "starting",
                       "running",
                       "idle",
                       "stopped",
@@ -8084,6 +8226,58 @@
             "follow": {
               "description": "service_status only, on a container made from Automagik's server image by digest: whether the node moves it to Automagik's newest published server image by itself. service_update with follow sets it.",
               "type": "boolean"
+            },
+            "gpu": {
+              "additionalProperties": false,
+              "description": "Only for a GPU service (runtime oci-gpu), a container with NVIDIA cards on the host's own kernel and driver: what it was approved for and the whole cards it holds now. It starts cold: a stop or restart loads everything again, and there is no snapshot and no move.",
+              "properties": {
+                "cards": {
+                  "description": "The cards it holds now; empty while it is stopped.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "model": {
+                        "maxLength": 128,
+                        "type": "string"
+                      },
+                      "pci": {
+                        "maxLength": 32,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "pci",
+                      "model"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "coldStartOnly": {
+                  "const": true,
+                  "type": "boolean"
+                },
+                "nvidia": {
+                  "anyOf": [
+                    {
+                      "const": "all",
+                      "type": "string"
+                    },
+                    {
+                      "maximum": 64,
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "nvidia",
+                "cards",
+                "coldStartOnly"
+              ],
+              "type": "object"
             },
             "health": {
               "description": "Present only on a recorded program recorded with one: the name of a tool it answers, a label.",
@@ -8418,7 +8612,8 @@
             "runtime": {
               "enum": [
                 "incus",
-                "firecracker"
+                "firecracker",
+                "oci-gpu"
               ],
               "type": "string"
             },
@@ -8434,9 +8629,10 @@
               ]
             },
             "state": {
-              "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd did not create, which it leaves alone. For a recorded program: recorded in service_list, where nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
+              "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd did not create, which it leaves alone; starting: a GPU service whose program runs and whose health check does not answer yet. For a recorded program: recorded in service_list, where nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
               "enum": [
                 "creating",
+                "starting",
                 "running",
                 "idle",
                 "stopped",
@@ -10864,6 +11060,58 @@
                   "description": "service_status only, on a container made from Automagik's server image by digest: whether the node moves it to Automagik's newest published server image by itself. service_update with follow sets it.",
                   "type": "boolean"
                 },
+                "gpu": {
+                  "additionalProperties": false,
+                  "description": "Only for a GPU service (runtime oci-gpu), a container with NVIDIA cards on the host's own kernel and driver: what it was approved for and the whole cards it holds now. It starts cold: a stop or restart loads everything again, and there is no snapshot and no move.",
+                  "properties": {
+                    "cards": {
+                      "description": "The cards it holds now; empty while it is stopped.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "model": {
+                            "maxLength": 128,
+                            "type": "string"
+                          },
+                          "pci": {
+                            "maxLength": 32,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "pci",
+                          "model"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 64,
+                      "type": "array"
+                    },
+                    "coldStartOnly": {
+                      "const": true,
+                      "type": "boolean"
+                    },
+                    "nvidia": {
+                      "anyOf": [
+                        {
+                          "const": "all",
+                          "type": "string"
+                        },
+                        {
+                          "maximum": 64,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "nvidia",
+                    "cards",
+                    "coldStartOnly"
+                  ],
+                  "type": "object"
+                },
                 "health": {
                   "description": "Present only on a recorded program recorded with one: the name of a tool it answers, a label.",
                   "maxLength": 64,
@@ -11052,7 +11300,8 @@
                 "runtime": {
                   "enum": [
                     "incus",
-                    "firecracker"
+                    "firecracker",
+                    "oci-gpu"
                   ],
                   "type": "string"
                 },
@@ -11061,9 +11310,10 @@
                   "type": "object"
                 },
                 "state": {
-                  "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd did not create, which it leaves alone. For a recorded program: recorded in service_list, where nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
+                  "description": "failed: Incus reports an error, or its instance is gone; unknown: an instance droidd did not create, which it leaves alone; starting: a GPU service whose program runs and whose health check does not answer yet. For a recorded program: recorded in service_list, where nothing is asked of it; up or down in service_status, by one TCP connect to its address.",
                   "enum": [
                     "creating",
+                    "starting",
                     "running",
                     "idle",
                     "stopped",

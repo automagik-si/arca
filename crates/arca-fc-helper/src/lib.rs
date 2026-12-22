@@ -22,6 +22,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 mod digest_cache;
+pub mod gpu;
 #[allow(unsafe_code)]
 mod loop_status;
 pub mod raw_image;
@@ -432,6 +433,8 @@ pub enum Command {
     /// Reports the configured store without inspecting the store or the jails.
     Store,
     Workspace(WorkspaceCommand),
+    /// A container with NVIDIA cards.
+    Gpu(gpu::GpuCommand),
     /// The pool's nftables table and IPv4 forwarding.
     NetUp {
         pool: String,
@@ -618,6 +621,7 @@ impl Command {
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         let command = match words.as_slice() {
             ["store"] => Self::Store,
+            ["gpu", rest @ ..] => Self::Gpu(gpu::GpuCommand::parse(rest)?),
             ["net-up", pool, subnet] => Self::NetUp {
                 pool: pool_ok(pool)?,
                 subnet: Subnet::parse(subnet)?,
@@ -795,6 +799,7 @@ impl Command {
     pub fn args(&self) -> Vec<String> {
         let words: Vec<String> = match self {
             Self::Store => vec!["store".into()],
+            Self::Gpu(command) => command.args(),
             Self::Workspace(command) => {
                 let mut words = vec!["workspace".into()];
                 words.extend(command.args());
@@ -2331,6 +2336,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
     match command {
         Command::Store => serde_json::to_string(&HelperStore::configured(settings.store.clone()))
             .map_err(|error| error.to_string()),
+        Command::Gpu(command) => gpu::execute(settings, command),
         Command::Workspace(command) => workspace::execute(settings, command)
             .map_err(workspace::ExternalLaunchError::into_inner),
         Command::NetUp {
@@ -2373,6 +2379,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             Ok(String::new())
         }
         Command::Reconcile { pools } => {
+            gpu::retire(settings, &gpu::Host::current(), pools)?;
             reconcile_pools(
                 settings,
                 pools,

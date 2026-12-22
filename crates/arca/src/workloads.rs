@@ -41,7 +41,7 @@ type ImageBuild = Pin<Box<dyn Future<Output = Result<Prepared, String>> + Send>>
 /// Where a workload's root image comes from: the registry build, a local OCI layout, or a test's fixture.
 pub(crate) type ImageSource = Arc<dyn Fn(String, PathBuf, Instant) -> ImageBuild + Send + Sync>;
 
-fn registry_images() -> ImageSource {
+pub(crate) fn registry_images() -> ImageSource {
     Arc::new(|reference, dir, deadline| {
         Box::pin(async move {
             crate::oci_image::build_registry_workload(&reference, platform(), dir, deadline)
@@ -151,28 +151,7 @@ impl Config {
         {
             return Err("workloads.localOciDir must be an absolute path without '..'".into());
         }
-        let runners = cfg
-            .runners
-            .iter()
-            .flat_map(|runners| &runners.pools)
-            .filter_map(|pool| {
-                Some((
-                    pool.name.as_str(),
-                    pool.firecracker.as_ref()?.uid_range,
-                    pool.firecracker.as_ref()?.subnet.as_str(),
-                ))
-            });
-        let cx = cfg.cx.iter().flat_map(|cx| &cx.pools).map(|(name, pool)| {
-            (
-                name.as_str(),
-                pool.backend.uid_range,
-                pool.backend.subnet.as_str(),
-            )
-        });
-        let mut used = runners
-            .chain(cx)
-            .map(|(name, range, subnet)| Ok((pool_tag(name), range, Subnet::parse(subnet)?)))
-            .collect::<Result<Vec<_>, String>>()?;
+        let mut used = runner_and_cx_pools(cfg)?;
         for (pool, role) in self.app.iter().map(|pool| (pool, WorkloadRole::App)).chain(
             self.function
                 .iter()
@@ -182,12 +161,7 @@ impl Config {
             let subnet = Subnet::parse(&pool.settings.subnet)?;
             let tag = pool_tag(&pool.name);
             let range = pool.settings.uid_range;
-            if used.iter().any(|(other, uid, net)| {
-                let mask = u32::MAX << (32 - subnet.prefix.min(net.prefix));
-                *other == tag
-                    || *uid == range
-                    || u32::from(net.base) & mask == u32::from(subnet.base) & mask
-            }) {
+            if collides(&used, &tag, range, subnet) {
                 return Err(
                     "Firecracker workload pool names, UID ranges and subnets must be disjoint"
                         .into(),
@@ -217,6 +191,41 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// A pool's tag, its UID range and its subnet: no two pools on a node share any of them.
+pub(crate) type PoolPlace = (String, u32, Subnet);
+
+pub(crate) fn runner_and_cx_pools(cfg: &NodeConfig) -> Result<Vec<PoolPlace>, String> {
+    let runners = cfg
+        .runners
+        .iter()
+        .flat_map(|runners| &runners.pools)
+        .filter_map(|pool| {
+            Some((
+                pool.name.as_str(),
+                pool.firecracker.as_ref()?.uid_range,
+                pool.firecracker.as_ref()?.subnet.as_str(),
+            ))
+        });
+    let cx = cfg.cx.iter().flat_map(|cx| &cx.pools).map(|(name, pool)| {
+        (
+            name.as_str(),
+            pool.backend.uid_range,
+            pool.backend.subnet.as_str(),
+        )
+    });
+    runners
+        .chain(cx)
+        .map(|(name, range, subnet)| Ok((pool_tag(name), range, Subnet::parse(subnet)?)))
+        .collect()
+}
+
+pub(crate) fn collides(used: &[PoolPlace], tag: &str, range: u32, subnet: Subnet) -> bool {
+    used.iter().any(|(other, uid, net)| {
+        let mask = u32::MAX << (32 - subnet.prefix.min(net.prefix));
+        other == tag || *uid == range || u32::from(net.base) & mask == u32::from(subnet.base) & mask
+    })
 }
 
 pub(crate) struct Workloads {
@@ -1536,7 +1545,10 @@ pub(crate) fn read_secrets(
     Ok(secrets)
 }
 
-fn command(configured: &[String], oci: &ImageConfig) -> Result<(String, Vec<String>), String> {
+pub(crate) fn command(
+    configured: &[String],
+    oci: &ImageConfig,
+) -> Result<(String, Vec<String>), String> {
     let mut argv = if configured.is_empty() {
         let mut argv = oci.entrypoint.clone().unwrap_or_default();
         argv.extend(oci.cmd.clone().unwrap_or_default());
@@ -1565,7 +1577,7 @@ fn image_env(oci: &ImageConfig) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn workdir(oci: &ImageConfig) -> String {
+pub(crate) fn workdir(oci: &ImageConfig) -> String {
     if oci.working_dir.is_empty() {
         "/".into()
     } else {
@@ -1585,19 +1597,16 @@ fn image_ids(user: &str) -> Result<(u32, u32), String> {
     Ok((parse(user)?, parse(group)?))
 }
 
-fn app_settings(
+/// An app's variables: the image's, then the template's with this service's address in them, and apart from both the
+/// variables whose value is a secret, by the secret's name.
+pub(crate) fn environment(
     config: &ServiceConfig,
-    oci: ImageConfig,
-    secrets: BTreeMap<String, String>,
-    address: std::net::Ipv4Addr,
-) -> Result<AppStart, String> {
-    config.validate_ephemeral_mounts()?;
-    let spec = config
-        .workload_app
-        .as_ref()
-        .ok_or("the app has no approved workload settings")?;
-    let (entrypoint, args) = command(&spec.command, &oci)?;
-    let mut env = image_env(&oci);
+    spec: &service::WorkloadApp,
+    oci: &ImageConfig,
+    secrets: &BTreeMap<String, String>,
+    address: Ipv4Addr,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut env = image_env(oci);
     let mut secret_env = BTreeMap::new();
     for (key, value) in &spec.env {
         if let Some(secret) = value
@@ -1618,6 +1627,22 @@ fn app_settings(
             env.insert(key.clone(), value);
         }
     }
+    (env, secret_env)
+}
+
+fn app_settings(
+    config: &ServiceConfig,
+    oci: ImageConfig,
+    secrets: BTreeMap<String, String>,
+    address: std::net::Ipv4Addr,
+) -> Result<AppStart, String> {
+    config.validate_ephemeral_mounts()?;
+    let spec = config
+        .workload_app
+        .as_ref()
+        .ok_or("the app has no approved workload settings")?;
+    let (entrypoint, args) = command(&spec.command, &oci)?;
+    let (env, secret_env) = environment(config, spec, &oci, &secrets, address);
     let health = config.health.as_ref();
     Ok(AppStart {
         entrypoint,

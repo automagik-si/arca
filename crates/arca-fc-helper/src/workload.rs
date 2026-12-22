@@ -328,7 +328,7 @@ fn check_loop_backing(
     Ok(())
 }
 
-fn staged(
+pub(crate) fn staged(
     temporary: &Path,
     target: &Path,
     write: impl FnOnce(&File) -> Result<(), String>,
