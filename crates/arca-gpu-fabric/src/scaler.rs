@@ -111,8 +111,10 @@ struct Rental {
     // Counted in the totals but not yet itemized in a receipt.
     pending: Charge,
     canary: Canary,
-    // Consecutive stopped reads of an unconfirmed start, and when they began.
+    // Consecutive reads without the machine of the latest start, and when they began.
     stopped_reads: Option<(Instant, u32)>,
+    // Whether the provider has listed the machine of the latest start.
+    listed: bool,
     // Whether the last receipt still describes the start as unconfirmed.
     recorded_unconfirmed: bool,
     reported: Option<Stop>,
@@ -155,6 +157,7 @@ impl Rental {
             pending: Charge::default(),
             canary: Canary::default(),
             stopped_reads: None,
+            listed: false,
             reported: None,
             blocked_at: None,
             phase: Phase::Unready,
@@ -198,9 +201,7 @@ impl Rental {
         let halted = matches!(self.phase, Phase::Stopping(reason) if !reason.destroy());
         match status {
             ProviderStatus::Stopped | ProviderStatus::Exited if !halted => {
-                let (since, reads) = self.stopped_reads.get_or_insert((Instant::now(), 0));
-                *reads = reads.saturating_add(1);
-                if *reads < 3 || since.elapsed() < window {
+                if !self.reads_agree(window) {
                     return true;
                 }
             }
@@ -212,6 +213,20 @@ impl Rental {
         }
         self.unconfirmed(false);
         false
+    }
+    // Count one more read without the machine. One such read can lag a start.
+    fn reads_agree(&mut self, window: Duration) -> bool {
+        let (since, reads) = self.stopped_reads.get_or_insert((Instant::now(), 0));
+        *reads = reads.saturating_add(1);
+        *reads >= 3 && since.elapsed() >= window
+    }
+    // Whether an absent machine of this boot is gone, rather than not listed yet.
+    fn vanished(&mut self, status: ProviderStatus, window: Duration) -> bool {
+        self.kind == Kind::Verda
+            && self.phase == Phase::Waking
+            && self.started
+            && status == ProviderStatus::Deleted
+            && (self.listed || self.reads_agree(window))
     }
     fn unconfirmed(&mut self, start: bool) {
         self.meter.unconfirmed_start = start;
@@ -252,6 +267,18 @@ impl Rental {
         self.wake_failures = self.wake_failures.saturating_add(1);
         self.wake_retry =
             Some(Instant::now() + Duration::from_secs(1 << self.wake_failures.min(6)));
+    }
+    // End a wake that started nothing in its boot time. Only new demand wakes it again.
+    fn expire_wake(&mut self, horizon: Duration) -> bool {
+        let expired =
+            self.phase == Phase::Waking && !self.started && self.boot.elapsed() >= horizon;
+        if expired {
+            self.phase = Phase::Stopped;
+            self.billable = self.meter.lease.is_some();
+            self.wake_retry = None;
+            self.wake_failures = 0;
+        }
+        expired
     }
     /// Seconds until a wake in progress should be ready, or None without one.
     fn ready_in(&self, boot_grace: Duration) -> Option<u64> {
@@ -422,7 +449,8 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if self.dynamic.is_some() {
+        // A cold start reaches no backend, so it holds no stream.
+        if self.dynamic.is_some() || self.starting.is_some() {
             return;
         }
         let mut s = self.fabric.lock();
@@ -841,14 +869,16 @@ impl Fabric {
         if s.floor_canary.evicted() {
             return None;
         }
-        s.floor_streams += 1;
-        s.legacy_floor_streams += 1;
-        s.rentals[s.selected].activity = Instant::now();
         // A floor that declares no model may serve any of them.
         let floor_serves = s.floor_available() && (!burst_owns || self.cfg.tier0.model.is_none());
         let mut lease = lease(None, None, burst_eligible);
         if !floor_serves {
             lease.starting = self.ready_in(s, None, model, &HashSet::new());
+        }
+        if lease.starting.is_none() {
+            s.floor_streams += 1;
+            s.legacy_floor_streams += 1;
+            s.rentals[s.selected].activity = Instant::now();
         }
         Some(lease)
     }
@@ -1166,14 +1196,26 @@ impl Fabric {
             let mut s = self.lock();
             let r = &mut s.rentals[idx];
             match result {
-                Ok(InspectOutcome::Deferred) => return Ok(false),
+                Ok(InspectOutcome::Deferred) => {
+                    // A long back-off must not extend a wake that rented nothing.
+                    if slot.spot() && r.meter.lease.is_none() {
+                        r.expire_wake(self.wake_horizon());
+                    }
+                    return Ok(false);
+                }
                 Ok(InspectOutcome::Observed(info)) => {
                     r.watchdog_due = false;
                     info
                 }
                 Err(_) => {
                     r.watchdog_due = false;
-                    r.billable = true;
+                    let expired = r.expire_wake(self.wake_horizon());
+                    // A stopped spot slot without a lease rents nothing, so a failed read
+                    // cannot make it billable. Assume the worst for any other slot.
+                    let empty = slot.spot() && r.phase == Phase::Stopped && r.meter.lease.is_none();
+                    if !expired && !empty {
+                        r.billable = true;
+                    }
                     r.reset_failures();
                     return Ok(true);
                 }
@@ -1208,13 +1250,14 @@ impl Fabric {
             }
             s.record_confirmation(idx);
             let r = &mut s.rentals[idx];
-            if info.create_ended
+            let ended = info.create_ended
                 && (matches!(phase, Phase::CreatePending { .. })
-                    || (phase == Phase::Waking && r.started))
-            {
+                    || (phase == Phase::Waking && r.started));
+            if ended || r.vanished(info.status, self.reconcile_window()) {
                 // Verda placed no machine, or evicted it during the boot.
                 r.billable = false;
                 r.phase = Phase::Waking;
+                r.wake_from_sleep = false;
                 r.wake_refused();
                 r.reset_failures();
                 s.observe(idx, ProviderStatus::Deleted);
@@ -1231,6 +1274,7 @@ impl Fabric {
                 return Ok(true);
             }
             if !info.off(slot.provider) {
+                r.listed = true;
                 r.record_identity(&info);
                 r.rate = info.rate;
                 if !r.billable && phase == Phase::Stopped {
@@ -1340,11 +1384,7 @@ impl Fabric {
             if slot.spot() && phase == Phase::Waking && info.status == ProviderStatus::Deleted {
                 let mut s = self.lock();
                 let r = &mut s.rentals[idx];
-                if r.phase == phase
-                    && r.wake_failures > 0
-                    && r.boot.elapsed() >= self.wake_horizon()
-                {
-                    r.phase = Phase::Stopped;
+                if r.phase == phase && r.expire_wake(self.wake_horizon()) {
                     return;
                 }
             }
@@ -1378,6 +1418,7 @@ impl Fabric {
                 if let Ok(outcome) = &outcome {
                     let ambiguous = matches!(outcome, StartOutcome::Ambiguous);
                     s.rentals[idx].unconfirmed(ambiguous && slot.provider == Kind::Vast);
+                    s.rentals[idx].listed = false;
                     s.observe(idx, ProviderStatus::Loading);
                     s.record_confirmation(idx);
                 }

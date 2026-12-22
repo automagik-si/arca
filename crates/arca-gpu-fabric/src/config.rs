@@ -106,8 +106,7 @@ impl Deployment {
                 Ok(Disk::Keep(id))
             }
             (None, Some(image), Some(volume)) => {
-                // An image slug may hold dots, such as a version number.
-                if !valid_id(&image.replace('.', "-")) {
+                if !valid_image(image) {
                     return Err("invalid Verda image");
                 }
                 if volume.name.trim().is_empty()
@@ -307,6 +306,18 @@ pub(crate) fn endpoint(raw: &str, private: bool, credential: bool) -> Result<()>
         return Err("endpoint URL violates transport or address requirements");
     }
     Ok(())
+}
+
+/// An OS image slug or ID. A slug may hold dots, such as in a version number.
+fn valid_image(image: &str) -> bool {
+    !image.is_empty()
+        && image.len() <= 128
+        && image
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !image.starts_with('.')
+        && !image.ends_with('.')
+        && !image.contains("..")
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -815,6 +826,41 @@ mod tests {
         };
         assert!(policy.daily_budget_micros().is_ok());
         assert!(policy.weekly_budget_micros().is_err());
+    }
+
+    #[test]
+    fn an_image_slug_may_hold_dots_but_no_path_or_control_character() {
+        let longest = "a".repeat(128);
+        for image in [
+            "24.04.cuda12.9-v100.docker",
+            "00000000-0000-4000-8000-000000000001",
+            "disk-image",
+            "task-runner_2",
+            "a",
+            longest.as_str(),
+        ] {
+            assert!(valid_image(image), "{image}");
+        }
+        let oversized = "a".repeat(129);
+        for image in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "trailing.",
+            "24..04",
+            "a/b",
+            "../image",
+            "a\\b",
+            "an image",
+            " image",
+            "image\n",
+            "image\0",
+            "imagé",
+            oversized.as_str(),
+        ] {
+            assert!(!valid_image(image), "{image:?}");
+        }
     }
 
     #[test]

@@ -142,13 +142,15 @@ To change the disk mode of a slot, stop its machine first. A no-disk slot adopts
 
 The gateway confirms that a machine is gone, but it does not list volumes. Verda performs the volume deletion as part of the same request.
 
-A retained volume serves one machine at a time, which also rules out a second machine for its slot. A no-disk slot has only the wait after a lost create response. If Verda lists the first machine later than `policy.createReconcileS` allows, two machines can run. The gateway then changes neither of them, and you must delete one by hand.
+A retained volume serves one machine at a time, which also rules out a second machine for its slot. A no-disk slot has only the wait for a created machine that Verda does not list. If Verda lists the first machine later than `policy.createReconcileS` allows, two machines can run. The gateway then changes neither of them, and you must delete one by hand.
 
 ### Verda spot machines
 
-Set `deployment.spot` to `true` to rent interruptible compute. Every create then asks for `is_spot: true` with the `SPOT` contract. If Verda refuses it or has no capacity, the gateway never rents an on-demand machine instead. It retries with a growing delay until the boot time runs out, then waits for new demand.
+Set `deployment.spot` to `true` to rent interruptible compute. Every create then asks for `is_spot: true` with the `SPOT` contract. If Verda refuses it or has no capacity, the gateway never rents an on-demand machine instead. It retries with a growing delay until the boot time runs out, then waits for new demand. The same limit applies when it cannot reach Verda or renew its access token.
 
 When Verda evicts a machine, it may drop it from the instance list or keep it there as `discontinued`. The next reconcile, every `reconcileIntervalS`, ends the lease and returns the slot to `stopped`. The next request that needs the slot rents one replacement. If the create response is lost, the gateway looks for that machine before it creates another.
+
+A machine that disappears while it boots ends its lease at the next inspection, and the same wake rents a replacement within its boot time. If Verda accepted the create but never listed the machine, the gateway first waits for three empty inspections spanning `policy.createReconcileS`.
 
 This example keeps the paid slot off until a request names `chat-large`. After 15 idle minutes it deletes the machine with its disk, so an idle slot costs nothing:
 
