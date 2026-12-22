@@ -333,6 +333,17 @@ async fn wire_admits_secret_free_classes_and_pins_follow_up_requests() {
             })
             .collect::<Vec<_>>()
     };
+    // CX machines only read their root file: a host without reflinks may copy it in full.
+    assert!(!commands.iter().any(|command| matches!(
+        command,
+        Command::JailBoot {
+            require_reflinks: true,
+            ..
+        } | Command::JailRestore {
+            require_reflinks: true,
+            ..
+        }
+    )));
     assert_eq!(slots(true), vec![2, 3]);
     assert_eq!(slots(false), vec![0, 1]);
     let guest_calls = rig.helper.cx_calls();

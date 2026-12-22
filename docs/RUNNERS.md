@@ -305,8 +305,9 @@ start, and any it finds every five minutes after (a machine an earlier destroy o
 **A stop closes the GitHub sessions.** A scale set has one message session at a time, and GitHub answers 409 to a new one
 while an old one is open, for some minutes if nobody closes it. When the kernel stops, it stops its pools together with
 its apps and waits up to 12 seconds for them. Each class's listener gives a call under way up to four seconds, then
-closes its session, for which GitHub has five seconds; after that the pool ends its machines without a job. Every failure
-that ends a listener's session closes it too, a failed refresh of its token included.
+closes its session, for which GitHub has five seconds; after that the pool ends its machines without a job. A session
+that opens only during the stop is closed at once: it is asked for no messages and makes no machines. Every failure that
+ends a listener's session closes it too, a failed refresh of its token included.
 
 While a session is open its ids are in `runners/<pool>/sessions/<scaleSetId>/session.json` in the state directory:
 `scaleSetId` and `sessionId`, never a token. The file goes when GitHub says the session is closed. A file still there
@@ -415,12 +416,15 @@ class's boot: the launcher's drop ends it. The snapshot is a full copy of the cl
 
 1. `create`: the helper makes the job's jail with a copy-on-write copy of the class's frozen root file (a reflink on
    XFS or btrfs: no block is copied, the job pays only for what it writes), hard links to the snapshot's two files (read
-   only, shared by every job of the class) and the job's tap device, and starts Firecracker under the jailer. **The jails
-   and the snapshot store must be on one file system with reflinks.** Where a reflink cannot be made the restore fails
-   and says why; it never copies the root file in full, which can be 100 GiB for every job. A class's first boot checks
-   this on a small file before it makes anything else, so on such a host the class makes no snapshot and takes no job.
-   There is no setting that allows full copies. That first boot does copy the root file in full, once for each snapshot,
-   when the image folder is on another file system than the jails. The launcher then loads the
+   only, shared by every job of the class) and the job's tap device, and starts Firecracker under the jailer. **For a
+   runner pool the jails (`jails`) and the snapshot store (`store`) must be on one file system with reflinks.** Where a
+   reflink cannot be made the restore fails and says why; it never copies the root file in full, which can be 100 GiB
+   for every job. Before a class's first boot makes a jail, the helper checks that the two folders are on one file system
+   and tries a reflink on a small file in `jails`, so on a host that fails either check the class makes no snapshot and
+   takes no job. No setting allows full copies in a runner pool. That first boot does copy the root file in full, once
+   for each snapshot, when the image folder is on another file system than the jails. App, function and CX pools use the
+   same helper without this rule: their machines only read a small root file, so on a file system without reflinks, such
+   as ext4, the helper copies it. The launcher then loads the
    snapshot with the job's tap in place of the class's (`network_overrides`) and the guest's clock advanced to now
    (`clock_realtime`), and resumes it.
 2. `ready`: the launcher reaches the agent over vsock and makes the machine unique before anything else runs in it:
@@ -556,6 +560,12 @@ An absent system settings file selects the node's state filesystem. Unavailable 
 results leave capacity unknown, as does a configured store directory that has vanished. Without configured Firecracker
 pools, the sampler resolves the settings directly using its own effective user.
 
+When a jail's files or its tap cannot be made, `jail-boot` and `jail-restore` remove the jail again.
+
+On a node with a runner pool, install the helper of a release before that release of Arca. A helper from before
+`--require-reflinks` refuses the word, and the pool's classes then take no job until the helper is updated. A newer
+helper works with an older Arca, whose runner pools do not ask for the check.
+
 `keep` takes
 only plain files with no other name: a link the jail's user planted in its folder is refused, never followed. Every argument is checked against its
 shape (a machine name that starts with the pool's name, a tap name of the pool, a `/30` inside the pool's subnet, a
@@ -569,8 +579,8 @@ anything else is refused before any action:
 | `net-down <pool>` | deletes the pool's table |
 | `reconcile [<pool> ...]` | keeps the listed pools and retires the others |
 | `key <pool> <kernel> <rootfs> <cpus> <mib> <boot>` | the class's snapshot key (`<boot>`: 16 hex digits of the launcher's boot settings), and whether the store has it |
-| `jail-boot <pool> <name> <key> <kernel> <rootfs> <subnet> <slot> <range>` | a jail with the kernel, a copy of the root file and the slot's tap, Firecracker started in it; for a class's snapshot |
-| `jail-restore <pool> <name> <key> <subnet> <slot> <range>` | a jail with a copy-on-write copy of the class's frozen root (a reflink, or it fails), the snapshot's files linked and the slot's tap, Firecracker started in it |
+| `jail-boot <pool> <name> <key> <kernel> <rootfs> <subnet> <slot> <range> [--require-reflinks]` | a jail with the kernel, a copy of the root file and the slot's tap, Firecracker started in it; for a class's snapshot. With `--require-reflinks`, which runner pools give, it first checks that `store` and `jails` are on one file system with reflinks, and makes nothing if they are not |
+| `jail-restore <pool> <name> <key> <subnet> <slot> <range> [--require-reflinks]` | a jail with a copy of the class's frozen root (a reflink where the file system makes one), the snapshot's files linked and the slot's tap, Firecracker started in it. With `--require-reflinks` it fails where the root cannot be a reflink, and copies nothing in full |
 | `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot, synced to disk and with their sizes in `snapshot.json` |
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
 | `end <pool> <name>` | kills the jail's cgroup, then deletes its tap, its jail and the job's disk; fails naming what is left |

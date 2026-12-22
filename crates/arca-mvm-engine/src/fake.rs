@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -931,7 +932,9 @@ impl FakeHelper {
                     fs::rename(root.join(file), class.join(file))
                         .map_err(|error| refused(format!("{file}: {error}")))?;
                 }
-                seal_class_snapshot(&class, key).map_err(refused)?;
+                let store =
+                    fs::metadata(self.store()).map_err(|error| refused(error.to_string()))?;
+                seal_class_snapshot(&class, key, (store.uid(), store.gid())).map_err(refused)?;
                 Ok(String::new())
             }
             Command::Prune { pool, keys } => {

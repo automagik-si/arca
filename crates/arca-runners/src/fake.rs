@@ -129,6 +129,8 @@ struct World {
     calls: Vec<Call>,
     poll: Duration,
     faults: Vec<Fault>,
+    hold_opens: bool,
+    held_opens: usize,
 }
 
 /// Calls the fake does not serve: `status` answers them, or nothing ever does.
@@ -226,6 +228,16 @@ impl FakeGitHub {
             status,
             left: times,
         });
+    }
+
+    /// Calls that open a session wait, and are served once `hold` is false again.
+    pub fn hold_session_opens(&self, hold: bool) {
+        self.lock().hold_opens = hold;
+    }
+
+    /// How many calls that open a session have waited so far.
+    pub fn held_session_opens(&self) -> usize {
+        self.lock().held_opens
     }
 
     /// Every open session's queue token stops working, as when it expires: the next call with it answers 401.
@@ -640,6 +652,23 @@ async fn handle(
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    if method == Method::POST && path.ends_with("/sessions") {
+        let held = || {
+            world
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .hold_opens
+        };
+        if held() {
+            world
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .held_opens += 1;
+            while held() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
     }
     let fault = {

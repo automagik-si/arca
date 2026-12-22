@@ -515,6 +515,11 @@ fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
         }
         let record = class.join("snapshot.json");
         assert_eq!(mode(&record), 0o444);
+        let (ours, stores) = (
+            fs::metadata(&record).expect("record"),
+            fs::metadata(lab.store()).expect("store"),
+        );
+        assert_eq!((ours.uid(), ours.gid()), (stores.uid(), stores.gid()));
         let sizes: serde_json::Map<String, serde_json::Value> =
             ["rootfs.ext4", "snap.state", "snap.mem"]
                 .iter()
@@ -663,6 +668,10 @@ fn key_answers_the_key_and_whether_the_store_has_it() {
     assert_eq!(answer["present"], false);
     let class = lab.store().join("acme").join(&key);
     fs::create_dir_all(&class).expect("class");
+    let seal = |class: &Path, key: &str| {
+        let meta = fs::metadata(class).expect("class");
+        arca_fc_helper::seal_class_snapshot(class, key, (meta.uid(), meta.gid()))
+    };
     let memory = class.join("snap.mem");
     let resize = |path: &Path, bytes: u64| {
         fs::OpenOptions::new()
@@ -682,7 +691,7 @@ fn key_answers_the_key_and_whether_the_store_has_it() {
         false,
         "files nothing recorded: an older helper's, or a keep cut short"
     );
-    arca_fc_helper::seal_class_snapshot(&class, &key).expect("sealed");
+    seal(&class, &key).expect("sealed");
     assert_eq!(ask(BOOT)["present"], true);
     // Any file of another size than recorded.
     for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
@@ -698,18 +707,44 @@ fn key_answers_the_key_and_whether_the_store_has_it() {
     // A memory file recorded as it is, but not of the class's size.
     resize(&memory, 2048 << 20);
     fs::remove_file(class.join("snapshot.json")).expect("record");
-    arca_fc_helper::seal_class_snapshot(&class, &key).expect("sealed");
+    seal(&class, &key).expect("sealed");
     assert_eq!(ask(BOOT)["present"], false, "half the class's memory");
     resize(&memory, 4096 << 20);
     // The record of another snapshot, and one that is damaged.
     fs::remove_file(class.join("snapshot.json")).expect("record");
-    arca_fc_helper::seal_class_snapshot(&class, KEY).expect("sealed");
+    seal(&class, KEY).expect("sealed");
     assert_eq!(ask(BOOT)["present"], false, "another key's record");
     fs::remove_file(class.join("snapshot.json")).expect("record");
     fs::write(class.join("snapshot.json"), "{").expect("record");
     assert_eq!(ask(BOOT)["present"], false, "a damaged record");
     fs::remove_file(class.join("snapshot.json")).expect("record");
-    arca_fc_helper::seal_class_snapshot(&class, &key).expect("sealed");
+    seal(&class, &key).expect("sealed");
+    assert_eq!(ask(BOOT)["present"], true);
+    // The right record, but behind a link, larger than any the helper writes, or in place of it a FIFO or a folder.
+    let record = class.join("snapshot.json");
+    let whole = fs::read(&record).expect("record");
+    fs::rename(&record, class.join("moved.json")).expect("moved");
+    std::os::unix::fs::symlink("moved.json", &record).expect("link");
+    assert_eq!(ask(BOOT)["present"], false, "a link to the record");
+    fs::remove_file(&record).expect("link");
+    let padded = |bytes: usize| [whole.clone(), vec![b' '; bytes - whole.len()]].concat();
+    fs::write(&record, padded(64 * 1024)).expect("record");
+    assert_eq!(ask(BOOT)["present"], true, "as large as one may be");
+    fs::write(&record, padded(64 * 1024 + 1)).expect("record");
+    assert_eq!(ask(BOOT)["present"], false, "too large");
+    fs::remove_file(&record).expect("record");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &record,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .expect("fifo");
+    assert_eq!(ask(BOOT)["present"], false, "a FIFO");
+    fs::remove_file(&record).expect("fifo");
+    fs::create_dir(&record).expect("folder");
+    assert_eq!(ask(BOOT)["present"], false, "a folder");
+    fs::remove_dir(&record).expect("folder");
+    fs::rename(class.join("moved.json"), &record).expect("back");
     assert_eq!(ask(BOOT)["present"], true);
     // A file replaced by a link to one of the same size.
     let state = class.join("snap.state");

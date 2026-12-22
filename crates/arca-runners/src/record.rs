@@ -60,6 +60,15 @@ pub struct SavedSession {
     pub session_id: String,
 }
 
+/// Whether a session's id is one part of a URL's path as it is: no `.` or `..`, and no `/`, `?`, `#`, white space or
+/// control character, nor a `\` or `%`, which a URL may read as one of them.
+fn path_part(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && !id.chars().any(|c| {
+            matches!(c, '/' | '?' | '#' | '\\' | '%') || c.is_whitespace() || c.is_ascii_control()
+        })
+}
+
 /// The pool's folder on the host.
 #[derive(Debug, Clone)]
 pub struct Recorder {
@@ -147,12 +156,13 @@ impl Recorder {
         fs::File::open(folder)?.sync_all()
     }
 
-    /// The session kept for a scale set: one that was not closed. A file that cannot be read as one is none.
+    /// The session kept for a scale set: one that was not closed. A file that cannot be read as one is none, and so is
+    /// one whose id could not be a part of the path it is closed by.
     pub fn saved_session(&self, scale_set: u64) -> Option<SavedSession> {
         let bytes = fs::read(self.session_file(scale_set)).ok()?;
         serde_json::from_slice::<SavedSession>(&bytes)
             .ok()
-            .filter(|saved| saved.scale_set_id == scale_set && !saved.session_id.is_empty())
+            .filter(|saved| saved.scale_set_id == scale_set && path_part(&saved.session_id))
     }
 
     /// Forgets the session kept for a scale set, once it is closed.
@@ -242,6 +252,17 @@ mod tests {
         assert_eq!(recorder.saved_session(7), None);
         fs::write(&path, r#"{"scaleSetId":8,"sessionId":"other"}"#).expect("another's");
         assert_eq!(recorder.saved_session(7), None);
+        // An id that would change the address of the call that closes it.
+        for id in [
+            "", ".", "..", "a/b", "../8", "a\\b", "%2e%2e", "a?b", "a#b", "a b", "a\u{a0}b", "a\n",
+            "a\0", "a\u{7f}",
+        ] {
+            recorder.save_session(&session(7, id)).expect("save");
+            assert_eq!(recorder.saved_session(7), None, "{id:?}");
+        }
+        let id = "0b9d5c1e-2f34-4a56-8b78-9c0d1e2f3a4b";
+        recorder.save_session(&session(7, id)).expect("save");
+        assert_eq!(recorder.saved_session(7), Some(session(7, id)));
         let _ = fs::remove_dir_all(dir);
     }
 

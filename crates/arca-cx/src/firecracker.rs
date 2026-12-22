@@ -262,6 +262,8 @@ impl Firecracker {
                     subnet: self.subnet,
                     slot,
                     users: self.config.uid_range,
+                    // The root file is only read.
+                    require_reflinks: false,
                 })?)?;
                 let socket = root.join(API_SOCKET);
                 api::wait_socket(&socket, READY_WAIT)?;
@@ -309,6 +311,7 @@ impl Firecracker {
             subnet: self.subnet,
             slot,
             users: self.config.uid_range,
+            require_reflinks: false,
         });
         if let Err(error) = &reply {
             // Both the root helper and fake end their diagnostic with this text.

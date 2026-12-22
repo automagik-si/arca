@@ -631,6 +631,8 @@ impl Shared {
                 subnet: self.subnet,
                 slot,
                 users: self.users,
+                // A job writes to its root file, which can be 100 GiB.
+                require_reflinks: true,
             })?)?;
             self.boot_class(cpu, mib, slot, &root)
                 .map_err(|error| with_log(&root, error))?;
@@ -864,6 +866,7 @@ impl Engine {
                 subnet: self.shared.subnet,
                 slot,
                 users: self.shared.users,
+                require_reflinks: true,
             })?)?;
             class::restore(&root, &tap_name(&self.shared.pool, slot))
                 .map_err(|error| with_log(&root, error))?;

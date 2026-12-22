@@ -108,7 +108,7 @@ fn setup_tap(settings: &Settings, jail: &Path, tap: &str, uid: u32) -> Result<()
     }
     // Record ownership before creating the tap so recovery can clean it after a partial start.
     fs::write(jail.join(TAP_MARK), []).map_err(|error| error.to_string())?;
-    add_tap(tap, uid, settings.gid)?;
+    add_tap(IP, tap, uid, settings.gid)?;
     with_input(
         "nft",
         &["-f", "-"],

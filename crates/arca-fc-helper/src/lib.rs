@@ -122,6 +122,8 @@ pub const SNAPSHOT_STATE: &str = "snap.state";
 pub const SNAPSHOT_MEMORY: &str = "snap.mem";
 /// Beside a class's snapshot files in the store: its key and each file's size ([`class_snapshot_present`]).
 pub const SNAPSHOT_MANIFEST: &str = "snapshot.json";
+/// The most bytes of [`SNAPSHOT_MANIFEST`] that are read: a larger one is none of the helper's.
+const MANIFEST_MAX: u64 = 64 * 1024;
 /// The files a class's snapshot is made of.
 pub const SNAPSHOT_FILES: [&str; 3] = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY];
 
@@ -455,6 +457,19 @@ pub fn table_name(pool: &str) -> String {
     format!("arca_fc_{}", pool_tag(pool))
 }
 
+/// The last word of `jail-boot` and `jail-restore` for a class whose root file must never be copied in full.
+const REQUIRE_REFLINKS: &str = "--require-reflinks";
+
+fn reflinks_ok(words: &[&str]) -> Result<bool, String> {
+    match words {
+        [] => Ok(false),
+        [word] if *word == REQUIRE_REFLINKS => Ok(true),
+        _ => Err(format!(
+            "only {REQUIRE_REFLINKS} may follow a jail's UID range, not {words:?}"
+        )),
+    }
+}
+
 /// One command of the helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -514,8 +529,11 @@ pub enum Command {
         slot: u32,
         /// The pool's reserved jail UID range number.
         users: u32,
+        /// Refuse the boot unless the class's restores can have reflinks ([`check_reflinks`]). For a class whose
+        /// machines write to their root file; one that is only read may be copied in full.
+        require_reflinks: bool,
     },
-    /// A jail for one job: a copy-on-write copy of the class's frozen root and the snapshot's files.
+    /// A jail for one machine: its own copy of the class's frozen root and the snapshot's files.
     JailRestore {
         pool: String,
         name: String,
@@ -523,6 +541,8 @@ pub enum Command {
         subnet: Subnet,
         slot: u32,
         users: u32,
+        /// Fail where the root file cannot be reflinked, and copy nothing in full.
+        require_reflinks: bool,
     },
     /// Copies one unprivileged OCI build from stdin into the protected image store.
     PublishWorkloadImage(WorkloadImage),
@@ -754,6 +774,7 @@ impl Command {
                 subnet,
                 slot,
                 users,
+                rest @ ..,
             ] => {
                 let subnet = Subnet::parse(subnet)?;
                 Self::JailBoot {
@@ -765,9 +786,19 @@ impl Command {
                     slot: slot_ok(slot, &subnet)?,
                     users: users_ok(users)?,
                     subnet,
+                    require_reflinks: reflinks_ok(rest)?,
                 }
             }
-            ["jail-restore", pool, name, key, subnet, slot, users] => {
+            [
+                "jail-restore",
+                pool,
+                name,
+                key,
+                subnet,
+                slot,
+                users,
+                rest @ ..,
+            ] => {
                 let subnet = Subnet::parse(subnet)?;
                 Self::JailRestore {
                     pool: pool_ok(pool)?,
@@ -776,6 +807,7 @@ impl Command {
                     slot: slot_ok(slot, &subnet)?,
                     users: users_ok(users)?,
                     subnet,
+                    require_reflinks: reflinks_ok(rest)?,
                 }
             }
             ["publish-workload-image", image] => {
@@ -923,17 +955,22 @@ impl Command {
                 subnet,
                 slot,
                 users,
-            } => vec![
-                "jail-boot".into(),
-                pool.clone(),
-                name.clone(),
-                key.clone(),
-                kernel.clone(),
-                rootfs.clone(),
-                subnet.to_string(),
-                slot.to_string(),
-                users.to_string(),
-            ],
+                require_reflinks,
+            } => {
+                let mut words = vec![
+                    "jail-boot".into(),
+                    pool.clone(),
+                    name.clone(),
+                    key.clone(),
+                    kernel.clone(),
+                    rootfs.clone(),
+                    subnet.to_string(),
+                    slot.to_string(),
+                    users.to_string(),
+                ];
+                words.extend(require_reflinks.then(|| REQUIRE_REFLINKS.into()));
+                words
+            }
             Self::JailRestore {
                 pool,
                 name,
@@ -941,15 +978,20 @@ impl Command {
                 subnet,
                 slot,
                 users,
-            } => vec![
-                "jail-restore".into(),
-                pool.clone(),
-                name.clone(),
-                key.clone(),
-                subnet.to_string(),
-                slot.to_string(),
-                users.to_string(),
-            ],
+                require_reflinks,
+            } => {
+                let mut words = vec![
+                    "jail-restore".into(),
+                    pool.clone(),
+                    name.clone(),
+                    key.clone(),
+                    subnet.to_string(),
+                    slot.to_string(),
+                    users.to_string(),
+                ];
+                words.extend(require_reflinks.then(|| REQUIRE_REFLINKS.into()));
+                words
+            }
             Self::PublishWorkloadImage(image) => {
                 vec!["publish-workload-image".into(), image.name().into()]
             }
@@ -1371,35 +1413,83 @@ fn link_or_clone(from: &Path, to: &Path) -> Result<(), String> {
     clone_file(from, to, 0o644).map(|_| ())
 }
 
-/// Gives a jail a class's snapshot files: its own copy-on-write copy of the root file, and the state and memory files,
-/// which every job of the class shares. Nothing is ever copied in full.
-fn install_snapshot(class: &Path, root: &Path) -> Result<(), String> {
-    reflink_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK), 0o600)?;
+/// Gives a jail a class's snapshot files: its own copy of the root file, and the state and memory files, which every
+/// machine of the class shares. `true` when the root file is a reflink. With `require_reflinks` nothing is ever copied
+/// in full; without it, what the file system cannot reflink or link is.
+fn install_snapshot(class: &Path, root: &Path, require_reflinks: bool) -> Result<bool, String> {
+    let (image, disk) = (class.join(ROOT_DISK), root.join(ROOT_DISK));
+    let reflink = if require_reflinks {
+        reflink_file(&image, &disk, 0o600).map(|()| true)
+    } else {
+        clone_file(&image, &disk, 0o600)
+    }?;
     for file in [SNAPSHOT_STATE, SNAPSHOT_MEMORY] {
         let (from, to) = (class.join(file), root.join(file));
-        if fs::hard_link(&from, &to).is_err() {
+        if !require_reflinks {
+            link_or_clone(&from, &to)?;
+        } else if fs::hard_link(&from, &to).is_err() {
             reflink_file(&from, &to, 0o644)?;
         }
     }
-    Ok(())
+    Ok(reflink)
 }
 
-/// Fails unless files in `folder` can be reflinked, tried on a small file: a class whose jobs could not be restored
-/// is refused before its root file is copied and its memory written.
-fn check_reflinks(folder: &Path) -> Result<(), String> {
-    let (probe, copy) = (folder.join("reflink"), folder.join("reflink.copy"));
-    let checked = fs::write(&probe, [1; 4096])
+/// Fails unless a restore can reflink a snapshot of `store` into a jail of `jails`: the two are on one file system,
+/// and it makes reflinks, tried on a small file in `jails`. A class whose machines could not be restored is refused
+/// before a jail is made for it, its root file copied and its memory written.
+fn check_reflinks(store: &Path, jails: &Path) -> Result<(), String> {
+    let device = |folder: &Path| {
+        fs::metadata(folder)
+            .map(|meta| meta.dev())
+            .map_err(|error| format!("{}: {error}", folder.display()))
+    };
+    one_file_system((store, device(store)?), (jails, device(jails)?))?;
+    probe_reflinks(jails)
+}
+
+/// Fails unless the snapshot store and the jails' folder, each with its device number, are on one file system.
+fn one_file_system(store: (&Path, u64), jails: (&Path, u64)) -> Result<(), String> {
+    if store.1 == jails.1 {
+        return Ok(());
+    }
+    Err(format!(
+        "the snapshot store (`store`, {}) and the jails (`jails`, {}) are on different file systems: they must be on \
+         one file system with reflinks (XFS or btrfs)",
+        store.0.display(),
+        jails.0.display()
+    ))
+}
+
+/// Fails unless a file in `folder` can be reflinked. The two files it tries that on are named for this process, and
+/// are gone when it returns.
+fn probe_reflinks(folder: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let probe = folder.join(format!("arca-fc-reflink-{}", std::process::id()));
+    let copy = probe.with_extension("copy");
+    let clear = || {
+        [&copy, &probe]
+            .into_iter()
+            .try_for_each(|made| match fs::remove_file(made) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    Err(format!("{}: {error}", made.display()))
+                }
+                _ => Ok(()),
+            })
+    };
+    // A helper killed here before it cleared its files had this process's number, and is gone.
+    clear()?;
+    let checked = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)
+        .and_then(|mut file| file.write_all(&[1; 4096]))
         .map_err(|error| format!("{}: {error}", probe.display()))
         .and_then(|()| reflink_file(&probe, &copy, 0o600));
-    for made in [&copy, &probe] {
-        match fs::remove_file(made) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(format!("{}: {error}", made.display()));
-            }
-            _ => {}
-        }
+    match (checked, clear()) {
+        (Err(why), Err(left)) => Err(format!("{why}; removing the files of the check: {left}")),
+        (checked, cleared) => checked.and(cleared),
     }
-    checked
 }
 
 fn sync(path: &Path) -> Result<(), String> {
@@ -1417,27 +1507,28 @@ fn cgroup(cgroups: &Path, name: &str) -> PathBuf {
     cgroups.join(PARENT_CGROUP).join(name)
 }
 
-fn make_tap(pool: &str, subnet: &Subnet, slot: u32, uid: u32, gid: u32) -> Result<(), String> {
-    let tap = tap_name(pool, slot);
-    let _ = sh("ip", &["link", "del", &tap]);
-    add_tap(&tap, uid, gid)?;
+/// Makes the tap of a new jail with the tool `ip` ([`IP`]).
+fn make_tap(ip: &str, jail: &NewJail<'_>, uid: u32, gid: u32) -> Result<(), String> {
+    let tap = tap_name(jail.pool, jail.slot);
+    let _ = sh(ip, &["link", "del", &tap]);
+    add_tap(ip, &tap, uid, gid)?;
     sh(
-        "ip",
+        ip,
         &[
             "addr",
             "add",
-            &format!("{}/30", subnet.gateway(slot)),
+            &format!("{}/30", jail.subnet.gateway(jail.slot)),
             "dev",
             &tap,
         ],
     )?;
-    sh("ip", &["link", "set", &tap, "up"])
+    sh(ip, &["link", "set", &tap, "up"])
 }
 
-fn add_tap(tap: &str, uid: u32, gid: u32) -> Result<(), String> {
+fn add_tap(ip: &str, tap: &str, uid: u32, gid: u32) -> Result<(), String> {
     let (uid, gid) = (uid.to_string(), gid.to_string());
     sh(
-        "ip",
+        ip,
         &[
             "tuntap", "add", "dev", tap, "mode", "tap", "user", &uid, "group", &gid,
         ],
@@ -2438,9 +2529,10 @@ impl SnapshotManifest {
     }
 }
 
-/// Records the snapshot files in `class` as those of `key`, with their sizes. The files, the record and the folder are
-/// on disk when this returns.
-pub fn seal_class_snapshot(class: &Path, key: &str) -> Result<(), String> {
+/// Records the snapshot files in `class` as those of `key`, with their sizes, in a file that is `owner`'s (a user and a
+/// group: the store's, as the files are) and read only. The files, the record and the folder are on disk when this
+/// returns.
+pub fn seal_class_snapshot(class: &Path, key: &str, owner: (u32, u32)) -> Result<(), String> {
     let manifest = SnapshotManifest::of(class, key)?;
     for file in SNAPSHOT_FILES {
         sync(&class.join(file))?;
@@ -2448,10 +2540,40 @@ pub fn seal_class_snapshot(class: &Path, key: &str) -> Result<(), String> {
     let path = class.join(SNAPSHOT_MANIFEST);
     let text = serde_json::to_string(&manifest).map_err(|error| error.to_string())?;
     write_durable_mark(&path, &text)
-        .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o444)))
+        .and_then(|()| {
+            let record = open_record(&path)?;
+            std::os::unix::fs::fchown(&record, Some(owner.0), Some(owner.1))?;
+            record.set_permissions(fs::Permissions::from_mode(0o444))?;
+            record.sync_all()
+        })
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    sync(&path)?;
     sync(class)
+}
+
+/// Opens a snapshot's record, never through a link.
+fn open_record(path: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let record = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(record.into())
+}
+
+/// A snapshot's record as it was written; `None` when it is no plain file, larger than [`MANIFEST_MAX`] or damaged.
+fn read_record(path: &Path) -> Option<SnapshotManifest> {
+    use std::io::Read as _;
+    let record = open_record(path).ok()?;
+    if !record.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = Vec::new();
+    record.take(MANIFEST_MAX + 1).read_to_end(&mut text).ok()?;
+    if text.len() as u64 > MANIFEST_MAX {
+        return None;
+    }
+    serde_json::from_slice(&text).ok()
 }
 
 /// Whether `class` holds the whole snapshot of `key`: its record names the key, and each file has the size recorded.
@@ -2461,10 +2583,7 @@ pub fn seal_class_snapshot(class: &Path, key: &str) -> Result<(), String> {
 /// The contents are not read: they were synced before the record was written, and reading a class's whole memory would
 /// hold up every start.
 pub fn class_snapshot_present(class: &Path, key: &str, mib: Option<u64>) -> bool {
-    let Some(recorded) = fs::read(class.join(SNAPSHOT_MANIFEST))
-        .ok()
-        .and_then(|text| serde_json::from_slice::<SnapshotManifest>(&text).ok())
-    else {
+    let Some(recorded) = read_record(&class.join(SNAPSHOT_MANIFEST)) else {
         return false;
     };
     SnapshotManifest::of(class, key).is_ok_and(|now| {
@@ -2475,8 +2594,103 @@ pub fn class_snapshot_present(class: &Path, key: &str, mib: Option<u64>) -> bool
     })
 }
 
+/// What of the host a jail's start uses; a test supplies its own.
+struct Host<'a> {
+    cgroups: &'a Path,
+    net: &'a Path,
+    ip: &'a str,
+}
+
+/// A pool's jail to start.
+struct NewJail<'a> {
+    pool: &'a str,
+    name: &'a str,
+    subnet: &'a Subnet,
+    slot: u32,
+    users: u32,
+}
+
+/// [`Command::JailBoot`] of these kernel and root files.
+fn jail_boot(
+    settings: &Settings,
+    host: &Host<'_>,
+    jail: &NewJail<'_>,
+    (kernel, rootfs): (&Path, &Path),
+    require_reflinks: bool,
+) -> Result<String, String> {
+    if require_reflinks {
+        check_reflinks(&settings.store, &settings.jails)?;
+    }
+    place_jail(settings, host, jail, |root| {
+        link_or_clone(kernel, &root.join(KERNEL))?;
+        clone_file(rootfs, &root.join(ROOT_DISK), 0o600)
+    })
+}
+
+/// [`Command::JailRestore`] of the snapshot `key`.
+fn jail_restore(
+    settings: &Settings,
+    host: &Host<'_>,
+    jail: &NewJail<'_>,
+    key: &str,
+    require_reflinks: bool,
+) -> Result<String, String> {
+    let class = settings.store.join(jail.pool).join(key);
+    if !class_snapshot_present(&class, key, None) {
+        return Err(format!("pool {} has no snapshot {key}", jail.pool));
+    }
+    place_jail(settings, host, jail, |root| {
+        install_snapshot(&class, root, require_reflinks)
+    })
+}
+
+/// Makes a pool's jail, has `fill` put its files in its root (`true` when the root file is a reflink), and starts it.
+/// A step that fails before the start removes the jail this made, and its tap once there may be one. The answer is the
+/// helper's.
+fn place_jail(
+    settings: &Settings,
+    host: &Host<'_>,
+    jail: &NewJail<'_>,
+    fill: impl FnOnce(&Path) -> Result<bool, String>,
+) -> Result<String, String> {
+    let NewJail {
+        pool,
+        name,
+        slot,
+        users,
+        ..
+    } = *jail;
+    // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
+    let (root, _lock) = new_runner_jail(settings, pool, name, users, slot)?;
+    let folder = settings.jail(name);
+    let uid = jail_uid(settings, users, slot);
+    let reflink = mark_slot(&folder, slot)
+        .and_then(|()| fill(&root))
+        .and_then(|reflink| {
+            chown(&root.join(ROOT_DISK), uid, settings.gid)?;
+            chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
+            Ok(reflink)
+        })
+        .map_err(|why| unmade(&folder, why))?;
+    if let Err(why) = make_tap(host.ip, jail, uid, settings.gid) {
+        return Err(
+            match end_locked(settings, host.cgroups, host.net, host.ip, pool, name) {
+                Ok(()) => why,
+                Err(error) => format!("{why}; ending the jail {name}: {error}"),
+            },
+        );
+    }
+    start_jail(settings, host.cgroups, host.net, host.ip, pool, name, uid)?;
+    Ok(json!({ "root": root, "reflink": reflink }).to_string())
+}
+
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.
 pub fn execute(settings: &Settings, command: &Command) -> Result<String, String> {
+    let host = Host {
+        cgroups: Path::new(CGROUPS),
+        net: Path::new(NET_DEVICES),
+        ip: IP,
+    };
     match command {
         Command::Store => serde_json::to_string(&HelperStore::configured(settings.store.clone()))
             .map_err(|error| error.to_string()),
@@ -2583,28 +2797,23 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             subnet,
             slot,
             users,
+            require_reflinks,
         } => {
             let (kernel, rootfs) = (shipped(settings, kernel)?, shipped(settings, rootfs)?);
-            // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
-            let (root, _lock) = new_runner_jail(settings, pool, name, *users, *slot)?;
-            let uid = jail_uid(settings, *users, *slot);
-            mark_slot(&settings.jail(name), *slot)?;
-            check_reflinks(&root)?;
-            link_or_clone(&kernel, &root.join(KERNEL))?;
-            let reflink = clone_file(&rootfs, &root.join(ROOT_DISK), 0o600)?;
-            chown(&root.join(ROOT_DISK), uid, settings.gid)?;
-            chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
-            make_tap(pool, subnet, *slot, uid, settings.gid)?;
-            start_jail(
-                settings,
-                Path::new(CGROUPS),
-                Path::new(NET_DEVICES),
-                IP,
+            let jail = NewJail {
                 pool,
                 name,
-                uid,
-            )?;
-            Ok(json!({ "root": root, "reflink": reflink }).to_string())
+                subnet,
+                slot: *slot,
+                users: *users,
+            };
+            jail_boot(
+                settings,
+                &host,
+                &jail,
+                (&kernel, &rootfs),
+                *require_reflinks,
+            )
         }
         Command::JailRestore {
             pool,
@@ -2613,29 +2822,16 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             subnet,
             slot,
             users,
+            require_reflinks,
         } => {
-            let class = settings.store.join(pool).join(key);
-            if !class_snapshot_present(&class, key, None) {
-                return Err(format!("pool {pool} has no snapshot {key}"));
-            }
-            // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
-            let (root, _lock) = new_runner_jail(settings, pool, name, *users, *slot)?;
-            let uid = jail_uid(settings, *users, *slot);
-            mark_slot(&settings.jail(name), *slot)?;
-            install_snapshot(&class, &root)?;
-            chown(&root.join(ROOT_DISK), uid, settings.gid)?;
-            chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
-            make_tap(pool, subnet, *slot, uid, settings.gid)?;
-            start_jail(
-                settings,
-                Path::new(CGROUPS),
-                Path::new(NET_DEVICES),
-                IP,
+            let jail = NewJail {
                 pool,
                 name,
-                uid,
-            )?;
-            Ok(json!({ "root": root, "reflink": true }).to_string())
+                subnet,
+                slot: *slot,
+                users: *users,
+            };
+            jail_restore(settings, &host, &jail, key, *require_reflinks)
         }
         Command::PublishWorkloadImage(image) => workload::publish(settings, image),
         Command::WorkloadVolume { pool, name, bytes } => {
@@ -2688,18 +2884,15 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             }
             .map_err(|error| format!("{}: {error}", pool_folder.display()))?;
             folder(&part, FOLDER_MODE)?;
+            let owner = (store.uid(), store.gid());
             let kept = SNAPSHOT_FILES
                 .iter()
                 .try_for_each(|file| {
-                    keep_file(
-                        &jail.join("root").join(file),
-                        &part.join(file),
-                        (store.uid(), store.gid()),
-                    )
+                    keep_file(&jail.join("root").join(file), &part.join(file), owner)
                 })
                 // Whole and on disk before it has the class's name: a power cut leaves no snapshot rather than part
                 // of one.
-                .and_then(|()| seal_class_snapshot(&part, key));
+                .and_then(|()| seal_class_snapshot(&part, key, owner));
             if let Err(why) = kept {
                 let _ = fs::remove_dir_all(&part);
                 return Err(why);
@@ -3278,82 +3471,325 @@ table inet arca_fc_f01f564 {
         fs::remove_dir_all(dir).expect("remove test directory");
     }
 
+    /// The folders of one pool, `acme`, with a sealed snapshot, a kernel and a root file, a `jailer` that only joins the
+    /// jail's cgroup, and a cgroup tree and a device list of its own. The jails' user is the test's, so it runs as any.
+    struct PoolLab {
+        dir: PathBuf,
+        settings: Settings,
+        /// Whether the test's folder is on a file system with reflinks.
+        reflinks: bool,
+    }
+
+    impl PoolLab {
+        const KEY: &str = "0123456789abcdef";
+        const SUBNET: Subnet = Subnet {
+            base: Ipv4Addr::new(10, 0, 0, 0),
+            prefix: 24,
+        };
+
+        fn new(test: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("arca-fc-{test}-{}", std::process::id()));
+            for folder in ["jails", "images", "net", "cgroups/arca-fc", "store"] {
+                fs::create_dir_all(dir.join(folder)).expect("folder");
+            }
+            // Images are taken only from folders nobody else may write, whatever this test's umask.
+            for folder in ["", "images"] {
+                fs::set_permissions(dir.join(folder), fs::Permissions::from_mode(0o755))
+                    .expect("mode");
+            }
+            fs::write(dir.join("cgroups/cgroup.controllers"), "").expect("cgroup v2");
+            let settings = Settings {
+                firecracker: dir.join("firecracker"),
+                jailer: dir.join("jailer"),
+                jails: dir.join("jails"),
+                store: dir.join("store"),
+                images: dir.join("images"),
+                uid_base: rustix::process::geteuid().as_raw(),
+                workspace_storage: Default::default(),
+                vm_import_max_bytes: None,
+                gpu_services: false,
+                gid: rustix::process::getegid().as_raw(),
+            };
+            for file in [KERNEL, ROOT_DISK] {
+                let path = settings.images.join(file);
+                fs::write(&path, [7; 8192]).expect("image");
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).expect("mode");
+            }
+            let class = settings.store.join("acme").join(Self::KEY);
+            fs::create_dir_all(&class).expect("class");
+            for file in SNAPSHOT_FILES {
+                fs::write(class.join(file), [7; 8192]).expect("file");
+            }
+            let owner = (rustix::process::geteuid().as_raw(), settings.gid);
+            seal_class_snapshot(&class, Self::KEY, owner).expect("sealed");
+            reserve_pool(&settings, "acme", 0).expect("range");
+            let copy = dir.join("copy");
+            let reflinks = clone_file(&class.join(ROOT_DISK), &copy, 0o600).expect("copied");
+            fs::remove_file(&copy).expect("copy");
+            Self {
+                dir,
+                settings,
+                reflinks,
+            }
+        }
+
+        fn class(&self) -> PathBuf {
+            self.settings.store.join("acme").join(Self::KEY)
+        }
+
+        fn boot(name: &str, require_reflinks: bool) -> Command {
+            Command::JailBoot {
+                pool: "acme".into(),
+                name: name.into(),
+                key: Self::KEY.into(),
+                kernel: KERNEL.into(),
+                rootfs: ROOT_DISK.into(),
+                subnet: Self::SUBNET,
+                slot: 0,
+                users: 0,
+                require_reflinks,
+            }
+        }
+
+        fn restore(name: &str, require_reflinks: bool) -> Command {
+            Command::JailRestore {
+                pool: "acme".into(),
+                name: name.into(),
+                key: Self::KEY.into(),
+                subnet: Self::SUBNET,
+                slot: 0,
+                users: 0,
+                require_reflinks,
+            }
+        }
+
+        /// The start of a jail whose taps are made and deleted with the program `ip`.
+        fn start(
+            &self,
+            ip: &str,
+            name: &str,
+            start: impl FnOnce(&Settings, &Host<'_>, &NewJail<'_>) -> Result<String, String>,
+        ) -> Result<String, String> {
+            let host = Host {
+                cgroups: &self.dir.join("cgroups"),
+                net: &self.dir.join("net"),
+                ip,
+            };
+            let jail = NewJail {
+                pool: "acme",
+                name,
+                subnet: &Self::SUBNET,
+                slot: 0,
+                users: 0,
+            };
+            start(&self.settings, &host, &jail)
+        }
+
+        /// The jail's cgroup is there before the jailer joins it, as in a real cgroup tree.
+        fn joins(&self, name: &str) {
+            let procs = self
+                .dir
+                .join("cgroups/arca-fc")
+                .join(name)
+                .join("cgroup.procs");
+            fs::create_dir(procs.parent().expect("cgroup")).expect("cgroup");
+            fs::write(&procs, "").expect("procs");
+            // Written by a child, so no other test's child holds it open for write when it is run.
+            let written = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '#!/bin/sh\necho 4242 > %s\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
+                .args([&self.settings.jailer, &procs])
+                .status()
+                .expect("sh runs");
+            assert!(written.success());
+        }
+
+        /// What the jails' folder holds besides the helper's own locks and ranges: jails, and files of a check.
+        fn left(&self) -> Vec<String> {
+            let jails = &self.settings.jails;
+            let names = |folder: &Path| {
+                fs::read_dir(folder)
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| {
+                        entry
+                            .expect("entry")
+                            .file_name()
+                            .into_string()
+                            .expect("name")
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut left = names(&jails.join(self.settings.exec_name()));
+            left.extend(
+                names(jails)
+                    .into_iter()
+                    .filter(|name| name.contains("reflink")),
+            );
+            left
+        }
+    }
+
+    impl Drop for PoolLab {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
     /// A copy that must be a reflink is one, or fails with nothing copied; it never becomes a full copy. The test's
     /// folder may be on either kind of file system, and both answers are checked for what they are.
     #[test]
     fn a_restore_never_copies_a_root_file_in_full() {
-        let dir = std::env::temp_dir().join(format!("arca-fc-restore-{}", std::process::id()));
-        fs::create_dir(&dir).expect("test directory");
-        let settings = Settings {
-            firecracker: "firecracker".into(),
-            jailer: "jailer".into(),
-            jails: dir.clone(),
-            store: dir.clone(),
-            images: dir.clone(),
-            uid_base: 200_000,
-            workspace_storage: Default::default(),
-            vm_import_max_bytes: None,
-            gpu_services: false,
-            gid: rustix::process::getegid().as_raw(),
-        };
-        let key = "0123456789abcdef";
-        let class = dir.join("acme").join(key);
-        fs::create_dir_all(&class).expect("class");
-        for file in SNAPSHOT_FILES {
-            fs::write(class.join(file), [7; 8192]).expect("file");
-        }
-        seal_class_snapshot(&class, key).expect("sealed");
-
-        let image = class.join(ROOT_DISK);
-        let copy = dir.join("copy");
-        let reflinks = clone_file(&image, &copy, 0o600).expect("copied either way");
-        fs::remove_file(&copy).expect("copy");
-        assert_eq!(check_reflinks(&dir).is_ok(), reflinks);
-        assert!(!dir.join("reflink").exists() && !dir.join("reflink.copy").exists());
+        let lab = PoolLab::new("restore");
+        let settings = &lab.settings;
+        let image = lab.class().join(ROOT_DISK);
+        let copy = lab.dir.join("copy");
         match reflink_file(&image, &copy, 0o600) {
             Ok(()) => {
-                assert!(reflinks);
+                assert!(lab.reflinks);
                 assert_eq!(fs::read(&copy).expect("copy"), [7; 8192]);
             }
             Err(why) => {
-                assert!(!reflinks, "{why}");
+                assert!(!lab.reflinks, "{why}");
                 assert!(why.contains("not copied in full"), "{why}");
                 assert!(!copy.exists(), "nothing is left");
             }
         }
-
-        reserve_pool(&settings, "acme", 0).expect("range");
-        let restore = |name: &str| {
-            execute(
-                &settings,
-                &Command::JailRestore {
-                    pool: "acme".into(),
-                    name: name.into(),
-                    key: key.into(),
-                    subnet: Subnet {
-                        base: Ipv4Addr::new(10, 0, 0, 0),
-                        prefix: 24,
-                    },
-                    slot: 0,
-                    users: 0,
-                },
-            )
-        };
         // On a file system with reflinks the restore would go on to the host's network: only the refusal is run.
-        if !reflinks {
-            let why = restore("acme-0-1").expect_err("refused");
+        if !lab.reflinks {
+            let why = execute(settings, &PoolLab::restore("acme-0-1", true)).expect_err("refused");
             assert!(why.contains("not copied in full"), "{why}");
-            let root = settings.jail("acme-0-1").join("root");
-            for file in SNAPSHOT_FILES {
-                assert!(!root.join(file).exists(), "{file}");
-            }
+            assert!(!settings.jail("acme-0-1").exists());
         }
         // A snapshot cut short after it was kept is none, and no jail is made for it.
-        fs::write(class.join(SNAPSHOT_MEMORY), [7; 4096]).expect("cut");
-        let why = restore("acme-0-2").expect_err("refused");
-        assert_eq!(why, format!("pool acme has no snapshot {key}"));
+        fs::write(lab.class().join(SNAPSHOT_MEMORY), [7; 4096]).expect("cut");
+        let why = execute(settings, &PoolLab::restore("acme-0-2", true)).expect_err("refused");
+        assert_eq!(why, format!("pool acme has no snapshot {}", PoolLab::KEY));
         assert!(!settings.jail("acme-0-2").exists());
-        fs::remove_dir_all(dir).expect("remove test directory");
+        assert_eq!(lab.left(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_boot_that_needs_reflinks_is_refused_before_its_jail_is_made() {
+        let lab = PoolLab::new("boot-check");
+        let (store, jails) = (&lab.settings.store, &lab.settings.jails);
+        // A file of the same name that a killed helper left does not stop the check.
+        let stale = jails.join(format!("arca-fc-reflink-{}", std::process::id()));
+        fs::write(&stale, "stale").expect("stale");
+        assert_eq!(check_reflinks(store, jails).is_ok(), lab.reflinks);
+        assert_eq!(
+            lab.left(),
+            Vec::<String>::new(),
+            "the check's files are gone"
+        );
+        if !lab.reflinks {
+            let why =
+                execute(&lab.settings, &PoolLab::boot("acme-s-1", true)).expect_err("refused");
+            assert!(why.contains("not copied in full"), "{why}");
+            assert!(!lab.settings.jail("acme-s-1").exists());
+            assert_eq!(lab.left(), Vec::<String>::new());
+        }
+        let why = check_reflinks(&lab.dir.join("gone"), jails).expect_err("no store");
+        assert!(why.contains("gone"), "{why}");
+    }
+
+    #[test]
+    fn a_store_and_jails_on_two_file_systems_are_refused_by_name() {
+        let (store, jails) = (Path::new("/a/store"), Path::new("/b/jails"));
+        assert_eq!(one_file_system((store, 7), (jails, 7)), Ok(()));
+        let why = one_file_system((store, 7), (jails, 8)).expect_err("two file systems");
+        for named in ["`store`", "/a/store", "`jails`", "/b/jails", "different"] {
+            assert!(why.contains(named), "{named}: {why}");
+        }
+    }
+
+    /// The app and CX pools' machines only read their root file: they start on ext4 and every other file system.
+    #[test]
+    fn a_pool_that_needs_no_reflinks_boots_and_restores_on_any_file_system() {
+        let lab = PoolLab::new("no-reflinks");
+        let images = &lab.settings.images;
+        let (kernel, rootfs) = (images.join(KERNEL), images.join(ROOT_DISK));
+        lab.joins("acme-s-1");
+        let booted = lab
+            .start("true", "acme-s-1", |settings, host, jail| {
+                jail_boot(settings, host, jail, (&kernel, &rootfs), false)
+            })
+            .expect("boots");
+        lab.joins("acme-0-1");
+        let restored = lab
+            .start("true", "acme-0-1", |settings, host, jail| {
+                jail_restore(settings, host, jail, PoolLab::KEY, false)
+            })
+            .expect("restores");
+        for (name, answer, files) in [
+            ("acme-s-1", booted, &[KERNEL, ROOT_DISK][..]),
+            ("acme-0-1", restored, &SNAPSHOT_FILES[..]),
+        ] {
+            let root = lab.settings.jail(name).join("root");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&answer).expect("json"),
+                json!({ "root": root, "reflink": lab.reflinks }),
+                "the answer says what kind of copy it was"
+            );
+            for file in files {
+                assert_eq!(
+                    fs::read(root.join(file)).expect("file"),
+                    [7; 8192],
+                    "{file}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_that_fails_before_the_jailer_leaves_no_jail() {
+        let lab = PoolLab::new("unwound");
+        // Its files: one is there already when the next cannot be made.
+        let why = lab
+            .start("true", "acme-0-1", |settings, host, jail| {
+                place_jail(settings, host, jail, |root| {
+                    assert!(settings.jail("acme-0-1").join("arca-slot").exists());
+                    fs::write(root.join(ROOT_DISK), "part").expect("part");
+                    Err("the disk is full".to_string())
+                })
+            })
+            .expect_err("no files");
+        assert_eq!(why, "the disk is full");
+        assert_eq!(lab.left(), Vec::<String>::new());
+        // The owner of its files: the root file is missing.
+        let why = lab
+            .start("true", "acme-0-1", |settings, host, jail| {
+                place_jail(settings, host, jail, |_| Ok(true))
+            })
+            .expect_err("no root file");
+        assert!(why.contains(ROOT_DISK), "{why}");
+        assert_eq!(lab.left(), Vec::<String>::new());
+        // Its tap, in a boot and in a restore.
+        let images = &lab.settings.images;
+        let (kernel, rootfs) = (images.join(KERNEL), images.join(ROOT_DISK));
+        lab.start("false", "acme-s-1", |settings, host, jail| {
+            jail_boot(settings, host, jail, (&kernel, &rootfs), false)
+        })
+        .expect_err("no tap");
+        assert_eq!(lab.left(), Vec::<String>::new());
+        lab.start("false", "acme-0-1", |settings, host, jail| {
+            jail_restore(settings, host, jail, PoolLab::KEY, false)
+        })
+        .expect_err("no tap");
+        assert_eq!(lab.left(), Vec::<String>::new());
+        // A tap that is there and cannot be deleted keeps the jail and its slot mark, for the next end.
+        let tap = lab.dir.join("net").join(tap_name("acme", 0));
+        fs::write(&tap, "").expect("tap");
+        let why = lab
+            .start("false", "acme-0-1", |settings, host, jail| {
+                jail_restore(settings, host, jail, PoolLab::KEY, false)
+            })
+            .expect_err("no tap");
+        assert!(why.contains("still there"), "{why}");
+        assert!(lab.settings.jail("acme-0-1").join("arca-slot").exists());
     }
 
     #[test]

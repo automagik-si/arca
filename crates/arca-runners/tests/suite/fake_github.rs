@@ -792,6 +792,50 @@ async fn a_stop_while_a_session_opens_waits_a_little_and_no_longer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_opens_during_a_stop_is_closed_with_no_poll_and_no_machine() {
+    // A warm runner is wanted, so a listener that went on to its queue would make a machine at once.
+    let mut config = config(1, 4, 32);
+    config.classes.truncate(1);
+    let rig = rig(config, |github, _| github.hold_session_opens(true)).await;
+    until("the session opening", Duration::from_secs(10), || {
+        rig.github.held_session_opens() == 1
+    })
+    .await;
+    // The stop is there before GitHub answers, and the answer comes well inside the time the stop gives it.
+    let stopping = Instant::now();
+    let _ = rig.stop.send(true);
+    rig.github.hold_session_opens(false);
+    tokio::time::timeout(Duration::from_secs(10), rig.task)
+        .await
+        .expect("stopped in time")
+        .expect("no panic");
+    assert!(
+        stopping.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        stopping.elapsed()
+    );
+    let calls = rig.github.calls();
+    assert_eq!(session_opens(&rig.github), [200], "it did open");
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.method == "DELETE" && call.path.contains("/sessions/")),
+        "{calls:?}"
+    );
+    assert!(!rig.github.session_open(LABEL));
+    assert!(saved_sessions(&rig.dir).is_empty(), "closed and forgotten");
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.method == "GET" && call.path.starts_with("/queue/")),
+        "no message was asked for: {calls:?}"
+    );
+    assert!(rig.launcher.created().is_empty(), "no machine was made");
+    assert!(rig.github.minted().is_empty(), "nor a runner for one");
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_old_idle_runner_is_replaced_and_a_busy_one_is_never_ended() {
     let timing = Timing {
         idle_max: Duration::from_millis(400),

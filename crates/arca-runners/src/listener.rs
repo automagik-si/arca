@@ -79,18 +79,25 @@ pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopped| *stopped).await;
 }
 
-/// The answer of `call`, or `None` when `stop` turned true and `grace` passed without one.
+/// The answer of `call`, or `None` when `stop` turned true and `grace` passed without one. With no grace, a call is
+/// never begun once `stop` is true.
 async fn unless_stopped<T>(
     stop: &mut watch::Receiver<bool>,
     grace: Duration,
     call: impl Future<Output = T>,
 ) -> Option<T> {
+    if *stop.borrow() && grace.is_zero() {
+        return None;
+    }
     tokio::select! {
-        answer = call => Some(answer),
+        biased;
         () = async {
             stopped(stop).await;
-            tokio::time::sleep(grace).await;
+            if !grace.is_zero() {
+                tokio::time::sleep(grace).await;
+            }
         } => None,
+        answer = call => Some(answer),
     }
 }
 
@@ -116,8 +123,13 @@ async fn session<A: Access, L: Launcher>(
     let mut session = opened?;
     save(pool, scale_set, &session).await;
     *tries = Tries::default();
-    // Every way out of the poll comes back here, so the session is closed whatever ended it.
-    let ended = poll(pool, class, scale_set, &mut session, stop).await;
+    // Every way out of the poll comes back here, so the session is closed whatever ended it. One that opened during a
+    // stop is closed at once: a poll would make machines for it first.
+    let ended = if *stop.borrow() {
+        Ok(())
+    } else {
+        poll(pool, class, scale_set, &mut session, stop).await
+    };
     if let Err(error) = close(pool, scale_set, &session.session_id).await {
         pool.say(&format!(
             "scale set {scale_set}: its session could not be closed, the next one closes it first: {error}"
@@ -140,6 +152,9 @@ async fn poll<A: Access, L: Launcher>(
     let client = pool.client();
     let mut last: i64 = 0;
     loop {
+        if *stop.borrow() {
+            return Ok(());
+        }
         let capacity = pool.capacity(class);
         let polling = client.get_message(session, last, capacity);
         let Some(polled) = unless_stopped(stop, Duration::ZERO, polling).await else {

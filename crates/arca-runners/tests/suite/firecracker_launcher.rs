@@ -134,6 +134,7 @@ fn a_class_snapshot_is_made_once_from_a_boot_and_never_resumed() {
                 kernel,
                 rootfs,
                 slot,
+                require_reflinks: true,
                 ..
             } => Some((name.clone(), kernel.clone(), rootfs.clone(), *slot)),
             _ => None,
@@ -214,7 +215,12 @@ fn a_job_is_a_restore_made_unique_then_watched_read_and_destroyed() {
         .commands()
         .into_iter()
         .filter_map(|command| match command {
-            Command::JailRestore { name, slot, .. } => Some((name, slot)),
+            Command::JailRestore {
+                name,
+                slot,
+                require_reflinks: true,
+                ..
+            } => Some((name, slot)),
             _ => None,
         })
         .collect();
@@ -418,6 +424,9 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
         "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 64 0",
         "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 -1 0",
         "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 0 256",
+        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 0 0 extra",
+        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 0 --require-reflinks",
+        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux rootfs.ext4 10.217.0.0/24 0 0 --require-reflinks x",
         "jail-boot acme acme-s-01234567 0123456789abcdef ../vmlinux rootfs.ext4 10.217.0.0/24 0 0",
         "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux /etc/shadow 10.217.0.0/24 0 0",
         "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux .hidden 10.217.0.0/24 0 0",
@@ -446,7 +455,9 @@ fn the_root_helper_refuses_anything_outside_its_command_set() {
         "reconcile acme second",
         "key acme vmlinux-6.18.65 rootfs-ubuntu24.ext4 2 4096 0123456789abcdef",
         "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux rootfs.ext4 10.217.0.0/24 0 0",
+        "jail-boot acme acme-s-01234567 0123456789abcdef vmlinux rootfs.ext4 10.217.0.0/24 0 0 --require-reflinks",
         "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 63 0",
+        "jail-restore acme acme-0-00000001 0123456789abcdef 10.217.0.0/24 63 0 --require-reflinks",
         "keep acme acme-s-01234567 0123456789abcdef",
         "prune acme",
         "prune acme 0123456789abcdef fedcba9876543210",
