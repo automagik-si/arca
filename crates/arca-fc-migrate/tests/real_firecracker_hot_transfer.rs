@@ -79,6 +79,7 @@ impl Guest {
             vm: Firecracker {
                 root,
                 network_overrides: Vec::new(),
+                clock_realtime: false,
             },
         };
         wait_socket(&guest.vm.root.join(API_SOCKET), Duration::from_secs(10))
@@ -279,6 +280,7 @@ async fn migrate(inject_failure: bool) -> Option<Receipt> {
             let vm = Firecracker {
                 root,
                 network_overrides: Vec::new(),
+                clock_realtime: request.host.tsc_clock,
             };
             HostFacts::read("1.18.0")
                 .unwrap()

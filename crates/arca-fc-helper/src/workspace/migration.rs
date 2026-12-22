@@ -221,6 +221,7 @@ impl<'a> HostVm<'a> {
             api: Firecracker {
                 root: settings.jail(&name(id)).join("root"),
                 network_overrides: Vec::new(),
+                clock_realtime: false,
             },
             arriving: false,
         }
@@ -918,6 +919,7 @@ async fn receive_into_jail(
     };
 
     host.api.network_overrides = vec![("eth0".into(), workspace_tap(id))];
+    host.api.clock_realtime = request.host.tsc_clock;
     let mut target = Incoming {
         host,
         transfer,

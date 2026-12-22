@@ -10314,7 +10314,9 @@ The target refuses before the guest is paused, and says why, when:
 A guest on Ceph RBD or DRBD storage cannot move this way. Open vsock
 connections end at the switch, so an exec session has to reconnect. A guest that
 an older release started pauses for longer, because none of its memory can be
-copied early. Restart it once to shorten that.
+copied early. Restart it once to shorten that. The guest's clock is stepped over
+the pause when the source's `current_clocksource` is `tsc`. Otherwise it is
+behind by the pause until the guest's own time service corrects it.
 
 **After a cut.** The source stops the guest for good only once the target has
 signed that the guest runs there. Before the source has authorized the target, a

@@ -125,6 +125,9 @@ pub struct Staging<'a> {
 pub struct Firecracker {
     pub root: PathBuf,
     pub network_overrides: Vec<(String, String)>,
+    /// Step the guest's clock over the pause when it is loaded here. Firecracker
+    /// refuses this for a snapshot from a host without [`HostFacts::tsc_clock`].
+    pub clock_realtime: bool,
 }
 
 impl Firecracker {
@@ -217,7 +220,7 @@ impl Firecracker {
                 // So that the guest can move on, or back, with a short pause.
                 "track_dirty_pages": true,
                 "resume_vm": false,
-                "clock_realtime": true,
+                "clock_realtime": self.clock_realtime,
             })),
             SNAPSHOT_TIMEOUT,
         )

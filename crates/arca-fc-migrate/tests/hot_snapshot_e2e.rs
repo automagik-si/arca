@@ -48,6 +48,7 @@ fn vm(root: PathBuf) -> Firecracker {
     Firecracker {
         root,
         network_overrides: Vec::new(),
+        clock_realtime: host().tsc_clock,
     }
 }
 
@@ -193,6 +194,7 @@ fn socket(root: PathBuf, disk: Option<File>, reject_load: bool) -> tokio::task::
                     assert_eq!(state, "Not started");
                     assert_eq!(value["mem_backend"]["backend_type"], "File");
                     assert_eq!(value["resume_vm"], false);
+                    assert_eq!(value["clock_realtime"], host().tsc_clock);
                     if reject_load {
                         (400, "injected refusal before target startup".into())
                     } else {

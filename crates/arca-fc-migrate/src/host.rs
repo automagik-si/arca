@@ -19,6 +19,9 @@ pub struct HostFacts {
     /// Major and minor of the running kernel.
     kernel: String,
     firecracker: String,
+    /// The kernel keeps time with the CPU's counter. Only then does KVM save
+    /// the real time in a snapshot, which steps the guest's clock on load.
+    pub tsc_clock: bool,
     pub clock_unix_s: u64,
 }
 
@@ -30,12 +33,19 @@ impl HostFacts {
         Self::parse(
             &text("/proc/cpuinfo")?,
             &text("/proc/sys/kernel/osrelease")?,
+            &text("/sys/devices/system/clocksource/clocksource0/current_clocksource")?,
             firecracker,
             unix_now(),
         )
     }
 
-    fn parse(cpuinfo: &str, release: &str, firecracker: &str, now: u64) -> Result<Self, String> {
+    fn parse(
+        cpuinfo: &str,
+        release: &str,
+        clocksource: &str,
+        firecracker: &str,
+        now: u64,
+    ) -> Result<Self, String> {
         let cpu = |key: &str| {
             cpuinfo
                 .lines()
@@ -59,6 +69,7 @@ impl HostFacts {
             cpu_flags: cpu("flags")?,
             kernel: kernel.join("."),
             firecracker: firecracker.into(),
+            tsc_clock: clocksource.trim() == "tsc",
             clock_unix_s: now,
         })
     }
@@ -127,7 +138,7 @@ mod tests {
     const CPU: &str = "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 33\nmodel name\t: Example 1\nflags\t\t: fpu sse avx2\n\nprocessor\t: 1\nvendor_id\t: other\n";
 
     fn facts(cpu: &str, release: &str, firecracker: &str, now: u64) -> HostFacts {
-        HostFacts::parse(cpu, release, firecracker, now).unwrap()
+        HostFacts::parse(cpu, release, "tsc\n", firecracker, now).unwrap()
     }
 
     #[test]
@@ -160,7 +171,12 @@ mod tests {
             let error = here.accept(&source).unwrap_err();
             assert!(error.contains(why), "{error}");
         }
-        assert!(HostFacts::parse("processor : 0\n", "6.12.1", "1.18.0", now).is_err());
-        assert!(HostFacts::parse(CPU, "6", "1.18.0", now).is_err());
+        let parse = |cpu, release, clock| HostFacts::parse(cpu, release, clock, "1.18.0", now);
+        assert!(parse("processor : 0\n", "6.12.1", "tsc").is_err());
+        assert!(parse(CPU, "6", "tsc").is_err());
+        // A host in a VM keeps time another way. Its guests move all the same.
+        let nested = parse(CPU, "6.12.1", "kvm-clock\n").unwrap();
+        assert!(here.tsc_clock && !nested.tsc_clock);
+        here.accept(&nested).unwrap();
     }
 }
