@@ -12,6 +12,11 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - New step `follow` of `os_update_apply`: an Arca OS 2 machine takes its releases from another source or channel.
 - `lastErrorKind` of `os_update` can now be `space`: a disk of the machine has no room for the update.
 
+## 0.153.0 (2026-12-22)
+
+- fix(runners): close scale-set sessions cleanly on stop and stabilize snapshot key (#620)
+- chore(claude): disable commit and PR attribution trailers (#622)
+
 ## 0.152.0 (2026-12-22)
 
 - **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had

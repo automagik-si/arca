@@ -5849,7 +5849,11 @@ mod tests {
                 .filter(|command| {
                     matches!(
                         command,
-                        arca_mvm_engine::helper::Command::JailRestore { .. }
+                        // An app only reads its root file, so its host needs no reflinks.
+                        arca_mvm_engine::helper::Command::JailRestore {
+                            require_reflinks: false,
+                            ..
+                        }
                     )
                 })
                 .count()

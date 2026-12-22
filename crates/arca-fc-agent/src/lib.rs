@@ -24,6 +24,11 @@ pub mod system;
 pub const PORT: u32 = 52;
 /// The agent's version, answered to `hello`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version of what the host and a runner machine's agent say to each other. A runner class's memory snapshot, which
+/// has a running agent in it, is kept for as long as this number, its files and its host stay the same; Arca's release
+/// is no part of it. Add one when a change here or in the agent means a machine restored from a snapshot made before it
+/// would not understand this host, or this host it.
+pub const RUNNER_PROTOCOL: u32 = 1;
 /// The longest request or answer line: a request carries the runner's script and its configuration.
 pub const MAX_LINE: usize = 1 << 20;
 /// The largest packed log the agent hands back.
