@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "arca-fc-api"
-version = "0.151.0"
+version = "0.152.0"
 dependencies = [
  "rustix",
  "serde_json",
