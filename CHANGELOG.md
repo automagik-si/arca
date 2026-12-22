@@ -12,6 +12,15 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - New step `follow` of `os_update_apply`: an Arca OS 2 machine takes its releases from another source or channel.
 - `lastErrorKind` of `os_update` can now be `space`: a disk of the machine has no room for the update.
 
+## 0.154.0 (2026-12-22)
+
+- **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
+  `alex-serve land`, merges it, runs the repository's checks on the merged result in a sealed box, and moves the branch with a
+  signed receipt. A change to the checks themselves waits for a person. A hosting site can stay as a copy. It is not in the
+  release files yet: build it from source. [What it does and does not protect against](docs/GIT.md).
+
+- feat(git): add arca-git, which lands changes on a branch kept on your own machine (#625)
+
 ## 0.153.0 (2026-12-22)
 
 - fix(runners): close scale-set sessions cleanly on stop and stabilize snapshot key (#620)
