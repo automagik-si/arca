@@ -26,6 +26,7 @@ pub mod incus;
 pub mod launcher;
 pub mod listener;
 pub mod pool;
+pub mod queue;
 pub mod record;
 pub mod scaleset;
 pub mod secret;
