@@ -86,6 +86,22 @@ run releases everything since the last tag. A waiting dispatch with `prerelease=
 not happen, and that run publishes a normal release: dispatch a prerelease when no run is waiting or in progress, and
 look at the run afterwards.
 
+**One tag that the next run cannot publish.** A tag that an older form of the workflow pushed, from before releases had the
+root helper, builds no helper. If it was not published before the helper's change landed on `dev`, each later run stops at
+"Hand over" and names the tag. Nothing is lost; the release only waits. The way out is the run that pushed the tag, run again
+as a whole and not only its failed jobs. A rerun uses the workflow file of its own commit, so it finds the tag unpublished
+and publishes it in the older form:
+
+```sh
+git for-each-ref --format='%(creatordate:iso-strict)' refs/tags/v<version>    # when that run made the tag
+gh run list --workflow release.yml --status failure --json databaseId,createdAt,displayTitle    # it started before that
+gh run rerun <its id>
+```
+
+GitHub allows this for 30 days after the run. When the tag is published, start the release of what came after with
+`gh workflow run release.yml --ref dev`. To never need this, merge such a change only when the newest tag has its release:
+`git ls-remote --tags --sort=-v:refname origin 'v*'` against `gh release list`.
+
 **What a contributor writes.** Commit subjects in the form `type(scope): what changed`, in plain words: the release
 lists them in `CHANGELOG.md`, one line per change that landed on `dev`. A change that needs more than its line gets a
 few sentences under `## Unreleased` in `CHANGELOG.md`; the release puts its heading above them, so they lead its section. Nothing else:

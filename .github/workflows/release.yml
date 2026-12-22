@@ -75,6 +75,12 @@ name: Release
 # run, by a push or by hand, sees that first: it builds that tag again and publishes it, and takes no new version.
 # Run it again for what came after.
 #
+# One tag it cannot finish: one pushed by this workflow's form from before the root helper, and not published before the
+# change that added the helper landed on dev. That tag's own scripts/release.sh builds no helper, and "Hand over" stops,
+# in this run and in each later one, until the tag is published. The way out is the run that pushed the tag, run again
+# as a whole: a rerun keeps the workflow file of its own commit, finds the tag unpublished, and publishes it with the
+# files that form expects. docs/BUILDING.md has the commands.
+#
 # The workflow's own push starts no run. The release commit and any merge that brings it into dev use the workflow
 # token. The cut's gate runs on the release commit's parent and the release files are built from the release commit.
 #
@@ -267,6 +273,11 @@ jobs:
           VERSION: ${{ steps.cut.outputs.version || steps.plan.outputs.version }}
         run: |
           set -euo pipefail
+          # Only a tag from before releases had the root helper builds none (see "the way out" above).
+          if [[ ! -f "dist/arca-fc-helper-${VERSION}-linux-x86_64" ]]; then
+            echo "::error::v${VERSION} was tagged before releases had the root helper, so this workflow cannot publish it. Run the whole run that pushed the tag again: gh run rerun <its id> (docs/BUILDING.md, \"Releasing\")"
+            exit 1
+          fi
           mkdir handover
           cp "dist/arca-${VERSION}-linux-x86_64" "dist/arca-fc-helper-${VERSION}-linux-x86_64" dist/install.sh dist/SHA256SUMS dist/RELEASE-NOTES.md handover/
           if [[ "${MODE}" == "cut" ]]; then

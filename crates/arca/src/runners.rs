@@ -419,34 +419,40 @@ pub(crate) fn firecracker_pools(cfg: &NodeConfig) -> impl Iterator<Item = (&str,
         )
 }
 
+/// How long a root helper may take to say its version. One that does not answer is of an unknown release, and the start
+/// goes on.
+const HELPER_WAIT: Duration = Duration::from_secs(5);
+
 /// Says in the log, once for each root helper the config names, when it is of an older release than this Arca. Only root
 /// replaces the helper, so an upgrade of Arca leaves the old one, and nothing else would say so.
 pub fn say_older_helpers(cfg: &NodeConfig) {
     let helpers: BTreeSet<_> = firecracker_pools(cfg).map(|(_, helper)| helper).collect();
     for helper in helpers {
-        if let Some(line) = older_helper(helper, env!("CARGO_PKG_VERSION")) {
+        if let Some(line) = older_helper(helper, env!("CARGO_PKG_VERSION"), HELPER_WAIT) {
             eprintln!("arca: {line}");
         }
     }
 }
 
-/// The line for one helper, or nothing when it is not older than `arca`, or did not say (`sudo` refused, say).
-fn older_helper(helper: &[String], arca: &str) -> Option<String> {
-    let (program, prefix) = helper.split_first()?;
-    let output = std::process::Command::new(program)
-        .args(prefix)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let said = String::from_utf8_lossy(&output.stdout);
-    let is = if output.status.success() {
-        let is = said.trim().strip_prefix("arca-fc-helper ")?;
+/// The line for one helper, or nothing when it is not older than `arca`, or did not say within `wait` (`sudo` refused,
+/// say).
+fn older_helper(helper: &[String], arca: &str, wait: Duration) -> Option<String> {
+    // Both streams: a version is on the first, a refusal on the second.
+    let (status, said) =
+        crate::handlers::ask_helper(helper, &["--version".to_string()], true, wait)?;
+    let said = String::from_utf8_lossy(&said);
+    let is = if status.success() {
+        let is = said
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("arca-fc-helper "))?;
         if Version::parse(is)? >= Version::parse(arca)? {
             return None;
         }
         is.to_string()
-    } else if output.stderr.starts_with(b"arca-fc-helper: refused: ") {
+    } else if said
+        .lines()
+        .any(|line| line.starts_with("arca-fc-helper: refused: "))
+    {
         // One from before the helper knew this question.
         "of a release that does not say its version".to_string()
     } else {
@@ -663,7 +669,7 @@ mod tests {
     fn only_a_root_helper_that_is_older_than_this_arca_is_named() {
         let line = |script: &str| {
             let helper = ["sh", "-c", script, "helper"].map(str::to_string);
-            older_helper(&helper, "0.152.0")
+            older_helper(&helper, "0.152.0", HELPER_WAIT)
         };
         let older = line("[ \"$*\" = --version ] && echo arca-fc-helper 0.151.9").expect("older");
         assert!(
@@ -691,10 +697,24 @@ mod tests {
             assert_eq!(line(silent), None, "{silent}");
         }
         assert_eq!(
-            older_helper(&["/nowhere/helper".to_string()], "0.152.0"),
+            older_helper(&["/nowhere/helper".to_string()], "0.152.0", HELPER_WAIT),
             None
         );
-        assert_eq!(older_helper(&[], "0.152.0"), None);
+        assert_eq!(older_helper(&[], "0.152.0", HELPER_WAIT), None);
+    }
+
+    #[test]
+    fn a_root_helper_that_never_answers_does_not_hold_up_the_start() {
+        for script in ["sleep 20", "echo arca-fc-helper 0.1.0; sleep 20"] {
+            let helper = ["sh", "-c", script, "helper"].map(str::to_string);
+            let asked = std::time::Instant::now();
+            assert_eq!(
+                older_helper(&helper, "0.152.0", Duration::from_millis(200)),
+                None,
+                "{script}"
+            );
+            assert!(asked.elapsed() < Duration::from_secs(10), "{script}");
+        }
     }
 
     #[test]

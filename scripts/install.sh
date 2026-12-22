@@ -49,7 +49,9 @@
 # The root helper. `arca-fc-helper` runs as root for a node with Firecracker microVMs, so only root replaces it, and
 # only when it asks: `sudo sh install.sh --fc-helper`. That run checks the release's helper against SHA256SUMS, keeps
 # the one before beside it as `arca-fc-helper.previous`, and prints the command that goes back. No other run writes it.
-# An upgrade of the program says when the helper on this machine is not that release's.
+# It does nothing else, so it refuses every other word but --version. It also refuses a folder that others than root may
+# write, a second run at the same time, and an older helper over a newer one unless --version names it.
+# An upgrade of the program says when the helper on this machine is not that release's, unless it is a newer one.
 #
 # How it ends:
 #   0   the node runs and answered `arca_status`, and Incus answers the node; or --fc-helper did its work
@@ -111,7 +113,7 @@ GLIBC_MINOR=34
 # How this script ends when the program is installed and it started no node.
 NOT_STARTED=3
 # Every program this script starts, but for `arca` itself and `systemctl`, which is used only where it answers.
-# --fc-helper also starts `chown`.
+# --fc-helper also starts `chown` and `flock`.
 INSTALL_PROGRAMS='uname id getconf curl sha256sum mktemp mkdir chmod mv rm cat ls find sleep expr'
 
 tmp=
@@ -219,6 +221,33 @@ mine() {
 # Whether neither its group nor anyone else may write the directory $1.
 closed() {
     [ -n "$(find "$1/." -prune ! -perm -020 ! -perm -002 2>/dev/null)" ]
+}
+
+# The first folder that others than root may write, of the folder $1 and those above it, or nothing. One above it may be
+# shared as /tmp is, root's and sticky: nobody takes another's folder away there.
+open_folder() {
+    at=$1
+    while :; do
+        if ! { mine "$at" && closed "$at"; }; then
+            if [ "$at" = "$1" ] || [ -z "$(find "$at/." -prune -user "$uid" -perm -1000 2>/dev/null)" ]; then
+                printf '%s\n' "$at"
+                return 0
+            fi
+        fi
+        [ "$at" != / ] || return 0
+        at=${at%/*}
+        [ -n "$at" ] || at=/
+    done
+}
+
+# The version the installed root helper says, or nothing: one from before helpers said it, or one that others than root
+# may write, which is not run.
+fc_helper_version() {
+    [ -n "$(find "$fc_helper" -prune -user 0 ! -perm -020 ! -perm -002 2>/dev/null)" ] || return 0
+    helper_said=$("$fc_helper" --version 2>/dev/null </dev/null) || return 0
+    case $helper_said in
+        'arca-fc-helper '*) printf '%s\n' "${helper_said#arca-fc-helper }" ;;
+    esac
 }
 
 # The string value of the first "key":"value" in one line of compact JSON.
@@ -848,7 +877,8 @@ install_program() {
     want=$(checksum_of "arca-fc-helper-$version-linux-$arch")
     if [ -n "$want" ] && [ -f "$fc_helper" ] && [ -r "$fc_helper" ]; then
         fc_helper_is=$(sha256sum <"$fc_helper")
-        [ "${fc_helper_is%% *}" = "$want" ] || fc_helper_other=1
+        # A newer one is right: the helper is replaced before Arca is.
+        [ "${fc_helper_is%% *}" = "$want" ] || newer "$(fc_helper_version)" "$version" || fc_helper_other=1
     fi
     cleanup
     # This script's own note of what it put there: --uninstall removes the program only while it is still this file.
@@ -1542,8 +1572,10 @@ uninstall() {
 # ----------------------------------------------------------------------------------------------------------------------
 
 check_fc_helper() {
-    have chown || problem "the program \`chown\` is not on PATH." \
-        "Install it with the machine's package manager, then run this again."
+    for program in chown flock; do
+        have "$program" || problem "the program \`$program\` is not on PATH." \
+            "Install it with the machine's package manager, then run this again."
+    done
     [ "$arch" = x86_64 ] || problem "no release has a root helper for $arch: Arca runs Firecracker on x86_64 only."
     [ "$uid" = 0 ] || problem "only root may replace the root helper, and this is $user." \
         "Run: sudo sh install.sh --fc-helper"
@@ -1563,9 +1595,38 @@ check_fc_helper() {
         problem "on this machine the root helper is $fc_helper_found, not $fc_helper." \
             "Run: sudo ARCA_INSTALL_FC_HELPER=$fc_helper_found sh install.sh --fc-helper"
     fi
+    if [ "$uid" = 0 ] && [ -d "$fc_helper_dir" ]; then
+        fc_helper_open=$(open_folder "$fc_helper_dir")
+        # The folder may be a link: what it leads to counts as well.
+        [ -n "$fc_helper_open" ] || fc_helper_open=$(open_folder "$(cd -P "$fc_helper_dir" && pwd -P)")
+        [ -z "$fc_helper_open" ] ||
+            problem "others than root may write $fc_helper_open, so they could put another file in the helper's place." \
+                "If nobody else needs to write there, close it as root: chown root $fc_helper_open; chmod go-w $fc_helper_open"
+    fi
+}
+
+# An older helper is never put over a newer one unless `--version` asked for it.
+check_fc_helper_version() {
+    [ "$version_named" = 0 ] || return 0
+    fc_helper_now=$(fc_helper_version)
+    newer "$fc_helper_now" "$version" || return 0
+    set -- "the root helper $fc_helper is $fc_helper_now, which is newer than $version, the release this script installs." \
+        "An older helper can keep Arca from starting: it refuses /etc/arca/firecracker.json when that has a setting it" \
+        "does not know, such as \`gpuServices\`." \
+        "To install $version all the same: sudo ARCA_INSTALL_FC_HELPER=$fc_helper sh install.sh --fc-helper --version $version"
+    if [ -f "$fc_helper.previous" ]; then
+        set -- "$@" "To go back to the helper before instead, as root: mv -f $fc_helper.previous $fc_helper"
+    fi
+    fail "$@" "Nothing was changed."
 }
 
 install_fc_helper() {
+    # One run at a time, or the second would keep the first one's helper as the one before. The lock is on the folder
+    # itself, so it leaves no file, and it ends with this script.
+    exec 9<"$fc_helper_dir"
+    flock -n 9 || fail "another run is replacing the root helper in $fc_helper_dir." \
+        "Nothing was changed. Run this again when that one has ended."
+    check_fc_helper_version
     asset="arca-fc-helper-$version-linux-$arch"
     # In the helper's own folder: the last steps are then renames, and the file gets that folder's SELinux label.
     tmp=$(mktemp -d "$fc_helper_dir/.arca-install.XXXXXX") ||
@@ -1628,9 +1689,14 @@ install_main() {
     install_incus=0
     open_flag=0
     group_launch=0
+    fc_flag=0
+    other_flag=
     fc_helper=${ARCA_INSTALL_FC_HELPER:-/usr/local/sbin/arca-fc-helper}
     fc_helper_dir=${fc_helper%/*}
     while [ "$#" -gt 0 ]; do
+        case $1 in
+            --uninstall | --enable-changes | --install-incus | --open | --no-door | --door) other_flag=$1 ;;
+        esac
         case $1 in
             --version)
                 [ "$#" -ge 2 ] || fail "--version needs a value, such as --version $ARCA_VERSION"
@@ -1643,7 +1709,7 @@ install_main() {
                 version_named=1
                 ;;
             --uninstall) action=uninstall ;;
-            --fc-helper) action=fc-helper ;;
+            --fc-helper) fc_flag=1 ;;
             --enable-changes) enable_flag=1 ;;
             --install-incus) install_incus=1 ;;
             --open) open_flag=1 ;;
@@ -1666,6 +1732,11 @@ install_main() {
         esac
         shift
     done
+    if [ "$fc_flag" = 1 ]; then
+        [ -z "$other_flag" ] || fail "--fc-helper goes with --version alone, not with $other_flag. Nothing was changed." \
+            "It installs the root helper and does nothing else. This script does not remove one: as root, rm $fc_helper"
+        action=fc-helper
+    fi
     version=${version#v}
     case $version in
         '' | *[!0-9A-Za-z.+-]*)

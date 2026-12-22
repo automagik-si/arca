@@ -3813,6 +3813,23 @@ fn a_tag_that_was_pushed_and_never_published_is_finished_and_nothing_new_is_cut(
     );
     lab.releases("v0.1.0-alpha.7 published\n");
 
+    // A tag from before releases had the root helper builds none: the step says which run can finish it.
+    let older = lab.clone_as("older");
+    lab.files(&older.join("dist"), "0.8.0", "");
+    fs::remove_file(older.join("dist/arca-fc-helper-0.8.0-linux-x86_64")).expect("remove");
+    let stopped = lab.step(
+        "Hand over",
+        &older,
+        &[("MODE", "finish"), ("VERSION", "0.8.0")],
+    );
+    assert_eq!(stopped.code, Some(1), "{}", stopped.said);
+    assert!(
+        stopped.said.contains("gh run rerun") && stopped.said.contains("docs/BUILDING.md"),
+        "{}",
+        stopped.said
+    );
+    assert!(!older.join("handover").exists());
+
     // Its cutting job checks out the tag, builds, and hands over the files with no bundle, by the workflow's own step.
     let again = lab.clone_as("cut");
     git_at(&again, &["checkout", "-q", "--detach", "v0.8.0"]);
