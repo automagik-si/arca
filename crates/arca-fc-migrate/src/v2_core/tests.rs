@@ -718,3 +718,46 @@ fn stored_records_round_trip_and_refuse_anything_else() {
         assert!(serde_json::from_str::<LedgerEntry>(&bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn an_interrupted_decision_finishes_from_the_mark_alone() {
+    // The rollback stopped before the resume, after it, or with the VM dead.
+    for state in [VmState::Paused, VmState::Running, VmState::Stopped] {
+        let mut s = Scenario::new();
+        s.dest.fail_load = true;
+        let abort = s.transfer().unwrap();
+        assert_eq!(
+            finish_decided(&mut s.source, &mut s.origin, &s.auth),
+            Err(CoreError::InvalidTransition)
+        );
+        assert_eq!(s.origin.state, VmState::Paused);
+        s.origin.fail_resume = true;
+        assert!(apply_aborted(&mut s.source, &mut s.origin, &s.auth, &abort).is_err());
+        s.origin.fail_resume = false;
+        s.origin.state = state;
+        let Finished::RolledBack { running, ack } =
+            finish_decided(&mut s.source, &mut s.origin, &s.auth).unwrap()
+        else {
+            panic!("expected a rollback");
+        };
+        assert_eq!(running, state != VmState::Stopped);
+        assert_eq!(s.origin.state == VmState::Running, running);
+        handle_rollback_ack(&mut s.target, &s.auth, &ack).unwrap();
+        assert_eq!(s.source.mark, None);
+        s.invariants();
+    }
+    let mut s = Scenario::new();
+    let resumed = s.transfer().unwrap();
+    s.origin.fail_stop = true;
+    let first = apply_resumed(&mut s.source, &mut s.origin, &s.auth, &resumed).unwrap();
+    assert!(first.stop.is_err());
+    s.origin.fail_stop = false;
+    let Finished::Retired(again) = finish_decided(&mut s.source, &mut s.origin, &s.auth).unwrap()
+    else {
+        panic!("expected a retirement");
+    };
+    assert_eq!(again.stop, Ok(()));
+    assert_eq!(again.ack, first.ack);
+    assert_eq!(s.source.mark, Some(SourceMark::Retired(s.tuple)));
+    s.invariants();
+}

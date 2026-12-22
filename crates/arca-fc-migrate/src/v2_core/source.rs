@@ -187,14 +187,57 @@ pub fn apply_aborted(
         SourceMark::RollbackVerified(_) => (),
         _ => return Err(CoreError::InvalidTransition),
     }
+    resume_verified(store, vm, auth, tuple, mark == verified)
+}
+
+// `retry` says that a prior resume may have succeeded before the final CAS.
+fn resume_verified(
+    store: &mut impl SourceStore,
+    vm: &mut impl VmControl,
+    auth: &impl ProofAuthority,
+    tuple: AttemptTuple,
+    retry: bool,
+) -> Result<Certificate, CoreError> {
     match vm.state()? {
         VmState::Paused => resume_running(vm)?,
-        // A prior resume may have succeeded before the final CAS failed.
-        VmState::Running if mark == verified => (),
+        VmState::Running if retry => (),
         VmState::Running | VmState::Stopped => return Err(VmError::UnexpectedState.into()),
     }
-    store.cas(Some(&verified), None)?;
+    store.cas(Some(&SourceMark::RollbackVerified(tuple)), None)?;
     rollback_ack(auth, tuple)
+}
+
+/// Finish what a verified certificate already decided, from the durable mark
+/// alone: a rollback that was interrupted, or a retirement whose VM still has
+/// to stop or whose acknowledgement has to be sent again.
+pub fn finish_decided(
+    store: &mut impl SourceStore,
+    vm: &mut impl VmControl,
+    auth: &impl ProofAuthority,
+) -> Result<Finished, CoreError> {
+    match current(store)? {
+        SourceMark::RollbackVerified(tuple) => {
+            let running = vm.state()? != VmState::Stopped;
+            let ack = if running {
+                resume_verified(store, vm, auth, tuple, true)?
+            } else {
+                release_dead_rollback_verified(store, vm, auth)?
+            };
+            Ok(Finished::RolledBack { running, ack })
+        }
+        SourceMark::Retired(tuple) => Ok(Finished::Retired(retire(vm, auth, tuple))),
+        _ => Err(CoreError::InvalidTransition),
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Finished {
+    /// Without `running` the VM had died meanwhile. Its disk may boot again.
+    RolledBack {
+        running: bool,
+        ack: Certificate,
+    },
+    Retired(Retirement),
 }
 
 /// Acknowledge an abort for an attempt this source holds no mark for: it failed
@@ -273,7 +316,12 @@ pub fn apply_resumed(
         SourceMark::Retired(_) => (),
         _ => return Err(CoreError::InvalidTransition),
     }
-    let stop = vm.stop();
-    let ack = Certificate::sign(auth, &tuple.source_key, CertKind::RetiredAck, tuple);
-    Ok(Retirement { stop, ack })
+    Ok(retire(vm, auth, tuple))
+}
+
+fn retire(vm: &mut impl VmControl, auth: &impl ProofAuthority, tuple: AttemptTuple) -> Retirement {
+    Retirement {
+        stop: vm.stop(),
+        ack: Certificate::sign(auth, &tuple.source_key, CertKind::RetiredAck, tuple),
+    }
 }
