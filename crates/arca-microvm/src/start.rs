@@ -37,8 +37,9 @@ impl Workspace<'_> {
         }
         self.command(WorkspaceCommand::Clean(self.id.into(), self.storage))?;
         let args = format!(
-            "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={}:::255.255.255.255::eth0:off",
-            network.address
+            "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={}:::255.255.255.255::eth0:off {}",
+            network.address,
+            crate::boot::MOVABLE_CLOCK,
         );
         let root = self
             .run(&WorkspaceCommand::BootImported {
@@ -48,13 +49,12 @@ impl Workspace<'_> {
                 mib,
             })?
             .root;
-        let result = arca_mvm_engine::cold_boot(
+        let result = arca_mvm_engine::cold_boot_imported(
             &root,
             vcpu,
             mib,
             &args,
             &arca_mvm_engine::helper::workspace_tap(self.id),
-            None,
         )
         .and_then(|()| {
             if self.inspect()?.running {
@@ -102,7 +102,7 @@ impl Workspace<'_> {
             identity,
             settings,
             |root, identity| {
-                crate::boot::boot(root, self.id, identity)?;
+                crate::boot::boot(root, self.id, identity, self.storage)?;
                 booted()
             },
             guest,

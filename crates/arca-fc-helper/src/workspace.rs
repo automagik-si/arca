@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 
 mod import;
 mod local;
+mod migration;
+mod records;
 pub use serial::capture as capture_console;
 pub(crate) mod serial;
 mod snapshot;
@@ -19,6 +21,30 @@ const NAMESPACE: &str = "arca-workspaces";
 pub enum WorkspaceCommand {
     ReceiveImage,
     ExportDisk(String),
+    /// Finish an attempt whose end this source did not see.
+    HotSettle {
+        id: String,
+        peer: String,
+    },
+    /// Remove the stopped copy that a finished move left on the source.
+    HotFinish(String),
+    /// Say what this host holds of a moved guest and what to do next.
+    HotStatus(String),
+    HotSend {
+        id: String,
+        peer: String,
+        precopy: bool,
+    },
+    HotReceive {
+        id: String,
+        peer: String,
+    },
+    HotPrepare {
+        id: String,
+        peer: String,
+        network: WorkspaceNetwork,
+        rootfs: Option<String>,
+    },
     ListImages,
     ImageSize(String),
     RemoveImage(String),
@@ -162,6 +188,35 @@ impl WorkspaceCommand {
         Ok(match words {
             ["receive-image"] => Self::ReceiveImage,
             ["export-disk", name] => Self::ExportDisk(id(name)?),
+            ["hot-settle", name, peer] if migration::valid_peer(peer) => Self::HotSettle {
+                id: id(name)?,
+                peer: (*peer).into(),
+            },
+            ["hot-finish", name] => Self::HotFinish(id(name)?),
+            ["hot-status", name] => Self::HotStatus(id(name)?),
+            ["hot-send", name, peer, precopy @ ..]
+                if migration::valid_peer(peer) && matches!(precopy, [] | ["no-precopy"]) =>
+            {
+                Self::HotSend {
+                    id: id(name)?,
+                    peer: (*peer).into(),
+                    precopy: precopy.is_empty(),
+                }
+            }
+            ["hot-receive", name, peer] if migration::valid_peer(peer) => Self::HotReceive {
+                id: id(name)?,
+                peer: (*peer).into(),
+            },
+            ["hot-prepare", name, peer, net, rootfs]
+                if migration::valid_peer(peer) && (*rootfs == "-" || file_ok(rootfs).is_ok()) =>
+            {
+                Self::HotPrepare {
+                    id: id(name)?,
+                    peer: (*peer).into(),
+                    network: network(net)?,
+                    rootfs: (*rootfs != "-").then(|| (*rootfs).into()),
+                }
+            }
             ["list-images"] => Self::ListImages,
             ["image-size", image] if raw_image::name_ok(image) => Self::ImageSize((*image).into()),
             ["remove-image", image] if raw_image::name_ok(image) => {
@@ -268,6 +323,29 @@ impl WorkspaceCommand {
         match self {
             Self::ReceiveImage => vec!["receive-image".into()],
             Self::ExportDisk(id) => args("export-disk", id),
+            Self::HotSettle { id, peer } => vec!["hot-settle".into(), id.clone(), peer.clone()],
+            Self::HotFinish(id) => args("hot-finish", id),
+            Self::HotStatus(id) => args("hot-status", id),
+            Self::HotSend { id, peer, precopy } => {
+                let mut words = vec!["hot-send".into(), id.clone(), peer.clone()];
+                if !precopy {
+                    words.push("no-precopy".into());
+                }
+                words
+            }
+            Self::HotReceive { id, peer } => vec!["hot-receive".into(), id.clone(), peer.clone()],
+            Self::HotPrepare {
+                id,
+                peer,
+                network,
+                rootfs,
+            } => vec![
+                "hot-prepare".into(),
+                id.clone(),
+                peer.clone(),
+                json!(network).to_string(),
+                rootfs.as_deref().unwrap_or("-").into(),
+            ],
             Self::ListImages => vec!["list-images".into()],
             Self::ImageSize(image) => args("image-size", image),
             Self::RemoveImage(image) => args("remove-image", image),
@@ -386,23 +464,7 @@ impl WorkspaceCommand {
 }
 
 /// Accept only the literal spelling of a kernel RBD or DRBD device.
-pub fn validate_block_device_path(path: &Path) -> Result<(), String> {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let digits = bytes
-        .strip_prefix(b"/dev/rbd")
-        .or_else(|| bytes.strip_prefix(b"/dev/drbd"));
-    if bytes.len() <= 32
-        && digits.is_some_and(|digits| {
-            !digits.is_empty()
-                && (digits.len() == 1 || digits[0] != b'0')
-                && digits.iter().all(u8::is_ascii_digit)
-        })
-    {
-        Ok(())
-    } else {
-        Err("expected a canonical /dev/rbd<N> or /dev/drbd<N> block device".into())
-    }
-}
+pub use arca_fc_api::validate_block_device_path;
 
 fn device(text: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(text);
@@ -919,8 +981,10 @@ impl DiskOwnership {
         } else {
             lock.lock().map_err(|error| error.to_string())?;
         }
+        let marker = dir.join(id);
+        migration::check_transfer(&marker)?;
         Ok(Self {
-            marker: dir.join(id),
+            marker,
             _lock: FileLock(lock),
         })
     }
@@ -1027,6 +1091,7 @@ fn boot_local(
     mib: Option<u64>,
 ) -> Result<String, String> {
     let ownership = DiskOwnership::lock(settings, id)?;
+    migration::require_bootable(&ownership)?;
     ownership.require_local(id)?;
     let disk = local::Disk::for_boot(settings, id, rootfs.is_none())?
         .ok_or("workspace disk is missing")?;
@@ -1338,6 +1403,7 @@ fn export_disk(
         validate_id(id)?;
         // Boot, Clean and Remove take the same ownership lock before changing the jail or disk.
         let owner = DiskOwnership::lock_with(settings, id, true)?;
+        migration::require_unfenced(&owner)?;
         let name = name(id);
         let group = cgroup(cgroups, &name);
         match fs::symlink_metadata(&group) {
@@ -1404,6 +1470,23 @@ pub fn execute(
         )
         .map(|()| String::new())
         .map_err(|e| e.to_string()),
+        WorkspaceCommand::HotSettle { id, peer } => migration::settle(settings, cgroups, id, peer),
+        WorkspaceCommand::HotFinish(id) => {
+            migration::finish(settings, cgroups, id, Path::new(local::SYS_BLOCK))
+        }
+        WorkspaceCommand::HotStatus(id) => migration::status(settings, cgroups, id),
+        WorkspaceCommand::HotSend { id, peer, precopy } => {
+            migration::send(settings, cgroups, id, peer, *precopy)
+        }
+        WorkspaceCommand::HotReceive { id, peer } => {
+            migration::receive(settings, cgroups, id, peer)
+        }
+        WorkspaceCommand::HotPrepare {
+            id,
+            peer,
+            network,
+            rootfs,
+        } => migration::prepare(settings, cgroups, id, peer, network, rootfs.as_deref()),
         WorkspaceCommand::ListImages => raw_image::list(&settings.store)
             .map(|v| v.to_string())
             .map_err(|e| e.to_string()),
@@ -1417,6 +1500,7 @@ pub fn execute(
         WorkspaceCommand::Console(id) => serial::read(settings, id),
         WorkspaceCommand::AdoptImage { id, image, bytes } => {
             let owner = DiskOwnership::lock(settings, id)?;
+            migration::require_unfenced(&owner)?;
             owner.require_local(id)?;
             local::adopt(settings, id, image, *bytes).map_err(|e| e.to_string())?;
             Ok(String::new())
@@ -1431,6 +1515,7 @@ pub fn execute(
         WorkspaceCommand::Create(id, storage) => {
             let ownership = DiskOwnership::lock(settings, id)?;
             if *storage == WorkspaceStorage::Local {
+                migration::require_unfenced(&ownership)?;
                 ownership.require_local(id)?;
                 local::create(settings, id)?;
                 return Ok(String::new());
@@ -1547,7 +1632,9 @@ pub fn execute(
                 ownership.require_local(id)?;
                 clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
                 if matches!(command, WorkspaceCommand::Remove(..)) {
-                    local::remove(settings, id)?;
+                    migration::remove_local(&ownership, || {
+                        local::remove(settings, id, Path::new(local::SYS_BLOCK))
+                    })?;
                     serial::remove(settings, id)?;
                 } else if let Some(disk) = local::Disk::open(settings, id, None)? {
                     disk.restore()?;

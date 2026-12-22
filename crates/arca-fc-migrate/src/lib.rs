@@ -3,9 +3,13 @@
 
 pub mod cluster_move;
 pub mod delta;
+pub mod handover;
+pub mod host;
+pub mod hot_snapshot;
 pub mod live;
 pub mod lz4;
 pub mod transport;
+pub mod v2_core;
 pub use arca_uffd as uffd;
 
 /// Final acknowledgment status for a target known to be serving.

@@ -18,6 +18,11 @@ path = "src/main.rs"
 test-support = []
 
 [dependencies]
+arca-fc-api.workspace = true
+arca-fc-migrate = { workspace = true, default-features = false }
+tokio = { workspace = true, features = ["io-std", "rt"] }
+ed25519-dalek.workspace = true
+getrandom.workspace = true
 linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["loop_device", "std"] }
 rustix.workspace = true
 serde.workspace = true

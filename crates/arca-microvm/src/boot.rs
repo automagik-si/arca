@@ -15,6 +15,9 @@ use crate::snapshot::{FirecrackerApi, UnixFirecracker, boot_vm};
 /// protection on mounted block devices such as the durable `/dev/vdb` data volume.
 const BOOT_ARGS: &str = "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule root=/dev/vda ro quiet \
     bdev_allow_write_mounted=0 arca.role=workspace";
+/// A guest that can move to another host reads time from KVM's clock, which a move steps over its pause.
+/// With a real host's CPU Linux would choose the CPU's own counter, and that stands still meanwhile.
+pub(crate) const MOVABLE_CLOCK: &str = "clocksource=kvm-clock";
 const VCPU: u32 = 2;
 const MEM_MIB: u64 = 4096;
 
@@ -22,8 +25,13 @@ pub(crate) fn template_boot_args() -> String {
     format!("{BOOT_ARGS} arca.snapshot=template")
 }
 
-pub(crate) fn boot(root: &Path, id: &str, identity: &Identity) -> Result<(), LaunchError> {
-    boot_with(&UnixFirecracker, root, id, identity)
+pub(crate) fn boot(
+    root: &Path,
+    id: &str,
+    identity: &Identity,
+    storage: helper::WorkspaceStorage,
+) -> Result<(), LaunchError> {
+    boot_with(&UnixFirecracker, root, id, identity, storage)
 }
 
 pub(crate) fn boot_with(
@@ -31,9 +39,22 @@ pub(crate) fn boot_with(
     root: &Path,
     id: &str,
     identity: &Identity,
+    storage: helper::WorkspaceStorage,
 ) -> Result<(), LaunchError> {
-    let args = format!("{BOOT_ARGS} systemd.machine_id={}", identity.machine_id);
-    boot_vm(vm, root, VCPU, MEM_MIB, &args, &helper::workspace_tap(id))
+    let movable = storage == helper::WorkspaceStorage::Local;
+    let mut args = format!("{BOOT_ARGS} systemd.machine_id={}", identity.machine_id);
+    if movable {
+        args = format!("{args} {MOVABLE_CLOCK}");
+    }
+    boot_vm(
+        vm,
+        root,
+        VCPU,
+        MEM_MIB,
+        &args,
+        &helper::workspace_tap(id),
+        movable,
+    )
 }
 
 pub(crate) fn boot_template(
@@ -43,7 +64,7 @@ pub(crate) fn boot_template(
     mem_mib: u64,
     tap: &str,
 ) -> Result<(), LaunchError> {
-    boot_vm(vm, root, vcpu, mem_mib, &template_boot_args(), tap)
+    boot_vm(vm, root, vcpu, mem_mib, &template_boot_args(), tap, false)
 }
 
 #[cfg(test)]
@@ -110,7 +131,15 @@ mod tests {
     fn cold_boot_passes_bdev_allow_write_mounted_zero() {
         let vm = RecordingFirecracker::default();
         let identity = test_identity();
-        boot_with(&vm, Path::new("/jail/root"), "ws-1", &identity).unwrap();
+        boot_with(
+            &vm,
+            Path::new("/jail/root"),
+            "ws-1",
+            &identity,
+            helper::WorkspaceStorage::Local,
+        )
+        .unwrap();
+        assert_eq!(vm.calls.lock().unwrap()[0].2["track_dirty_pages"], true);
 
         let args = vm.boot_args();
         let words: Vec<&str> = args.split_whitespace().collect();
@@ -124,6 +153,8 @@ mod tests {
             "{args}"
         );
         assert!(!words.contains(&"arca.snapshot=template"), "{args}");
+        // On a real host the guest would pick the CPU's counter, which stands still while a move pauses it.
+        assert!(words.contains(&"clocksource=kvm-clock"), "{args}");
     }
 
     #[test]

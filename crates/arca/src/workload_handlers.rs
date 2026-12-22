@@ -9007,7 +9007,8 @@ mod tests {
         let request = |path: &str| calls.iter().find(|c| c.path == path).unwrap().body.clone();
         assert_eq!(
             request("/machine-config"),
-            json!({"vcpu_count":3,"mem_size_mib":1536,"smt":false})
+            // Without the tracking a running guest could not move to another host.
+            json!({"vcpu_count":3,"mem_size_mib":1536,"smt":false,"track_dirty_pages":true})
         );
         assert_eq!(request("/drives/rootfs")["is_read_only"], false);
         assert_eq!(request("/drives/rootfs")["cache_type"], "Writeback");
@@ -9016,7 +9017,7 @@ mod tests {
         assert_eq!(
             request("/boot-source")["boot_args"],
             format!(
-                "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={address}:::255.255.255.255::eth0:off"
+                "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={address}:::255.255.255.255::eth0:off clocksource=kvm-clock"
             )
         );
         let entry = service::entry_id(Some(TENANT_A), "linux");

@@ -1,6 +1,6 @@
 //! Firecracker's API over its Unix socket, and the guest agent through the vsock socket: one connection per call.
 
-use std::io::{self, BufRead as _, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -11,8 +11,7 @@ use serde_json::Value;
 
 use crate::LaunchError;
 
-/// How long one API or agent call may take.
-pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub use arca_fc_api::CALL_TIMEOUT;
 
 fn connect(socket: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
     let stream = UnixStream::connect(socket)?;
@@ -21,24 +20,10 @@ fn connect(socket: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
     Ok(stream)
 }
 
-/// Waits until something accepts on `socket`, up to `wait`.
 pub fn wait_socket(socket: &Path, wait: Duration) -> Result<(), LaunchError> {
-    let until = Instant::now() + wait;
-    loop {
-        match UnixStream::connect(socket) {
-            Ok(_) => return Ok(()),
-            Err(error) if Instant::now() >= until => {
-                return Err(LaunchError(format!(
-                    "Firecracker's socket {} did not open: {error}",
-                    socket.display()
-                )));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(1)),
-        }
-    }
+    arca_fc_api::wait_socket(socket, wait).map_err(|error| LaunchError(error.0))
 }
 
-/// One API request; `Ok` for a 2xx answer, with its body.
 pub fn call(
     socket: &Path,
     method: &str,
@@ -48,7 +33,6 @@ pub fn call(
     call_waiting(socket, method, path, body, CALL_TIMEOUT)
 }
 
-/// [`call`], waiting up to `timeout` for the answer: a full snapshot writes the class's whole memory first.
 pub fn call_waiting(
     socket: &Path,
     method: &str,
@@ -56,52 +40,8 @@ pub fn call_waiting(
     body: Option<&Value>,
     timeout: Duration,
 ) -> Result<String, LaunchError> {
-    let failed =
-        |error: std::io::Error| LaunchError(format!("Firecracker {method} {path}: {error}"));
-    let mut stream = connect(socket, timeout).map_err(failed)?;
-    let body = body.map(Value::to_string).unwrap_or_default();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(request.as_bytes()).map_err(failed)?;
-    let mut reader = BufReader::new(stream);
-    let mut status = String::new();
-    reader.read_line(&mut status).map_err(failed)?;
-    let code: u16 = status
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| {
-            LaunchError(format!(
-                "Firecracker {method} {path}: no status in {status:?}"
-            ))
-        })?;
-    let mut length = 0usize;
-    loop {
-        let mut header = String::new();
-        reader.read_line(&mut header).map_err(failed)?;
-        let header = header.trim_end();
-        if header.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = header.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse().unwrap_or(0);
-        }
-    }
-    let mut answer = vec![0u8; length.min(1 << 20)];
-    reader.read_exact(&mut answer).map_err(failed)?;
-    let answer = String::from_utf8_lossy(&answer).into_owned();
-    if (200..300).contains(&code) {
-        Ok(answer)
-    } else {
-        Err(LaunchError(format!(
-            "Firecracker {method} {path} answered {code}: {answer}"
-        )))
-    }
+    arca_fc_api::call_waiting(socket, method, path, body, timeout)
+        .map_err(|error| LaunchError(error.0))
 }
 
 /// Whether Firecracker still answers on its API socket.

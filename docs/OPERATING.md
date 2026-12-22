@@ -10306,6 +10306,94 @@ stopped using the files. Preserve them while ownership or post-copy completion
 is uncertain. Once recovery is settled, remove only those files from the
 source jail root and verify that the paths are clear before retrying.
 
+### Move a running workspace between two linked hosts
+
+`arca fc-migrate` moves a running workspace or imported machine whose disk is a
+local file. The guest keeps its memory, its processes, its address and its open
+files. It pauses twice: once for the first memory copy and once for the switch.
+Both hosts need this release's `arca` and `arca-fc-helper`, and a paired Link.
+
+1. On the target, approve this one arrival, with the network the guest has:
+   `arca fc-migrate prepare <source-peer> <workspace-id> --network <json>`.
+   Add `--rootfs <image>` for a workspace that runs on a shared root image.
+2. On the source, run `arca fc-migrate send <target-peer> <workspace-id>`.
+3. Check the guest on the target. Then, on the source,
+   `arca fc-migrate finish <workspace-id>` deletes the old copy of the disk.
+
+`arca fc-migrate status <workspace-id>` works on both hosts at any time and
+changes nothing. It says whether the guest runs here, and what to do next.
+
+Nobody but an operator with a shell on both hosts can start a move. The command
+does not move routes, records or approvals: the target's Arca does not list
+the guest yet, so do not use it for a guest that Arca must keep managing.
+
+**What cannot move while it runs.** The source refuses each of these, with the
+reason, before it asks the target or pauses anything:
+
+| Guest | Why |
+|---|---|
+| Workspace on Ceph RBD or DRBD | Its disk is a network block device, and this copies local files only |
+| App from a container image | It lives in a pool with its own disks, address range and lifecycle, which the move does not know |
+| Runner job, CX session | They are short-lived. Start a new one on the other host |
+| Service or machine with a GPU of its host | What is on the card is in no snapshot |
+
+Stop such a service and create it on the other host.
+
+**What the two hosts must share.** The target refuses before the guest is
+paused, and says why, when:
+
+- it did not approve this workspace, source and address;
+- the Firecracker version, the kernel series or the CPU model differ, or its
+  CPU lacks a feature that the source has. A paused program may be in the middle
+  of an instruction that the other CPU does not have;
+- its CPU's counter (TSC) runs at another speed and the CPU cannot adapt. The
+  guest reads time from that counter, so its clock would run too fast or too slow;
+- the two clocks differ by more than 30 seconds. Each step of the handover ends at
+  a set time, and both hosts have to agree when that is;
+- it lacks the memory or the disk space, or already uses the guest's address;
+- the source's key is not the one it saw first from that peer.
+
+When both hosts keep time with the CPU's counter (`current_clocksource` is
+`tsc`, as on a real server), the guest's clock is stepped over the pause.
+Otherwise it stays behind by the pause until the guest's own time service corrects
+it, and so does the clock of a guest that an older release started. A small
+difference between the two hosts' clocks goes into the guest's clock too, so let
+both hosts run a time service.
+
+Open vsock connections end at the switch, so an exec session has to reconnect. A
+guest that an older release started pauses for longer, because none of its memory
+can be copied early. Restart it once to shorten that and to give it a clock that
+follows the move.
+
+**After a cut.** Run `arca fc-migrate status <workspace-id>` on both hosts and do
+what it says. At most one of them says that it may start the guest.
+
+- The source stops the guest for good only once the target has signed that the
+  guest runs there. Before the source has authorized the target, a failed move
+  resumes the guest on the source by itself.
+- `settle` in the status means `arca fc-migrate settle <target-peer> <workspace-id>`
+  on the source. It is safe to repeat. It asks the target for its signed record
+  and then either retires the source's copy or resumes the guest. When the
+  records on the source already decide it, such as after a source that was killed during the
+  copy, it does not need the target.
+- After the authorization, a source without a signed answer keeps its guest
+  paused, because the target may be running it. If the target is down, bring it back
+  first. No command resumes the source on an operator's word. If
+  the target is lost for good in that moment, the guest stays paused and its disk stays
+  intact on the source, and no command recovers it yet.
+- `start` on the target means that the guest belongs there and died with its
+  host. It starts from its disk, which holds every confirmed write. No `arca`
+  command does that yet. It takes the target's helper and the Firecracker API.
+- While a move is open, the source's disk cannot be booted, exported or
+  removed.
+
+The helper keeps its records in `arca-workspace-disks`, in the folder of the jails:
+`<id>.moved` on the source, and `moves/` and `<id>.arriving` on the target.
+`moves/key` signs this host's answers and `moves/peer-*` holds the keys of its
+peers. Never delete or copy these files: they are what stops a guest from running
+twice. The key of a peer is trusted at first use, and it travels through the
+unprivileged `arca`.
+
 For a cross-cluster `cluster_move`, use the same framed transfer over a trusted
 storage TCP link or the paired `arca-link` Iroh QUIC protocol
 `arca/fc-migrate/1`. Bind the receiving handler to the expected source peer and

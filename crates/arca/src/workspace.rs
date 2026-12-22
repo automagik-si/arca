@@ -255,20 +255,37 @@ pub(crate) fn set_intended_running(
 
 /// Take this workspace's lock without waiting under the node's write gate.
 pub(crate) fn start_lock(node: &NodeConfig, config: &ServiceConfig) -> Result<File, CallError> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let dir = state_dir(node, config);
     fs::create_dir_all(&dir).map_err(refused)?;
+    match config.id.as_deref() {
+        Some(id) if arca_mvm_engine::helper::workspace::validate_id(id).is_ok() => {
+            lock_lifecycle(&node.state_dir, id)
+        }
+        _ => lock_path(&dir, "start.lock"),
+    }
+}
+
+/// The CLI and receiving Link handler only have the workspace ID.
+pub(crate) fn lock_lifecycle(state: &std::path::Path, id: &str) -> Result<File, CallError> {
+    arca_mvm_engine::helper::workspace::validate_id(id).map_err(refused)?;
+    let dir = state.join("workspace-microvms").join(".lifecycle");
+    fs::create_dir_all(&dir).map_err(refused)?;
+    lock_path(&dir, id)
+}
+
+fn lock_path(dir: &std::path::Path, name: &str) -> Result<File, CallError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(dir.join("start.lock"))
+        .open(dir.join(name))
         .map_err(refused)?;
     file.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => {
-            refused("the workspace is still starting; retry after it finishes")
+            refused("the workspace is still starting, stopping or moving; retry after it finishes")
         }
         TryLockError::Error(error) => refused(error),
     })?;
