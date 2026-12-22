@@ -513,6 +513,36 @@ fn keep_moves_a_snapshot_into_the_store_read_only_and_owned_like_it() {
             assert_eq!(fs::metadata(&kept).expect("kept").uid(), owner, "{file}");
             assert!(!jail.join("root").join(file).exists());
         }
+        let record = class.join("snapshot.json");
+        assert_eq!(mode(&record), 0o444);
+        let sizes: serde_json::Map<String, serde_json::Value> =
+            ["rootfs.ext4", "snap.state", "snap.mem"]
+                .iter()
+                .map(|file| {
+                    let bytes = format!("{file} of {name}").len();
+                    ((*file).to_string(), bytes.into())
+                })
+                .collect();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&record).expect("record"))
+                .expect("json"),
+            serde_json::json!({ "key": KEY, "files": sizes })
+        );
+        let mut held: Vec<String> = fs::read_dir(&class)
+            .expect("class")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
+            .collect();
+        held.sort();
+        assert_eq!(
+            held,
+            ["rootfs.ext4", "snap.mem", "snap.state", "snapshot.json"]
+        );
     }
     // A pool path that is a file or a dangling link fails the keep, naming it, and is left as it is.
     fs::write(lab.store().join("file"), "not a pool").expect("file");
@@ -633,10 +663,59 @@ fn key_answers_the_key_and_whether_the_store_has_it() {
     assert_eq!(answer["present"], false);
     let class = lab.store().join("acme").join(&key);
     fs::create_dir_all(&class).expect("class");
+    let memory = class.join("snap.mem");
+    let resize = |path: &Path, bytes: u64| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("file")
+            .set_len(bytes)
+            .expect("size");
+    };
     for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
         fs::write(class.join(file), file).expect("file");
     }
+    // A class of 4096 MiB: the memory file is that large, all of it a hole here.
+    resize(&memory, 4096 << 20);
+    assert_eq!(
+        ask(BOOT)["present"],
+        false,
+        "files nothing recorded: an older helper's, or a keep cut short"
+    );
+    arca_fc_helper::seal_class_snapshot(&class, &key).expect("sealed");
     assert_eq!(ask(BOOT)["present"], true);
+    // Any file of another size than recorded.
+    for file in ["rootfs.ext4", "snap.state", "snap.mem"] {
+        let path = class.join(file);
+        let whole = fs::metadata(&path).expect("file").len();
+        for bytes in [whole - 1, whole + 1, 0] {
+            resize(&path, bytes);
+            assert_eq!(ask(BOOT)["present"], false, "{file} of {bytes} bytes");
+        }
+        resize(&path, whole);
+        assert_eq!(ask(BOOT)["present"], true, "{file} whole again");
+    }
+    // A memory file recorded as it is, but not of the class's size.
+    resize(&memory, 2048 << 20);
+    fs::remove_file(class.join("snapshot.json")).expect("record");
+    arca_fc_helper::seal_class_snapshot(&class, &key).expect("sealed");
+    assert_eq!(ask(BOOT)["present"], false, "half the class's memory");
+    resize(&memory, 4096 << 20);
+    // The record of another snapshot, and one that is damaged.
+    fs::remove_file(class.join("snapshot.json")).expect("record");
+    arca_fc_helper::seal_class_snapshot(&class, KEY).expect("sealed");
+    assert_eq!(ask(BOOT)["present"], false, "another key's record");
+    fs::remove_file(class.join("snapshot.json")).expect("record");
+    fs::write(class.join("snapshot.json"), "{").expect("record");
+    assert_eq!(ask(BOOT)["present"], false, "a damaged record");
+    fs::remove_file(class.join("snapshot.json")).expect("record");
+    arca_fc_helper::seal_class_snapshot(&class, &key).expect("sealed");
+    assert_eq!(ask(BOOT)["present"], true);
+    // A file replaced by a link to one of the same size.
+    let state = class.join("snap.state");
+    fs::rename(&state, class.join("moved")).expect("moved");
+    std::os::unix::fs::symlink("moved", &state).expect("link");
+    assert_eq!(ask(BOOT)["present"], false, "a link");
     assert_ne!(
         ask("0000000000000000")["key"],
         key.as_str(),

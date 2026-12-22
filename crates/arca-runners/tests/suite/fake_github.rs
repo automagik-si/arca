@@ -61,29 +61,46 @@ async fn rig_timed(
     setup: impl FnOnce(&FakeGitHub, &FakeLauncher),
 ) -> Rig {
     let github = FakeGitHub::start(TOKEN).await.expect("fake GitHub");
-    let launcher = Arc::new(FakeLauncher::new(github.clone()));
-    setup(&github, &launcher);
-    let http = Http::new().expect("http");
-    let access = Arc::new(
-        RegistrationAccess::new(
-            http.clone(),
-            github.api_url(),
-            config
-                .url
-                .as_deref()
-                .expect("a pool with a token has its url"),
-            Secret::new(TOKEN),
-        )
-        .expect("access"),
-    );
-    let client = Arc::new(ScaleSetClient::new(http, access, &config.binding));
-    let signin = SignInBoard::new();
-    let dir = std::env::temp_dir().join(format!(
+    start(github, scratch(), config, timing, setup)
+}
+
+fn scratch() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
         "arca-runners-test-{}-{}-{}",
         std::process::id(),
         arca_runners::time::now_ms(),
         SCRATCH.fetch_add(1, Ordering::Relaxed)
-    ));
+    ))
+}
+
+/// The client a pool of `config` calls GitHub with.
+fn client(github: &FakeGitHub, config: &PoolConfig) -> ScaleSetClient<RegistrationAccess> {
+    let http = Http::new().expect("http");
+    let access = RegistrationAccess::new(
+        http.clone(),
+        github.api_url(),
+        config
+            .url
+            .as_deref()
+            .expect("a pool with a token has its url"),
+        Secret::new(TOKEN),
+    )
+    .expect("access");
+    ScaleSetClient::new(http, Arc::new(access), &config.binding)
+}
+
+/// A pool on `github` that keeps its records in `dir`. Needs a tokio runtime, which holds everything it runs.
+fn start(
+    github: FakeGitHub,
+    dir: std::path::PathBuf,
+    config: PoolConfig,
+    timing: Timing,
+    setup: impl FnOnce(&FakeGitHub, &FakeLauncher),
+) -> Rig {
+    let launcher = Arc::new(FakeLauncher::new(github.clone()));
+    setup(&github, &launcher);
+    let client = Arc::new(client(&github, &config));
+    let signin = SignInBoard::new();
     let recorder = Recorder::open(dir.clone(), 7).expect("recorder");
     let pool = Pool::with_timing(
         config,
@@ -114,6 +131,11 @@ impl Rig {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 
+    /// Each open session on record: its scale set's folder and the file as text.
+    fn saved_sessions(&self) -> Vec<(String, String)> {
+        saved_sessions(&self.dir)
+    }
+
     fn jobs_file(&self) -> Vec<serde_json::Value> {
         std::fs::read_to_string(self.dir.join("jobs.jsonl"))
             .unwrap_or_default()
@@ -121,6 +143,37 @@ impl Rig {
             .map(|line| serde_json::from_str(line).expect("a job line"))
             .collect()
     }
+}
+
+fn saved_sessions(dir: &std::path::Path) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = std::fs::read_dir(dir.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|set| {
+            let text = std::fs::read_to_string(set.path().join("session.json")).ok()?;
+            Some((set.file_name().to_string_lossy().into_owned(), text))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// How the calls that open a session on any scale set were answered, in order.
+fn session_opens(github: &FakeGitHub) -> Vec<u16> {
+    github
+        .calls()
+        .iter()
+        .filter(|call| call.method == "POST" && call.path.ends_with("/sessions"))
+        .map(|call| call.status)
+        .collect()
+}
+
+/// A pool of one class.
+fn one_class() -> PoolConfig {
+    let mut config = config(0, 4, 32);
+    config.classes.truncate(1);
+    config
 }
 
 async fn until(what: &str, limit: Duration, mut check: impl FnMut() -> bool) {
@@ -469,6 +522,272 @@ async fn stopping_closes_the_sessions_and_removes_idle_machines() {
     assert!(launcher.live().is_empty());
     // The idle runner never took a job, so it is removed from GitHub.
     assert_eq!(github.removed_runners().len(), 1);
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_session_is_on_record_without_its_token_until_it_is_closed() {
+    let rig = rig(config(0, 4, 32), |_, _| {}).await;
+    until("both sessions on record", Duration::from_secs(10), || {
+        rig.saved_sessions().len() == 2
+    })
+    .await;
+    let open = rig.github.session_id(LABEL).expect("an open session");
+    let saved: Vec<serde_json::Value> = rig
+        .saved_sessions()
+        .iter()
+        .map(|(_, text)| serde_json::from_str(text).expect("json"))
+        .collect();
+    let ours = saved
+        .iter()
+        .find(|saved| saved["sessionId"] == open.as_str())
+        .expect("the open session is on record");
+    assert_eq!(
+        ours.as_object().expect("object").keys().collect::<Vec<_>>(),
+        ["scaleSetId", "sessionId"],
+        "the ids and nothing else"
+    );
+    let (github, dir) = (rig.github.clone(), rig.dir.clone());
+    let _ = rig.stop.send(true);
+    tokio::time::timeout(Duration::from_secs(10), rig.task)
+        .await
+        .expect("stopped in time")
+        .expect("no panic");
+    assert!(!github.session_open(LABEL));
+    assert!(!github.session_open("acme-2vcpu-ubuntu-2404"));
+    assert!(saved_sessions(&dir).is_empty(), "closed and forgotten");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_refresh_closes_the_session() {
+    let rig = rig(one_class(), |_, _| {}).await;
+    until("the session", Duration::from_secs(10), || {
+        rig.github.session_open(LABEL)
+    })
+    .await;
+    let first = rig.github.session_id(LABEL).expect("open");
+    // The poll's token expires, and GitHub fails the refresh.
+    rig.github.fail_calls("PATCH", "/sessions/", Some(500), 1);
+    rig.github.expire_queue_tokens();
+    // At once, not by the next try, which comes four seconds later.
+    until("the session closed", Duration::from_secs(2), || {
+        !rig.github.session_open(LABEL)
+    })
+    .await;
+    until("another session", Duration::from_secs(20), || {
+        rig.github.session_id(LABEL).is_some_and(|now| now != first)
+    })
+    .await;
+    assert_eq!(
+        session_opens(&rig.github),
+        [200, 200],
+        "the listener never met its own old session"
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_after_a_refresh_closes_the_session() {
+    // Each call that is made again after a refresh fails for good the second time.
+    for (method, path) in [("POST", "/acquirejobs"), ("DELETE", "/queue/")] {
+        let rig = rig(one_class(), |github, _| {
+            github.fail_calls(method, path, Some(401), 1);
+            github.fail_calls(method, path, Some(500), 1);
+        })
+        .await;
+        until("the session", Duration::from_secs(10), || {
+            rig.github.session_open(LABEL)
+        })
+        .await;
+        let first = rig.github.session_id(LABEL).expect("open");
+        rig.github.queue_job(job("after", &[LABEL], 0.1));
+        until("the session closed", Duration::from_secs(2), || {
+            !rig.github.session_open(LABEL)
+        })
+        .await;
+        until("another session", Duration::from_secs(20), || {
+            rig.github.session_id(LABEL).is_some_and(|now| now != first)
+        })
+        .await;
+        assert!(
+            rig.github
+                .calls()
+                .iter()
+                .any(|call| call.method == "PATCH" && call.path.contains("/sessions/")),
+            "{path}: the token was refreshed"
+        );
+        assert_eq!(session_opens(&rig.github), [200, 200], "{path}");
+        rig.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_after_a_crash_closes_the_old_session_before_it_opens_one() {
+    let github = FakeGitHub::start(TOKEN).await.expect("fake GitHub");
+    let dir = scratch();
+    // The first run ends as a killed process does: nothing of it runs on, and nothing is closed.
+    let crashed = tokio::runtime::Runtime::new().expect("runtime");
+    {
+        let (github, dir) = (github.clone(), dir.clone());
+        crashed.spawn(async move {
+            let _rig = start(github, dir, one_class(), Timing::default(), |_, _| {});
+            std::future::pending::<()>().await;
+        });
+    }
+    until("the session on record", Duration::from_secs(10), || {
+        saved_sessions(&dir).len() == 1
+    })
+    .await;
+    crashed.shutdown_background();
+    let left = github.session_id(LABEL).expect("the crash left it open");
+
+    let rig = start(
+        github.clone(),
+        dir,
+        one_class(),
+        Timing::default(),
+        |_, _| {},
+    );
+    until("a new session", Duration::from_secs(10), || {
+        github.session_id(LABEL).is_some_and(|now| now != left)
+    })
+    .await;
+    assert_eq!(session_opens(&github), [200, 200], "no 409 on the way");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorded_session_github_ended_already_does_not_hold_the_start_up() {
+    let github = FakeGitHub::start(TOKEN).await.expect("fake GitHub");
+    let config = one_class();
+    let set = client(&github, &config)
+        .create_scale_set(3, LABEL, &config.classes[0].labels)
+        .await
+        .expect("a scale set");
+    let dir = scratch();
+    Recorder::open(dir.clone(), 7)
+        .expect("recorder")
+        .save_session(&arca_runners::record::SavedSession {
+            scale_set_id: set.id,
+            session_id: "gone".to_string(),
+        })
+        .expect("save");
+    github.fail_calls("DELETE", "/sessions/gone", Some(404), 1);
+    let rig = start(github.clone(), dir, config, Timing::default(), |_, _| {});
+    until("the new session on record", Duration::from_secs(10), || {
+        rig.saved_sessions()
+            .iter()
+            .any(|(_, text)| !text.contains("gone"))
+    })
+    .await;
+    assert_eq!(session_opens(&github), [200]);
+    assert!(
+        github
+            .calls()
+            .iter()
+            .any(|call| call.path.ends_with("/sessions/gone") && call.status == 404)
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_another_node_holds_is_tried_again_after_each_pause() {
+    let github = FakeGitHub::start(TOKEN).await.expect("fake GitHub");
+    let config = one_class();
+    let other = client(&github, &config);
+    let set = other
+        .create_scale_set(3, LABEL, &config.classes[0].labels)
+        .await
+        .expect("a scale set");
+    let held = other
+        .create_session(set.id, "node-b")
+        .await
+        .expect("a session");
+    let timing = Timing {
+        conflict: [10, 20, 30, 40, 50].map(Duration::from_millis),
+        ..Timing::default()
+    };
+    let rig = start(github.clone(), scratch(), config, timing, |_, _| {});
+    // More refusals than there are pauses: the last pause is used again.
+    until("seven refusals", Duration::from_secs(10), || {
+        session_opens(&github)
+            .iter()
+            .filter(|&&status| status == 409)
+            .count()
+            >= 7
+    })
+    .await;
+    assert_eq!(
+        github.session_id(LABEL),
+        Some(held.session_id.clone()),
+        "another node's session is never closed"
+    );
+    other
+        .delete_session(set.id, &held.session_id)
+        .await
+        .expect("closed");
+    until("our session", Duration::from_secs(10), || {
+        github.session_open(LABEL)
+    })
+    .await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_does_not_wait_for_a_github_that_never_answers() {
+    let timing = Timing {
+        close: Duration::from_millis(200),
+        ..Timing::default()
+    };
+    let rig = rig_timed(one_class(), timing, |github, _| {
+        github.fail_calls("DELETE", "/sessions/", None, usize::MAX);
+    })
+    .await;
+    until("the session on record", Duration::from_secs(10), || {
+        rig.saved_sessions().len() == 1
+    })
+    .await;
+    let stopping = Instant::now();
+    let _ = rig.stop.send(true);
+    tokio::time::timeout(Duration::from_secs(10), rig.task)
+        .await
+        .expect("stopped in time")
+        .expect("no panic");
+    assert!(
+        stopping.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        stopping.elapsed()
+    );
+    assert_eq!(
+        saved_sessions(&rig.dir).len(),
+        1,
+        "still on record: the next start closes it"
+    );
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_while_a_session_opens_waits_a_little_and_no_longer() {
+    let rig = rig(one_class(), |github, _| {
+        github.fail_calls("POST", "/sessions", None, 1);
+    })
+    .await;
+    until("the scale set", Duration::from_secs(10), || {
+        !rig.github.scale_sets().is_empty()
+    })
+    .await;
+    // The call that opens the session follows at once, and is never answered.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stopping = Instant::now();
+    let _ = rig.stop.send(true);
+    tokio::time::timeout(Duration::from_secs(10), rig.task)
+        .await
+        .expect("stopped in time")
+        .expect("no panic");
+    let took = stopping.elapsed();
+    assert!(took > Duration::from_secs(3), "it was given time: {took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
     let _ = std::fs::remove_dir_all(&rig.dir);
 }
 

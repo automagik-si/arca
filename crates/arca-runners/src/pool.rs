@@ -45,6 +45,18 @@ pub const WATCH_RETRY: Duration = Duration::from_secs(5);
 pub const RETIRE_RETRY: Duration = Duration::from_secs(30);
 /// The longest pause before a class tries again after failures.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// The pauses after GitHub answers 409 to a session, one per answer in a row, then the last again: another session is
+/// open on the scale set (another node's, or one an earlier run left and could not close, which GitHub ends by itself
+/// after some minutes).
+pub const CONFLICT_PAUSES: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+];
+/// How long closing a session may take.
+pub const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// The pool's clocks. The defaults are the constants above; tests shorten them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +71,10 @@ pub struct Timing {
     /// The first pause after a failure; it doubles up to `backoff_max`.
     pub backoff_base: Duration,
     pub backoff_max: Duration,
+    /// The pauses after a session is refused because another is open.
+    pub conflict: [Duration; 5],
+    /// How long closing a session may take.
+    pub close: Duration,
 }
 
 impl Default for Timing {
@@ -73,6 +89,8 @@ impl Default for Timing {
             watch_retry: WATCH_RETRY,
             backoff_base: Duration::from_secs(5),
             backoff_max: BACKOFF_MAX,
+            conflict: CONFLICT_PAUSES,
+            close: CLOSE_WAIT,
         }
     }
 }
@@ -82,6 +100,11 @@ impl Timing {
     fn backoff(&self, failures: u32) -> Duration {
         self.backoff_max
             .min(self.backoff_base.saturating_mul(1 << failures.min(10)))
+    }
+
+    /// The pause after the `conflicts`th 409 in a row, counted from 1.
+    pub(crate) fn conflict_pause(&self, conflicts: usize) -> Duration {
+        self.conflict[conflicts.clamp(1, self.conflict.len()) - 1]
     }
 }
 
@@ -235,8 +258,23 @@ impl<A: Access, L: Launcher> Pool<A, L> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn say(&self, text: &str) {
+    pub(crate) fn say(&self, text: &str) {
         eprintln!("arca: runners: pool {}: {text}", self.config.name);
+    }
+
+    pub(crate) fn timing(&self) -> &Timing {
+        &self.timing
+    }
+
+    /// Runs one change of the pool's records on a blocking thread: a sync to a busy disk can take seconds.
+    pub(crate) async fn record<T: Send + 'static>(
+        self: &Arc<Self>,
+        change: impl FnOnce(&Recorder) -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        let pool = Arc::clone(self);
+        tokio::task::spawn_blocking(move || change(&pool.recorder))
+            .await
+            .unwrap_or_else(|error| Err(std::io::Error::other(error)))
     }
 
     /// Runs the pool until `stop` turns true: removes what an earlier run left, starts one listener per class, sweeps
@@ -972,8 +1010,17 @@ async fn blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::connect_seconds;
+    use super::{Timing, connect_seconds};
     use crate::time::parse_rfc3339;
+
+    #[test]
+    fn a_refused_session_is_tried_again_soon_then_less_often() {
+        let timing = Timing::default();
+        let pauses: Vec<u64> = (1..=7)
+            .map(|conflicts| timing.conflict_pause(conflicts).as_secs())
+            .collect();
+        assert_eq!(pauses, [2, 5, 10, 20, 30, 30, 30]);
+    }
 
     #[test]
     fn connect_seconds_measures_from_runner_start_to_assignment() {

@@ -120,6 +120,10 @@ pub const ROOT_DISK: &str = "rootfs.ext4";
 pub const KERNEL: &str = "vmlinux";
 pub const SNAPSHOT_STATE: &str = "snap.state";
 pub const SNAPSHOT_MEMORY: &str = "snap.mem";
+/// Beside a class's snapshot files in the store: its key and each file's size ([`class_snapshot_present`]).
+pub const SNAPSHOT_MANIFEST: &str = "snapshot.json";
+/// The files a class's snapshot is made of.
+pub const SNAPSHOT_FILES: [&str; 3] = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY];
 
 /// Inside a jail: Firecracker's log, a FIFO whose pipe holds at most 64 KiB and drops what does not fit (Firecracker
 /// writes it without blocking), so a guest that makes Firecracker log without end fills nothing.
@@ -1319,6 +1323,16 @@ pub fn jail_uid(settings: &Settings, users: u32, slot: u32) -> u32 {
 /// gives the copy `mode` once it is complete. `true` when it was a reflink. Until then it is 0600, its owner's alone,
 /// so no one opens it partly filled or with more than its final mode; a copy that fails is removed.
 pub fn clone_file(from: &Path, to: &Path, mode: u32) -> Result<bool, String> {
+    copy_file(from, to, mode, true)
+}
+
+/// As [`clone_file`], but only as a reflink: where the file system makes none this fails and copies nothing. A job's
+/// root file can be 100 GiB, and a full copy of it for every job would fill the disk and stall the host.
+pub fn reflink_file(from: &Path, to: &Path, mode: u32) -> Result<(), String> {
+    copy_file(from, to, mode, false).map(|_| ())
+}
+
+fn copy_file(from: &Path, to: &Path, mode: u32, in_full: bool) -> Result<bool, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let source = fs::File::open(from).map_err(|error| format!("{}: {error}", from.display()))?;
     let target = fs::OpenOptions::new()
@@ -1327,12 +1341,17 @@ pub fn clone_file(from: &Path, to: &Path, mode: u32) -> Result<bool, String> {
         .mode(0o600)
         .open(to)
         .map_err(|error| format!("{}: {error}", to.display()))?;
-    let reflink = rustix::fs::ioctl_ficlone(&target, &source).is_ok();
+    let cloned = rustix::fs::ioctl_ficlone(&target, &source);
+    let reflink = cloned.is_ok();
     // In full, into the same file, when it was no reflink; then the mode, whatever the umask and never the source's.
-    let filled = if reflink {
-        Ok(0)
-    } else {
-        std::io::copy(&mut &source, &mut &target)
+    let filled = match cloned {
+        Ok(()) => Ok(0),
+        Err(_) if in_full => std::io::copy(&mut &source, &mut &target),
+        Err(error) => Err(io::Error::other(format!(
+            "no copy-on-write copy of {} could be made ({error}), and it is not copied in full: the jails and the \
+             snapshot store must be on one file system with reflinks (XFS or btrfs)",
+            from.display()
+        ))),
     }
     .and_then(|_| target.set_permissions(fs::Permissions::from_mode(mode)));
     if let Err(error) = filled {
@@ -1350,6 +1369,43 @@ fn link_or_clone(from: &Path, to: &Path) -> Result<(), String> {
         return Ok(());
     }
     clone_file(from, to, 0o644).map(|_| ())
+}
+
+/// Gives a jail a class's snapshot files: its own copy-on-write copy of the root file, and the state and memory files,
+/// which every job of the class shares. Nothing is ever copied in full.
+fn install_snapshot(class: &Path, root: &Path) -> Result<(), String> {
+    reflink_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK), 0o600)?;
+    for file in [SNAPSHOT_STATE, SNAPSHOT_MEMORY] {
+        let (from, to) = (class.join(file), root.join(file));
+        if fs::hard_link(&from, &to).is_err() {
+            reflink_file(&from, &to, 0o644)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless files in `folder` can be reflinked, tried on a small file: a class whose jobs could not be restored
+/// is refused before its root file is copied and its memory written.
+fn check_reflinks(folder: &Path) -> Result<(), String> {
+    let (probe, copy) = (folder.join("reflink"), folder.join("reflink.copy"));
+    let checked = fs::write(&probe, [1; 4096])
+        .map_err(|error| format!("{}: {error}", probe.display()))
+        .and_then(|()| reflink_file(&probe, &copy, 0o600));
+    for made in [&copy, &probe] {
+        match fs::remove_file(made) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(format!("{}: {error}", made.display()));
+            }
+            _ => {}
+        }
+    }
+    checked
+}
+
+fn sync(path: &Path) -> Result<(), String> {
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| format!("syncing {}: {error}", path.display()))
 }
 
 fn chown(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
@@ -2352,11 +2408,71 @@ fn net_up(
     Ok(json!({ "forward": blockers }).to_string())
 }
 
-/// A class can be restored only when all of its snapshot files exist.
-pub fn class_snapshot_present(class: &Path) -> bool {
-    [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
-        .iter()
-        .all(|file| class.join(file).is_file())
+/// What [`SNAPSHOT_MANIFEST`] says of a class's snapshot.
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct SnapshotManifest {
+    key: String,
+    /// Each of [`SNAPSHOT_FILES`] and its size in bytes.
+    files: BTreeMap<String, u64>,
+}
+
+impl SnapshotManifest {
+    /// The snapshot files in `class` as they are now; an error when one is missing or is no plain file.
+    fn of(class: &Path, key: &str) -> Result<Self, String> {
+        let files = SNAPSHOT_FILES
+            .iter()
+            .map(|file| {
+                let path = class.join(file);
+                let meta = fs::symlink_metadata(&path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                if !meta.is_file() {
+                    return Err(format!("{}: not a plain file", path.display()));
+                }
+                Ok(((*file).to_string(), meta.len()))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self {
+            key: key.to_string(),
+            files,
+        })
+    }
+}
+
+/// Records the snapshot files in `class` as those of `key`, with their sizes. The files, the record and the folder are
+/// on disk when this returns.
+pub fn seal_class_snapshot(class: &Path, key: &str) -> Result<(), String> {
+    let manifest = SnapshotManifest::of(class, key)?;
+    for file in SNAPSHOT_FILES {
+        sync(&class.join(file))?;
+    }
+    let path = class.join(SNAPSHOT_MANIFEST);
+    let text = serde_json::to_string(&manifest).map_err(|error| error.to_string())?;
+    write_durable_mark(&path, &text)
+        .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o444)))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    sync(&path)?;
+    sync(class)
+}
+
+/// Whether `class` holds the whole snapshot of `key`: its record names the key, and each file has the size recorded.
+/// `mib`, when the class's memory is known, is what the memory file must hold too: Firecracker writes all of it. A
+/// snapshot without a record (an older helper's), cut short or of another size is none, and is made again.
+///
+/// The contents are not read: they were synced before the record was written, and reading a class's whole memory would
+/// hold up every start.
+pub fn class_snapshot_present(class: &Path, key: &str, mib: Option<u64>) -> bool {
+    let Some(recorded) = fs::read(class.join(SNAPSHOT_MANIFEST))
+        .ok()
+        .and_then(|text| serde_json::from_slice::<SnapshotManifest>(&text).ok())
+    else {
+        return false;
+    };
+    SnapshotManifest::of(class, key).is_ok_and(|now| {
+        now == recorded
+            && mib.is_none_or(|mib| {
+                now.files.get(SNAPSHOT_MEMORY).copied() == mib.checked_mul(1024 * 1024)
+            })
+    })
 }
 
 /// Does one command as root, with the helper's settings. Its answer is what the helper prints.
@@ -2455,7 +2571,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 .map(|byte| format!("{byte:02x}"))
                 .concat();
             let class = settings.store.join(pool).join(&key);
-            let present = class_snapshot_present(&class);
+            let present = class_snapshot_present(&class, &key, Some(*mib));
             Ok(json!({ "key": key, "digest": digest, "present": present }).to_string())
         }
         Command::JailBoot {
@@ -2473,6 +2589,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             let (root, _lock) = new_runner_jail(settings, pool, name, *users, *slot)?;
             let uid = jail_uid(settings, *users, *slot);
             mark_slot(&settings.jail(name), *slot)?;
+            check_reflinks(&root)?;
             link_or_clone(&kernel, &root.join(KERNEL))?;
             let reflink = clone_file(&rootfs, &root.join(ROOT_DISK), 0o600)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
@@ -2498,19 +2615,16 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             users,
         } => {
             let class = settings.store.join(pool).join(key);
-            if !class_snapshot_present(&class) {
+            if !class_snapshot_present(&class, key, None) {
                 return Err(format!("pool {pool} has no snapshot {key}"));
             }
             // The lock is held until the jail is placed, so an end of it waits and then ends what this made.
             let (root, _lock) = new_runner_jail(settings, pool, name, *users, *slot)?;
             let uid = jail_uid(settings, *users, *slot);
             mark_slot(&settings.jail(name), *slot)?;
-            let reflink = clone_file(&class.join(ROOT_DISK), &root.join(ROOT_DISK), 0o600)?;
+            install_snapshot(&class, &root)?;
             chown(&root.join(ROOT_DISK), uid, settings.gid)?;
             chown(&root.join(FIRECRACKER_LOG), uid, settings.gid)?;
-            for file in [SNAPSHOT_STATE, SNAPSHOT_MEMORY] {
-                link_or_clone(&class.join(file), &root.join(file))?;
-            }
             make_tap(pool, subnet, *slot, uid, settings.gid)?;
             start_jail(
                 settings,
@@ -2521,7 +2635,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                 name,
                 uid,
             )?;
-            Ok(json!({ "root": root, "reflink": reflink }).to_string())
+            Ok(json!({ "root": root, "reflink": true }).to_string())
         }
         Command::PublishWorkloadImage(image) => workload::publish(settings, image),
         Command::WorkloadVolume { pool, name, bytes } => {
@@ -2574,7 +2688,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             }
             .map_err(|error| format!("{}: {error}", pool_folder.display()))?;
             folder(&part, FOLDER_MODE)?;
-            let kept = [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY]
+            let kept = SNAPSHOT_FILES
                 .iter()
                 .try_for_each(|file| {
                     keep_file(
@@ -2582,13 +2696,18 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                         &part.join(file),
                         (store.uid(), store.gid()),
                     )
-                });
+                })
+                // Whole and on disk before it has the class's name: a power cut leaves no snapshot rather than part
+                // of one.
+                .and_then(|()| seal_class_snapshot(&part, key));
             if let Err(why) = kept {
                 let _ = fs::remove_dir_all(&part);
                 return Err(why);
             }
             let _ = fs::remove_dir_all(&class);
             fs::rename(&part, &class).map_err(|error| format!("{}: {error}", class.display()))?;
+            sync(&pool_folder)?;
+            sync(&settings.store)?;
             Ok(String::new())
         }
         Command::Prune { pool, keys } => {
@@ -3156,6 +3275,84 @@ table inet arca_fc_f01f564 {
             pool_ranges(&settings).expect("ranges").get("legacy"),
             Some(&None)
         );
+        fs::remove_dir_all(dir).expect("remove test directory");
+    }
+
+    /// A copy that must be a reflink is one, or fails with nothing copied; it never becomes a full copy. The test's
+    /// folder may be on either kind of file system, and both answers are checked for what they are.
+    #[test]
+    fn a_restore_never_copies_a_root_file_in_full() {
+        let dir = std::env::temp_dir().join(format!("arca-fc-restore-{}", std::process::id()));
+        fs::create_dir(&dir).expect("test directory");
+        let settings = Settings {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            jails: dir.clone(),
+            store: dir.clone(),
+            images: dir.clone(),
+            uid_base: 200_000,
+            workspace_storage: Default::default(),
+            vm_import_max_bytes: None,
+            gpu_services: false,
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let key = "0123456789abcdef";
+        let class = dir.join("acme").join(key);
+        fs::create_dir_all(&class).expect("class");
+        for file in SNAPSHOT_FILES {
+            fs::write(class.join(file), [7; 8192]).expect("file");
+        }
+        seal_class_snapshot(&class, key).expect("sealed");
+
+        let image = class.join(ROOT_DISK);
+        let copy = dir.join("copy");
+        let reflinks = clone_file(&image, &copy, 0o600).expect("copied either way");
+        fs::remove_file(&copy).expect("copy");
+        assert_eq!(check_reflinks(&dir).is_ok(), reflinks);
+        assert!(!dir.join("reflink").exists() && !dir.join("reflink.copy").exists());
+        match reflink_file(&image, &copy, 0o600) {
+            Ok(()) => {
+                assert!(reflinks);
+                assert_eq!(fs::read(&copy).expect("copy"), [7; 8192]);
+            }
+            Err(why) => {
+                assert!(!reflinks, "{why}");
+                assert!(why.contains("not copied in full"), "{why}");
+                assert!(!copy.exists(), "nothing is left");
+            }
+        }
+
+        reserve_pool(&settings, "acme", 0).expect("range");
+        let restore = |name: &str| {
+            execute(
+                &settings,
+                &Command::JailRestore {
+                    pool: "acme".into(),
+                    name: name.into(),
+                    key: key.into(),
+                    subnet: Subnet {
+                        base: Ipv4Addr::new(10, 0, 0, 0),
+                        prefix: 24,
+                    },
+                    slot: 0,
+                    users: 0,
+                },
+            )
+        };
+        // On a file system with reflinks the restore would go on to the host's network: only the refusal is run.
+        if !reflinks {
+            let why = restore("acme-0-1").expect_err("refused");
+            assert!(why.contains("not copied in full"), "{why}");
+            let root = settings.jail("acme-0-1").join("root");
+            for file in SNAPSHOT_FILES {
+                assert!(!root.join(file).exists(), "{file}");
+            }
+        }
+        // A snapshot cut short after it was kept is none, and no jail is made for it.
+        fs::write(class.join(SNAPSHOT_MEMORY), [7; 4096]).expect("cut");
+        let why = restore("acme-0-2").expect_err("refused");
+        assert_eq!(why, format!("pool acme has no snapshot {key}"));
+        assert!(!settings.jail("acme-0-2").exists());
         fs::remove_dir_all(dir).expect("remove test directory");
     }
 

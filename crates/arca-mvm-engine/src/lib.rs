@@ -101,7 +101,8 @@ impl Default for Waits {
 }
 
 /// 16 hex digits of the launcher's own settings for a class's boot: what a class's snapshot remembers besides its
-/// files and the host, so a change to any of them makes a new snapshot.
+/// files and the host, so a change to any of them makes a new snapshot. Arca's release is not one of them: the agent a
+/// snapshot holds came from the root file, whose whole content is in the key, so an update alone keeps the snapshot.
 pub fn boot_digest(cpu: u32, mib: u64) -> String {
     use sha2::Digest as _;
     let settings = json!({
@@ -110,7 +111,7 @@ pub fn boot_digest(cpu: u32, mib: u64) -> String {
         "cid": GUEST_CID,
         "machine": machine_config(cpu, mib),
         "role": "runner",
-        "agent": arca_fc_agent::VERSION,
+        "protocol": arca_fc_agent::RUNNER_PROTOCOL,
     });
     hex(&sha2::Sha256::digest(settings.to_string().as_bytes())[..8])
 }

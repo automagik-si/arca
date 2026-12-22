@@ -302,6 +302,18 @@ a job, or the removal call failed); the pool asks again thirty seconds later. A 
 The controller deletes every instance in its project that carries its mark and that it does not know: all of them at
 start, and any it finds every five minutes after (a machine an earlier destroy or listing could not reach).
 
+**A stop closes the GitHub sessions.** A scale set has one message session at a time, and GitHub answers 409 to a new one
+while an old one is open, for some minutes if nobody closes it. When the kernel stops, it stops its pools together with
+its apps and waits up to 12 seconds for them. Each class's listener gives a call under way up to four seconds, then
+closes its session, for which GitHub has five seconds; after that the pool ends its machines without a job. Every failure
+that ends a listener's session closes it too, a failed refresh of its token included.
+
+While a session is open its ids are in `runners/<pool>/sessions/<scaleSetId>/session.json` in the state directory:
+`scaleSetId` and `sessionId`, never a token. The file goes when GitHub says the session is closed. A file still there
+at the next try, after a crash or a close that failed, names a session to close before a new one is opened; a session
+that GitHub has already ended is no error. If GitHub still answers 409 (another node has the session, or the crash came
+before the file was written), the class tries again after 2, 5, 10 and 20 seconds, and then every 30 seconds.
+
 **A kernel restart ends the pool's running jobs.** Machines are not adopted across a restart: the kernel that starts
 again destroys every machine of the pool, busy or not, and the jobs on them fail on GitHub and write no record here.
 Until adoption lands, deploy a node with a pool when its queue is quiet.
@@ -369,12 +381,25 @@ no partition table, firmware, boot loader or kernel, and cloud-init, netplan's D
 static agent, `arca-fc-agent` (crates/arca-fc-agent), runs inside the guest alongside those pre-baked tools.
 
 **Per class: the snapshot.** At the pool's start, for each class, the launcher asks the helper for the class's snapshot
-key: a hash of the Firecracker binary, the kernel file and the root file (each by path, size and modification time;
-the agent is inside the root file), the class's vCPUs and memory, the host kernel's release, the host CPU as a snapshot
-depends on it (vendor, family, model, stepping, microcode, flags, from `/proc/cpuinfo`), and the launcher's own boot
-settings (the kernel's command line, the guest's MAC, the vsock id, the machine settings, the agent's protocol
-version). A snapshot may only be restored on the software and hardware it was made on, so a host update, a new CPU or
-a new launcher makes a new key and a new snapshot by itself; the old one is deleted.
+key: a hash of the Firecracker binary, the kernel file and the root file (each by the SHA-256 of its whole content, so
+a file only touched or copied again changes nothing; the agent is inside the root file), the class's vCPUs and memory,
+the host kernel's release, the host CPU as a snapshot depends on it (vendor, family, model, stepping, microcode, flags,
+from `/proc/cpuinfo`), and the launcher's own boot settings (the kernel's command line, the guest's MAC, the vsock id,
+the machine settings, and `RUNNER_PROTOCOL`). A snapshot may only be restored on the software and hardware it was made
+on, so a host update, a new CPU or other files make a new key and a new snapshot by themselves; the old one is deleted.
+
+Arca's release is not in the key: an update of Arca alone keeps every snapshot. `RUNNER_PROTOCOL`
+(`crates/arca-fc-agent/src/lib.rs`) is a number changed by hand. Add one to it when a change to what the host and a
+runner machine's agent say to each other means that a machine restored from an older snapshot and the new host would not
+understand each other.
+
+**A snapshot is whole or absent.** `keep` syncs the root file, the state file and the memory file to disk, writes
+`snapshot.json` beside them (the key and the size of each file in bytes), syncs that and the folder, and only then gives
+the folder the key's name. The store has a class's snapshot only when `snapshot.json` names its key, each file has
+exactly the size recorded, and the memory file is as large as the class's memory. Anything else, such as a file cut short
+by a power loss, counts as missing and is made again. A snapshot that an older helper kept has no `snapshot.json`, so
+each class makes its snapshot once more after the helper is updated. The contents are not read again at a start: that
+would take a read of the class's whole memory.
 
 The pool starts at once. A class whose snapshot the store lacks has it made in the background: a microVM of the
 class's size boots from a copy of the root file, the launcher waits until the agent says Docker is active, pauses it,
@@ -389,9 +414,13 @@ class's boot: the launcher's drop ends it. The snapshot is a full copy of the cl
 **Per job.** Each step is one call of the `Launcher` trait:
 
 1. `create`: the helper makes the job's jail with a copy-on-write copy of the class's frozen root file (a reflink on
-   XFS or btrfs: no block is copied, the job pays only for what it writes; a file system without reflinks makes a full
-   copy, and the launcher's log says so once), hard links to the snapshot's two files (read only, shared by every job
-   of the class) and the job's tap device, and starts Firecracker under the jailer. The launcher then loads the
+   XFS or btrfs: no block is copied, the job pays only for what it writes), hard links to the snapshot's two files (read
+   only, shared by every job of the class) and the job's tap device, and starts Firecracker under the jailer. **The jails
+   and the snapshot store must be on one file system with reflinks.** Where a reflink cannot be made the restore fails
+   and says why; it never copies the root file in full, which can be 100 GiB for every job. A class's first boot checks
+   this on a small file before it makes anything else, so on such a host the class makes no snapshot and takes no job.
+   There is no setting that allows full copies. That first boot does copy the root file in full, once for each snapshot,
+   when the image folder is on another file system than the jails. The launcher then loads the
    snapshot with the job's tap in place of the class's (`network_overrides`) and the guest's clock advanced to now
    (`clock_realtime`), and resumes it.
 2. `ready`: the launcher reaches the agent over vsock and makes the machine unique before anything else runs in it:
@@ -541,8 +570,8 @@ anything else is refused before any action:
 | `reconcile [<pool> ...]` | keeps the listed pools and retires the others |
 | `key <pool> <kernel> <rootfs> <cpus> <mib> <boot>` | the class's snapshot key (`<boot>`: 16 hex digits of the launcher's boot settings), and whether the store has it |
 | `jail-boot <pool> <name> <key> <kernel> <rootfs> <subnet> <slot> <range>` | a jail with the kernel, a copy of the root file and the slot's tap, Firecracker started in it; for a class's snapshot |
-| `jail-restore <pool> <name> <key> <subnet> <slot> <range>` | a jail with a copy-on-write copy of the class's frozen root, the snapshot's files linked and the slot's tap, Firecracker started in it |
-| `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot |
+| `jail-restore <pool> <name> <key> <subnet> <slot> <range>` | a jail with a copy-on-write copy of the class's frozen root (a reflink, or it fails), the snapshot's files linked and the slot's tap, Firecracker started in it |
+| `keep <pool> <name> <key>` | moves a snapshot jail's root file and snapshot files into the store as the class's snapshot, synced to disk and with their sizes in `snapshot.json` |
 | `prune <pool> <key>...` | deletes the pool's snapshots whose key is not listed |
 | `end <pool> <name>` | kills the jail's cgroup, then deletes its tap, its jail and the job's disk; fails naming what is left |
 | `list <pool>` | the pool's jails |

@@ -931,7 +931,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     if kernel_mode && cx.is_none() {
         crate::runners::remove_gone_pools(&cfg).map_err(Failure::Runtime)?;
     }
-    let _runner_pools = match (&github_signer, runner_board) {
+    let mut runner_pools = match (&github_signer, runner_board) {
         (Some(signer), Some(board)) => {
             crate::runners::spawn(&cfg, &runner_owner, signer.clone(), board)
                 .map_err(Failure::Runtime)?
@@ -1315,9 +1315,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
             result = http_listener => result,
             () = stop => Ok(()),
         };
-        if let Some(workloads) = &workloads {
-            workloads.shutdown().await;
-        }
+        let stop_apps = async {
+            if let Some(workloads) = &workloads {
+                workloads.shutdown().await;
+            }
+        };
+        stop_work(stop_apps, runner_pools.take()).await;
         resume_link.abort();
         let _ = resume_link.await;
         local.shutdown_link().await;
@@ -1339,6 +1342,20 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         }
         Err(e) => Err(Failure::Runtime(format!("the server stopped: {e}"))),
     }
+}
+
+/// Stops what the node runs, side by side: its apps, and its runner pools, which close their GitHub sessions within
+/// [`crate::runners::STOP_WAIT`]. A session left open would refuse the next start's with 409 for minutes.
+async fn stop_work(
+    stop_apps: impl Future<Output = ()>,
+    pools: Option<crate::runners::RunnerPools>,
+) {
+    let stop_pools = async {
+        if let Some(pools) = pools {
+            pools.stop(crate::runners::STOP_WAIT).await;
+        }
+    };
+    tokio::join!(stop_apps, stop_pools);
 }
 
 /// One reload of the token store, as `serve` records it in [`SERVE_RELOAD_FILE`]: which process reloaded, its count of
@@ -1917,6 +1934,68 @@ mod tests {
     impl Drop for StateDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What a stop signal ends `serve` with: the apps and the runner pools stop side by side, and GitHub has no session
+    /// of this node's open when it is done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_serve_closes_the_runner_pools_sessions() {
+        use arca_runners::access::RegistrationAccess;
+        use arca_runners::fake::{FakeGitHub, FakeLauncher};
+        use arca_runners::scaleset::Http;
+        use arca_runners::{PoolConfig, Secret, SignInBoard};
+        use std::time::{Duration, Instant};
+
+        const LABEL: &str = "acme-4vcpu-ubuntu-2404";
+        let dir = StateDir::new("serve-stop-runners");
+        // The second pass is a GitHub that never answers the close: the stop is bounded all the same.
+        for answers in [true, false] {
+            let github = FakeGitHub::start("fake-token").await.expect("fake GitHub");
+            if !answers {
+                github.fail_calls("DELETE", "/sessions/", None, usize::MAX);
+            }
+            let access = RegistrationAccess::new(
+                Http::new().expect("http"),
+                github.api_url(),
+                "https://github.com/acme",
+                Secret::new("fake-token"),
+            )
+            .expect("access");
+            let pool: PoolConfig = serde_json::from_value(serde_json::json!({
+                "name": "acme", "binding": "acme-org", "url": "https://github.com/acme", "runnerGroupId": 3,
+                "budget": { "cpu": 8, "memory": "32GiB" }, "project": "runners", "image": "runner/image",
+                "classes": [{ "labels": [LABEL], "cpu": 4, "memory": "16GiB", "max": 2 }]
+            }))
+            .expect("a pool");
+            let launcher = Arc::new(FakeLauncher::new(github.clone()));
+            let pools = crate::runners::start_pools(
+                vec![pool],
+                dir.0.join(format!("runners-{answers}")),
+                Arc::new(access),
+                SignInBoard::new(),
+                "node-a",
+                move |_| Ok(Arc::clone(&launcher)),
+            )
+            .expect("the pools start");
+            let opened = Instant::now();
+            while !github.session_open(LABEL) {
+                assert!(opened.elapsed() < Duration::from_secs(30), "the session");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let apps_stopped = std::sync::atomic::AtomicBool::new(false);
+            let stopping = Instant::now();
+            stop_work(
+                async { apps_stopped.store(true, std::sync::atomic::Ordering::SeqCst) },
+                Some(pools),
+            )
+            .await;
+            assert!(apps_stopped.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(github.session_open(LABEL), !answers);
+            let took = stopping.elapsed();
+            assert!(took < Duration::from_secs(15), "{took:?}");
+            // The apps were done at once: only a stop that waits for the pools lasts as long as the close may take.
+            assert!(answers || took > Duration::from_secs(4), "{took:?}");
         }
     }
 
