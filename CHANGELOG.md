@@ -4,6 +4,13 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **`service_status` and `service_list` say why a GPU service did not start, or that its removal did not finish**, as
+  `stoppedBecause`. Before, both looked like a service that somebody had stopped. The last lines of the program are part of it
+  only for a caller who may use `service_logs`. The answers of an approved create and restart no longer have those lines.
+- `arca call action_approve` waits ten minutes instead of one. When a wait runs out, `arca call` says whether the node got the
+  call and may still be working on it, or nothing was started.
+- The guide has the set-up steps of GPU services for a Linux machine with a shell, and what has run on a real card.
+
 ## 0.154.0 (2026-12-22)
 
 - **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
@@ -13,13 +20,6 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   tested with your own checks, and waits for your yes. [What it does and does not protect against](docs/GIT.md).
 
 - feat(git): add arca-git, which lands changes on a branch kept on your own machine (#625)
-
-- **`service_status` and `service_list` say why a GPU service did not start, or that its removal did not finish**, as
-  `stoppedBecause`. Before, both looked like a service that somebody had stopped. The last lines of the program are part of it
-  only for a caller who may use `service_logs`. The answers of an approved create and restart no longer have those lines.
-- `arca call action_approve` waits ten minutes instead of one. When a wait runs out, `arca call` says whether the node got the
-  call and may still be working on it, or nothing was started.
-- The guide has the set-up steps of GPU services for a Linux machine with a shell, and what has run on a real card.
 
 ## 0.153.0 (2026-12-22)
 
