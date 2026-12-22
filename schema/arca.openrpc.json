@@ -21296,6 +21296,7 @@
                     "parse",
                     "signature",
                     "trust",
+                    "space",
                     "other"
                   ],
                   "type": "string"
@@ -21728,6 +21729,7 @@
                         "parse",
                         "signature",
                         "trust",
+                        "space",
                         "other"
                       ],
                       "type": "string"

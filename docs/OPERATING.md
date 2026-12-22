@@ -1001,7 +1001,8 @@ before anything is created. A listing that cannot be read decides nothing, and t
 #### Templates on a node without a shell
 
 Arca OS 2 has nobody to run `arca templates install`. So when a node that makes changes starts and has no templates
-directory, Arca makes one, with the shipped templates the node can run and their scripts. A template says what it needs:
+directory, Arca makes one, with the shipped templates the node can run and their scripts. An OS version on trial does not
+do this yet; its first start after the confirmation does. A template says what it needs:
 
 | In the template | The node needs |
 |-----------------|----------------|
@@ -3529,7 +3530,7 @@ and has its own contract.
 | `lastUpdatedVersion`, `lastUpdatedAt` | The version a completed `… has been updated to version V` status named, kept only when it is a plain version token, and the check time read with it. |
 | `needsReboot`, `pendingVersion`, `previousVersion`, `goodVersion` | `state.needs_reboot` and plain version tokens from `state.health.*`. |
 | `lastResult`, `lastReason` | `state.health.last_result` and `state.health.last_reason`, classified into closed privacy-safe tokens or fixed phrases so raw diagnostics (host IPs or instance names) never reach viewers. |
-| `lastErrorKind` | `state.last_error_kind` as the OS classified it: `network`, `parse`, `signature`, `trust` or `other`; `null` when absent or empty. The kernel never classifies an error. |
+| `lastErrorKind` | `state.last_error_kind` as the OS classified it: `network`, `parse`, `signature`, `trust`, `space` or `other`; `null` when absent or empty. `space` means that a disk of the node has no room for the update; only Arca OS 2 reports it. The kernel never classifies an error. |
 | `trust` | `embeddedCaFingerprint`, `presentedCaFingerprint` (SHA-256, hex pairs joined by colons), `failures` and `escalated` from `state.embedded_ca_fingerprint`, `state.presented_ca_fingerprint`, `state.trust_failures` and `state.trust_escalated`; `null` when the OS reports none of them. |
 
 Every field is present, and `null` when unknown. The raw `state.last_error` text is never read, the status text is not
@@ -3556,18 +3557,20 @@ Arca OS 2 has no incus-osd. `serve` there builds the same document from the imag
   digest of every file. Exactly that release is fetched and installed, or none: when the source has another one by then,
   the step fails with `trust` and is proposed again. When the node knows no newer release yet, the proposal is refused, a
   look starts, and the step can be proposed a minute later.
-- **Approving `stage`** downloads the release into `<stateDir>/os-update` (about 500 MB, continued after a cut, never below
-  512 MiB of free space), checks the signature and every digest, and hands the files to the update step as one stream. The
-  update step runs as root and trusts none of that: it checks the signature, the approved digest, the image kind, the
-  channel, the version, every size and every digest again on its own copy, reads back what it wrote, and writes only the
-  slot that is not running. Data partitions are not touched. Nothing restarts, and the staged version does not start before
-  the restart is approved, not even after a power cut.
-- **Approving `reboot`** starts the staged version. **Every microVM, VM and container stops at each restart**, and a version
-  that fails means up to four restarts, which can take an hour. The version has three tries. It is confirmed only when Arca
-  answers and the machine is as reachable as it was right before the restart: the gateway answers, the default route is
-  there, the ports that were open in the perimeter are open, and one of the paired machines has connected over Arca Link.
-  What did not work before is not asked for. The check waits three minutes and asks no outside host. A network fault during
-  the trial can therefore cause a fallback that was not needed; keep the linked machines on.
+- **Approving `stage`** downloads the release into `<stateDir>/os-update` (about 500 MB, continued after a cut, never
+  below 512 MiB of free space), checks the signature and every digest, and hands the files to the update step as one
+  stream. The update step runs as root and trusts none of that: it checks the signature, the approved digest, the image
+  kind, the channel, the version, every size and every digest again on its own copy, reads back what it wrote, and writes
+  only the slot that is not running. It refuses a release that the TPM of this machine would not open the data volumes
+  for. Data partitions are not touched. Nothing restarts, and the staged version does not start before the restart is
+  approved, not even after a power cut.
+- **Approving `reboot`** starts the staged version. **Every microVM, VM and container stops at each restart**, and a
+  version that fails means up to four restarts, which can take an hour. The version has three tries. It is confirmed only
+  when Arca answers and the machine is as reachable as it was right before the restart: the gateway answers, the default
+  route is there, the ports that were open in the perimeter are open, and one of the paired machines has connected over
+  Arca Link. What did not work before is not asked for, except that Arca has to answer in any case. The check waits three
+  minutes and asks no outside host. A network fault during the trial can therefore cause a fallback that was not needed;
+  keep the linked machines on.
 - **After the trial** `lastResult` is `good`, or the version before runs again and `lastResult` is `rolled_back`, with the
   reason in `lastReason` and the version in `failedVersions`. That version is offered again only as `retry`, with a card of
   its own.
@@ -3576,6 +3579,11 @@ Arca OS 2 has no incus-osd. `serve` there builds the same document from the imag
 - **Old releases.** `releaseOld` is `true` when the newest release this node knows was made more than 90 days ago: updates
   may no longer reach it. Nothing expires, and such a release can still be installed.
 - `automatic` is always `false`, and the OS never restarts by itself to update.
+
+After a change of the key that signs releases, the newest release can be signed with a key that an older image does not
+know. Arca then looks at `<source>/<kind of image>-<channel>-bridge/` for a release that is signed with a key the image knows
+and brings the new one, and offers that first. Without one, `lastErrorKind` is `signature`: see "Update keys" in
+`os2/README.md` of the arca-os repository for the way back.
 
 A mirror or another channel is approved like an update: `os_update_apply` with the step `follow` and a `source`, a `channel`
 or both. The choice is kept in `<stateDir>/os-update-source.json` and replaces the `osUpdate` key of the node config, which
@@ -3595,8 +3603,22 @@ the first schema, cannot work with it, or makes a new file with another one; the
 3. A step ships only when the release before can already read what it makes, or the owner's rollback finds a file that the
    older Arca refuses. So a change takes two releases: one that can read it, then one that makes it.
 
-The same holds for the JSON files in the state directory: a version on trial may add a field that the version before
-ignores, and never rewrites a file in a form it cannot read.
+The JSON files in the state directory need more care, because the version before is strict with them. It refuses
+`desired.json` and `journal.jsonl` with a key, a value or a kind of line that it does not know, and `route-intents.json`
+when it does not parse. One refused file keeps `serve` from starting, and then nobody can reach or update the machine. A
+start on trial can write all three, so:
+
+1. A version on trial writes these files only in the form that Arca 0.151.0 reads. Not even a new optional field is allowed.
+   The version before can be any older release, because a machine may skip some.
+2. A new form waits for the first start after the confirmation, and it ships only when the release before can already read
+   it, as for `arca.db`.
+3. `crates/arca/tests/core/before.rs` is a copy of how 0.151.0 reads the files, and `tests/fixtures/state-0.151.0` holds such
+   files. The tests that use them fail when a start on trial writes another form. Never change the copy or the files.
+
+A start that changes nothing does not write `desired.json`. The `config` of an entry may gain fields: a version that does
+not know them refuses that entry alone, and starts.
+
+The shipped templates wait as well: a node of Arca OS 2 gets new ones with the first start after the confirmation.
 
 Images whose `/usr/lib/arca-os2/os-update` is missing cannot update themselves, and `os_update` says nothing is known. They
 need one step at the machine first: see "Updates and rehearsal" in `os2/README.md` of the arca-os repository.
@@ -6044,7 +6066,7 @@ fields are optional.
 | `last_check` | RFC 3339 timestamp or positive integer in epoch milliseconds |
 | `last_result` | Check result string, such as `success` or `failed` |
 | `last_reason` | String describing the check result |
-| `last_error_kind` | One of `network`, `parse`, `signature`, `trust` or `other` |
+| `last_error_kind` | One of `network`, `parse`, `signature`, `trust`, `space` or `other` |
 | `trust` | Object with optional `embedded_ca_fingerprint` and `presented_ca_fingerprint` strings in colon-separated hex, a nonnegative integer `failures` and a boolean `escalated` |
 | `good_version` | Last confirmed image version, used when the running image is not marked good |
 

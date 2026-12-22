@@ -369,6 +369,20 @@ impl DesiredStore {
         self.persist(&next)
     }
 
+    /// As [`Self::save_applied`], but the file stays as it is when nothing changed, in the form of the version that wrote it.
+    /// That one may start again when this version is on trial.
+    pub(crate) fn save_applied_at_start(
+        &mut self,
+        converged: Vec<Entry>,
+        retained: Retained,
+    ) -> Result<(), KernelError> {
+        if self.converged == converged && self.retained == retained {
+            // The process before may have ended between the rename and this step.
+            return self.sync_directory();
+        }
+        self.save_applied(converged, retained)
+    }
+
     /// Persists the converged set and the retained set the reconciler now holds, keeping the current document. Nothing changes
     /// in memory unless the state is written.
     pub fn save_applied(

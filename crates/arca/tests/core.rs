@@ -14,6 +14,8 @@ mod ontology_query;
 mod plan_verbs;
 #[path = "core/printed_commands.rs"]
 mod printed_commands;
+#[path = "core/state_before.rs"]
+mod state_before;
 #[path = "core/support_reports.rs"]
 mod support_reports;
 #[path = "core/units.rs"]

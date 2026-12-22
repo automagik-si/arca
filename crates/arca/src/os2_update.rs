@@ -201,10 +201,11 @@ impl Problem {
     }
 
     fn disk(error: &std::io::Error) -> Self {
-        Self::new(
-            "other",
-            format!("the download could not be stored: {error}"),
-        )
+        let kind = match error.kind() {
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "space",
+            _ => "other",
+        };
+        Self::new(kind, format!("the download could not be stored: {error}"))
     }
 }
 
@@ -299,7 +300,12 @@ impl Os2Updates {
 
     fn status(&self) -> Result<Status, String> {
         let (ok, out, _) = run_for(&mut self.command(&["status"]), STATUS_TIMEOUT)?;
-        serde_json::from_str::<Status>(&out)
+        let answer: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+        if let (Some("state"), Some(words)) = (answer["error"].as_str(), answer["message"].as_str())
+        {
+            return Err(words.into());
+        }
+        serde_json::from_value::<Status>(answer)
             .ok()
             .filter(|status| ok && status.schema == 1)
             .ok_or_else(|| "the OS did not report its update state".to_string())
@@ -497,9 +503,19 @@ impl Os2Updates {
             )
         };
         let Step::Install { release, retry } = step else {
-            *available = self
-                .signed(&http, &at(&config.channel), &status, &config.channel)?
-                .map(|newest| newest.name());
+            let look = |name: &str| self.signed(&http, &at(name), &status, &config.channel);
+            let newest = match look(&config.channel) {
+                // An image from before a change of the update key cannot check the newest release. The bridge is signed with
+                // a key it knows, and brings the new one.
+                Err(problem) if problem.kind == "signature" => {
+                    match look(&format!("{}-bridge", config.channel)) {
+                        Ok(Some(bridge)) if bridge.release.version > status.version => Some(bridge),
+                        _ => return Err(problem),
+                    }
+                }
+                newest => newest?,
+            };
+            *available = newest.map(|newest| newest.name());
             return Ok(None);
         };
         let from = at(&release.version);
@@ -612,7 +628,7 @@ impl Os2Updates {
         let free = volume.f_bavail.saturating_mul(volume.f_frsize);
         if free < missing.saturating_add(RESERVE) {
             return Err(Problem::new(
-                "other",
+                "space",
                 format!(
                     "the update needs {} MiB more and {} MiB are free",
                     missing.saturating_add(RESERVE) >> 20,
@@ -712,6 +728,7 @@ impl Os2Updates {
         let answer: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
         let kind = match answer["error"].as_str() {
             Some("signature") => "signature",
+            Some("space") => "space",
             Some("version") => "trust",
             Some("metadata" | "input") => "parse",
             _ => "other",
@@ -726,6 +743,10 @@ impl Os2Updates {
 impl IncusOsUpdate for Os2Updates {
     fn get_update(&self) -> Result<Value, IncusError> {
         self.document().map_err(IncusError::Decode)
+    }
+
+    fn trouble(&self) -> Option<String> {
+        self.status().err()
     }
 
     fn get_os(&self) -> Result<Value, IncusError> {
@@ -888,6 +909,18 @@ pub fn open_store(
     } else {
         Store::open(state_dir, now_ms)
     }
+}
+
+/// Puts the shipped templates in their directory, but not on trial: the version before may refuse a newer template, and
+/// takes a file it did not ship for one the owner edited, which it never replaces.
+pub fn offer_templates(
+    updates: Option<&Os2Updates>,
+    cfg: &NodeConfig,
+) -> Result<Option<Value>, crate::Failure> {
+    if updates.is_some_and(Os2Updates::on_trial) {
+        return Ok(None);
+    }
+    crate::cmd_templates::offer(cfg)
 }
 
 /// Where the sampler reads the update state of a machine without incus-osd.

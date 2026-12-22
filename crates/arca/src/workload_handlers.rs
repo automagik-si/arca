@@ -8618,6 +8618,12 @@ mod tests {
         let path = rig.cfg.state_dir.join(STATE_FILE);
         let intents = rig.cfg.state_dir.join("route-intents.json");
         let pending = fs::read(&intents).unwrap();
+        crate::before::reads_route_intents(&pending);
+        assert_ne!(pending, b"{}");
+        crate::before::reads_desired(&fs::read(&path).unwrap());
+        crate::before::reads_journal(
+            &fs::read(rig.cfg.state_dir.join(crate::kernel::JOURNAL_FILE)).unwrap(),
+        );
         let calls = rig.helper.commands().len();
         let seq = rig.kernel.lock().unwrap().applied_seq().unwrap();
         let id = service::entry_id(Some(TENANT_A), "workspace");

@@ -15,6 +15,9 @@ pub mod action_proposal;
 pub mod adoptions;
 pub mod app_formula;
 pub mod approval_requests;
+#[cfg(test)]
+#[path = "../tests/core/before.rs"]
+mod before;
 pub mod cgroup_tree;
 pub mod cloudflare_api;
 #[cfg(feature = "provider-reads")]

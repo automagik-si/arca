@@ -5549,7 +5549,7 @@ fn os_update_result() -> Value {
         (
             "lastErrorKind",
             true,
-            nullable_enum(&["network", "parse", "signature", "trust", "other"]),
+            nullable_enum(&["network", "parse", "signature", "trust", "space", "other"]),
         ),
         (
             "trust",

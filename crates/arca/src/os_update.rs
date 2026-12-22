@@ -570,7 +570,7 @@ fn read_live_internal(
                 "OsUpdateUnavailable",
                 format!(
                     "could not read live Arca OS update state: {}",
-                    safe_incus_error(&error)
+                    client.trouble().unwrap_or_else(|| safe_incus_error(&error))
                 ),
             ));
         }

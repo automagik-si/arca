@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arca::config::OsUpdateConfig;
-use arca::os2_update::{Os2Updates, RECORD_FILE, open_store};
+use arca::config::{NodeConfig, OsUpdateConfig};
+use arca::os2_update::{Os2Updates, RECORD_FILE, offer_templates, open_store};
 use arca_incus::IncusOsUpdate;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -534,6 +534,55 @@ fn either_key_signs_a_release() {
 }
 
 #[test]
+fn a_machine_that_missed_a_change_of_the_key_takes_the_bridge_first() {
+    let machine = Machine::new();
+    let new_key = SigningKey::from_bytes(&[8; 32]);
+    let newest = Release::new("202611200000");
+    newest.publish(&machine.feed, &new_key);
+    let bridge_at = |release: &Release, key: &SigningKey| {
+        release.publish(&machine.feed, key);
+        let mut served = machine.feed.served.lock().unwrap();
+        for file in ["update.json", "update.json.sig"] {
+            let body = served.files[&format!("/{TREE}-stable/{file}")].clone();
+            served
+                .files
+                .insert(format!("/{TREE}-stable-bridge/{file}"), body);
+        }
+        drop(served);
+        newest.publish(&machine.feed, &new_key);
+    };
+    let unknown = |why: &str| {
+        let state = machine.look();
+        assert_eq!(state["lastErrorKind"], "signature", "{why}");
+        assert_eq!(state["availableVersion"], Value::Null, "{why}");
+    };
+    unknown("no bridge");
+    bridge_at(&Release::new(NEW), &new_key);
+    unknown("a bridge with the unknown key");
+    bridge_at(&Release::new(RUNNING), &machine.offline);
+    unknown("a bridge that this machine already runs");
+
+    let bridge = Release::new(NEW);
+    bridge_at(&bridge, &machine.offline);
+    let state = machine.look();
+    assert_eq!(state["availableVersion"], NEW);
+    assert_eq!(state["lastErrorKind"], Value::Null);
+    machine.status("after", json!({ "pending": NEW }));
+    machine.approve(json!({ "step": "stage" }));
+    assert_eq!(machine.settled()["pendingVersion"], NEW);
+    assert_eq!(
+        machine.calls(),
+        format!("stage {NEW} stable {}\n", bridge.digest())
+    );
+
+    // The bridge brings the new key, and with it the machine finds the newest release.
+    let keys =
+        [&machine.offline, &new_key].map(|key| STANDARD.encode(key.verifying_key().to_bytes()));
+    machine.status("status", json!({ "version": NEW, "keys": keys }));
+    assert_eq!(machine.look()["availableVersion"], "202611200000");
+}
+
+#[test]
 fn the_owner_moves_the_node_to_another_source_and_channel() {
     let machine = Machine::new();
     machine.offer(&Release::new(NEW));
@@ -588,6 +637,26 @@ fn a_version_on_trial_changes_no_stored_data_for_good() {
     // An OS that cannot say whether it is on trial may be on trial.
     fs::write(machine.os.join("status"), "").unwrap();
     assert!(held());
+
+    // The shipped templates wait too, and come with the first start after the confirmation.
+    let cfg: NodeConfig = serde_json::from_value(json!({
+        "stateDir": machine.rig.dir.join("store"),
+        "incus": { "socket": machine.rig.dir.join("incus.sock") },
+        "listen": { "unix": machine.rig.dir.join("arca.sock") },
+        "tokens": { "hashDir": machine.rig.dir.join("tokens") },
+        "kernel": { "projects": ["arcak-svc"], "droiddProjects": [] },
+    }))
+    .unwrap();
+    let templates = cfg.state_dir.join("templates");
+    assert_eq!(offer_templates(Some(&machine.updates), &cfg).unwrap(), None);
+    assert!(!templates.exists());
+    machine.status("status", json!({}));
+    assert!(
+        offer_templates(Some(&machine.updates), &cfg)
+            .unwrap()
+            .is_some()
+    );
+    assert!(templates.join("nats.json").exists());
 }
 
 #[test]
@@ -632,7 +701,7 @@ fn nothing_untrusted_reaches_the_root_step() {
                 .files
                 .remove(&format!("/{TREE}-{NEW}/{}", release.files[3].0));
         }),
-        ("a full disk", "other", |machine, release| {
+        ("a full disk", "space", |machine, release| {
             release.metadata["files"][3]["size"] = json!(1u64 << 60);
             release.publish(&machine.feed, &machine.key);
         }),
@@ -683,17 +752,37 @@ fn an_older_version_an_empty_feed_and_a_refusal_of_the_root_step_change_nothing(
     }
 
     machine.offer(&Release::new(NEW));
+    for (kind, reported) in [("space", "space"), ("internal", "other")] {
+        fs::write(
+            machine.os.join("refuse"),
+            json!({ "error": kind, "message": "the root volume is full" }).to_string(),
+        )
+        .unwrap();
+        machine.approve(json!({ "step": "stage" }));
+        let refused = machine.settled();
+        assert_eq!(refused["lastErrorKind"], reported);
+        assert_eq!(refused["updateAvailable"], true);
+        let record = fs::read_to_string(machine.rig.dir.join(RECORD_FILE)).unwrap();
+        assert!(!record.contains("root volume"), "{record}");
+    }
+}
+
+#[test]
+fn a_machine_that_cannot_tell_its_slot_says_so() {
+    let machine = Machine::new();
     fs::write(
-        machine.os.join("refuse"),
-        r#"{"error":"space","message":"the root volume is full"}"#,
+        machine.os.join("status"),
+        r#"{"error":"state","message":"cannot tell which slot is running"}"#,
     )
     .unwrap();
-    machine.approve(json!({ "step": "stage" }));
-    let refused = machine.settled();
-    assert_eq!(refused["lastErrorKind"], "other");
-    assert_eq!(refused["updateAvailable"], true);
-    let record = fs::read_to_string(machine.rig.dir.join(RECORD_FILE)).unwrap();
-    assert!(!record.contains("root volume"), "{record}");
+    for step in ["stage", "reboot", "rollback"] {
+        let refused = machine.rig.propose(json!({ "step": step })).unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("cannot tell which slot is running"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(machine.calls(), "");
 }
 
 #[test]

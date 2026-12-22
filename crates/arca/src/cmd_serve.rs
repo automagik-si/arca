@@ -297,8 +297,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     if kernel_mode && (cfg.workloads.is_some() || cfg.gpu_services.is_some()) {
         crate::runners::remove_gone_pools(&cfg).map_err(Failure::Runtime)?;
     }
+    let trial = crate::os2_update::Os2Updates::installed(&cfg, None);
     // What runs needs no template, so a node whose templates cannot be written still starts.
-    if let Err(error) = crate::cmd_templates::offer(&cfg) {
+    if let Err(error) = crate::os2_update::offer_templates(trial.as_ref(), &cfg) {
         eprintln!(
             "arca: the shipped templates were not installed: {}",
             error.message()
@@ -322,7 +323,6 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
 
     // The store opens before anything listens, so a store that refuses its pragmas stops the start with exit 1. The sampler
     // thread is its only writer; the handlers read it on their own read-only connection.
-    let trial = crate::os2_update::Os2Updates::installed(&cfg, None);
     let opened = crate::os2_update::open_store(trial.as_ref(), &cfg.state_dir, now_ms())
         .map_err(store_failure)?;
     let reader = Store::open_read_only(&cfg.state_dir).map_err(store_failure)?;

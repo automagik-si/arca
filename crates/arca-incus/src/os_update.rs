@@ -70,6 +70,11 @@ pub trait IncusOsUpdate: Send + Sync {
     /// Live `GET /os/1.0/system/update`.
     fn get_update(&self) -> Result<Value, IncusError>;
 
+    /// Why the OS cannot tell its state, in its own words. They may be shown to the owner.
+    fn trouble(&self) -> Option<String> {
+        None
+    }
+
     /// Live `GET /os/1.0`.
     fn get_os(&self) -> Result<Value, IncusError>;
 

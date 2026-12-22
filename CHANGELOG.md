@@ -4,6 +4,14 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **A machine with Arca OS 2 can be updated remotely,** with the steps the older machines already have: `os_update` shows
+  what is there, and `os_update_apply` stages a version, restarts into it, retries it or goes back, each with your approval.
+  The card names the version and the SHA-256 of its release, and exactly that one is installed. A version that leaves the
+  machine less reachable than before falls back by itself. It needs an OS image that holds the update step; no image
+  published before this release does. See "On Arca OS 2" in `docs/OPERATING.md`.
+- New step `follow` of `os_update_apply`: an Arca OS 2 machine takes its releases from another source or channel.
+- `lastErrorKind` of `os_update` can now be `space`: a disk of the machine has no room for the update.
+
 ## 0.152.0 (2026-12-22)
 
 - **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had

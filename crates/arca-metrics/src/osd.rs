@@ -23,8 +23,9 @@ pub const UPDATE_PATH: &str = "/os/1.0/system/update";
 /// The OS document, whose `environment.os_version` is the version when the update document's health has none.
 pub const OS_PATH: &str = "/os/1.0";
 
-/// The error kinds incus-osd's update check reports in `state.last_error_kind`. Any other text is not passed on.
-const ERROR_KINDS: [&str; 5] = ["network", "parse", "signature", "trust", "other"];
+/// The error kinds an OS update reports in `state.last_error_kind`. Only Arca OS 2 says `space`. Any other text is not
+/// passed on.
+const ERROR_KINDS: [&str; 6] = ["network", "parse", "signature", "trust", "space", "other"];
 
 /// Closed privacy-safe categories for `state.health.bake.last_failure`. Raw failure text (which may include host IPs or
 /// project/instance names) is never kept or returned.
