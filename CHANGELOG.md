@@ -4,18 +4,25 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
-- **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
-  `alex-serve land`, merges it, runs the repository's checks on the merged result in a sealed box, and moves the branch with a
-  signed receipt. A change to the checks themselves waits for a person. A hosting site can stay as a copy. It is not in the
-  release files yet: build it from source. [What it does and does not protect against](docs/GIT.md).
 - Repeating a large copy with `arca import apply` no longer needs `--max-silence 600`, which 0.152.0 told you to add. Reading on
   the source now counts as moving data, also when the source compares files for hours and sends nothing. A source that hangs is
   still stopped after 60 minutes.
-- When Arca ends during an import, all processes of that copy on this machine end at once. rsync on the source ends within about
-  10 seconds after the SSH server there sees that the connection is gone. Before, it read on until it had something to send. If
-  a process here is still there, the next apply says that an earlier copy is still ending and when to run it again.
+- When Arca ends during an import, all processes of that copy on this machine end at once. If one is still there, the next apply
+  says that an earlier copy is still ending and when to run it again. Arca ends no process on the source: after a lost
+  connection rsync there can read on until it next has something to send, for hours with a large database folder. A retry
+  meanwhile is safe, only slower.
 - A repeated copy no longer joins two equal files that were one hard-linked file in the first attempt.
 - Install the new `arca-import-ssh-linux` and its manifest with this release.
+
+## 0.154.0 (2026-12-22)
+
+- **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
+  `alex-serve land`, merges it, runs the repository's checks on the merged result in a sealed box, and moves the branch with a
+  signed receipt. A change to the checks themselves waits for a person. A hosting site can stay as a copy. It is not in the
+  release files yet: build it from source. A copy of somebody's repository can follow it: each update is merged,
+  tested with your own checks, and waits for your yes. [What it does and does not protect against](docs/GIT.md).
+
+- feat(git): add arca-git, which lands changes on a branch kept on your own machine (#625)
 
 ## 0.153.0 (2026-12-22)
 

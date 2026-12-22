@@ -57,6 +57,7 @@ The host's own settings are in `~/.local/state/arca-git/repos/<repo>.json`. A ch
 | `expose` | host folders that the box may read, for toolchains outside `/usr` |
 | `path` | the box's `PATH` |
 | `work_dir` | where checkouts and build output go |
+| `base` | the repository to get updates from: `url` and `branch` |
 | `backups` | copies to push after each landing: `url`, and optionally `refspecs` and `credential_helper` |
 | `after_land` | a command to run once after each landing, in order, with `ARCA_LAND_BASE` and `ARCA_LAND_COMMIT` set |
 
@@ -70,6 +71,31 @@ alex-serve land --repo myrepo --base arca/dev --endpoint http://127.0.0.1:7790 -
 
 `arca-git verify <repo>` walks from the branch back to the import. Every commit must have a receipt signed by this Lander, in an
 unbroken chain. It fails if anything else moved the branch.
+
+## Copy a repository and get its updates
+
+A copy is yours: you change it, and `arca-git` offers you what is new in the original, its *base*.
+
+```bash
+arca-git init mine --from https://example.org/them/theirs.git --follow
+```
+
+Once a day, and when you run `arca-git update mine`, the Lander fetches the base. If there is something new, it merges it with your
+branch and runs **your** checks on the result. Then it waits: nothing from the base lands without a person.
+
+```bash
+arca-git waiting mine          # what is offered
+arca-git approve mine <id>     # take it; needs a terminal
+arca-git refuse mine <id>      # leave it
+```
+
+- An update brings everything that is new in the base, not single commits. A refused update is not offered again, but the next
+  one holds its changes too. To drop a part, take the update and revert that part.
+- When the base does not answer, your own changes still land. A change that could be the base's waits for you.
+- An update is a merge, so the next one brings only what is new.
+- When an update and your own changes touch the same lines, or a check fails, nothing changes. To take it anyway, fetch and merge
+  `refs/base/branch` from the Lander's repository in a clone, fix it, commit and land that. It still waits for a person.
+- For a repository you already have, set `"base": { "url": "...", "branch": "dev" }` in its settings.
 
 ## Keep a second copy
 
@@ -92,6 +118,7 @@ own ledger. The old receipts stay in the copy, and `lander.pub` is enough to che
   program can change them. It protects against mistakes, not against a hostile agent. For that, run the Lander as another user or
   on another machine.
 - **Approval is a typed word at a terminal**, not a passkey. A program that runs as you can type it.
+- **It does not check who made an update.** It takes what the base's URL serves, tests it, and shows it to you.
 - **The box shares the host's kernel.** It is not a virtual machine.
 - **It listens on this machine only.** There is no TLS.
 - **A copy holds only the branch**, unless you ask for the receipts too: see [Keep a second copy](#keep-a-second-copy).
