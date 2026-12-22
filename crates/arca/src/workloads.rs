@@ -278,7 +278,7 @@ pub(crate) struct Workloads {
 /// The VM of an app, from before it is made until it is gone.
 #[derive(Clone, Copy, PartialEq)]
 enum Guest {
-    Starting,
+    Starting(Wake),
     Running(Ipv4Addr),
     /// Told to stop, or left behind by a teardown that failed.
     Stopping,
@@ -292,12 +292,12 @@ struct GuestMark {
 }
 
 impl GuestMark {
-    fn new(node: &Workloads, id: &str) -> Self {
+    fn new(node: &Workloads, id: &str, wake: Wake) -> Self {
         let observed = node.observed_apps.clone();
         observed
             .lock()
             .expect("observed app lock")
-            .insert(id.into(), Guest::Starting);
+            .insert(id.into(), Guest::Starting(wake));
         Self {
             observed,
             id: id.into(),
@@ -324,7 +324,7 @@ struct Keeper {
     apps: Mutex<BTreeMap<String, KeptApp>>,
     /// The keeper's blocking work: its starts, and its reads of the kernel.
     tasks: TaskTracker,
-    /// Arca itself is stopping: only a call already under way may still start an app.
+    /// Arca itself is stopping: only an update already under way may still start an app.
     closing: CancellationToken,
     /// In a test, the host's free memory in MiB. Without it, a test does not depend on its host's.
     #[cfg(test)]
@@ -335,6 +335,9 @@ struct Keeper {
 struct KeptApp {
     holds: usize,
     start: CancellationToken,
+    restarting: bool,
+    /// Why the keeper did not even try to start the app the last time it was due.
+    refused: Option<String>,
 }
 
 impl Keeper {
@@ -346,7 +349,23 @@ impl Keeper {
             return None;
         }
         app.start = self.closing.child_token();
+        app.refused = None;
         Some(app.start.clone())
+    }
+
+    fn refuse(&self, id: &str, why: &str) {
+        let mut apps = self.apps.lock().expect("kept app lock");
+        apps.entry(id.into()).or_default().refused = Some(why.into());
+    }
+
+    fn restarting(&self, id: &str) -> bool {
+        let apps = self.apps.lock().expect("kept app lock");
+        apps.get(id).is_some_and(|app| app.restarting)
+    }
+
+    fn mark_restarting(&self, id: &str, restarting: bool) {
+        let mut apps = self.apps.lock().expect("kept app lock");
+        apps.entry(id.into()).or_default().restarting = restarting;
     }
 
     #[cfg(not(test))]
@@ -384,6 +403,19 @@ impl Drop for Hold {
     }
 }
 
+/// A restart under way. See [`Workloads::restart`].
+pub(crate) struct Restart {
+    node: Arc<Workloads>,
+    id: String,
+}
+
+impl Drop for Restart {
+    fn drop(&mut self) {
+        self.node.keeper.mark_restarting(&self.id, false);
+        self.node.sync();
+    }
+}
+
 enum StopState {
     Running(tokio::sync::watch::Receiver<Result<(), String>>),
     Failed(String),
@@ -408,8 +440,10 @@ struct Live {
 enum Wake {
     /// A request, or a lease for one: the app runs while it is used.
     Request,
-    /// `instance_start` or an update, which answers for the record itself: the app stays up, pinned.
+    /// `instance_start` or `instance_restart`, which answers for the record itself: the app stays up, pinned.
     Explicit,
+    /// An update, which does the same. Refused, it would roll back, so it goes on even as Arca ends.
+    Update,
     /// [`Workloads::keep_apps`]: the app stays up, pinned, as long as its record still asks for that.
     Kept,
 }
@@ -682,6 +716,7 @@ impl Workloads {
                 || service.removing
                 || (service.function.is_none() && !service.start)
                 || suppressed.contains(&service.entry_id())
+                || self.keeper.restarting(&service.entry_id())
             {
                 continue;
             }
@@ -975,13 +1010,12 @@ impl Workloads {
                     && let Some(free) = free
                     && free < promised + memory
                 {
-                    start.failed(
-                        &id,
-                        &format!(
-                            "it may use {memory} MiB of memory, and the host has {} MiB free",
-                            free.saturating_sub(promised)
-                        ),
+                    let why = format!(
+                        "it may use {memory} MiB of memory, and the host has {} MiB free",
+                        free.saturating_sub(promised)
                     );
+                    self.keeper.refuse(&id, &why);
+                    start.failed(&id, &why);
                     continue;
                 }
                 let Some(cancel) = self.keeper.start_of(&id) else {
@@ -1015,8 +1049,33 @@ impl Workloads {
         }
     }
 
-    /// Stops every running app as a stop of it would, for the end of Arca itself: its next start ends each guest it
-    /// finds at once. Open streams are cut, and the records are left as they are, so what ran comes back as it did.
+    #[cfg(test)]
+    pub(crate) fn is_ending(&self) -> bool {
+        self.keeper.closing.is_cancelled()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_free_memory(&self, mib: Option<u64>) {
+        *self.keeper.free_memory.lock().expect("test memory lock") = mib;
+    }
+
+    /// While the answer lives, a call restarts the app: its routes are off, so its streams can end. The record goes on
+    /// saying that it runs, so a restart that fails, or that Arca ends in, leaves the app to the keeper or to its next
+    /// request.
+    pub(crate) fn restart(self: &Arc<Self>, id: &str) -> Restart {
+        self.keeper.mark_restarting(id, true);
+        self.sync();
+        Restart {
+            node: self.clone(),
+            id: id.into(),
+        }
+    }
+
+    /// Stops every app as a stop of it would, for the end of Arca itself: its next start ends each guest it finds at
+    /// once. Open streams are cut, and a start under way is cancelled, but for an update's.
+    ///
+    /// The records are left as they are. The next Arca starts the apps of [`Workloads::always_on`], and only those: any
+    /// other app that ran, one moved from Incus too, stays idle until a request or `instance_start`.
     pub(crate) async fn shutdown(self: &Arc<Self>) {
         let grace = Grace {
             streams: Duration::ZERO,
@@ -1030,7 +1089,7 @@ impl Workloads {
                 .lock()
                 .expect("observed app lock")
                 .iter()
-                .filter(|(_, guest)| **guest != Guest::Starting)
+                .filter(|(_, guest)| **guest != Guest::Starting(Wake::Update))
                 .map(|(id, _)| id.clone())
                 .collect();
             let mut stops = tokio::task::JoinSet::new();
@@ -1046,7 +1105,7 @@ impl Workloads {
         };
         let _ = tokio::time::timeout(grace.whole(), async {
             tokio::join!(stop_guests(), self.keeper.tasks.wait());
-            // A start that got its app up just before it was cancelled.
+            // An update that got its app up meanwhile.
             stop_guests().await;
         })
         .await;
@@ -1138,35 +1197,33 @@ impl Workloads {
         let id = config.entry_id();
         let pinned = wake != Wake::Request;
         self.check_stop(&id, false)?;
-        // An explicit start is part of a call that answers for what it leaves, so it is never cancelled here.
         let cancel = cancel.cloned().unwrap_or_default();
         let cancelled = {
             let (cancel, closing) = (cancel.clone(), self.keeper.closing.clone());
-            move || cancel.is_cancelled() || (wake != Wake::Explicit && closing.is_cancelled())
+            move || cancel.is_cancelled() || (wake != Wake::Update && closing.is_cancelled())
         };
         let live = self.live(&id);
         let mut state = live.lock_owned().await;
         // The keeper may have waited for the lock while an update moved the record.
         let config = match wake {
             Wake::Kept => self.record(&id)?,
-            Wake::Request | Wake::Explicit => config,
+            Wake::Request | Wake::Explicit | Wake::Update => config,
         };
         config.ensure_not_removing()?;
         let pool = self.app_pool_for(&config)?.clone();
         let stable_id = config.id.clone();
         let admitted = || {
-            if wake != Wake::Explicit {
+            let mut wanted = !cancelled();
+            if matches!(wake, Wake::Request | Wake::Kept) {
                 let current = self.record(&id)?;
                 current.ensure_not_removing()?;
-                if current.id != stable_id
-                    || !current.start
-                    || self.is_suppressed(&id)
-                    || cancelled()
-                {
-                    return Err("the Firecracker app is stopped or draining".to_string());
-                }
+                wanted &= current.id == stable_id && current.start && !self.is_suppressed(&id);
             }
-            Ok(())
+            if wanted {
+                Ok(())
+            } else {
+                Err("the Firecracker app is stopped or draining".to_string())
+            }
         };
         admitted()?;
         if state.retiring {
@@ -1193,11 +1250,14 @@ impl Workloads {
                 () = cancel.cancelled() => {
                     return Err("the Firecracker app is stopped or draining".into());
                 }
+                () = self.keeper.closing.cancelled(), if wake != Wake::Update => {
+                    return Err("Arca is stopping".into());
+                }
                 image = self.image(&spec.image, budget.image()) => image?,
             },
         };
         // Before the record is read again: whoever stops the app after that sees that a guest may be on its way.
-        let mut mark = GuestMark::new(self, &id);
+        let mut mark = GuestMark::new(self, &id, wake);
         admitted()?;
         // The boot's countdown starts once the image is ready.
         let deadline = budget.boot();
@@ -1399,7 +1459,7 @@ impl Workloads {
         self.handle.block_on(self.wake_app(
             config,
             Budget::explicit(boot),
-            Wake::Explicit,
+            Wake::Update,
             Some(prepared),
             None,
         ))
@@ -1557,11 +1617,20 @@ impl Workloads {
         match self.guest(&id) {
             _ if stopping => "stopping",
             Some(Guest::Stopping) => "stopping",
-            Some(Guest::Starting) => "starting",
+            Some(Guest::Starting(_)) => "starting",
             Some(Guest::Running(_)) => "running",
             None if config.start => "idle",
             None => "stopped",
         }
+    }
+
+    /// Why the keeper leaves an app that should run idle, if it is for want of memory.
+    pub(crate) fn start_refusal(&self, config: &ServiceConfig) -> Option<String> {
+        if self.app_state(config) != "idle" {
+            return None;
+        }
+        let apps = self.keeper.apps.lock().expect("kept app lock");
+        apps.get(&config.entry_id())?.refused.clone()
     }
 
     pub(crate) fn ingress_app_address(&self, id: &str) -> Option<std::net::Ipv4Addr> {
@@ -3190,7 +3259,7 @@ mod tests {
         assert!(host_free_memory().unwrap() > 0);
         let rig = KeeperRig::new("km");
         let need = resources(&rig.app("one", |config| config.start = false)).memory_mib;
-        let free = |mib| *rig.node.keeper.free_memory.lock().unwrap() = Some(mib);
+        let free = |mib| rig.node.set_free_memory(Some(mib));
         // Room for one of the two: the one being started counts, although its guest uses nothing yet.
         free(2 * need - 1);
         let fetching = rig.held.clone().lock_owned().await;
@@ -3203,10 +3272,17 @@ mod tests {
         drop(fetching);
         until("one app runs", || apps.iter().any(|app| rig.runs(app))).await;
         tokio::time::sleep(KEEP * 10).await;
-        assert!(!apps.iter().all(|app| rig.runs(app)));
+        let [up, down] = &apps;
+        let (up, down) = if rig.runs(up) { (up, down) } else { (down, up) };
+        assert!(!rig.runs(down));
+        assert_eq!(rig.node.start_refusal(up), None);
+        let why = rig.node.start_refusal(down).unwrap();
+        let left = need - 1;
+        assert!(why.contains(&format!("{need} MiB")) && why.contains(&format!("{left} MiB free")));
         // It is not given up: it starts once there is room.
         free(need);
         until("both run", || apps.iter().all(|app| rig.runs(app))).await;
+        assert_eq!(rig.node.start_refusal(down), None);
         served.abort();
     }
 
@@ -3230,6 +3306,13 @@ mod tests {
         let fetching = rig.held.clone().lock_owned().await;
         let slow = rig.app("slow", |_| {});
         until("the third fetch", || rig.fetched() == 3).await;
+        // And one a call is.
+        let called = rig.app("called", |config| config.start = false);
+        let start = tokio::task::spawn_blocking({
+            let node = rig.node.clone();
+            move || node.start_app(called)
+        });
+        until("the fourth fetch", || rig.fetched() == 4).await;
         served.abort();
 
         let (draining, drained) = rig.helper.pause_app_drain();
@@ -3246,6 +3329,9 @@ mod tests {
         ending.await.unwrap();
         assert!(rig.helper.jails().is_empty());
         assert_eq!(rig.node.keeper.tasks.len(), 0);
+        // The registry has not answered yet.
+        let start = tokio::time::timeout(Duration::from_secs(5), start).await;
+        assert!(start.expect("the call ends too").unwrap().is_err());
         // Neither the keeper nor a request brings one back, and each record still asks for its app.
         drop(fetching);
         assert!(wake().await.is_err());
@@ -3297,26 +3383,145 @@ mod tests {
         served.abort();
     }
 
+    /// Whoever asked for the start: the next Arca would end the guest without a word to its app.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn arca_waits_for_the_guest_of_a_start_it_cancels_as_it_ends() {
-        let rig = KeeperRig::new("kw");
-        rig.helper.app_unready(true);
-        let served = rig.serve();
-        rig.app("starting", |_| {});
-        until("the guest's app", || rig.helper.app_starts().len() == 1).await;
-        served.abort();
-        let (draining, drained) = rig.helper.pause_app_drain();
-        let ending = tokio::spawn({
+        for (tag, wake) in [
+            ("kw", Wake::Kept),
+            ("kq", Wake::Request),
+            ("kx", Wake::Explicit),
+        ] {
+            let rig = KeeperRig::new(tag);
+            rig.helper.app_unready(true);
+            let app = rig.app("starting", |config| config.autostart = wake == Wake::Kept);
+            let served = rig.serve();
             let node = rig.node.clone();
-            async move { node.shutdown().await }
-        });
-        tokio::task::spawn_blocking(move || draining.recv().unwrap())
+            let start = tokio::spawn(async move {
+                match wake {
+                    Wake::Request => {
+                        let budget = Budget::Shared(Instant::now() + ACTIVATION);
+                        node.wake_app(app, budget, wake, None, None).await
+                    }
+                    Wake::Explicit => tokio::task::spawn_blocking(move || node.start_app(app))
+                        .await
+                        .unwrap(),
+                    Wake::Update | Wake::Kept => Err("the keeper starts it".into()),
+                }
+            });
+            until("the guest's app", || rig.helper.app_starts().len() == 1).await;
+            served.abort();
+            let (draining, drained) = rig.helper.pause_app_drain();
+            let ending = tokio::spawn({
+                let node = rig.node.clone();
+                async move { node.shutdown().await }
+            });
+            tokio::task::spawn_blocking(move || draining.recv_timeout(Duration::from_secs(10)))
+                .await
+                .unwrap()
+                .expect("the app is told to stop");
+            tokio::time::sleep(KEEP * 5).await;
+            assert!(!ending.is_finished(), "the guest is still being stopped");
+            drop(drained);
+            ending.await.unwrap();
+            assert!(rig.helper.jails().is_empty());
+            assert!(start.await.unwrap().is_err());
+        }
+    }
+
+    /// The keeper reads the record again once it has the image, and again once the app is up: each time the app may no
+    /// longer be one to run, without a stop that would have cancelled the start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_keeper_does_not_leave_an_app_running_that_its_record_no_longer_asks_for() {
+        type Change = fn(&KeeperRig, ServiceConfig);
+        let changes: [Change; 4] = [
+            |rig, mut app| {
+                app.start = false;
+                rig.put(&app);
+            },
+            |rig, mut app| {
+                app.removing = true;
+                rig.put(&app);
+            },
+            // Removed, and made again under its name.
+            |rig, mut app| {
+                app.id = Some(service::fresh_id().unwrap());
+                rig.put(&app);
+            },
+            |rig, app| rig.node.suppress_routes(&app.entry_id()).unwrap(),
+        ];
+        let rig = KeeperRig::new("ka");
+        for (at, change) in changes.into_iter().enumerate() {
+            for fetching in [true, false] {
+                let app = rig.app(&format!("app-{at}-{fetching}"), |_| {});
+                let id = app.entry_id();
+                let (fetches, boots) = (rig.fetched(), rig.helper.app_starts().len());
+                let held = fetching.then(|| rig.held.clone().try_lock_owned().unwrap());
+                rig.helper.app_unready(true);
+                let cancel = rig.node.keeper.start_of(&id).unwrap();
+                let start = tokio::spawn({
+                    let (node, app) = (rig.node.clone(), app.clone());
+                    async move {
+                        let budget = Budget::explicit(EXPLICIT_BOOT);
+                        node.wake_app(app, budget, Wake::Kept, None, Some(&cancel))
+                            .await
+                    }
+                });
+                if fetching {
+                    until("the fetch", || rig.fetched() == fetches + 1).await;
+                } else {
+                    until("the app", || rig.helper.app_starts().len() == boots + 1).await;
+                }
+                change(&rig, app);
+                rig.helper.app_unready(false);
+                drop(held);
+                assert!(start.await.unwrap().is_err(), "change {at}, {fetching}");
+                assert!(rig.helper.jails().is_empty());
+                let booted = rig.helper.app_starts().len() - boots;
+                assert_eq!(booted, usize::from(!fetching), "change {at}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_cancels_a_start_whose_guest_is_still_booting() {
+        let rig = KeeperRig::new("kb");
+        rig.helper.not_ready(u32::MAX);
+        let served = rig.serve();
+        let mut app = rig.app("booting", |_| {});
+        until("the guest", || rig.helper.jails().len() == 1).await;
+        assert_eq!(rig.node.app_state(&app), "starting");
+        rig.stop(&mut app, GRACE).await.unwrap();
+        assert_eq!(rig.node.app_state(&app), "stopped");
+        assert!(rig.helper.jails().is_empty());
+        assert!(rig.helper.app_starts().is_empty());
+        served.abort();
+    }
+
+    /// `idle` promises that no guest uses the volume, so an app that nobody uses any more is not idle until it is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_app_let_go_after_its_last_request_is_stopping_until_its_guest_is_gone() {
+        let rig = KeeperRig::new("ki");
+        let app = rig.app("woken", |config| config.autostart = false);
+        let id = app.entry_id();
+        let budget = Budget::Shared(Instant::now() + ACTIVATION);
+        rig.node
+            .wake_app(app.clone(), budget, Wake::Request, None, None)
             .await
             .unwrap();
-        tokio::time::sleep(KEEP * 5).await;
-        assert!(!ending.is_finished(), "the guest is still being stopped");
+        assert_eq!(rig.node.app_state(&app), "running");
+        let (draining, drained) = rig.helper.pause_app_drain();
+        let release = tokio::spawn({
+            let node = rig.node.clone();
+            async move { node.release_app(&id, true, false).await }
+        });
+        tokio::task::spawn_blocking(move || draining.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the app is told to stop");
+        assert_eq!(rig.node.app_state(&app), "stopping");
         drop(drained);
-        ending.await.unwrap();
+        release.await.unwrap().unwrap();
+        assert_eq!(rig.node.app_state(&app), "idle");
         assert!(rig.helper.jails().is_empty());
     }
 

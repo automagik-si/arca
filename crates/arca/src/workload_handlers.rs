@@ -995,19 +995,25 @@ pub(crate) fn power(
     if cfg.tenant.is_some() && args.get("approval").is_none() {
         crate::lifecycle::require_tenant_tool(caller, verb)?;
     }
+    let mut restart = None;
     if action != ActionKind::InstanceStart {
         if cfg.tenant.is_none() || args.get("approval").is_some() {
             gate(&mut *lock(kernel)?, verb, args)?;
         }
-        cfg.start = false;
-        put_recovered(&mut *lock(kernel)?, &node, &cfg, verb, now)?;
-        node.sync();
+        if action == ActionKind::InstanceStop {
+            cfg.start = false;
+            put_recovered(&mut *lock(kernel)?, &node, &cfg, verb, now)?;
+            node.sync();
+        } else {
+            restart = Some(node.restart(&cfg.entry_id()));
+        }
         node.stop_app(&cfg.entry_id()).map_err(service_refused)?;
     }
     if action != ActionKind::InstanceStop {
         node.start_app(cfg.clone()).map_err(service_refused)?;
         cfg.start = true;
         put_recovered(&mut *lock(kernel)?, &node, &cfg, verb, now)?;
+        drop(restart);
         node.sync();
     }
     Ok(Some(json!({
@@ -1057,6 +1063,9 @@ pub(super) fn app_view(node: &Workloads, cfg: &ServiceConfig) -> Value {
         json!({"volume": cfg.data.as_ref().and(cfg.id.as_ref()).map(|id| format!("{id}.ext4"))});
     view["runtime"] = json!(Runtime::Firecracker);
     view["state"] = json!(node.app_state(cfg));
+    if let Some(why) = node.start_refusal(cfg) {
+        view["note"] = json!(format!("Arca does not start it now: {why}"));
+    }
     if let Some(address) = node.app_address(&cfg.entry_id()) {
         view["ipv4"] = json!(address.to_string());
     }
@@ -3438,6 +3447,154 @@ mod tests {
         assert!(rig.helper.jails().is_empty());
         keeper.abort();
         rig.node.shutdown().await;
+    }
+
+    /// A restart asks for the app to run, as its record did: a start that fails then is made again by the keeper.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restart_whose_start_fails_is_finished_by_the_keeper() {
+        let rig = update_rig();
+        let mut app = rig.add_app(true);
+        app.autostart = true;
+        put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+        let instance = json!({"project":app.project,"instance":app.instance});
+        let runs = || rig.node.app_address(&app.entry_id()).is_some();
+        let keeper = rig.keep();
+        until("the app runs", runs).await;
+
+        rig.helper.fail_app_starts(1);
+        assert!(rig.execute("instance_restart", instance.clone()).is_err());
+        assert!(rig.record("workit").start, "the restart dropped the wish");
+        until("the keeper starts it", runs).await;
+        assert!(rig.pinned(&app));
+        assert!(rig.routed());
+
+        // Nor does one drop it whose guest cannot be ended, or whose record cannot be written once it runs.
+        rig.helper.fail_ends(1);
+        assert!(rig.execute("instance_restart", instance.clone()).is_err());
+        assert_eq!(rig.node.app_state(&rig.record("workit")), "stopping");
+        put_faults(&[(0, false)]);
+        assert!(rig.execute("instance_restart", instance.clone()).is_err());
+        assert!(rig.record("workit").start && runs() && rig.routed());
+
+        // Nobody asked for an app that was stopped until its restart succeeds.
+        rig.execute("instance_stop", instance.clone()).unwrap();
+        rig.helper.fail_app_starts(1);
+        assert!(rig.execute("instance_restart", instance.clone()).is_err());
+        assert!(!rig.record("workit").start);
+        rig.execute("instance_restart", instance).unwrap();
+        assert!(rig.record("workit").start && runs());
+        keeper.abort();
+        rig.node.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restart_that_arca_ends_in_is_finished_by_the_next_arca() {
+        for ends_in in ["stop", "start"] {
+            let rig = update_rig();
+            let mut app = rig.add_app(true);
+            app.autostart = true;
+            put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+            let id = app.entry_id();
+            let instance = json!({"project":app.project,"instance":app.instance});
+            let keeper = rig.keep();
+            until("the app runs", || rig.node.app_address(&id).is_some()).await;
+
+            let handle = tokio::runtime::Handle::current();
+            let (draining, drained) = rig.helper.pause_app_drain();
+            rig.helper.app_unready(ends_in == "start");
+            tokio::task::block_in_place(|| {
+                std::thread::scope(|threads| {
+                    let restart = threads.spawn(|| rig.execute("instance_restart", instance));
+                    draining.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let end = || {
+                        // What the next Arca reads, were this one to end here.
+                        let kept = rig.record("workit").start;
+                        assert!(kept, "the restart dropped the wish in its {ends_in}");
+                        assert!(
+                            !rig.routed(),
+                            "a request may reach the app in its {ends_in}"
+                        );
+                        handle.block_on(rig.node.shutdown());
+                    };
+                    if ends_in == "stop" {
+                        let ending = threads.spawn(end);
+                        handle.block_on(until("the end", || rig.node.is_ending()));
+                        drop(drained);
+                        ending.join().unwrap();
+                    } else {
+                        drop(drained);
+                        handle.block_on(until("the restart's guest", || {
+                            rig.helper.app_starts().len() == 2
+                        }));
+                        end();
+                    }
+                    assert!(restart.join().unwrap().is_err(), "Arca is ending");
+                });
+            });
+            assert!(rig.helper.jails().is_empty());
+
+            keeper.abort();
+            let _ = keeper.await;
+            let rig = rig.reopen();
+            let keeper = rig.keep();
+            until("the next Arca runs it", || {
+                rig.node.app_address(&id).is_some()
+            })
+            .await;
+            keeper.abort();
+            rig.node.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn service_status_says_that_the_host_has_no_memory_for_an_app() {
+        let rig = update_rig();
+        let mut app = rig.add_app(true);
+        app.autostart = true;
+        put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+        let status = || {
+            tokio::task::block_in_place(|| {
+                rig.result("service_status", json!({"name": "workit"}), &doctor())
+            })
+        };
+        rig.node.set_free_memory(Some(7));
+        let keeper = rig.keep();
+        until("a refusal", || status().get("note").is_some()).await;
+        let refused = status();
+        assert_eq!(refused["state"], "idle");
+        let note = refused["note"].as_str().unwrap();
+        assert!(note.ends_with("and the host has 7 MiB free"), "{note}");
+        rig.node.set_free_memory(None);
+        until("the app runs", || status()["state"] == "running").await;
+        assert!(status().get("note").is_none());
+        keeper.abort();
+        rig.node.shutdown().await;
+    }
+
+    /// Its start is the one that is not cancelled: refused, the update would roll back, and there is no time for that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_update_goes_on_as_arca_ends() {
+        let rig = update_rig();
+        let app = rig.add_app(true);
+        rig.start(&app);
+        rig.helper.app_unready(true);
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::block_in_place(|| {
+            std::thread::scope(|threads| {
+                let update = threads
+                    .spawn(|| rig.approved_update(&json!({"name":"workit","digest":NEW_DIGEST})));
+                handle.block_on(until("the new version", || {
+                    rig.helper.app_starts().len() == 2
+                }));
+                handle.block_on(rig.node.shutdown());
+                assert_eq!(rig.helper.jails().len(), 1);
+                rig.helper.app_unready(false);
+                assert_eq!(update.join().unwrap().unwrap()["updated"], true);
+            });
+        });
+        assert!(rig.record("workit").start);
+        assert!(!rig.node.is_suppressed(&app.entry_id()));
+        tokio::task::block_in_place(|| rig.node.stop_app(&app.entry_id())).unwrap();
     }
 
     /// The standalone Omni of `images/omni-app`, from its approved create to its removal, on a node whose keeper runs.

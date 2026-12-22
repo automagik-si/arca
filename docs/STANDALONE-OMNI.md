@@ -3,6 +3,9 @@
 One Firecracker microVM with a whole [Omni](https://github.com/automagik-si/omni) in it: the messaging gateway, its
 PostgreSQL and its NATS. It needs no other service and no link. It is a new Omni: nothing is copied from another one.
 
+**No such microVM has run on a real host yet, and on Arca OS 2 none can start yet.**
+[STANDALONE-OMNI-FIRST-BOOT.md](STANDALONE-OMNI-FIRST-BOOT.md) says what is missing there and is the checklist for the first one.
+
 `templates/omni-api.json` is something else: Omni's API alone, in an Incus container, linked to a PostgreSQL and a NATS
 service. Firecracker apps have no links, so that template cannot run here.
 
@@ -14,9 +17,13 @@ service. Firecracker apps have no links, so that template cannot run here.
   each restart of Arca, until someone runs `instance_start`.
 - The app pool's workload rootfs from the same release or a later one. The agent in an older rootfs signals Omni, NATS and
   PostgreSQL at the same time when it stops them.
-- 2 CPUs, 4 GiB of memory, and disk. The volume may grow to 500 GiB. The host gives it only what is used, about 1 GiB at
-  first and 8 GiB more for the file system's own tables over time, so keep an eye on the host's free space. **Its size cannot
-  be changed later**, and Omni deletes no media by itself, so set `data.size` for the years ahead before you create it.
+- 2 CPUs, 4 GiB of memory, and disk. The volume may grow to 500 GiB, the template's `data.size`. The host gives it only what
+  is used, about 1 GiB at first and 8 GiB more for the file system's own tables over time. **Its size cannot be changed
+  later**, and Omni deletes no media by itself, so set `data.size` for the years ahead before you create it.
+- **Watch the host's free space yourself.** Arca does not check that the host has 500 GiB, or anything near it, neither at the
+  create nor later. When the host's disk is full, writes fail in every microVM on it, Omni's database included.
+- For an Omni in a tenant, a disk cap (`limits.disk`) that has room for all 500 GiB: the cap counts the whole size from the
+  create on, not what is used.
 - The published image's digest, from the job summary of the `arca-omni-app image` workflow on `dev`.
 
 `arca call` below needs a `doctor` token: add `--token-file <file>`. A call to `action_propose` puts a card on Arca's
@@ -107,6 +114,8 @@ sudo cp --sparse=always "<store>/.workload-data/$POOL/<volume>" /path/to/backup/
 arca call instance_start --args '{"project":"<project>","instance":"<instance>"}'
 ```
 
+On Arca OS 2 nobody can be root on the node, so there is no backup there yet.
+
 **Wait for `stopped`, and for nothing else.** While the state is `stopping`, Omni may still write to the volume, and a copy
 made then can be broken. If it stays `stopping` for more than a minute, the stop failed: approve `instance_stop` again.
 
@@ -146,6 +155,10 @@ arca call action_propose --args '{"action":"service_remove","args":{"name":"omni
   crashes or is killed, the guest ends without a stop. That can lose the events of the last 10 seconds that Omni had not yet
   stored in its database.
 - Before Arca starts Omni by itself, it checks that the host has 4 GiB of memory free, and tries again later when it has not.
+  `service_status` then says `idle`, with the reason in its `note`.
+- A tunnel or a Tailscale connector that was moved to Firecracker from Incus does not come back like Omni does: after each
+  restart or update of Arca it stays down until you run `instance_start` for it. If people reach Omni through one, create
+  the connector anew as a Firecracker app.
 - Each start asks the registry for the image's manifest. Without internet Omni stays off, and Arca keeps trying, at most five
   minutes apart.
 - `instance_stop` keeps it off, also after a restart, until `instance_start`. Omni has 10 seconds to stop, after the 10

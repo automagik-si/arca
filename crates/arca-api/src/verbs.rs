@@ -6865,7 +6865,7 @@ pub fn service_view_schema() -> Value {
         "properties": {
             "runtime": { "enum": ["incus", "firecracker"], "type": "string" },
             "note": {
-                "description": "Present when there is something to know about how this row was read: on a node that only looks, an instance of the service project that this node holds no record of is shown as it is and marked \"not recorded by this node\".",
+                "description": "Present when there is something to know about how this row was read: on a node that only looks, an instance of the service project that this node holds no record of is shown as it is and marked \"not recorded by this node\". On a Firecracker app that should always run and is idle: the memory it may use, when the host has less free, so Arca does not start it now.",
                 "maxLength": 200,
                 "type": "string"
             },

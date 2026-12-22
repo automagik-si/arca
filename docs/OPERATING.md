@@ -9299,31 +9299,47 @@ whose template sets `autostart` when the app is created needs no request and
 no `instance_start`: Arca starts it at once, after each restart, and again
 when a request to it has failed. After a start that fails it tries again,
 first after 5 seconds and at most 5 minutes apart. `instance_stop`, or a
-create with `start: false`, keeps the app off until `instance_start`. An app
-that `service_reconfigure` moved here from Incus is left out, whatever its
-`autostart` says: it wakes on traffic, or runs from `instance_start` until
-Arca restarts.
+create with `start: false`, keeps the app off until `instance_start`. An
+`instance_restart` that fails, or that Arca ends in, does not: Arca starts the
+app again by itself.
+
+**Every other app stays idle after a restart of Arca, an update of Arca
+included,** until a request wakes it or you run `instance_start`. That is each
+app created without `autostart`, and each app that `service_reconfigure` moved
+here from Incus, whatever its `autostart` says. No request reaches a tunnel or
+a Tailscale connector, so one that was moved here **stays down after each
+update of Arca** until you run `instance_start` for it. One that was created
+here from its template comes back by itself.
 
 Before a start that Arca makes by itself, the host must have as much memory
 free (`MemAvailable`) as the app's `limits.memory`, or the start fails and is
-tried again later. A guest takes its memory as it uses it, so the check does
-not count what running guests may still take. A start by `instance_start`,
-an update or a request is not checked: the pool counts only its instances
-(`maxInstances`). Keep the sum of the apps' limits under the host's memory.
+tried again later. Until then the app is `idle`, and the `note` in its
+`service_status` gives both numbers. A guest takes its memory as it uses it,
+so the check does not count what running guests may still take. A start by
+`instance_start`, an update or a request is not checked: the pool counts only
+its instances (`maxInstances`). Keep the sum of the apps' limits under the
+host's memory.
 
 An approved stop, restart, or removal gives active streams 10 seconds to
 finish before closing them. The app then has 10 seconds of its own to stop:
 the guest sends SIGTERM to its entrypoint alone, and SIGKILL to what is left
 after that. It stops at once a start that Arca is making by itself. When Arca
-ends, it stops every running app in the same way, but closes the streams at
-once: allow 25 seconds in the unit's `TimeoutStopSec`. An Arca that crashes
-or is killed leaves its guests, and its next start ends them at once.
+ends, it stops every app in the same way, one that is still starting too, but
+closes the streams at once: allow 25 seconds in the unit's `TimeoutStopSec`.
+An Arca that crashes or is killed leaves its guests, and its next start ends
+them at once.
 
 `service_status` says `starting`, `running` or `stopping` while an app has a
 microVM. `idle` means that it has none and wakes on traffic, and `stopped`
 that it has none until `instance_start`. Copy or replace a data volume only
 while the app is `stopped`. One that stays `stopping` could not be torn down:
 stop it again.
+
+A data volume is a file as large as `data.size`, and the host gives it only
+the space the app has used. Nothing compares that size with the host's free
+space, not at the create and not later, and the size cannot be changed. When
+the host's disk is full, writes fail in every guest on it. A tenant's disk cap
+(`limits.disk`) counts the whole `data.size` from the create on.
 
 `service_app_control` lets an admin send a fixed signal or select a command
 from the approved template's `firecracker.exec` table.
