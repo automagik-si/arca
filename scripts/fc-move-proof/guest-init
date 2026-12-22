@@ -1,0 +1,26 @@
+#!/bin/sh
+# The moved guest: write a numbered record, make it durable, and only then
+# print it. A printed number is a confirmed write.
+export PATH=/bin
+busybox mount -t proc proc /proc; busybox mount -t sysfs sys /sys; busybox mount -t devtmpfs dev /dev 2>/dev/null
+busybox mkdir -p /tmp; busybox mount -t tmpfs tmp /tmp
+busybox ifconfig eth0 "$(busybox cat /etc/address)" netmask 255.255.255.255 up
+busybox route add -host 169.254.1.1 dev eth0; busybox route add default gw 169.254.1.1
+busybox cat /etc/ballast /etc/ballast > /tmp/ballast 2>/dev/null
+boot=$(busybox cut -c1-8 /proc/sys/kernel/random/boot_id)
+busybox touch /records
+# A power loss can cut the last line, which was never printed.
+busybox grep -cx '[0-9]*' /records > /tmp/n; read -r n < /tmp/n
+busybox head -n "$n" /records > /records.new; busybox sync /records.new; busybox mv /records.new /records; busybox sync
+(while :; do
+  if busybox nc -w1 169.254.1.1 53 < /dev/null > /dev/null 2>&1; then echo 1; else echo 0; fi > /tmp/net.new
+  busybox mv /tmp/net.new /tmp/net; busybox usleep 200000
+done) &
+echo - > /tmp/net
+while :; do
+  n=$((n + 1))
+  echo "$n" >> /records && busybox sync /records || { echo "WRITE FAILED $n" > /dev/ttyS0; busybox sleep 1; continue; }
+  read -r net < /tmp/net; read -r up rest < /proc/uptime
+  echo "REC $n $boot $(busybox date +%s) $up $net" > /dev/ttyS0
+  busybox usleep 20000
+done
