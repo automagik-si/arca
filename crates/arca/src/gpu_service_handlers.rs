@@ -336,7 +336,7 @@ fn launch(
         Err(why) => {
             record.start = false;
             save(kernel, record, now)?;
-            turn.unsettled = false;
+            // Still unsettled: what it began may not have ended, and then it holds its cards.
             Ok(Err(why))
         }
         Ok(started) => {

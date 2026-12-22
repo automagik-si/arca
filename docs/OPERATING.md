@@ -1000,8 +1000,8 @@ before anything is created. A listing that cannot be read decides nothing, and t
 
 #### Templates on a node without a shell
 
-Arca OS 2 has nobody to run `arca templates install`. So whenever a node that makes changes starts, Arca puts the
-shipped templates the node can run into its templates directory, each with its script. A template says what it needs:
+Arca OS 2 has nobody to run `arca templates install`. So when a node that makes changes starts and has no templates
+directory, Arca makes one, with the shipped templates the node can run and their scripts. A template says what it needs:
 
 | In the template | The node needs |
 |-----------------|----------------|
@@ -1009,12 +1009,22 @@ shipped templates the node can run into its templates directory, each with its s
 | `firecracker` | `workloads.app` |
 | `"runtime": "oci-gpu"` | `gpuServices` |
 
-A template with no `runtime` but with `firecracker` needs either of the two. An edited template is never overwritten, a
-missing one comes back, and one that an earlier release shipped is brought up to date.
+A template with no `runtime` but with `firecracker` needs either of the two.
 
-Arca does this only in a directory that is missing, empty, or that it filled this way before, which the file
-`.offered-by-arca` in it says. A directory that `arca init`, `arca templates install` or you filled is left as it is. To
-choose the templates yourself on a node with a shell, delete that file.
+The file `.offered-by-arca` in the directory lists what Arca put there. While it is there, a later start adds the
+templates that are new in its release and brings the others up to date. It never overwrites one you edited, and it does
+not bring back one you deleted. A directory without that file is yours, also an empty one: no start writes to it.
+(`arca templates install`, which an update also runs on a node with a shell, does write every shipped template that is
+missing.)
+
+**A tenant cannot create from templates that Arca chose by itself.** A tenant's create needs no approval, so what a
+tenant can create from is for you to choose:
+
+- A node with `kernel.tenants` is offered only the GPU templates, which no tenant can ever use. For the others run `arca
+  templates install`.
+- While `.offered-by-arca` is there, every `service_create` in a tenant is refused, whatever put the template there.
+  This also covers a node that got its templates first and its tenants later. To let tenants create from every template
+  in the directory, delete the file.
 
 #### Service disk and network limits
 
@@ -9332,6 +9342,10 @@ and the helper have also run in a disposable Debian 13 virtual machine with a re
 program, but with a made-up driver. Until the [proof on a machine with cards](#proof-on-a-machine-with-cards) is done,
 treat it as unproven.
 
+**If a node ran an earlier draft of this, remove each GPU service before you update.** The data volumes are in another
+folder now. A service that is kept starts with an empty volume, and its old one stays on the disk (in
+`.workload-data` in the engine's store) after the service is removed, too.
+
 What it is, and what it is not:
 
 - **The container shares the host's kernel and NVIDIA driver.** It is weaker isolation than a microVM. It is for the
@@ -9442,7 +9456,9 @@ The service's systemd unit does not stop with Arca. `systemctl list-units 'arca-
 the service's stable ID. When Arca starts, it leaves a running service alone, also one whose model is still loading. It
 starts one that should run and does not, and stops one that should not run. What fails is tried again after 15 seconds,
 then after twice as long each time, up to 10 minutes, for as long as the service should run. The same holds for a
-restart that fails. The first start of a new service is not tried again. If a program ends later, however it ends,
+restart that fails. After a reboot, a service whose image is on the disk does not wait for one that has to fetch its
+own. The first start of a new service is not tried again, but if what it began could not be ended, Arca goes on trying
+to end it, so that its cards become free. If a program ends later, however it ends,
 systemd starts it again, at most five times in ten minutes. After that it stays `failed` until `instance_start` or the
 next start of Arca.
 

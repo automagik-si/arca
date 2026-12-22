@@ -13,11 +13,13 @@
 //!
 //! An OS without a shell has nobody to run this, so a start of Arca does it there ([`offer`]).
 
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
+use arca_mcp::CallError;
 use serde_json::{Value, json};
 
 use crate::config::NodeConfig;
@@ -439,63 +441,109 @@ pub fn install(flags: &Flags) -> Result<Option<Value>, Failure> {
     install_into(&cfg.state_dir.join("templates"), flags.switch("replace")).map(Some)
 }
 
-/// The file that says a start of Arca filled the templates directory. Without it the directory is the node's own.
+/// The file in the templates directory of a node whose templates Arca chose by itself. It names every file a start of
+/// Arca put there, one on a line, those the owner deleted since included. Without it the directory is the owner's own.
 const OFFERED: &str = ".offered-by-arca";
+/// The templates directory until it has [`OFFERED`].
+const FILLING: &str = ".templates-filling";
 
-/// Whether this node has what `template` asks for: Incus, a pool of Firecracker apps, or one of GPU services.
-fn runs(cfg: &NodeConfig, template: &Template) -> bool {
+/// Whether Arca offers `template` to this node by itself: the node has what the template asks for, Incus, a pool of
+/// Firecracker apps or one of GPU services. A node with tenants is offered only what no tenant can ever create.
+fn offered(cfg: &NodeConfig, template: &Template) -> bool {
     let apps = cfg
         .workloads
         .as_ref()
         .is_some_and(|pools| pools.app.is_some());
     match template.runtime {
+        Runtime::OciGpu => cfg.gpu_services.is_some(),
+        _ if cfg.kernel.tenants.is_some() => false,
         Runtime::Incus if cfg.incus.is_some() => true,
         Runtime::Incus | Runtime::Firecracker => apps && template.firecracker.is_some(),
-        Runtime::OciGpu => cfg.gpu_services.is_some(),
     }
 }
 
-/// The shipped templates this node can run, each with the scripts it names.
-fn runnable(cfg: &NodeConfig) -> Result<Vec<Shipped>, Failure> {
-    let mut names = Vec::new();
-    for (name, text) in SHIPPED.iter().filter(|(name, _)| name.ends_with(".json")) {
-        let template: Template = serde_json::from_str(text)
-            .map_err(|error| Failure::Runtime(format!("the shipped {name}: {error}")))?;
-        if runs(cfg, &template) {
-            names.push(*name);
-            names.extend(scripts_of(text));
-        }
-    }
-    Ok(SHIPPED
-        .iter()
-        .filter(|(name, _)| names.contains(name))
-        .copied()
-        .collect())
-}
-
-/// Puts the shipped templates this node can run in its templates directory, at a start of Arca. Only a directory that
-/// is missing, empty, or filled by an earlier start is written to: what is in any other is the node's own choice, and a
-/// tenant can create from all of it. `None` is a node that was left as it is.
+/// Puts the shipped templates this node can run in its templates directory, at a start of Arca: each one once, so one
+/// the owner deleted stays away. Those that are still there are brought up to date. Only a directory that is missing
+/// is made, and only one that Arca made is written to. `None` is a node that was left as it is.
 pub fn offer(cfg: &NodeConfig) -> Result<Option<Value>, Failure> {
+    offer_with(cfg, &mut |from, to| fs::rename(from, to))
+}
+
+/// [`offer`], with the step of [`install_with`] that the tests make fail.
+fn offer_with(
+    cfg: &NodeConfig,
+    put: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Option<Value>, Failure> {
     if crate::handlers::node_only_looks(cfg) {
         return Ok(None);
     }
-    let files = runnable(cfg)?;
     let dir = cfg.state_dir.join("templates");
     let mark = dir.join(OFFERED);
-    let its_own = match fs::read_dir(&dir) {
-        Ok(mut held) => held.next().is_some() && !mark.exists(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+    let there = match fs::symlink_metadata(&dir) {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
         Err(error) => return Err(failed("the templates directory cannot be read", error)),
     };
-    if files.is_empty() || its_own {
+    let names = match fs::read_to_string(&mark) {
+        Ok(names) => names,
+        Err(error) if error.kind() == ErrorKind::NotFound && there => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(failed("the templates directory cannot be read", error)),
+    };
+    let mut known: BTreeSet<String> = names.lines().map(String::from).collect();
+    let held = |name: &str| dir.join(name).exists();
+    let mut wanted = Vec::new();
+    for (name, text) in SHIPPED.iter().filter(|(name, _)| name.ends_with(".json")) {
+        let template: Template = serde_json::from_str(text)
+            .map_err(|error| Failure::Runtime(format!("the shipped {name}: {error}")))?;
+        let before = known.contains(*name);
+        if (before && held(name)) || (!before && offered(cfg, &template)) {
+            wanted.push(*name);
+            // A script the owner deleted stays away too, until a new template comes that names it.
+            wanted.extend(
+                scripts_of(text)
+                    .filter(|script| !before || !known.contains(*script) || held(script)),
+            );
+        }
+    }
+    let files: Vec<Shipped> = SHIPPED
+        .iter()
+        .filter(|(name, _)| wanted.contains(name))
+        .copied()
+        .collect();
+    if files.is_empty() {
         return Ok(None);
     }
-    make(&dir)?;
-    // Before the first template: a start that ends half way is finished by the next.
-    fs::write(&mark, "")
-        .map_err(|error| failed("the templates directory cannot be written", error))?;
-    install_with(&files, &dir, false, &mut |from, to| fs::rename(from, to)).map(Some)
+    let unwritten = |error| failed("the templates directory cannot be written", error);
+    if !there {
+        // It never stands without its mark: it would be the owner's own, and what is in it open to tenants.
+        let filling = cfg.state_dir.join(FILLING);
+        make(&filling)?;
+        fs::write(filling.join(OFFERED), "").map_err(unwritten)?;
+        fs::rename(&filling, &dir).map_err(unwritten)?;
+    }
+    let report = install_with(&files, &dir, false, put)?;
+    // Only now: a start that ends before this is finished by the next.
+    known.extend(files.iter().map(|(name, _)| name.to_string()));
+    let names: String = known.iter().map(|name| format!("{name}\n")).collect();
+    crate::local_onboard::atomic_private(&dir, OFFERED, names.as_bytes()).map_err(unwritten)?;
+    Ok(Some(report))
+}
+
+/// Refuses a tenant's create from a directory whose templates Arca chose by itself. No approval is needed for such a
+/// create, so what a tenant can create from is the owner's to choose: he deletes [`OFFERED`].
+pub(crate) fn chosen_by_the_owner(cfg: &NodeConfig, args: &Value) -> Result<(), CallError> {
+    let mark = cfg.state_dir.join("templates").join(OFFERED);
+    // An imported workspace is made from no template of the directory.
+    if args.get("tenant").is_none()
+        || args["template"] == crate::workspace::IMPORTED
+        || matches!(mark.try_exists(), Ok(false))
+    {
+        return Ok(());
+    }
+    Err(crate::handlers::service_refused(format!(
+        "Arca put this node's templates there by itself, so no tenant can create from them. To let tenants create from every template in the templates directory of the node's state, the owner deletes the file {OFFERED} in it"
+    )))
 }
 
 /// Installs [`SHIPPED`] into `dir`, which is made (mode 0700) when it is missing. Answers the directory and each file's
@@ -901,6 +949,21 @@ mod tests {
         }})
     }
 
+    fn with_tenants(mut cfg: Value) -> Value {
+        if cfg.get("kernel").is_none() {
+            cfg["kernel"] = json!({"projects": [], "droiddProjects": []});
+        }
+        let caps = json!({
+            "instances": 2, "containers": 2, "virtualMachines": 0, "cpu": 2, "memory": "2GiB",
+            "disk": "2GiB"
+        });
+        cfg["kernel"]["tenants"] = json!({
+            "capacity": {"instances": 8, "cpu": 8, "memory": "16GiB", "disk": "100GiB"},
+            "maxTenants": 2, "defaultCaps": caps, "createRate": {"count": 2, "perSeconds": 3600}
+        });
+        cfg
+    }
+
     #[test]
     fn a_start_offers_each_node_the_templates_it_can_run() {
         let pool = json!({"name": "apps", "settings": {
@@ -948,6 +1011,14 @@ mod tests {
                 &["alex.json", "workit.json", "gpu-look.json", "gpu-look.sh"],
             ),
             ("watch-only", incus(json!([])), &[], &["nats.json"]),
+            (
+                "tenants-incus",
+                with_tenants(incus(json!(["arca"]))),
+                &[],
+                &[],
+            ),
+            ("tenants-apps", with_tenants(workloads("app")), &[], &[]),
+            ("tenants-gpu", with_tenants(gpu()), &gpus, &["alex.json"]),
         ] {
             let dir = scratch(what);
             offer(&node(&dir, more)).unwrap();
@@ -972,33 +1043,94 @@ mod tests {
     }
 
     #[test]
-    fn a_start_keeps_an_edit_and_leaves_a_node_its_own_templates() {
-        // What an earlier start filled is completed, and an edit in it stays.
+    fn a_start_offers_a_template_once_and_leaves_a_node_its_own() {
         let dir = scratch("offered");
         let cfg = node(&dir, gpu());
-        fs::create_dir(dir.join("templates")).unwrap();
-        offer(&cfg).unwrap().unwrap();
         let file = |name: &str| dir.join("templates").join(name);
+        let report = offer(&cfg).unwrap().unwrap();
+        assert_eq!(report["installed"].as_array().unwrap().len(), 5);
+        // An edit stays, and what the owner deleted does not come back.
         fs::write(file("gpu-look.sh"), "edited").unwrap();
         fs::write(file("own.json"), "{}").unwrap();
         fs::remove_file(file("gpu-llama.json")).unwrap();
+        fs::remove_file(file("gpu-llama.sh")).unwrap();
+        let before = held(&dir);
         let report = offer(&cfg).unwrap().unwrap();
-        assert_eq!(report["installed"], json!(["gpu-llama.json"]));
-        assert_eq!(report["kept"], json!(["gpu-look.sh"]));
+        assert_eq!(
+            (&report["installed"], &report["kept"]),
+            (&json!([]), &json!(["gpu-look.sh"]))
+        );
+        assert_eq!(held(&dir), before);
         assert_eq!(fs::read_to_string(file("gpu-look.sh")).unwrap(), "edited");
-        assert_eq!(fs::read_to_string(file("own.json")).unwrap(), "{}");
-        // Without the mark it is the node's own.
+        // One that is new in a release comes, with its script.
+        let known = fs::read_to_string(file(OFFERED)).unwrap();
+        fs::write(file(OFFERED), known.replace("gpu-llama.json\n", "")).unwrap();
+        let report = offer(&cfg).unwrap().unwrap();
+        assert_eq!(
+            report["installed"],
+            json!(["gpu-llama.json", "gpu-llama.sh"])
+        );
+        assert_eq!(fs::read_to_string(file(OFFERED)).unwrap(), known);
+        // So does a script that a template names only since this release.
+        fs::write(file(OFFERED), known.replace("gpu-llama.sh\n", "")).unwrap();
+        fs::remove_file(file("gpu-llama.sh")).unwrap();
+        let report = offer(&cfg).unwrap().unwrap();
+        assert_eq!(report["installed"], json!(["gpu-llama.sh"]));
+        fs::remove_file(file("gpu-llama.sh")).unwrap();
+        assert_eq!(
+            offer(&cfg).unwrap().unwrap()["installed"],
+            json!([]),
+            "the owner deleted it"
+        );
+        // Not one that this release brings to a node which has tenants by now.
+        let apps = json!({"name": "apps", "settings": {
+            "subnet": "10.245.0.0/28", "uidRange": 21, "dns": ["1.1.1.1"], "egress": [],
+            "kernel": "vmlinux", "supervisor": "workload.ext4", "scratch": "empty.ext4",
+            "helper": ["arca-fc-helper"], "maxInstances": 2
+        }});
+        let mut more = with_tenants(gpu());
+        more["workloads"] = json!({"listen": "127.0.0.1:1", "app": apps});
+        let before = held(&dir);
+        offer(&node(&dir, more)).unwrap();
+        assert_eq!(held(&dir), before);
+        // The owner emptied the directory, with the mark or without it.
+        for name in before.iter().filter(|name| *name != OFFERED) {
+            fs::remove_file(file(name)).unwrap();
+        }
+        offer(&cfg).unwrap();
+        assert_eq!(held(&dir), [OFFERED]);
         fs::remove_file(file(OFFERED)).unwrap();
-        fs::remove_file(file("gpu-llama.json")).unwrap();
+        assert!(offer(&cfg).unwrap().is_none());
+        assert_eq!(held(&dir), [""; 0]);
+        // Without the mark the directory is the owner's own.
+        install_into(&dir.join("templates"), false).unwrap();
+        fs::remove_file(file("gpu-look.json")).unwrap();
         let before = held(&dir);
         assert!(offer(&cfg).unwrap().is_none());
         assert_eq!(held(&dir), before);
-        // So is one `arca templates install` filled.
-        let dir = scratch("own");
-        install_into(&dir.join("templates"), false).unwrap();
-        fs::remove_file(dir.join("templates/gpu-look.json")).unwrap();
-        let before = held(&dir);
-        assert!(offer(&node(&dir, gpu())).unwrap().is_none());
-        assert_eq!(held(&dir), before);
+    }
+
+    #[test]
+    fn a_start_that_ended_half_way_is_finished_by_the_next() {
+        let dir = scratch("half-way");
+        let cfg = node(&dir, gpu());
+        // The first ended before the directory was in its place.
+        fs::create_dir(dir.join(FILLING)).unwrap();
+        // This one ends at its second file.
+        let mut puts = 0;
+        offer_with(&cfg, &mut |from, to| {
+            puts += 1;
+            if puts == 2 {
+                return Err(std::io::Error::other("full"));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert!(!dir.join(FILLING).exists());
+        // Never the owner's own meanwhile, which a tenant could create from.
+        let create = json!({"tenant": "abcdefgh", "template": "gpu-look"});
+        assert!(chosen_by_the_owner(&cfg, &create).is_err());
+        offer(&cfg).unwrap().unwrap();
+        assert_eq!(held(&dir).len(), 6);
     }
 }

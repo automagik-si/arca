@@ -4,6 +4,20 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **A node that makes changes and has no templates directory gets one when this release starts,** with the shipped
+  templates it can run. That is for Arca OS 2, where nobody can run `arca templates install`. A node that has the directory
+  keeps it as it is. A template you edit or delete stays that way at later starts.
+- **This gives tenants nothing new to create from.** A node with tenants is offered only the GPU templates, which no tenant
+  can use. On a node that adds tenants later, a tenant's `service_create` is refused until you delete the file
+  `.offered-by-arca` in the templates directory. See "Templates on a node without a shell" in `docs/OPERATING.md`.
+- New, and **not yet run on a real card**: a node without Incus can run your own services on its NVIDIA cards, in a container
+  on the host's kernel (`gpuServices` in the node's config). It needs `crun` 1.31 or newer and this release's
+  `arca-fc-helper`, which Arca's own update does not install. If you ran a draft of it, remove its services before you
+  update, because their data volumes are left behind.
+- `arca templates install` has three new templates for it: `gpu-look`, `gpu-look-all` and `gpu-llama`.
+- An app or function image whose packed layers are already over the 4 GiB limit is refused before the first layer is
+  fetched.
+
 ## 0.148.0 (2026-12-19)
 
 - chore(toolchain): upgrade Rust to 1.100.1 and adopt Cargo 1.100 lints (#606)

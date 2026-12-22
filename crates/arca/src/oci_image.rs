@@ -772,13 +772,16 @@ mod tests {
             cancel: cancel.clone(),
         };
         let (answered, first) = tokio::sync::oneshot::channel();
-        let silent = tokio::task::spawn_blocking(move || {
+        let (ended, end) = tokio::sync::oneshot::channel();
+        // Not one of the runtime's own threads: it waits for those when the test is over, for ever if it must.
+        std::thread::spawn(move || {
             answered.send(registry.wait(async { 7 }).unwrap()).unwrap();
-            registry.wait(std::future::pending::<()>())
+            ended.send(registry.wait(std::future::pending::<()>()))
         });
         assert_eq!(first.await.unwrap(), 7);
         cancel.cancel();
-        assert!(silent.await.unwrap().is_err());
+        let end = tokio::time::timeout(Duration::from_secs(60), end).await;
+        assert!(end.expect("it never ended").unwrap().is_err());
     }
 
     #[tokio::test]

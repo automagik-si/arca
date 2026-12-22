@@ -5245,6 +5245,7 @@ fn enrich_service_create(
     card_uses: &mut Option<String>,
     now: u64,
 ) -> Result<Value, CallError> {
+    crate::cmd_templates::chosen_by_the_owner(cfg, payload)?;
     if workspace_services::is_create(cfg, payload) {
         let (bound, _, _) = workspace_services::prepare_create(cfg, entries, payload, now)?;
         let scope = tenants::tenant_arg(cfg, &bound, entries)?;
@@ -7405,7 +7406,7 @@ struct ServiceHandler {
 /// A refusal in plain words, under the plain code `refused`. A refusal for want of room is never this one, and neither
 /// is one for asking too often: those are [`CallError::capacity`] and [`CallError::rate`], whose codes a caller can act
 /// on without reading the sentence (docs/OPERATING.md, "Refusals for want of room and for asking too often").
-fn service_refused(message: impl Into<String>) -> CallError {
+pub(crate) fn service_refused(message: impl Into<String>) -> CallError {
     CallError::Refused {
         code: "refused".into(),
         message: message.into(),
@@ -9253,6 +9254,9 @@ impl ToolHandler for ServiceHandler {
                     "tenant routes require a standalone Firecracker node",
                 ));
             }
+        }
+        if self.verb == "service_create" {
+            crate::cmd_templates::chosen_by_the_owner(&self.cfg, &args)?;
         }
         if let Some(answer) = self.gpu_call(&args, caller)? {
             return Ok(answer);

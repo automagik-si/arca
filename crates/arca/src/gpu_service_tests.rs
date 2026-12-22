@@ -104,6 +104,30 @@ impl Drop for Scratch {
     }
 }
 
+/// Fails a test that waits for something that never comes. Nothing else can end a thread that waits for ever, so it
+/// ends the whole process. CI gives each test its own.
+struct Limit {
+    _ends: std::sync::mpsc::Sender<()>,
+}
+
+impl Limit {
+    fn new() -> Self {
+        let (ends, ended) = std::sync::mpsc::channel::<()>();
+        let test = std::thread::current().name().unwrap_or("?").to_string();
+        std::thread::spawn(move || {
+            let time = Duration::from_secs(100);
+            if ended.recv_timeout(time) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                // Not `eprintln!`: the harness would keep it for a report that never comes.
+                let time = time.as_secs();
+                let said = format!("\ntest {test} ... FAILED: it did not end in {time} s\n");
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), said.as_bytes());
+                std::process::exit(101);
+            }
+        });
+        Self { _ends: ends }
+    }
+}
+
 /// Two cards of 16 GiB, the first with 1 GiB in use.
 #[derive(Default)]
 struct Cards {
@@ -156,6 +180,7 @@ struct Rig {
     witness: Arc<Mutex<Vec<(&'static str, bool)>>>,
     /// What ends the last build that was asked for.
     building: Arc<Mutex<Cancel>>,
+    _limit: Option<Limit>,
 }
 
 fn start_args() -> Value {
@@ -217,6 +242,18 @@ fn card(minor: u32) -> Value {
     json!({"minor": minor, "pci": pci(minor), "uuid": format!("GPU-{minor}"), "model": "NVIDIA GeForce RTX 4060 Ti"})
 }
 
+/// Opens a store the rig closed a moment ago. A child that another test begins has a copy of every open file until it
+/// runs its program, and with it the store's lock.
+fn opened<T, E: std::fmt::Debug>(open: impl Fn() -> Result<T, E>) -> T {
+    for _ in 0..500 {
+        if let Ok(store) = open() {
+            return store;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    open().unwrap()
+}
+
 /// The node on `scratch`'s state directory, as a start of Arca opens it.
 fn open(scratch: Scratch) -> Rig {
     open_with(scratch, None)
@@ -232,14 +269,14 @@ fn open_with(scratch: Scratch, real: Option<&[String]>) -> Rig {
     let cfg = Arc::new(serde_json::from_value::<NodeConfig>(cfg).unwrap());
     let key = test_passkey::SoftPasskey::from_seed(3);
     let lines = parse_passkeys(key.line(ARCA_NAMESPACE).as_bytes()).unwrap();
-    let counts = FileSignCounts::open(&dir.join("passkey-counts")).unwrap();
+    let counts = opened(|| FileSignCounts::open(&dir.join("passkey-counts")));
     let verifier = ApprovalVerifier::new(
         "node".into(),
         OwnerKeys::new(
             SshSigVerifier::new(vec![]),
             PasskeyVerifier::new(lines, counts),
         ),
-        FileNonces::open(&dir.join("nonces")).unwrap(),
+        opened(|| FileNonces::open(&dir.join("nonces"))),
     );
     let mut plugins = PluginSet::new();
     plugins.add::<service::Service>().unwrap();
@@ -381,6 +418,7 @@ fn open_with(scratch: Scratch, real: Option<&[String]>) -> Rig {
         healthy,
         witness,
         building,
+        _limit: real.is_none().then(Limit::new),
     }
 }
 
@@ -1009,13 +1047,21 @@ async fn a_restart_needs_no_registry_and_one_that_cannot_have_its_image_stops_no
     assert!(rig.run(&approved).is_err());
 }
 
-/// Waits, for as long as a slow machine may need, until `what` holds.
-fn wait_for(what: impl Fn() -> bool) {
-    let until = std::time::Instant::now() + Duration::from_secs(60);
+/// Whether `what` comes to hold in this time.
+fn within(time: Duration, what: impl Fn() -> bool) -> bool {
+    let until = std::time::Instant::now() + time;
     while !what() {
-        assert!(std::time::Instant::now() < until, "it never came");
+        if std::time::Instant::now() >= until {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
+    true
+}
+
+/// Waits, for as long as a slow machine may need, until `what` holds.
+fn wait_for(what: impl Fn() -> bool) {
+    assert!(within(Duration::from_secs(60), what), "it never came");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1126,13 +1172,8 @@ async fn a_stop_that_must_wait_too_long_leaves_its_approval_to_be_used_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_image_is_fetched_at_a_time_and_one_that_came_meanwhile_is_not_asked_again() {
     let rig = rig();
-    let mut plain = template();
-    plain["secrets"] = json!([]);
-    plain["env"] = json!({});
-    rig.template(&plain);
-    plain["name"] = json!("other");
-    plain["digest"] = json!(format!("sha256:{}", "b".repeat(64)));
-    rig.template(&plain);
+    rig.template(&plain("llm", 'a'));
+    rig.template(&plain("other", 'b'));
     for (name, template) in [("a", "llm"), ("b", "other"), ("c", "llm")] {
         let args = json!({"name": name, "template": template, "start": false});
         rig.approved("service_create", args).unwrap();
@@ -1297,6 +1338,69 @@ async fn a_stop_that_failed_is_tried_again_by_the_node() {
     assert!(!unit(&record).exists());
     rig.approved("service_remove", removal).unwrap();
     assert!(rig.records().is_empty());
+
+    // So does a first start that failed, when what it began could not be ended.
+    rig.template(&plain("llm", 'c'));
+    rig.put("becomes", "restarting");
+    refuse("the unit does not end");
+    let create = json!({"name": "llm", "template": "llm"});
+    let failed = rig.approved("service_create", create).unwrap();
+    assert_eq!(failed["state"], "failed", "{failed}");
+    let record = rig.records().remove(0);
+    assert!(!record.start && unit(&record).exists());
+    refuse("");
+    rig.asked();
+    assert_eq!(retry(), ["gpu stop"]);
+    assert!(!unit(&record).exists());
+}
+
+/// A template with no secret to wait for, and an image of its own.
+fn plain(name: &str, digest: char) -> Value {
+    let mut plain = template();
+    plain["name"] = json!(name);
+    plain["digest"] = json!(format!("sha256:{}", digest.to_string().repeat(64)));
+    plain["secrets"] = json!([]);
+    plain["env"] = json!({});
+    plain
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_reboot_no_service_waits_for_the_image_of_another() {
+    // Whichever of the two is listed first.
+    for (fetches, ready) in [("a", "b"), ("b", "a")] {
+        let rig = rig();
+        for (name, digest) in [(fetches, 'c'), (ready, 'd')] {
+            rig.template(&plain(name, digest));
+            let create = json!({"name": name, "template": name});
+            rig.approved("service_create", create).unwrap();
+        }
+        let units = rig.scratch.0.join("fc/units");
+        for unit in fs::read_dir(&units).unwrap() {
+            fs::remove_file(unit.unwrap().path()).unwrap();
+        }
+        let images = rig.scratch.0.join("gpu-images");
+        fs::remove_file(images.join(format!("{}.json", "c".repeat(64)))).unwrap();
+        rig.put("registry-slow", "");
+        let rig = rig.reopen();
+        let state = |name: &str| {
+            let status = rig.call("service_status", json!({"name": name})).unwrap();
+            status["state"].as_str().unwrap().to_string()
+        };
+        let handle = tokio::runtime::Handle::current();
+        std::thread::scope(|scope| {
+            let settled = scope.spawn(|| {
+                let _node = handle.enter();
+                rig.node.settle()
+            });
+            let slow = rig.scratch.0.join("fc/registry-slow");
+            let ready_first = within(Duration::from_secs(20), || state(ready) == "running");
+            assert!(slow.exists());
+            fs::remove_file(slow).unwrap();
+            assert!(settled.join().unwrap().unwrap().is_empty());
+            assert!(ready_first, "{ready} waited for {fetches}");
+            assert_eq!(state(fetches), "running");
+        });
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

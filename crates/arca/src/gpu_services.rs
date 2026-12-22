@@ -656,16 +656,27 @@ impl GpuServices {
         }
     }
 
+    /// The image Arca keeps under this name, with what is known of it.
+    fn kept(&self, name: &str) -> Result<Option<(PathBuf, Fetched)>, String> {
+        let fetched = self.fetched()?.remove(name);
+        Ok(fetched.and_then(|fetched| Some((image_file(&self.images_dir(), &fetched)?, fetched))))
+    }
+
+    /// Whether a start of the service has to fetch its image first, which may take hours.
+    fn fetches(&self, config: &ServiceConfig) -> bool {
+        let app = config.workload_app.as_ref();
+        let name = app.and_then(|app| fetched_name(&app.image));
+        !name.is_some_and(|name| matches!(self.kept(&name), Ok(Some(_))))
+    }
+
     /// The image of a pinned reference. One that was fetched before needs no registry: the digest names its content.
     fn image(&self, config: &ServiceConfig, reference: &str) -> Result<(PathBuf, Fetched), String> {
         let dir = self.images_dir();
         let name = fetched_name(reference).ok_or("the image is not pinned by its digest")?;
         let _one = loop {
             let turn = self.fetching.try_lock();
-            if let Some(fetched) = self.fetched()?.remove(&name)
-                && let Some(path) = image_file(&dir, &fetched)
-            {
-                return Ok((path, fetched));
+            if let Some(kept) = self.kept(&name)? {
+                return Ok(kept);
             }
             self.go_on(config)?;
             match turn {
@@ -1078,7 +1089,9 @@ impl GpuServices {
         })?;
         let units: Vec<Status> =
             serde_json::from_str(&list).map_err(|error| format!("the root helper: {error}"))?;
-        let records = self.records().ok_or(gone)?;
+        let mut records = self.records().ok_or(gone)?;
+        // A fetch may take hours. What can start without one does not wait for it.
+        records.sort_by_key(|record| self.fetches(record));
         let of = |unit: &Status, record: &ServiceConfig| {
             self.unit(record).is_ok_and(|name| name == unit.name)
         };
