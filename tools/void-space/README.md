@@ -15,6 +15,15 @@ sudo tools/void-space/root.sh remove              # takes the root half away aga
 `start` prints the kernel's address, `http://void-space.localhost:7888`, and the file that holds its token. Build the
 kernel with `cargo build --release --locked --target x86_64-unknown-linux-musl`.
 
+Give an actor a login into the space, from the Void repository, with the two values `start` printed:
+
+```sh
+bun scripts/practice-space.mjs --dir <folder> --actor <id> \
+  --kernel-url http://void-space.localhost:7888 --kernel-token-file <tokenFile>
+```
+
+Use the name, not `127.0.0.1`: Arca's router finds the space by the host name and answers 404 to an address.
+
 | Part | What it does |
 |---|---|
 | `root.sh` | Gives the test Arca its own root helper settings, folders and jail users, and a sudo rule for the pool `void-space` only |
