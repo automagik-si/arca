@@ -106,9 +106,10 @@ A copy may take as long as it needs. It is stopped after 60 minutes in which no
 data moves. Reading on the source counts too, also when the source sends
 nothing yet: rsync there reads up to about 1,900 files for their checksums
 before it reports them, which takes hours for a large database folder. The
-source reports this reading over the same SSH connection. It needs only `sh`
-and `/proc/<pid>/io`, which every current Linux distribution has. Without that
-file such reading looks like silence: allow more with `--max-silence <minutes>`.
+source reports this reading over the same SSH connection. For that it needs
+only `sh` and `/proc/<pid>/io`, which depends on a kernel option. If the source
+lacks that file, such reading looks like silence: allow more with
+`--max-silence <minutes>`.
 
 After a copy that was stopped or failed, the SSH adapter keeps the files it
 already has, and the next apply transfers only what is missing or different.
@@ -116,9 +117,13 @@ To be sure that no old content stays, its second pass then compares the
 checksum of every file, so the source and this machine each read all their
 files once more. At 200 MB/s that is about 9 minutes for 100 GB. If a mount on
 the source now hides files that the earlier copy has, it starts from nothing.
-When Arca ends, the processes of its copy end too. If one of them is still
-there after 10 seconds, the next apply says that an earlier copy is still
-ending. On a dead connection that takes about 5 minutes. Then run it again.
+When Arca ends, the processes of its copy on this machine end too. If one of
+them is still there after 10 seconds, the next apply says that an earlier copy
+is still ending. On a dead connection that takes about 5 minutes. Then run it
+again. rsync on the source is told to end within about 10 seconds after the SSH
+server there sees that the connection is gone. If the network failed, the server
+may see that much later. Until then a retry and the old rsync both read the
+source's disk. The old one only reads, and cannot reach the new copy.
 The kept files need as much disk space as the source uses, until the VM is
 created on the peer or you remove the import directory.
 

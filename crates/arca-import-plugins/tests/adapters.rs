@@ -5,7 +5,10 @@ use std::{
     cell::{Cell, RefCell},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -629,6 +632,124 @@ fn ssh_does_not_share_its_files_with_a_copy_that_still_runs() {
     );
 }
 #[test]
+fn ssh_waits_for_an_earlier_copy_that_ends_soon() {
+    let work = Scratch::new("ends");
+    let tree = work.0.join("tree");
+    fs::create_dir(&tree).unwrap();
+    let lock = File::open(&tree).unwrap();
+    lock.try_lock().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            drop(lock);
+        });
+        ssh().materialize(&Mock::default(), &work.0, false).unwrap();
+    });
+}
+/// The command that the plugin gives to a shell of the source, in a process group of its own as
+/// OpenSSH's server starts it. `before` runs in the same shell first.
+fn on_source(scratch: &Scratch, shell: &str, before: &str, rsync: &str) -> Command {
+    let work = scratch.0.join("work");
+    let bin = scratch.0.join("bin");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let mock = Mock::default();
+    ssh().materialize(&mock, &work, false).unwrap();
+    let calls = mock.calls.borrow();
+    let path = calls
+        .iter()
+        .flat_map(|(_, args)| args)
+        .find_map(|arg| arg.strip_prefix("--rsync-path="))
+        .unwrap();
+    std::os::unix::fs::symlink(shell, bin.join("sh")).unwrap();
+    script(&bin.join("rsync"), rsync);
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(format!("{before}{path} --server 'a b' '$x'"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+/// dash, bash and busybox, as far as this machine has them.
+fn shells() -> Vec<&'static str> {
+    let mut shells = vec!["/bin/sh", "/bin/dash", "/bin/bash", "/bin/busybox"];
+    shells.retain(|shell| Path::new(shell).exists());
+    shells
+}
+#[test]
+fn the_source_passes_on_data_and_exit_code_and_ends_with_rsync() {
+    for shell in shells() {
+        for code in [0, 23, 255] {
+            let scratch = Scratch::new("exit");
+            let rsync = format!("printf '[%s]' \"$@\"\ncat\nexit {code}");
+            let started = Instant::now();
+            let mut source = on_source(&scratch, shell, "", &rsync).spawn().unwrap();
+            source.stdin.take().unwrap().write_all(b"data").unwrap();
+            // Like ssh, this waits until nothing holds the output any more.
+            let output = source.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(code), "{shell}");
+            assert_eq!(output.stdout, b"[--server][a b][$x]data", "{shell}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{shell}");
+        }
+    }
+}
+#[test]
+fn rsync_on_the_source_ends_with_the_connection_and_nothing_else_does() {
+    // Alone in its group, or in the group of another process.
+    for (before, ends) in [("", true), ("sleep 60 & echo $! >other; true | ", false)] {
+        for shell in shells() {
+            let scratch = Scratch::new("cut");
+            // It reads and never writes, so it does not notice a lost connection by itself.
+            let rsync =
+                "echo $$ >pid\nwhile :; do read -r x </etc/os-release; /bin/sleep 0.1; done";
+            let mut command = on_source(&scratch, shell, before, rsync);
+            script(
+                &scratch.0.join("bin/sleep"),
+                "[ $1 = 1 ] && set 0.05\nexec /bin/sleep $1",
+            );
+            let mut source = command.current_dir(&scratch.0).spawn().unwrap();
+            let pid = |file: &str| {
+                let text = fs::read_to_string(scratch.0.join(file)).unwrap_or_default();
+                text.trim().parse::<u32>().ok()
+            };
+            let alive = |pid: u32| {
+                fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|stat| !stat.contains(") Z "))
+            };
+            let within = |limit, done: &dyn Fn() -> bool| {
+                let started = Instant::now();
+                while !done() && started.elapsed() < Duration::from_secs(limit) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                done()
+            };
+            assert!(within(10, &|| pid("pid").is_some()), "{shell}");
+            let rsync = pid("pid").unwrap();
+            drop((
+                source.stdin.take(),
+                source.stdout.take(),
+                source.stderr.take(),
+            ));
+            assert_eq!(
+                within(if ends { 10 } else { 3 }, &|| !alive(rsync)),
+                ends,
+                "{shell}"
+            );
+            if !ends {
+                assert!(alive(pid("other").unwrap()), "{shell}");
+            }
+            // The first shell is not collected yet, so its group is still this test's own.
+            let group = rustix::process::Pid::from_child(&source);
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            source.wait().unwrap();
+        }
+    }
+}
+#[test]
 fn a_source_that_reads_without_sending_is_progress() {
     // With --checksum the source reads up to 1,900 files before it sends anything about them.
     let beats = |silent: &str| {
@@ -642,7 +763,7 @@ fn a_source_that_reads_without_sending_is_progress() {
             &format!("PATH=${{PATH#*:}}\n{silent}\nexec rsync \"$@\""),
         );
         // The source reports every few seconds. The test has no time for that.
-        script(&bin.join("sleep"), "exec /bin/sleep 0.1");
+        script(&bin.join("sleep"), "exec /bin/sleep 0.01");
         let runner = Local::new(&scratch, 0);
         ssh().materialize(&runner, &work, false).unwrap();
         runner.beats.get()
