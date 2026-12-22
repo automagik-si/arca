@@ -337,6 +337,8 @@ impl Pool {
             subnet: self.subnet,
             slot,
             users: self.settings.uid_range,
+            // The supervisor's root file is small and only read.
+            require_reflinks: false,
         })?)?;
         self.attach(name, image.clone(), data)?;
         class::restore_workload(&root, &tap_name(&self.name, slot), &image)?;
@@ -397,6 +399,7 @@ impl Pool {
                     subnet: self.subnet,
                     slot,
                     users: self.settings.uid_range,
+                    require_reflinks: false,
                 })?)?;
                 self.attach(&name, image.clone(), self.scratch())?;
                 api::boot_workload(

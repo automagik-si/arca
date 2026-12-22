@@ -12,9 +12,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -25,8 +26,9 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::helper::{
-    API_SOCKET, Command, FIRECRACKER_LOG, Helper, ROOT_DISK, SNAPSHOT_MEMORY, SNAPSHOT_STATE,
-    VSOCK_SOCKET, WorkspaceCommand, WorkspaceStorage, class_snapshot_present,
+    API_SOCKET, Command, FIRECRACKER_LOG, Helper, ROOT_DISK, SNAPSHOT_FILES, SNAPSHOT_MEMORY,
+    SNAPSHOT_STATE, VSOCK_SOCKET, WorkspaceCommand, WorkspaceStorage, class_snapshot_present,
+    seal_class_snapshot,
 };
 use crate::LaunchError;
 
@@ -82,6 +84,8 @@ struct FakeVm {
     stopped: AtomicBool,
     cx: AtomicBool,
     app: AtomicBool,
+    /// The memory its machine settings gave it.
+    mib: AtomicU64,
     agent: Mutex<Option<Arc<FakeAgent>>>,
 }
 
@@ -321,6 +325,7 @@ impl FakeHelper {
             stopped: AtomicBool::new(false),
             cx: AtomicBool::new(false),
             app: AtomicBool::new(false),
+            mib: AtomicU64::new(0),
             agent: Mutex::new(None),
         });
         let listener =
@@ -388,6 +393,11 @@ impl FakeHelper {
         });
         let (status, answer, then_stop) = match (method.as_str(), path.as_str()) {
             ("GET", "/") => (200, json!({ "state": "Running" }).to_string(), false),
+            ("PUT", "/machine-config") => {
+                let mib = body["mem_size_mib"].as_u64().unwrap_or_default();
+                vm.mib.store(mib, Ordering::SeqCst);
+                (204, String::new(), false)
+            }
             ("PUT", "/boot-source") => {
                 if let Some(args) = body["boot_args"].as_str() {
                     let role = Role::from_kernel(Ok(args.as_bytes().to_vec()));
@@ -413,7 +423,9 @@ impl FakeHelper {
                     "state"
                 };
                 let _ = fs::write(vm.root.join(SNAPSHOT_STATE), state);
-                let _ = fs::write(vm.root.join(SNAPSHOT_MEMORY), "memory");
+                // As large as the machine's memory, as the real one is, and all of it a hole.
+                let _ = fs::File::create(vm.root.join(SNAPSHOT_MEMORY))
+                    .and_then(|memory| memory.set_len(vm.mib.load(Ordering::SeqCst) << 20));
                 (204, String::new(), false)
             }
             ("PUT", "/snapshot/load") => {
@@ -859,10 +871,11 @@ impl FakeHelper {
             | Command::CxNetUp { .. }
             | Command::NetDown { .. }
             | Command::Reconcile { .. } => Ok(String::new()),
-            Command::Key { pool, .. } => {
+            Command::Key { pool, mib, .. } => {
                 let digest = fake_digest(command);
                 let key = &digest[..16];
-                let present = class_snapshot_present(&self.store().join(pool).join(key));
+                let class = self.store().join(pool).join(key);
+                let present = class_snapshot_present(&class, key, Some(*mib));
                 Ok(json!({ "key": key, "digest": digest, "present": present }).to_string())
             }
             Command::JailBoot { name, slot, .. } => {
@@ -887,7 +900,7 @@ impl FakeHelper {
                 ..
             } => {
                 let class = self.store().join(pool).join(key);
-                if !class_snapshot_present(&class) {
+                if !class_snapshot_present(&class, key, None) {
                     return Err(refused(format!("pool {pool} has no snapshot {key}")));
                 }
                 let root = self.jail_root(name);
@@ -895,8 +908,10 @@ impl FakeHelper {
                     return Err(refused(format!("the jail {name} exists already")));
                 }
                 fs::create_dir_all(&root).map_err(|error| refused(error.to_string()))?;
-                for file in [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY] {
-                    fs::copy(class.join(file), root.join(file))
+                fs::copy(class.join(ROOT_DISK), root.join(ROOT_DISK))
+                    .map_err(|error| refused(error.to_string()))?;
+                for file in [SNAPSHOT_STATE, SNAPSHOT_MEMORY] {
+                    fs::hard_link(class.join(file), root.join(file))
                         .map_err(|error| refused(error.to_string()))?;
                 }
                 self.spawn(name, &root, *slot, false).map_err(refused)?;
@@ -913,10 +928,13 @@ impl FakeHelper {
                 let root = self.jail_root(name);
                 let class = self.store().join(pool).join(key);
                 fs::create_dir_all(&class).map_err(|error| refused(error.to_string()))?;
-                for file in [ROOT_DISK, SNAPSHOT_STATE, SNAPSHOT_MEMORY] {
+                for file in SNAPSHOT_FILES {
                     fs::rename(root.join(file), class.join(file))
                         .map_err(|error| refused(format!("{file}: {error}")))?;
                 }
+                let store =
+                    fs::metadata(self.store()).map_err(|error| refused(error.to_string()))?;
+                seal_class_snapshot(&class, key, (store.uid(), store.gid())).map_err(refused)?;
                 Ok(String::new())
             }
             Command::Prune { pool, keys } => {
