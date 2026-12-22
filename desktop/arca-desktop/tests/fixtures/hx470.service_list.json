@@ -1,0 +1,19 @@
+{
+  "services": [
+    {
+      "name": "alex", "template": "alex", "state": "running", "ipv4": "10.88.0.21",
+      "ports": [7700], "links": [], "published": null, "lanPort": null,
+      "labels": {}, "id": null, "uuid": null, "createdAt": null, "startedAt": null, "limits": null, "data": null
+    },
+    {
+      "name": "automagik", "template": "automagik", "state": "running", "ipv4": "10.88.0.22",
+      "ports": [], "links": [], "published": { "reach": "tailnet", "node": "arca-automagik", "port": 8443 }, "lanPort": null,
+      "labels": {}, "id": null, "uuid": null, "createdAt": null, "startedAt": null, "limits": null, "data": null
+    },
+    {
+      "name": "omni-api", "template": "omni-api", "state": "running", "ipv4": "10.88.0.23",
+      "ports": [8882], "links": [], "published": null, "lanPort": null,
+      "labels": {}, "id": null, "uuid": null, "createdAt": null, "startedAt": null, "limits": null, "data": null
+    }
+  ]
+}

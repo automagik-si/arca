@@ -1,0 +1,30 @@
+[package]
+name = "arca-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/automagik-si/arca"
+description = "Arca Desktop: one installed host that opens every app deployed on Arca in its own window from a menu bar launcher."
+publish = false
+
+# Its own workspace, so the GUI crates stay out of the node's workspace, its lockfile and its Linux CI.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "arca-desktop"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tao = "=0.38.0"
+wry = "=0.58.2"
+tray-icon = "=0.28.0"
+global-hotkey = "=0.11.0"
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", features = ["NSRunningApplication", "NSWorkspace"] }
