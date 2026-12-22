@@ -446,12 +446,13 @@ fn signed_sums(http: &Http, release: &Release, keys: &[[u8; 32]]) -> Result<Stri
 // Units
 // -------------------------------------------------------------------------------------------------------------------
 
-/// What a unit's program does, which orders the restarts: shims, nodes, links, then the rest.
+/// What a unit's program does, which orders the restarts: shims, nodes, links, Landers, then the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Shim,
     Node,
     Link,
+    Git,
     Other,
 }
 
@@ -461,6 +462,7 @@ impl Role {
             Some("shim") => Role::Shim,
             Some("serve") => Role::Node,
             Some("link") => Role::Link,
+            Some("git") if arca_git::cli::serves(&args[1..]) => Role::Git,
             _ => Role::Other,
         }
     }
@@ -470,6 +472,7 @@ impl Role {
             Self::Shim => "shim",
             Self::Node => "node",
             Self::Link => "link",
+            Self::Git => "git",
             Self::Other => "other",
         }
     }

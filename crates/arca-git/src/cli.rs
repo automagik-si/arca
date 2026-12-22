@@ -45,6 +45,19 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> 
     Ok(Some(args.remove(at)))
 }
 
+/// Whether these arguments start the server. An option can stand before the command.
+pub fn serves(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--root" | "--from" | "--branch" | "--out" | "--listen" => _ = args.next(),
+            "--json" | "--follow" => {}
+            command => return command == "serve",
+        }
+    }
+    false
+}
+
 /// Runs one command. `program` is how the caller is called, for the commands it names.
 pub fn run(program: &str, mut args: Vec<String>) -> Run {
     let root = match option(&mut args, "--root")?.or_else(|| std::env::var("ARCA_GIT_ROOT").ok()) {

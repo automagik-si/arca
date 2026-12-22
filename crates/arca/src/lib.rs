@@ -698,8 +698,9 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
     // A long-running program whose own file this user may not replace runs the newer release the kernel updater staged
     // for it: the process becomes that program before it does anything else.
     let long_running = matches!(command, "serve" | "shim")
-        || (matches!(command, "link" | "witness" | "git")
-            && rest.first().is_some_and(|action| action == "serve"));
+        || (matches!(command, "link" | "witness")
+            && rest.first().is_some_and(|action| action == "serve"))
+        || (command == "git" && arca_git::cli::serves(rest));
     if long_running {
         self_update::hand_over();
     }
