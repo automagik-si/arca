@@ -83,7 +83,7 @@ ExecStart=/bin/sh -c 'mkdir -p /payload && {{ mountpoint -q /payload || mount -o
         }
         link = f"stream,id=link,server={'on' if number == 1 else 'off'},addr.type=unix,addr.path={scratch}/link.sock"
         words = [
-            "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host,+invtsc", "-smp", "4", "-m", "4G",
+            "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host,+invtsc" + (options.target_cpu if number == 2 else ""), "-smp", "4", "-m", "4G",
             "-display", "none", "-monitor", f"unix:{self.dir}/monitor,server,nowait",
             "-serial", f"file:{self.dir}/serial.log",
             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={(work / 'OVMF_CODE.fd').resolve()}",
@@ -187,7 +187,7 @@ umount /run/guest; chmod 0600 {image}""", limit=600)
         tap = host.sh(f"ip -4 -o route show {self.address}/32").split()[2]
         calls = [
             ("/machine-config", {"vcpu_count": 2, "mem_size_mib": mib, "smt": False, "track_dirty_pages": True}),
-            ("/boot-source", {"kernel_image_path": "vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw quiet init=/init"}),
+            ("/boot-source", {"kernel_image_path": "vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw quiet init=/init " + self.options.guest_args}),
             ("/drives/rootfs", {"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": True, "is_read_only": False, "cache_type": "Writeback"}),
             ("/network-interfaces/eth0", {"iface_id": "eth0", "host_dev_name": tap, "guest_mac": "06:00:0a:d9:00:02"}),
             ("/vsock", {"guest_cid": 3, "uds_path": "v.sock"}),
@@ -332,6 +332,7 @@ def plain(a, b, guest):
     """Move there and back, and report what the guest and the owner see."""
     guest.create(a)
     guest.grows(a, more=100)
+    clock, late = a.sh(f"sed -n 's/^CLOCK \\([a-z-]*\\).*/\\1/p' {DISKS}/{guest.id}.console").strip(), []
     for source, target in ((a, b), (b, a)):
         guest.move(source, target)
         kind, result = guest.relay(source, 900)
@@ -345,18 +346,18 @@ def plain(a, b, guest):
         offline = round(cut_off[-1] - rows[0][3], 2) if cut_off else 0
         now = int(target.sh("date +%s"))
         behind = now - rows[-1][2]
-        if guest.options.tsc and abs(behind) > 1:
-            raise AssertionError(f"the guest's clock is {behind} seconds behind")
         print(json.dumps({
             "move": f"{source.name}->{target.name}",
             "pauses_ms": [receipt["initial_snapshot_pause_ms"], receipt["switchover_pause_ms"]],
             "total_ms": receipt["total_ms"], "memory_sent": receipt["memory_bytes"], "disk_sent": receipt["disk_bytes"],
             "same_boot": len({boot for where in guest.seen.values() for _, boot in where}) == 1,
-            "clock_behind_s": behind, "network_after_s": offline,
+            "clock": clock, "clock_behind_s": behind, "network_after_s": offline,
         }), flush=True)
+        if guest.options.tsc and abs(behind) > 1:
+            late.append(f"after {source.name}->{target.name} the guest's clock is {behind} seconds behind")
         guest.helper(source, "hot-finish", guest.id)
-    # end() expects a finished copy on the other side only after a one-way move.
-    return a, b
+    if late:
+        raise AssertionError("; ".join(late))
 
 
 def refused(a, b, guest):
@@ -374,6 +375,19 @@ def refused(a, b, guest):
     assert kind == "result" and "clocks" in result["Err"]["cause"], result
     print(json.dumps({"refused": result["Err"]["cause"]}), flush=True)
     guest.grows(a)
+
+
+def unlike(a, b, guest):
+    """A target with another CPU, see --target-cpu, refuses while the guest goes on."""
+    guest.create(a)
+    guest.grows(a)
+    guest.move(a, b)
+    kind, result = guest.relay(a)
+    assert kind == "result" and "Err" in result, result
+    rows = guest.grows(a)
+    gap = max(later[3] - sooner[3] for sooner, later in zip(rows, rows[1:]))
+    print(json.dumps({"refused": result["Err"]["cause"], "longest_silence_s": round(gap, 2)}), flush=True)
+    assert guest.state(b) == "none", "the target has a guest"
 
 
 def disturb(a, b, how):
@@ -472,6 +486,8 @@ def main():
     parser.add_argument("--disk-mib", type=int, default=256)
     parser.add_argument("--fill-mib", type=int, default=0, help="random data on the disk, which the guest never touches")
     parser.add_argument("--tsc", action="store_true", help="keep time with the CPU's counter, as a real host does")
+    parser.add_argument("--target-cpu", default="", help="what differs in the target's CPU, such as ',-avx2'")
+    parser.add_argument("--guest-args", default="", help="more kernel arguments for the guest")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args()
     # A caller's time limit must not leave the machines behind.
@@ -483,7 +499,7 @@ def main():
     b = Machine("b", 2, options, scratch)
     try:
         a.ready(), b.ready()
-        cases = [("plain", plain), ("refused", refused)]
+        cases = [("plain", plain), ("refused", refused)] + [("unlike", unlike)] * bool(options.target_cpu)
         for kind, holds in (("", HOLDS), ("at:", STEPS), ("settle:", SETTLE_STEPS)):
             cases += [(f"{kind}{getattr(hold, 'name', hold)}/{how}", (hold, how)) for hold in holds for how in CUTS]
         for name, case in cases:
