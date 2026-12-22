@@ -3520,7 +3520,8 @@ Arca OS 2 has no incus-osd. `serve` there builds the same document from the imag
   below 512 MiB of free space), checks the signature with the public key in the running image and every digest, and hands
   the files to the update step as one stream. The update step runs as root and trusts none of that: it checks the signature,
   the image kind, the version, every size and every digest again on its own copy, and writes only the slot that is not
-  running. Data partitions are not touched. Nothing restarts.
+  running. Data partitions are not touched. Nothing restarts, but a staged version also starts when the machine restarts for
+  any other reason, such as a power cut.
 - **Approving `reboot`** starts the staged version. It has three tries to start healthy, and `lastResult` is `baking` until it
   does. Then it is `good`, or the previous version starts again and `lastResult` is `rolled_back`, with the version in
   `failedVersions`. That version is staged again only with `retry`.
