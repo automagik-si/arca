@@ -1,0 +1,7 @@
+{
+  "edge": null,
+  "routes": [
+    { "hostname": "alex.example.test", "url": "https://alex.example.test/", "instance": "alex", "project": "arcak-svc",
+      "address": "10.88.0.21", "port": 7700, "reach": "tailnet" }
+  ]
+}

@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Arca</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fbfaf7; --fg: #1d1b18; --muted: #6f6a62; --sel: #e9e4da; --line: #e2ddd3; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1e1d1b; --fg: #f1eee8; --muted: #a39d93; --sel: #34312c; --line: #34312c; } }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 14px/1.35 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; overflow: hidden; }
+  input { box-sizing: border-box; width: 100%; border: 0; border-bottom: 1px solid var(--line); outline: none;
+    padding: 16px 18px; font: inherit; font-size: 20px; background: transparent; color: inherit; }
+  ul { list-style: none; margin: 0; padding: 6px; overflow-y: auto; height: calc(100% - 92px); }
+  li { display: flex; align-items: baseline; gap: 10px; padding: 9px 12px; border-radius: 8px; cursor: default; }
+  li[aria-selected="true"] { background: var(--sel); }
+  li.off { opacity: .5; }
+  .title { font-weight: 600; }
+  .detail { color: var(--muted); font-size: 12px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { color: var(--muted); font-size: 11px; }
+  footer { position: absolute; bottom: 0; left: 0; right: 0; padding: 8px 18px; font-size: 12px; color: var(--muted);
+    border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+</style>
+</head>
+<body>
+<input id="q" type="text" placeholder="Open an Arca app" autocomplete="off" spellcheck="false" aria-label="Search apps">
+<ul id="rows" role="listbox" aria-label="Apps"></ul>
+<footer id="note">↩ open · esc back · ↑↓ choose</footer>
+<script>
+  const q = document.getElementById('q');
+  const list = document.getElementById('rows');
+  const note = document.getElementById('note');
+  const send = (msg) => window.ipc.postMessage(JSON.stringify(msg));
+  window.render = (state) => {
+    if (state.reset) q.value = state.query;
+    list.replaceChildren();
+    state.rows.forEach((row, i) => {
+      const li = document.createElement('li');
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', String(i === state.selected));
+      if (!row.openable) li.className = 'off';
+      const title = document.createElement('span'); title.className = 'title'; title.textContent = row.title;
+      const detail = document.createElement('span'); detail.className = 'detail'; detail.textContent = row.detail;
+      li.append(title, detail);
+      if (row.open) { const b = document.createElement('span'); b.className = 'badge'; b.textContent = 'open'; li.append(b); }
+      li.addEventListener('click', () => send({ type: 'pick', index: i }));
+      list.append(li);
+      if (i === state.selected) li.scrollIntoView({ block: 'nearest' });
+    });
+    if (state.rows.length === 0) {
+      const li = document.createElement('li'); li.className = 'off';
+      li.textContent = state.loading ? 'Reading the apps…' : 'No app matches.';
+      list.append(li);
+    }
+    note.textContent = state.notice || '↩ open · esc back · ↑↓ choose';
+  };
+  window.focusInput = () => { q.focus(); q.select(); };
+  q.addEventListener('input', () => send({ type: 'query', text: q.value }));
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || (e.ctrlKey && e.key === 'n')) { e.preventDefault(); send({ type: 'move', delta: 1 }); }
+    else if (e.key === 'ArrowUp' || (e.ctrlKey && e.key === 'p')) { e.preventDefault(); send({ type: 'move', delta: -1 }); }
+    else if (e.key === 'Enter') { e.preventDefault(); send({ type: 'enter' }); }
+    else if (e.key === 'Escape') { e.preventDefault(); send({ type: 'escape' }); }
+  });
+  send({ type: 'ready' });
+</script>
+</body>
+</html>
