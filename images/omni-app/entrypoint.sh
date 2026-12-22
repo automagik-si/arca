@@ -134,7 +134,9 @@ start_all() {
     api_pid=$!
 }
 
-[ -d "$data" ] && [ -w "$data" ] || fail "$data must be a writable volume."
+if [ ! -d "$data" ] || [ ! -w "$data" ]; then
+    fail "$data must be a writable volume."
+fi
 mkdir -p "$run" "$data"/{nats,media,packages,home,update}
 chmod 0700 "$run"
 OMNI_API_KEY=$(read_secret "$secrets_dir/OMNI_API_KEY" OMNI_API_KEY)
