@@ -490,11 +490,10 @@ impl<A: Access> ScaleSetClient<A> {
         expect(Call::RefreshSession, &reply, 200)
     }
 
-    pub async fn delete_session(&self, scale_set: u64, session: &Session) -> Result<(), ApiError> {
-        let path = format!(
-            "{SCALE_SET_PATH}/{scale_set}/sessions/{}",
-            session.session_id
-        );
+    /// Closes a session, which needs only its id: one an earlier run left can be closed too. One that is gone already
+    /// is not an error.
+    pub async fn delete_session(&self, scale_set: u64, session_id: &str) -> Result<(), ApiError> {
+        let path = format!("{SCALE_SET_PATH}/{scale_set}/sessions/{session_id}");
         let reply = self.service("DELETE", &path, None).await?;
         expect_empty(Call::DeleteSession, &reply, &[200, 204, 404])
     }

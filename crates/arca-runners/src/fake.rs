@@ -128,6 +128,18 @@ struct World {
     next_id: u64,
     calls: Vec<Call>,
     poll: Duration,
+    faults: Vec<Fault>,
+    hold_opens: bool,
+    held_opens: usize,
+}
+
+/// Calls the fake does not serve: `status` answers them, or nothing ever does.
+#[derive(Debug)]
+struct Fault {
+    method: &'static str,
+    path: String,
+    status: Option<u16>,
+    left: usize,
 }
 
 /// The fake GitHub. Clones share it.
@@ -207,6 +219,36 @@ impl FakeGitHub {
             .any(|runner| runner.name == name && runner.job.is_some())
     }
 
+    /// The next `times` calls of `method` whose path contains `path` answer `status` and do nothing else; with `None`
+    /// they get no answer at all.
+    pub fn fail_calls(&self, method: &'static str, path: &str, status: Option<u16>, times: usize) {
+        self.lock().faults.push(Fault {
+            method,
+            path: path.to_string(),
+            status,
+            left: times,
+        });
+    }
+
+    /// Calls that open a session wait, and are served once `hold` is false again.
+    pub fn hold_session_opens(&self, hold: bool) {
+        self.lock().hold_opens = hold;
+    }
+
+    /// How many calls that open a session have waited so far.
+    pub fn held_session_opens(&self) -> usize {
+        self.lock().held_opens
+    }
+
+    /// Every open session's queue token stops working, as when it expires: the next call with it answers 401.
+    pub fn expire_queue_tokens(&self) {
+        for set in self.lock().scale_sets.values_mut() {
+            if let Some(session) = set.session.as_mut() {
+                session.queue_token = format!("queue-{}", random_hex());
+            }
+        }
+    }
+
     /// Every Actions service admin token given out stops working, as when one expires or is revoked.
     pub fn expire_admin_tokens(&self) {
         self.lock().admin_tokens.clear();
@@ -284,6 +326,16 @@ impl FakeGitHub {
             .scale_sets
             .values()
             .any(|set| set.name == name && set.session.is_some())
+    }
+
+    /// The id of the session open on the scale set of that name.
+    pub fn session_id(&self, name: &str) -> Option<String> {
+        self.lock()
+            .scale_sets
+            .values()
+            .find(|set| set.name == name)
+            .and_then(|set| set.session.as_ref())
+            .map(|session| session.id.clone())
     }
 
     /// A runner comes online with the configuration `jit`: the name GitHub minted it for, or `None` for a configuration
@@ -602,10 +654,48 @@ async fn handle(
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+    if method == Method::POST && path.ends_with("/sessions") {
+        let held = || {
+            world
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .hold_opens
+        };
+        if held() {
+            world
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .held_opens += 1;
+            while held() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+    let fault = {
+        let mut world = world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        world
+            .faults
+            .iter_mut()
+            .find(|fault| {
+                fault.left > 0 && fault.method == method.as_str() && path.contains(&fault.path)
+            })
+            .map(|fault| {
+                fault.left -= 1;
+                fault.status
+            })
+    };
+    if fault == Some(None) {
+        return std::future::pending().await;
+    }
     let mut world = world
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let response = route(&mut world, &method, &path, &query, &headers, &body);
+    let response = match fault.flatten() {
+        Some(status) => empty(StatusCode::from_u16(status).expect("a fault's status")),
+        None => route(&mut world, &method, &path, &query, &headers, &body),
+    };
     let status = response.status().as_u16();
     world.calls.push(Call {
         method: method.to_string(),

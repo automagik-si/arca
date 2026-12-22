@@ -693,7 +693,7 @@ fn setup_tap(
     if Path::new(NET_DEVICES).join(tap).exists() {
         return Err(format!("workspace tap {tap} already exists"));
     }
-    add_tap(tap, uid, settings.gid)?;
+    add_tap(IP, tap, uid, settings.gid)?;
     let network = if net.standalone {
         format!("standalone {}", net.address)
     } else {
