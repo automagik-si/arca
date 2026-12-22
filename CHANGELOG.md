@@ -13,6 +13,20 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   - `arca-fc-helper --version` says which release it is from.
   [Install or update the root helper](docs/RUNNERS.md#install-or-update-the-root-helper) has the details.
 
+## 0.154.0 (2026-12-22)
+
+- **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
+  `alex-serve land`, merges it, runs the repository's checks on the merged result in a sealed box, and moves the branch with a
+  signed receipt. A change to the checks themselves waits for a person. A hosting site can stay as a copy. It is not in the
+  release files yet: build it from source. [What it does and does not protect against](docs/GIT.md).
+
+- feat(git): add arca-git, which lands changes on a branch kept on your own machine (#625)
+
+## 0.153.0 (2026-12-22)
+
+- fix(runners): close scale-set sessions cleanly on stop and stabilize snapshot key (#620)
+- chore(claude): disable commit and PR attribution trailers (#622)
+
 ## 0.152.0 (2026-12-22)
 
 - **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
