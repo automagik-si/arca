@@ -86,7 +86,11 @@ impl Lander {
         if dir.exists() {
             return refuse(409, format!("{} already exists", dir.display()));
         }
-        receipt::create_key(&self.root.join("lander.key"))?;
+        {
+            // All repositories share the key. No repository's name starts with a dot.
+            let _lock = self.lock(".key")?;
+            receipt::create_key(&self.root.join("lander.key"))?;
+        }
         let new = self.root.join("repos").join(format!(".{repo}.new"));
         if new.exists() {
             fs::remove_dir_all(&new)?;
@@ -572,11 +576,22 @@ impl Lander {
         Ok(landings)
     }
 
-    /// Pushes the second copies and runs the repository's `after_land` command. Neither can undo a landing, so a failure
-    /// is only reported.
-    pub fn follow_up(&self, repo: &str, commit: &str) -> Result<Vec<String>> {
+    /// Pushes the second copies, then runs `after_land` once for each landing that has not had it, oldest first. One
+    /// at a time per repository, so a retried or a slower request repeats and reorders nothing. A failure cannot undo a
+    /// landing and is only reported.
+    pub fn follow_up(&self, repo: &str) -> Result<Vec<String>> {
         let config = self.config(repo)?;
+        let _lock = self.lock(&format!(".{repo}.after"))?;
         let git = Git::new(self.repo_dir(repo));
+        let (mut done, earlier) = self
+            .problems(repo)?
+            .unwrap_or_else(|| (config.imported.clone(), Vec::new()));
+        let new = git.line(&[
+            "rev-list",
+            "--reverse",
+            "--first-parent",
+            &format!("{done}..refs/heads/{}", config.branch),
+        ])?;
         let mut problems = Vec::new();
         for backup in &config.backups {
             let mut cmd = git.command();
@@ -590,29 +605,34 @@ impl Lander {
             let out = cmd.args(&backup.refspecs).output()?;
             if !out.status.success() {
                 let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                problems.push(format!("the copy at {} is behind: {why}", backup.url));
+                problems.push(format!("{COPY_BEHIND}{}: {why}", backup.url));
             }
         }
-        if let [program, args @ ..] = config.after_land.as_slice() {
-            let base = git.line(&["rev-parse", &format!("{commit}^")])?;
-            let out = std::process::Command::new(program)
-                .args(args)
-                .env("ARCA_LAND_COMMIT", commit)
-                .env("ARCA_LAND_BASE", base)
-                .output();
-            match out {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => problems.push(format!(
-                    "{program}: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )),
-                Err(e) => problems.push(format!("{program}: {e}")),
-            }
+        if new.is_empty() {
+            // Nothing landed since: what `after_land` reported still stands.
+            problems.extend(earlier.into_iter().filter(|p| !p.starts_with(COPY_BEHIND)));
         }
-        write_private(
-            &self.state(repo).join("follow-up.json"),
-            &serde_json::to_vec(&(commit, &problems))?,
-        )?;
+        let file = self.state(repo).join("follow-up.json");
+        for commit in new.lines() {
+            if let [program, args @ ..] = config.after_land.as_slice() {
+                let out = std::process::Command::new(program)
+                    .args(args)
+                    .env("ARCA_LAND_COMMIT", commit)
+                    .env("ARCA_LAND_BASE", &done)
+                    .output();
+                match out {
+                    Ok(out) if out.status.success() => {}
+                    Ok(out) => problems.push(format!(
+                        "{program}, after {commit}: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )),
+                    Err(e) => problems.push(format!("{program}, after {commit}: {e}")),
+                }
+            }
+            commit.clone_into(&mut done);
+            write_private(&file, &serde_json::to_vec(&(&done, &problems))?)?;
+        }
+        write_private(&file, &serde_json::to_vec(&(&done, &problems))?)?;
         Ok(problems)
     }
 
@@ -625,6 +645,8 @@ impl Lander {
         }
     }
 }
+
+const COPY_BEHIND: &str = "behind: the copy at ";
 
 fn change_ref(id: &str) -> String {
     format!("refs/arca/changes/{id}")

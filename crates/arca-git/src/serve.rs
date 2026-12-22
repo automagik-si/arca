@@ -70,9 +70,8 @@ async fn answer(lander: Arc<Lander>, request: Request) -> Result<Outcome> {
             return refuse(404, "no such repository");
         }
         let outcome = lander.land(&meta, bundle)?;
-        if let Outcome::Landed { commit_sha, .. } = &outcome {
-            let commit = commit_sha.clone();
-            tokio::task::spawn_blocking(move || match lander.follow_up(&meta.repo, &commit) {
+        if matches!(outcome, Outcome::Landed { .. }) {
+            tokio::task::spawn_blocking(move || match lander.follow_up(&meta.repo) {
                 Ok(problems) => problems
                     .iter()
                     .for_each(|p| eprintln!("{}: {p}", meta.repo)),

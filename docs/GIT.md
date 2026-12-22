@@ -58,7 +58,7 @@ The host's own settings are in `~/.local/state/arca-git/repos/<repo>.json`. A ch
 | `path` | the box's `PATH` |
 | `work_dir` | where checkouts and build output go |
 | `backups` | copies to push after each landing: `url`, and optionally `refspecs` and `credential_helper` |
-| `after_land` | a command to run after each landing, with `ARCA_LAND_BASE` and `ARCA_LAND_COMMIT` set |
+| `after_land` | a command to run once after each landing, in order, with `ARCA_LAND_BASE` and `ARCA_LAND_COMMIT` set |
 
 Send a change from any clone:
 

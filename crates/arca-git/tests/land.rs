@@ -748,13 +748,13 @@ fn a_landing_is_copied_and_followed_up() {
     w.commit(&[("a", "two\n")], "Change a");
     let (commit, _) = landed(w.land("c1"));
     assert_eq!(w.lander.problems("app").unwrap(), None);
-    let problems = w.lander.follow_up("app", &commit).unwrap();
+    let problems = w.lander.follow_up("app").unwrap();
     assert_eq!(
         w.lander.problems("app").unwrap(),
         Some((commit.clone(), problems.clone()))
     );
     assert!(
-        problems.len() == 1 && problems[0].contains("/nowhere/at/all is behind"),
+        problems.len() == 1 && problems[0].contains("behind: the copy at /nowhere/at/all"),
         "{problems:?}"
     );
     assert_eq!(copy.line(&["rev-parse", "refs/heads/dev"]).unwrap(), commit);
@@ -766,6 +766,67 @@ fn a_landing_is_copied_and_followed_up() {
         fs::read_to_string(note).unwrap(),
         format!("{start} {commit}\n")
     );
+}
+
+#[test]
+fn after_land_runs_once_for_each_landing_in_order() {
+    let Some(w) = world("after", POLICY) else {
+        return;
+    };
+    let note = w.dir.join("note");
+    let mut config = w.lander.config("app").unwrap();
+    let script = format!(
+        "echo $ARCA_LAND_BASE $ARCA_LAND_COMMIT >> {}; echo no >&2; exit 1",
+        note.display()
+    );
+    config.after_land = ["sh", "-c", &script].map(String::from).into();
+    w.lander.save_config("app", &config).unwrap();
+    let mut expected = String::new();
+    let mut last = w.tip();
+    for text in ["two", "three", "four"] {
+        w.commit(&[("a", text)], text);
+        let (commit, _) = landed(w.land(text));
+        expected += &format!("{last} {commit}\n");
+        last = commit;
+        w.fresh();
+    }
+    // Every landing starts a follow-up; they overlap, and a retry starts another.
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| w.lander.follow_up("app").unwrap());
+        }
+    });
+    assert_eq!(fs::read_to_string(&note).unwrap(), expected);
+    let (done, problems) = w.lander.problems("app").unwrap().unwrap();
+    assert_eq!(
+        (done, problems.len()),
+        (last, 3),
+        "a repeat keeps the report"
+    );
+}
+
+#[test]
+fn repositories_made_at_once_share_one_key() {
+    let Some(w) = world("key", POLICY) else {
+        return;
+    };
+    let from = w.dir.join("agent");
+    for round in 0..5 {
+        let lander = Lander::new(w.dir.join(format!("fresh{round}")));
+        std::thread::scope(|s| {
+            for n in 0..6 {
+                let (lander, from) = (&lander, from.to_str().unwrap());
+                s.spawn(move || lander.init(&format!("r{n}"), from, "dev").unwrap());
+            }
+        });
+        let file = |name: &str| w.dir.join(format!("fresh{round}")).join(name);
+        assert_eq!(
+            arca_git::receipt::load_key(&file("lander.key"))
+                .unwrap()
+                .verifying_key(),
+            arca_git::receipt::load_public(&file("lander.pub")).unwrap()
+        );
+    }
 }
 
 fn request(meta: &Metadata, bundle: &[u8]) -> Vec<u8> {
