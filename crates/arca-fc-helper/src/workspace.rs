@@ -42,6 +42,7 @@ pub enum WorkspaceCommand {
         ticket: String,
     },
     ImportReady(String),
+    /// Whether a boot would find this kernel or root file. One that it would refuse is an error, with the reason.
     RootfsExists(String),
     Boot {
         id: String,
@@ -1035,7 +1036,8 @@ fn boot_local(
     let result = match rootfs {
         Some(rootfs) => install_cold_images(settings, &root, kernel, rootfs)
             .and_then(|()| disk.attach(&root.join(DATA_DISK), uid, settings.gid)),
-        None => link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))
+        None => shipped(settings, kernel)
+            .and_then(|kernel| link_or_clone(&kernel, &root.join(KERNEL)))
             .and_then(|()| disk.attach(&root.join(ROOT_DISK), uid, settings.gid)),
     }
     .and_then(|()| launch_with_console(settings, &root, id, net, uid, mib));
@@ -1256,8 +1258,9 @@ fn install_cold_images(
     kernel: &str,
     rootfs: &str,
 ) -> Result<(), String> {
-    link_or_clone(&settings.images.join(kernel), &root.join(KERNEL))?;
-    snapshot::link_read_only(&settings.images.join(rootfs), &root.join(ROOT_DISK))
+    let (kernel, rootfs) = (shipped(settings, kernel)?, shipped(settings, rootfs)?);
+    link_or_clone(&kernel, &root.join(KERNEL))?;
+    snapshot::link_read_only(&rootfs, &root.join(ROOT_DISK))
 }
 
 fn launch(
@@ -1457,8 +1460,11 @@ pub fn execute(
             ownership.require_rbd(settings, id)?;
             import::ready(id)
         }
-        WorkspaceCommand::RootfsExists(rootfs) => {
-            Ok(settings.images.join(rootfs).is_file().to_string())
+        WorkspaceCommand::RootfsExists(file) => {
+            match fs::symlink_metadata(settings.images.join(file)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok("false".into()),
+                _ => shipped(settings, file).map(|_| "true".into()),
+            }
         }
         WorkspaceCommand::Boot {
             id,

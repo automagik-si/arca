@@ -737,6 +737,7 @@ impl FakeHelper {
                     .map_err(|e| LaunchError(e.to_string()));
             }
             WorkspaceCommand::Console(_) => return Ok("booting\nready\n".into()),
+            WorkspaceCommand::RootfsExists(_) => return Ok("true".into()),
             WorkspaceCommand::Storage => {
                 return Ok(json!(lock(&self.world).workspace_storage).to_string());
             }
