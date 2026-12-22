@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
+  `alex-serve land`, merges it, runs the repository's checks on the merged result in a sealed box, and moves the branch with a
+  signed receipt. A change to the checks themselves waits for a person. A hosting site can stay as a copy. It is not in the
+  release files yet: build it from source. [What it does and does not protect against](docs/GIT.md).
 - Repeating a large copy with `arca import apply` no longer needs `--max-silence 600`, which 0.152.0 told you to add. Reading on
   the source now counts as moving data, also when the source compares files for hours and sends nothing. A source that hangs is
   still stopped after 60 minutes.
