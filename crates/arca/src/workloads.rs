@@ -3317,6 +3317,10 @@ mod tests {
         });
         until("the fourth fetch", || rig.fetched() == 4).await;
         served.abort();
+        // A start of the keeper that takes a while to end.
+        let (end_start, start_ends) = std::sync::mpsc::channel::<()>();
+        let tasks = &rig.node.keeper.tasks;
+        drop(tasks.spawn_blocking(move || start_ends.recv()));
 
         let (draining, drained) = rig.helper.pause_app_drain();
         let ending = tokio::spawn({
@@ -3329,9 +3333,14 @@ mod tests {
         assert!(!rig.helper.jails().is_empty(), "a guest is asked first");
         assert!(!ending.is_finished());
         drop(drained);
+        until("the guests end", || rig.helper.jails().is_empty()).await;
+        tokio::time::sleep(KEEP * 10).await;
+        assert!(!ending.is_finished(), "the keeper's starts end first");
+        drop(end_start);
         ending.await.unwrap();
+        // The keeper may have been making one more start as it was aborted. It is refused, so it ends without a guest.
+        until("no start is left", || rig.node.keeper.tasks.is_empty()).await;
         assert!(rig.helper.jails().is_empty());
-        assert_eq!(rig.node.keeper.tasks.len(), 0);
         // The registry has not answered yet.
         let start = tokio::time::timeout(Duration::from_secs(5), start).await;
         assert!(start.expect("the call ends too").unwrap().is_err());
