@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use arca_fc_agent::{Request, Response};
@@ -112,7 +112,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn public_dns(address: &Ipv4Addr) -> bool {
+/// Whether an app's network lets it ask this DNS server.
+pub fn public_dns(address: &Ipv4Addr) -> bool {
     // NetUp's destination drops plus IPv4 space reserved for special use.
     !matches!(
         address.octets(),
@@ -260,9 +261,9 @@ impl Pool {
         role: WorkloadRole,
         resources: Resources,
         volume: Option<(&str, u64)>,
-        deadline: Instant,
+        until: Until<'_>,
     ) -> Result<Instance, ActivationError> {
-        remaining(deadline)?;
+        until.left()?;
         let run = {
             let mut allocated = lock(&self.slots);
             let orphaned: Vec<_> = allocated.orphaned.keys().copied().collect();
@@ -272,7 +273,7 @@ impl Pool {
                     allocated.used.remove(&slot);
                 }
             }
-            remaining(deadline)?;
+            until.left()?;
             let slot = (0..self.settings.max_instances)
                 .find(|slot| !allocated.used.contains_key(slot))
                 .ok_or_else(|| LaunchError("the workload pool is full".into()))?;
@@ -282,7 +283,7 @@ impl Pool {
             OrphanToken { slot, generation }
         };
         let name = self.slot_name(run.slot);
-        self.restore(image, role, resources, volume, run, &name, deadline)
+        self.restore(image, role, resources, volume, run, &name, until)
             .map_err(|error| ActivationError {
                 error,
                 // A restore that failed after its jail was made leaves that jail if its end fails too: the caller
@@ -300,7 +301,7 @@ impl Pool {
         volume: Option<(&str, u64)>,
         OrphanToken { slot, generation }: OrphanToken,
         name: &str,
-        deadline: Instant,
+        until: Until<'_>,
     ) -> Result<Instance, LaunchError> {
         let image = WorkloadImage::parse(
             built
@@ -314,8 +315,8 @@ impl Pool {
             &image,
             File::open(&built.path).map_err(|err| LaunchError(err.to_string()))?,
         )?;
-        let key = self.prepare(&image, role, resources, deadline)?;
-        remaining(deadline)?;
+        let key = self.prepare(&image, role, resources, until)?;
+        until.left()?;
         let data = match volume {
             Some((volume, bytes)) => {
                 let provision = Command::WorkloadVolume {
@@ -328,6 +329,7 @@ impl Pool {
             }
             None => self.scratch(),
         };
+        until.left()?;
         let root = root_of(&self.helper.run(&Command::JailRestore {
             pool: self.name.clone(),
             name: name.into(),
@@ -347,7 +349,7 @@ impl Pool {
         };
         let dns: Vec<_> = self.settings.dns.iter().map(ToString::to_string).collect();
         let identity = new_identity(name, self.subnet, slot, &dns)?;
-        instance.call(&Request::Identity(identity), deadline)?;
+        instance.call(&Request::Identity(identity), until.deadline)?;
         Ok(instance)
     }
 
@@ -356,10 +358,17 @@ impl Pool {
         image: &WorkloadImage,
         role: WorkloadRole,
         resources: Resources,
-        deadline: Instant,
+        until: Until<'_>,
     ) -> Result<String, LaunchError> {
-        let _building = lock(&self.build);
-        remaining(deadline)?;
+        // Another app's first start may hold this for minutes.
+        let _building = loop {
+            until.left()?;
+            match self.build.try_lock() {
+                Ok(building) => break building,
+                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
         let input = format!(
             "arca-workload-v1/{role:?}/{}/{}",
             arca_fc_agent::VERSION,
@@ -398,9 +407,7 @@ impl Pool {
                     role,
                     image,
                 )?;
-                class::snapshot_when_ready(&root, remaining(deadline)?, || {
-                    Instant::now() >= deadline
-                })?;
+                class::snapshot_when_ready(&root, until.left()?, || until.left().is_err())?;
                 self.helper.run(&Command::Keep {
                     pool: self.name.clone(),
                     name: name.clone(),
@@ -510,6 +517,31 @@ impl Instance {
             request,
             remaining(deadline)?.min(api::CALL_TIMEOUT),
         )
+    }
+}
+
+/// How long an activation may go on: up to its deadline, and no further once `cancelled` holds.
+#[derive(Clone, Copy)]
+pub struct Until<'a> {
+    pub deadline: Instant,
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Until<'_> {
+    fn left(&self) -> Result<Duration, LaunchError> {
+        if (self.cancelled)() {
+            return Err(LaunchError("the start was cancelled".into()));
+        }
+        remaining(self.deadline)
+    }
+}
+
+impl From<Instant> for Until<'_> {
+    fn from(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            cancelled: &|| false,
+        }
     }
 }
 
@@ -748,8 +780,42 @@ mod tests {
             WorkloadRole::App,
             Resources::new(1, 128),
             None,
-            Instant::now() + Duration::from_secs(5),
+            (Instant::now() + Duration::from_secs(5)).into(),
         )
+    }
+
+    #[test]
+    fn a_cancelled_activation_ends_at_once_and_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("arca-cancel-act-{}", std::process::id()));
+        let (pool, helper, image) = fake_pool(&dir);
+        let cancelled_after = |wait: Duration| {
+            let asked = Instant::now();
+            let refusal = pool
+                .activate(
+                    &image,
+                    WorkloadRole::App,
+                    Resources::new(1, 128),
+                    None,
+                    Until {
+                        deadline: asked + Duration::from_secs(60),
+                        cancelled: &|| asked.elapsed() >= wait,
+                    },
+                )
+                .err()
+                .expect("the activation is refused");
+            assert!(asked.elapsed() < Duration::from_secs(5));
+            assert!(refusal.orphan.is_none());
+        };
+        // While another app's first start is building, and while the app's own supervisor does not come up.
+        let building = lock(&pool.build);
+        cancelled_after(Duration::from_millis(50));
+        drop(building);
+        helper.not_ready(u32::MAX);
+        cancelled_after(Duration::from_millis(300));
+        assert!(helper.jails().is_empty());
+        helper.not_ready(0);
+        activate(&pool, &image).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

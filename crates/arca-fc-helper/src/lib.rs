@@ -22,6 +22,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 mod digest_cache;
+pub mod gpu;
 #[allow(unsafe_code)]
 mod loop_status;
 pub mod raw_image;
@@ -198,6 +199,9 @@ pub struct Settings {
     /// Maximum bytes accepted in one raw disk import, up to 512 GiB.
     #[serde(default)]
     pub vm_import_max_bytes: Option<u64>,
+    /// Whether this machine may run GPU services: without it the helper starts none, and ends those that run.
+    #[serde(default)]
+    pub gpu_services: bool,
     /// The first jail user. Reserve `uidBase` through `uidBase + JAIL_USERS + WORKSPACE_USERS`
     /// for the helper, including the original workspace UID at `uidBase + JAIL_USERS`.
     pub uid_base: u32,
@@ -453,6 +457,8 @@ pub enum Command {
     /// Reports the configured store without inspecting the store or the jails.
     Store,
     Workspace(WorkspaceCommand),
+    /// A container with NVIDIA cards.
+    Gpu(gpu::GpuCommand),
     /// The pool's nftables table and IPv4 forwarding.
     NetUp {
         pool: String,
@@ -611,6 +617,22 @@ fn file_ok(file: &str) -> Result<String, String> {
     }
 }
 
+fn volume_ok(name: &str) -> Result<String, String> {
+    file_ok(name)
+        .ok()
+        .filter(|name| name.ends_with(".ext4"))
+        .ok_or_else(|| "invalid workload volume name".into())
+}
+
+fn volume_size(text: &str) -> Result<u64, String> {
+    let bytes = number::<u64>(text, "volume size")?;
+    if (16 << 20..=1 << 40).contains(&bytes) && bytes % 4096 == 0 {
+        Ok(bytes)
+    } else {
+        Err("invalid workload volume size".into())
+    }
+}
+
 fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, String> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(format!("{text:?} is not a {what}"));
@@ -643,6 +665,7 @@ impl Command {
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         let command = match words.as_slice() {
             ["store"] => Self::Store,
+            ["gpu", rest @ ..] => Self::Gpu(gpu::GpuCommand::parse(rest)?),
             ["net-up", pool, subnet] => Self::NetUp {
                 pool: pool_ok(pool)?,
                 subnet: Subnet::parse(subnet)?,
@@ -754,31 +777,15 @@ impl Command {
             ["publish-workload-image", image] => {
                 Self::PublishWorkloadImage(WorkloadImage::parse(image)?)
             }
-            ["workload-volume", pool, name, bytes] => {
-                let bytes = number::<u64>(bytes, "volume size")?;
-                if !(16 << 20..=1 << 40).contains(&bytes) || bytes % 4096 != 0 {
-                    return Err("invalid workload volume size".into());
-                }
-                let name = file_ok(name)?;
-                if !name.ends_with(".ext4") {
-                    return Err("invalid workload volume name".into());
-                }
-                Self::WorkloadVolume {
-                    pool: pool_ok(pool)?,
-                    name,
-                    bytes,
-                }
-            }
-            ["workload-volume-remove", pool, name] => {
-                let name = file_ok(name)?;
-                if !name.ends_with(".ext4") {
-                    return Err("invalid workload volume name".into());
-                }
-                Self::WorkloadVolumeRemove {
-                    pool: pool_ok(pool)?,
-                    name,
-                }
-            }
+            ["workload-volume", pool, name, bytes] => Self::WorkloadVolume {
+                pool: pool_ok(pool)?,
+                name: volume_ok(name)?,
+                bytes: volume_size(bytes)?,
+            },
+            ["workload-volume-remove", pool, name] => Self::WorkloadVolumeRemove {
+                pool: pool_ok(pool)?,
+                name: volume_ok(name)?,
+            },
             ["jail-image", pool, name, image, data_kind, data_name] => Self::JailImage {
                 pool: pool_ok(pool)?,
                 name: name_ok(pool, name)?,
@@ -820,6 +827,7 @@ impl Command {
     pub fn args(&self) -> Vec<String> {
         let words: Vec<String> = match self {
             Self::Store => vec!["store".into()],
+            Self::Gpu(command) => command.args(),
             Self::Workspace(command) => {
                 let mut words = vec!["workspace".into()];
                 words.extend(command.args());
@@ -2356,6 +2364,7 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
     match command {
         Command::Store => serde_json::to_string(&HelperStore::configured(settings.store.clone()))
             .map_err(|error| error.to_string()),
+        Command::Gpu(command) => gpu::execute(settings, command),
         Command::Workspace(command) => workspace::execute(settings, command)
             .map_err(workspace::ExternalLaunchError::into_inner),
         Command::NetUp {
@@ -2398,9 +2407,21 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
             Ok(String::new())
         }
         Command::Reconcile { pools } => {
-            reconcile_pools(
+            // Once root has turned GPU services off, none of them is left either.
+            let on = if settings.gpu_services {
+                pools
+            } else {
+                &[][..]
+            };
+            let (busy, mut failures): (Vec<_>, Vec<_>) =
+                gpu::retire(settings, &gpu::Host::current(), on)?
+                    .into_iter()
+                    .unzip();
+            // A service that still runs keeps its network and its users.
+            let kept = [&pools[..], &busy].concat();
+            let others = reconcile_pools(
                 settings,
-                pools,
+                &kept,
                 |pool, name| {
                     end_jail(
                         settings,
@@ -2412,8 +2433,13 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
                     )
                 },
                 net_down,
-            )?;
-            Ok(String::new())
+            );
+            failures.extend(others.err());
+            if failures.is_empty() {
+                Ok(String::new())
+            } else {
+                Err(failures.join("; "))
+            }
         }
         Command::Key {
             pool,
@@ -2499,9 +2525,15 @@ pub fn execute(settings: &Settings, command: &Command) -> Result<String, String>
         }
         Command::PublishWorkloadImage(image) => workload::publish(settings, image),
         Command::WorkloadVolume { pool, name, bytes } => {
-            workload::provision(settings, pool, name, *bytes)
+            workload::provision(settings, workload::VOLUMES, pool, name, *bytes)
         }
-        Command::WorkloadVolumeRemove { pool, name } => workload::remove(settings, pool, name),
+        Command::WorkloadVolumeRemove { pool, name } => workload::remove(
+            settings,
+            workload::VOLUMES,
+            pool,
+            name,
+            Path::new("/sys/block"),
+        ),
         Command::JailImage {
             pool,
             name,
@@ -3101,6 +3133,7 @@ table inet arca_fc_f01f564 {
             uid_base: 200_000,
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             gid: rustix::process::getegid().as_raw(),
         };
         let jail = settings.jail("legacy-job");
@@ -3140,6 +3173,7 @@ table inet arca_fc_f01f564 {
             uid_base: 200_000,
             workspace_storage: Default::default(),
             vm_import_max_bytes: None,
+            gpu_services: false,
             gid: rustix::process::getegid().as_raw(),
         };
         reserve_pool(&settings, "original", 0).expect("original reservation");

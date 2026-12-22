@@ -1,0 +1,8 @@
+22 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw,errors=remount-ro
+23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw
+24 22 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw
+25 24 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot
+26 22 0:5 / /dev rw,nosuid,relatime shared:2 - devtmpfs udev rw,size=1986400k,nr_inodes=496600,mode=755
+27 26 0:23 / /dev/pts rw,nosuid,noexec,relatime shared:3 - devpts devpts rw,gid=5,mode=620,ptmxmode=000
+28 22 0:24 / /run rw,nosuid,nodev,noexec,relatime shared:5 - tmpfs tmpfs rw,size=402536k,mode=755
+29 22 253:15 / /boot/efi rw,relatime shared:28 - vfat /dev/vda15 rw,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=winnt,utf8,errors=remount-ro

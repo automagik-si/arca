@@ -88,6 +88,32 @@ impl Session {
         params: Value,
         deadline: Duration,
     ) -> io::Result<Reply<T>> {
+        tokio::time::timeout(deadline, self.exchange(method, params, None))
+            .await
+            .map_err(|_| invalid("plugin timed out"))?
+    }
+
+    /// For work without a known length: the limit is on silence. A `progress` notification from
+    /// the plugin starts it again. When it runs out, the session is closed like after a timeout
+    /// and the error kind is `TimedOut`. Compatible sessions only.
+    pub async fn call_with_progress<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+        silence: Duration,
+    ) -> io::Result<Reply<T>> {
+        if matches!(self.policy, Policy::Strict { .. }) {
+            return Err(invalid("progress is not part of a strict session"));
+        }
+        self.exchange(method, params, Some(silence)).await
+    }
+
+    async fn exchange<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+        silence: Option<Duration>,
+    ) -> io::Result<Reply<T>> {
         if let Policy::Strict { methods } = &self.policy
             && !methods.iter().any(|allowed| allowed == method)
         {
@@ -108,32 +134,62 @@ impl Session {
             if strict {
                 process.check_quiet()?;
             }
-            process.input.write_all(&bytes).await?;
-            process.input.flush().await?;
-            let mut answer = Vec::new();
-            (&mut process.output)
-                .take((self.frame as u64).saturating_add(1))
-                .read_until(b'\n', &mut answer)
-                .await?;
-            if answer.len() > self.frame || answer.last() != Some(&b'\n') {
-                return Err(invalid("incomplete or oversized plugin frame"));
-            }
+            limited(silence, async {
+                process.input.write_all(&bytes).await?;
+                process.input.flush().await
+            })
+            .await?;
+            let answer = loop {
+                let answer = limited(silence, process.read(self.frame)).await?;
+                if silence.is_none() || !is_progress(&answer) {
+                    break answer;
+                }
+            };
             if strict {
                 process.check_quiet()?;
             }
             response(&answer, self.id, strict)
         };
-        let result = tokio::time::timeout(deadline, exchange)
-            .await
-            .map_err(|_| invalid("plugin timed out"))?;
-        if result.is_ok() || !strict {
+        let result = exchange.await;
+        let silent = result
+            .as_ref()
+            .is_err_and(|e: &io::Error| e.kind() == io::ErrorKind::TimedOut);
+        if result.is_ok() || !(strict || silent) {
             self.process = Some(process);
         }
         result
     }
 }
 
+async fn limited<T>(
+    silence: Option<Duration>,
+    work: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    match silence {
+        Some(limit) => tokio::time::timeout(limit, work)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "plugin showed no progress"))?,
+        None => work.await,
+    }
+}
+
+fn is_progress(frame: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(frame)
+        .is_ok_and(|v| v["jsonrpc"] == "2.0" && v["method"] == "progress" && v.get("id").is_none())
+}
+
 impl Process {
+    async fn read(&mut self, frame: usize) -> io::Result<Vec<u8>> {
+        let mut answer = Vec::new();
+        (&mut self.output)
+            .take((frame as u64).saturating_add(1))
+            .read_until(b'\n', &mut answer)
+            .await?;
+        if answer.len() > frame || answer.last() != Some(&b'\n') {
+            return Err(invalid("incomplete or oversized plugin frame"));
+        }
+        Ok(answer)
+    }
     fn check_quiet(&self) -> io::Result<()> {
         if !self.output.buffer().is_empty()
             || rustix::io::ioctl_fionread(self.output.get_ref())? != 0

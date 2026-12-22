@@ -3685,11 +3685,20 @@ fn gpu_fabric_check_requires_private_admin_and_strict_config() {
 
 #[test]
 fn external_import_plugin_can_normalize_and_compile_without_provider_registration() {
+    import_fixture("acceptance.py", "synthetic.py");
+}
+
+#[test]
+fn an_import_never_passes_an_earlier_copy_off_as_the_last_one() {
+    import_fixture("copies.py", "caching.py");
+}
+
+fn import_fixture(script: &str, plugin: &str) {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/import");
     let result = std::process::Command::new("python3")
-        .arg(fixtures.join("acceptance.py"))
+        .arg(fixtures.join(script))
         .arg(env!("CARGO_BIN_EXE_arca"))
-        .arg(fixtures.join("synthetic.py"))
+        .arg(fixtures.join(plugin))
         .output()
         .unwrap();
     assert!(

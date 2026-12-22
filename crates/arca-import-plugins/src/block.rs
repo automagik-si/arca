@@ -183,7 +183,7 @@ impl Adapter for Block {
         }
         Ok(i)
     }
-    fn materialize(&self, r: &dyn Runner, work: &Path) -> io::Result<PathBuf> {
+    fn materialize(&self, r: &dyn Runner, work: &Path, _rehearsal: bool) -> io::Result<PathBuf> {
         if let Source::Raw { path } = &self.source {
             return Ok(path.clone());
         }

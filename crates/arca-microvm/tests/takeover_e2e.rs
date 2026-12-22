@@ -1381,6 +1381,7 @@ async fn ceph_takeover_checks_provenance_before_claiming_the_mapped_disk() {
                 gid: 1000,
                 workspace_storage: Default::default(),
                 vm_import_max_bytes: None,
+                gpu_services: false,
             },
             mapped_path,
             servers: Default::default(),

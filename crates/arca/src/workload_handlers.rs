@@ -89,17 +89,20 @@ pub(super) fn bind_app_create(
     Ok(Some(args))
 }
 
+/// The `service_create` options that only Incus gives a meaning.
+pub(super) const INCUS_CREATE_ONLY: [&str; 8] = [
+    "registry",
+    "bridge",
+    "mac",
+    "kernelAccess",
+    "privatePort",
+    "destinations",
+    "settings",
+    "rawLxc",
+];
+
 fn bind_app(args: &Value, content: &TemplateContent) -> Result<Value, CallError> {
-    for key in [
-        "registry",
-        "bridge",
-        "mac",
-        "kernelAccess",
-        "privatePort",
-        "destinations",
-        "settings",
-        "rawLxc",
-    ] {
+    for key in INCUS_CREATE_ONLY {
         if args.get(key).is_some() {
             return Err(CallError::Invalid(format!(
                 "{key} is unavailable for a Firecracker app"
@@ -456,7 +459,7 @@ fn put_faults(faults: &[(u32, bool)]) {
     PUT_FAULTS.with(|armed| armed.borrow_mut().extend(faults));
 }
 
-fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), CallError> {
+pub(super) fn put(kernel: &mut Kernel, config: &ServiceConfig, now: u64) -> Result<(), CallError> {
     #[cfg(test)]
     let fault = PUT_FAULTS.with(|armed| {
         let mut armed = armed.borrow_mut();
@@ -765,7 +768,7 @@ fn bound_to(args: &Value, cfg: &ServiceConfig, image: &str) -> Result<(), String
     Ok(())
 }
 
-fn base(name: &str, template: &str, now: u64) -> Result<ServiceConfig, CallError> {
+pub(super) fn base(name: &str, template: &str, now: u64) -> Result<ServiceConfig, CallError> {
     serde_json::from_value(json!({
         "id": service::fresh_id().map_err(|_| internal())?,
         "runtime": "firecracker",
@@ -802,6 +805,7 @@ fn app_record(
     cfg.connector.clone_from(&template.connector);
     cfg.source = service::source(&template).map_err(service_template_error)?;
     cfg.start = args["start"] != false;
+    cfg.autostart = template.autostart;
     cfg.workload_app = Some(
         content
             .workload_app(&template)
@@ -994,19 +998,25 @@ pub(crate) fn power(
     if cfg.tenant.is_some() && args.get("approval").is_none() {
         crate::lifecycle::require_tenant_tool(caller, verb)?;
     }
+    let mut restart = None;
     if action != ActionKind::InstanceStart {
         if cfg.tenant.is_none() || args.get("approval").is_some() {
             gate(&mut *lock(kernel)?, verb, args)?;
         }
-        cfg.start = false;
-        put_recovered(&mut *lock(kernel)?, &node, &cfg, verb, now)?;
-        node.sync();
+        if action == ActionKind::InstanceStop {
+            cfg.start = false;
+            put_recovered(&mut *lock(kernel)?, &node, &cfg, verb, now)?;
+            node.sync();
+        } else {
+            restart = Some(node.restart(&cfg.entry_id()));
+        }
         node.stop_app(&cfg.entry_id()).map_err(service_refused)?;
     }
     if action != ActionKind::InstanceStop {
         node.start_app(cfg.clone()).map_err(service_refused)?;
         cfg.start = true;
         put_recovered(&mut *lock(kernel)?, &node, &cfg, verb, now)?;
+        drop(restart);
         node.sync();
     }
     Ok(Some(json!({
@@ -1055,22 +1065,14 @@ pub(super) fn app_view(node: &Workloads, cfg: &ServiceConfig) -> Value {
     view["data"] =
         json!({"volume": cfg.data.as_ref().and(cfg.id.as_ref()).map(|id| format!("{id}.ext4"))});
     view["runtime"] = json!(Runtime::Firecracker);
-    let address = node.app_address(&cfg.entry_id());
-    view["state"] = json!(state(cfg, address.is_some()));
-    if let Some(address) = address {
+    view["state"] = json!(node.app_state(cfg));
+    if let Some(why) = node.start_refusal(cfg) {
+        view["note"] = json!(format!("Arca does not start it now: {why}"));
+    }
+    if let Some(address) = node.app_address(&cfg.entry_id()) {
         view["ipv4"] = json!(address.to_string());
     }
     view
-}
-
-pub(super) fn state(cfg: &ServiceConfig, running: bool) -> &'static str {
-    if running {
-        "running"
-    } else if cfg.start {
-        "idle"
-    } else {
-        "stopped"
-    }
 }
 
 /// Removes one tenant app under the tenant handler's write gate. The claim
@@ -1376,7 +1378,12 @@ impl ServiceHandler {
                         .app_call(&cfg.entry_id(), arca_fc_agent::Request::Health {})
                         .is_ok_and(|(reply, _)| reply.ready == Some(true))
                 {
-                    view["state"] = json!("failed");
+                    // It may have begun to stop while it was asked.
+                    let state = match node.app_state(cfg) {
+                        "running" => "failed",
+                        state => state,
+                    };
+                    view["state"] = json!(state);
                 }
                 view
             }
@@ -1583,8 +1590,8 @@ impl ServiceHandler {
             secret_dir(&self.cfg, &id)?;
             service::generate_secret(&dir, &id, key, prefix).map_err(service_template_error)?;
         }
-        // A registered app wakes on its first request. Explicit start also
-        // supports apps without an HTTP route, such as connector workloads.
+        // A registered app wakes on its first request, or at once when its template sets autostart
+        // (`Workloads::keep_apps`). Explicit start also supports apps without an HTTP route.
         put(&mut kernel, &cfg, now)?;
         Ok(cfg)
     }
@@ -1701,6 +1708,8 @@ impl ServiceHandler {
             clock: self.clock.clone(),
         };
         let from = cfg.workload_app.as_ref().map(|app| app.image.clone());
+        // Until the update has settled, the app is this call's to start.
+        let _hold = node.hold(&id);
         let pinned = cfg.start && node.app_pinned(&id);
         journal
             .line(
@@ -2868,10 +2877,10 @@ mod tests {
                 SshSigVerifier::new(vec![]),
                 PasskeyVerifier::new(
                     lines,
-                    FileSignCounts::open(&dir.join("passkey-counts")).unwrap(),
+                    reopened(|| FileSignCounts::open(&dir.join("passkey-counts"))),
                 ),
             ),
-            FileNonces::open(&dir.join("nonces")).unwrap(),
+            reopened(|| FileNonces::open(&dir.join("nonces"))),
         );
         let mut plugins = PluginSet::new();
         if with_incus {
@@ -2984,7 +2993,13 @@ mod tests {
                 })
             })
         };
-        let node = Workloads::with_test_pool(&kernel, pool, images, dir.clone());
+        let node = Workloads::with_test_pool(
+            &kernel,
+            pool,
+            images,
+            dir.clone(),
+            "127.0.0.1:8088".parse().unwrap(),
+        );
         kernel.lock().unwrap().workloads = Some(node.clone());
         let handlers = if with_incus {
             service_handlers_updating(
@@ -3053,6 +3068,12 @@ mod tests {
             drop(node);
             drop(kernel);
             rig_at(scratch, incus, configure)
+        }
+
+        /// Runs the node's keeper, as its listener does.
+        fn keep(&self) -> tokio::task::JoinHandle<()> {
+            let node = self.node.clone();
+            tokio::spawn(async move { node.keep_apps().await })
         }
 
         fn handler(&self, verb: &str) -> Arc<dyn ToolHandler> {
@@ -3304,6 +3325,353 @@ mod tests {
             tools: None,
             limits: Default::default(),
         }
+    }
+
+    /// The documented backup copies the volume once the app is `stopped`: before that, the guest may still write to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_app_is_stopped_only_once_its_guest_has_let_go_of_the_volume() {
+        let rig = update_rig();
+        let app = rig.add_app(true);
+        rig.start(&app);
+        let status = || {
+            let status = tokio::task::block_in_place(|| {
+                rig.result("service_status", json!({"name": "workit"}), &doctor())
+            });
+            status["state"].as_str().unwrap().to_string()
+        };
+        assert_eq!(status(), "running");
+        let (draining, drained) = rig.helper.pause_app_drain();
+        let (ending, ended) = rig.helper.gate("end");
+        std::thread::scope(|threads| {
+            let stop = threads.spawn(|| {
+                rig.execute(
+                    "instance_stop",
+                    json!({"project": app.project, "instance": app.instance}),
+                )
+            });
+            draining.recv().unwrap();
+            assert_eq!(status(), "stopping", "the app is still being asked to stop");
+            drop(drained);
+            ending.recv().unwrap();
+            assert_eq!(
+                status(),
+                "stopping",
+                "the helper has not let go of the volume"
+            );
+            drop(ended);
+            stop.join().unwrap().unwrap();
+        });
+        assert_eq!(status(), "stopped");
+    }
+
+    /// Opens a store that a rig may have closed a moment ago. A child that another test is starting holds a copy of every
+    /// open file until it has become its own program, and with it the store's lock.
+    fn reopened<T, E: std::fmt::Debug>(open: impl Fn() -> Result<T, E>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match open() {
+                Ok(store) => return store,
+                Err(error)
+                    if format!("{error:?}").contains("is held by another store")
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("the store opens: {error:?}"),
+            }
+        }
+    }
+
+    /// By when a stop that something holds up has given up, with time to spare.
+    fn stop_deadline() -> Duration {
+        crate::workloads::STOP.whole() + Duration::from_secs(5)
+    }
+
+    /// Waits, for at most ten seconds, until `done` holds.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "not in time: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The keeper tries for minutes to start an app that does not come up. The owner's next call does not wait for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_update_and_a_removal_cancel_the_start_the_keeper_makes() {
+        let rig = update_rig();
+        let mut app = rig.add_app(true);
+        app.autostart = true;
+        put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+        rig.helper.app_unready(true);
+        let (draining, drained) = rig.helper.pause_app_drain();
+        let keeper = rig.keep();
+        until("the keeper's guest", || rig.helper.app_starts().len() == 1).await;
+        assert_eq!(rig.node.app_state(&rig.record("workit")), "starting");
+
+        let asked = Instant::now();
+        std::thread::scope(|threads| {
+            let update = threads
+                .spawn(|| rig.approved_update(&json!({"name":"workit","digest":NEW_DIGEST})));
+            // The old version is told to stop, and the new one comes up.
+            draining
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the update cancels the keeper's start");
+            rig.helper.app_unready(false);
+            drop(drained);
+            assert_eq!(update.join().unwrap().unwrap()["updated"], true);
+        });
+        assert!(asked.elapsed() < Duration::from_secs(20));
+        until("the keeper runs the new version", || {
+            rig.node.app_address(&app.entry_id()).is_some()
+        })
+        .await;
+        assert!(rig.pinned(&app));
+
+        // The same while the image of a start is being fetched, which nothing here ever lets finish.
+        rig.execute(
+            "instance_stop",
+            json!({"project":app.project,"instance":app.instance}),
+        )
+        .unwrap();
+        let (reached, fetching) = std::sync::mpsc::channel();
+        let (_go, on_go) = tokio::sync::oneshot::channel();
+        *rig.fetch_gate.lock().unwrap() = Some((reached, on_go));
+        let mut stopped = rig.record("workit");
+        stopped.start = true;
+        put(&mut rig.kernel.lock().unwrap(), &stopped, UPDATE_NOW).unwrap();
+        fetching
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the keeper fetches again");
+        let asked = Instant::now();
+        rig.execute("service_remove", json!({"name":"workit"}))
+            .unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        assert!(rig.helper.jails().is_empty());
+        keeper.abort();
+        rig.node.shutdown().await;
+    }
+
+    /// A restart asks for the app to run, as its record did: a start that fails then is made again by the keeper.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restart_whose_start_fails_is_finished_by_the_keeper() {
+        let rig = update_rig();
+        let mut app = rig.add_app(true);
+        app.autostart = true;
+        put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+        let instance = json!({"project":app.project,"instance":app.instance});
+        let runs = || rig.node.app_address(&app.entry_id()).is_some();
+        let keeper = rig.keep();
+        until("the app runs", runs).await;
+
+        rig.helper.fail_app_starts(1);
+        assert!(rig.execute("instance_restart", instance.clone()).is_err());
+        assert!(rig.record("workit").start, "the restart dropped the wish");
+        until("the keeper starts it", runs).await;
+        assert!(rig.pinned(&app));
+        assert!(rig.routed());
+
+        // Nor does one drop it whose guest cannot be ended, or whose record cannot be written once it runs.
+        rig.helper.fail_ends(1);
+        assert!(rig.execute("instance_restart", instance.clone()).is_err());
+        assert_eq!(rig.node.app_state(&rig.record("workit")), "stopping");
+        put_faults(&[(0, false)]);
+        assert!(rig.execute("instance_restart", instance.clone()).is_err());
+        assert!(rig.record("workit").start && runs() && rig.routed());
+
+        // Nobody asked for an app that was stopped until its restart succeeds.
+        rig.execute("instance_stop", instance.clone()).unwrap();
+        rig.helper.fail_app_starts(1);
+        assert!(rig.execute("instance_restart", instance.clone()).is_err());
+        assert!(!rig.record("workit").start);
+        rig.execute("instance_restart", instance).unwrap();
+        assert!(rig.record("workit").start && runs());
+        keeper.abort();
+        rig.node.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restart_that_arca_ends_in_is_finished_by_the_next_arca() {
+        for ends_in in ["stop", "start"] {
+            let rig = update_rig();
+            let mut app = rig.add_app(true);
+            app.autostart = true;
+            put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+            let id = app.entry_id();
+            let instance = json!({"project":app.project,"instance":app.instance});
+            let keeper = rig.keep();
+            until("the app runs", || rig.node.app_address(&id).is_some()).await;
+
+            let handle = tokio::runtime::Handle::current();
+            let (draining, drained) = rig.helper.pause_app_drain();
+            rig.helper.app_unready(ends_in == "start");
+            tokio::task::block_in_place(|| {
+                std::thread::scope(|threads| {
+                    let restart = threads.spawn(|| rig.execute("instance_restart", instance));
+                    draining.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let end = || {
+                        // What the next Arca reads, were this one to end here.
+                        let kept = rig.record("workit").start;
+                        assert!(kept, "the restart dropped the wish in its {ends_in}");
+                        assert!(
+                            !rig.routed(),
+                            "a request may reach the app in its {ends_in}"
+                        );
+                        handle.block_on(rig.node.shutdown());
+                    };
+                    if ends_in == "stop" {
+                        let ending = threads.spawn(end);
+                        handle.block_on(until("the end", || rig.node.is_ending()));
+                        drop(drained);
+                        ending.join().unwrap();
+                    } else {
+                        drop(drained);
+                        handle.block_on(until("the restart's guest", || {
+                            rig.helper.app_starts().len() == 2
+                        }));
+                        end();
+                    }
+                    assert!(restart.join().unwrap().is_err(), "Arca is ending");
+                });
+            });
+            assert!(rig.helper.jails().is_empty());
+
+            keeper.abort();
+            let _ = keeper.await;
+            let rig = rig.reopen();
+            let keeper = rig.keep();
+            until("the next Arca runs it", || {
+                rig.node.app_address(&id).is_some()
+            })
+            .await;
+            keeper.abort();
+            rig.node.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn service_status_says_that_the_host_has_no_memory_for_an_app() {
+        let rig = update_rig();
+        let mut app = rig.add_app(true);
+        app.autostart = true;
+        put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+        let status = || {
+            tokio::task::block_in_place(|| {
+                rig.result("service_status", json!({"name": "workit"}), &doctor())
+            })
+        };
+        rig.node.set_free_memory(Some(7));
+        let keeper = rig.keep();
+        until("a refusal", || status().get("note").is_some()).await;
+        let refused = status();
+        assert_eq!(refused["state"], "idle");
+        let note = refused["note"].as_str().unwrap();
+        assert!(note.ends_with("and the host has 7 MiB free"), "{note}");
+        rig.node.set_free_memory(None);
+        until("the app runs", || status()["state"] == "running").await;
+        assert!(status().get("note").is_none());
+        keeper.abort();
+        rig.node.shutdown().await;
+    }
+
+    /// Its start is the one that is not cancelled: refused, the update would roll back, and there is no time for that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_update_goes_on_as_arca_ends() {
+        let rig = update_rig();
+        let app = rig.add_app(true);
+        rig.start(&app);
+        rig.helper.app_unready(true);
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::block_in_place(|| {
+            std::thread::scope(|threads| {
+                let update = threads
+                    .spawn(|| rig.approved_update(&json!({"name":"workit","digest":NEW_DIGEST})));
+                handle.block_on(until("the new version", || {
+                    rig.helper.app_starts().len() == 2
+                }));
+                handle.block_on(rig.node.shutdown());
+                assert_eq!(rig.helper.jails().len(), 1);
+                rig.helper.app_unready(false);
+                assert_eq!(update.join().unwrap().unwrap()["updated"], true);
+            });
+        });
+        assert!(rig.record("workit").start);
+        assert!(!rig.node.is_suppressed(&app.entry_id()));
+        tokio::task::block_in_place(|| rig.node.stop_app(&app.entry_id())).unwrap();
+    }
+
+    /// The standalone Omni of `images/omni-app`, from its approved create to its removal, on a node whose keeper runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_standalone_omni_runs_by_itself_and_keeps_its_volume_until_it_is_removed() {
+        let running = |rig: &UpdateRig, id: &str| rig.node.app_address(id).is_some();
+
+        let rig = update_rig();
+        // The file lacks only the digest its image gets when it is published.
+        let mut template: Value =
+            serde_json::from_str(include_str!("../../../images/omni-app/omni.json")).unwrap();
+        assert!(template.get("digest").is_none());
+        template["digest"] = json!(format!("sha256:{}", "a".repeat(64)));
+        let file = rig.cfg.state_dir.join("templates/omni.json");
+        fs::write(&file, template.to_string()).unwrap();
+
+        let keeper = rig.keep();
+        rig.execute("service_create", json!({"name":"omni","template":"omni"}))
+            .unwrap();
+        let made = rig.record("omni");
+        let id = made.entry_id();
+        assert_eq!(crate::workloads::volume(&made).unwrap(), Some(500 << 30));
+        let resources = crate::workloads::resources(&made);
+        assert_eq!((resources.cpu, resources.memory_mib), (2, 4096));
+        until("the new Omni runs", || running(&rig, &id)).await;
+        assert!(rig.pinned(&made));
+        let (_, start) = rig.helper.app_starts().pop().unwrap();
+        assert_eq!((start.uid, start.gid), (1000, 1000));
+        assert_eq!(start.data_mount, "/data");
+        assert_eq!(
+            (start.health_port, start.health_path.as_str()),
+            (8882, "/api/v2/info")
+        );
+        // The key reaches the guest as a file. Nothing is linked: Omni finds its database inside the guest.
+        assert_eq!(start.secrets.keys().collect::<Vec<_>>(), ["OMNI_API_KEY"]);
+        assert!(start.secrets["OMNI_API_KEY"].starts_with("omni_sk_"));
+        assert!(start.env.is_empty() && start.secret_env.is_empty());
+        let disk = format!("{}.ext4", made.id.as_ref().unwrap());
+        let volume = rig.helper.store().join(".workload-data/apps").join(disk);
+        fs::write(&volume, b"messages").unwrap();
+
+        // An update runs the new image, on the same volume.
+        rig.approved_update(&json!({"name":"omni","digest":NEW_DIGEST}))
+            .unwrap();
+        assert!(rig.pinned(&made));
+        assert_eq!(fs::read(&volume).unwrap(), b"messages");
+
+        // Arca restarts: nobody asks for the app, and it runs again.
+        keeper.abort();
+        rig.node.shutdown().await;
+        let rig = rig.reopen();
+        assert!(!running(&rig, &id));
+        let keeper = rig.keep();
+        until("Omni runs after a restart", || running(&rig, &id)).await;
+        assert_eq!(fs::read(&volume).unwrap(), b"messages");
+
+        // Its owner stops it: neither the keeper nor another restart brings it back, and instance_start does.
+        let target = json!({"project":made.project,"instance":made.instance});
+        rig.execute("instance_stop", target).unwrap();
+        keeper.abort();
+        rig.node.shutdown().await;
+        let rig = rig.reopen();
+        let keeper = rig.keep();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!running(&rig, &id));
+        rig.instance_start(&rig.record("omni")).unwrap();
+        assert!(running(&rig, &id));
+
+        rig.execute("service_remove", json!({"name":"omni"}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!running(&rig, &id));
+        assert!(!volume.exists());
+        keeper.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3695,6 +4063,69 @@ mod tests {
             let grant = kernel.arm_grant_for_test(action, args, passkey);
             assert_eq!(kernel.consume_action_grant(action, args, &grant), passkey);
         }
+    }
+
+    /// An Incus app with `autostart` keeps the flag when it moves to Firecracker, where nothing has ever started it but a
+    /// request or `instance_start`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_app_moved_from_incus_is_not_started_by_an_arca_that_keeps_apps() {
+        use std::io::{Read, Write};
+        let rig = dual_rig();
+        let path = rig.cfg.state_dir.join("templates/workit.json");
+        let firecracker = fs::read(&path).unwrap();
+        fs::write(
+            &path,
+            json!({
+                "name":"workit","kind":"oci","image":"ghcr.io/automagik-si/workit",
+                "digest":OLD_DIGEST,"ports":[8080],"env":{},"publishable":false,"autostart":true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        rig.execute(
+            "service_create",
+            json!({"name":"moved","template":"workit"}),
+        )
+        .unwrap();
+        fs::write(&path, firecracker).unwrap();
+        let made = rig.record("moved");
+        // This rig has no lifecycle for Incus instances, so the instance is stopped as Arca would stop it.
+        let body = r#"{"action":"stop"}"#;
+        let mut incus =
+            std::os::unix::net::UnixStream::connect(rig.incus.as_ref().unwrap().socket()).unwrap();
+        write!(
+            incus,
+            "PUT /1.0/instances/{}/state?project={} HTTP/1.1\r\nHost: incus\r\nContent-Length: {}\r\n\r\n{body}",
+            made.instance,
+            made.project,
+            body.len()
+        )
+        .unwrap();
+        assert!(incus.read(&mut [0; 64]).unwrap() > 0);
+        rig.execute(
+            "service_reconfigure",
+            json!({"name":"moved","runtime":"firecracker"}),
+        )
+        .unwrap();
+        // It ran when Arca was updated, after an `instance_start`.
+        let mut moved = rig.record("moved");
+        assert!(moved.runtime == Runtime::Firecracker && moved.autostart);
+        moved.start = true;
+        put(&mut rig.kernel.lock().unwrap(), &moved, UPDATE_NOW).unwrap();
+        let mut created = rig.add_app(true);
+        created.autostart = true;
+        put(&mut rig.kernel.lock().unwrap(), &created, UPDATE_NOW).unwrap();
+
+        let keeper = rig.keep();
+        until("the created app runs", || {
+            rig.node.app_address(&created.entry_id()).is_some()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(rig.node.app_state(&moved), "idle");
+        assert_eq!(rig.helper.app_starts().len(), 1);
+        keeper.abort();
+        rig.node.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5122,7 +5553,7 @@ mod tests {
             )
         });
         tokio::task::block_in_place(|| reached.recv_timeout(Duration::from_secs(3))).unwrap();
-        tokio::time::timeout(Duration::from_secs(17), async {
+        tokio::time::timeout(stop_deadline(), async {
             while !steps(&rig.journal()).contains(&("stop".into(), false)) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -7002,7 +7433,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn suppression_refuses_cold_ingress_while_restart_bounds_the_activation_wait() {
+    async fn suppression_refuses_cold_ingress_and_a_restart_does_not_wait_for_its_image() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let rig = zero_rig(zero_policy(), false);
         rig.create_tenant(TENANT_A).unwrap();
@@ -7048,19 +7479,15 @@ mod tests {
                 &tenant_caller(TENANT_A),
             )
         });
-        let err = tokio::time::timeout(Duration::from_secs(17), restarting)
+        // The request's image is still being fetched, and nothing waits for it any more.
+        let restarted = tokio::time::timeout(Duration::from_secs(5), restarting)
             .await
             .unwrap()
             .unwrap()
-            .unwrap_err();
-        assert!(
-            err.refusal().unwrap().1.contains("stop deadline"),
-            "{err:?}"
-        );
-        assert!(rig.kernel.lock().unwrap().write_gate().try_lock().is_ok());
-        drop(resume);
-        rig.node.with_app_io_held(&id, || ()).await;
-        assert!(rig.helper.jails().is_empty());
+            .unwrap();
+        assert_eq!(restarted["status"], "running");
+        assert!(resume.is_closed());
+        assert_eq!(rig.helper.jails().len(), 1);
         serving.abort();
         assert!(serving.await.unwrap_err().is_cancelled());
     }
@@ -7090,7 +7517,7 @@ mod tests {
         let stop_args = target.clone();
         let stopped = tokio::task::spawn_blocking(move || stop.call(stop_args, &tenant));
         tokio::task::block_in_place(|| reached.recv_timeout(Duration::from_secs(3))).unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(17), stopped)
+        let error = tokio::time::timeout(stop_deadline(), stopped)
             .await
             .unwrap()
             .unwrap()
@@ -7289,7 +7716,7 @@ mod tests {
             let mut restarting = tokio::task::spawn_blocking(move || {
                 restart.call(restart_args, &tenant_caller(TENANT_A))
             });
-            let restarted = tokio::time::timeout(Duration::from_secs(17), &mut restarting).await;
+            let restarted = tokio::time::timeout(stop_deadline(), &mut restarting).await;
             if restarted.is_err() {
                 drop((sse, sse_upstream, ws, ws_upstream, upload, upload_upstream));
                 let _ = restarting.await;
@@ -7298,7 +7725,7 @@ mod tests {
             assert_eq!(restarted.unwrap().unwrap().unwrap()["status"], "running");
             draining.try_recv().expect("the guest received Drain before End");
             drop(allow_drain);
-            assert!(started.elapsed() >= Duration::from_secs(10));
+            assert!(started.elapsed() >= crate::workloads::STOP.streams);
             assert!(rig.kernel.lock().unwrap().write_gate().try_lock().is_ok());
             sse.read_to_end(&mut buffered).await.unwrap();
             assert_eq!(sse_upstream.read(&mut [0; 1]).await.unwrap(), 0);
@@ -8533,6 +8960,10 @@ mod tests {
         }
         let named = json!({"tenant":TENANT_A,"name":"linux"});
         let power = json!({"tenant":TENANT_A,"service":"linux"});
+        // An import is made from no template, so it does not matter that Arca chose this node's.
+        let templates = rig.cfg.state_dir.join("templates");
+        fs::create_dir_all(&templates).unwrap();
+        fs::write(templates.join(".offered-by-arca"), "").unwrap();
         let made = rig.result("service_create", args.clone(), &who);
         assert_eq!(made["state"], "running");
         let mut too_large = args.clone();

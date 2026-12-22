@@ -77,7 +77,7 @@ impl Default for UpdateOptions {
     }
 }
 
-fn probe_port(
+pub(crate) fn probe_port(
     address: &str,
     port: u16,
     forwarded: bool,

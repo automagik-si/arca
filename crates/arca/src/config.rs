@@ -93,6 +93,9 @@ pub struct NodeConfig<L = LauncherKind> {
     pub cx: Option<crate::cx::Config>,
     #[serde(default)]
     pub workloads: Option<crate::workloads::Config>,
+    /// The pool of the owner's containers with NVIDIA cards, on a node without Incus. Absent, the node runs none.
+    #[serde(default)]
+    pub gpu_services: Option<crate::gpu_services::Config>,
     /// The machine's own console (Arca OS's screen): the file `serve` writes the console's token to. Absent, no such token
     /// is made.
     #[serde(default)]
@@ -135,6 +138,7 @@ impl<'de> Deserialize<'de> for NodeConfig {
             }),
             cx: raw.cx,
             workloads: raw.workloads,
+            gpu_services: raw.gpu_services,
             console: raw.console,
             update: raw.update,
         })
@@ -768,6 +772,7 @@ pub enum ConfigError {
     Runners(String),
     Cx(String),
     Workloads(String),
+    GpuServices(String),
     /// `console.tokenFile` is not an absolute path that names a file in a directory.
     ConsoleTokenFile,
     /// The approval origin is not an https origin with a host name and at most a non-443 port, nor the localhost origin.
@@ -869,6 +874,7 @@ impl fmt::Display for ConfigError {
             Self::Runners(rule) => write!(f, "runners is refused: {rule}"),
             Self::Cx(rule) => write!(f, "cx is refused: {rule}"),
             Self::Workloads(rule) => write!(f, "workloads are refused: {rule}"),
+            Self::GpuServices(rule) => write!(f, "gpuServices is refused: {rule}"),
             Self::Update(rule) => write!(f, "update is refused: {rule}"),
             Self::HostNetworkPath => write!(
                 f,
@@ -964,6 +970,9 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
         .map_err(|error| ConfigError::Fleet(error.to_owned()))?;
     if let Some(workloads) = &config.workloads {
         workloads.check(config).map_err(ConfigError::Workloads)?;
+    }
+    if let Some(gpu) = &config.gpu_services {
+        gpu.check(config).map_err(ConfigError::GpuServices)?;
     }
     if let Some(link) = &config.link {
         link.check().map_err(|e| ConfigError::Link(e.to_string()))?;

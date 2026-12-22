@@ -541,6 +541,8 @@ mod labels;
 mod nats_pair;
 #[path = "tenants/no_new_privileges.rs"]
 mod no_new_privileges;
+#[path = "tenants/offered_templates.rs"]
+mod offered_templates;
 #[path = "tenants/private_port.rs"]
 mod private_port;
 #[path = "tenants/real_incus.rs"]

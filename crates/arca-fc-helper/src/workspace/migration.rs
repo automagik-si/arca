@@ -1066,6 +1066,7 @@ mod tests {
                 gid: rustix::process::getegid().as_raw(),
                 workspace_storage: WorkspaceStorage::Local,
                 vm_import_max_bytes: None,
+                gpu_services: false,
             });
             fs::write(fixture.0.store.join("cgroup.controllers"), "").unwrap();
             local::ensure_directory(&fixture.0).unwrap();

@@ -10,6 +10,71 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   does not list the guest yet, so do not use this for a guest that Arca must keep managing.
 - `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
   asks the target for its signed record. Settle any open move with the old release before you update.
+- **An import copies the source again on every `arca import apply`, unless you add `--resume`.** Before, an apply that had
+  been stopped halfway could deliver its days-old copy as the last one, with a new plan and without an error. After a dry run
+  Arca even told you to use `--resume`, which did the same. Now:
+  - without `--resume`, Arca first checks that the source answers, then deletes the earlier image and makes a new one. The SSH
+    plugin keeps the files it already has, transfers what differs, and then compares the checksum of every file;
+  - `--resume` says how old the copy is, and is refused with `--source-fenced`, because Arca cannot tell whether the source was
+    already stopped then. If the upload of a last copy fails, run apply again without `--resume`;
+  - the result has `copy` with `started_at`, `age_seconds` and `reused`, and a failed apply names its folder;
+  - `plan`, `apply` and the error about `--source-fenced` say what to stop on the source before the last copy.
+- A copy may take longer than an hour. It is now stopped after 60 minutes in which no data moves, instead of 60 minutes in
+  all. `arca import apply --max-silence <minutes>` allows more. Give it 600 when you repeat a copy of more than about 180 GB:
+  the source can then compare files for over an hour without a sign.
+- When files disappear on the source during the copy, as they do on a machine that runs, a rehearsal goes on and says so. A
+  last copy stops and says that something on the source still writes.
+- `arca-import-ssh-linux` now copies a machine that runs Docker or has snaps. It took their mounts for more data disks and
+  refused. It still refuses a second disk or partition, NFS, FUSE and a Docker volume on its own disk, and the error now names
+  them: `the source has filesystems that the import does not copy: /data (ext4)`.
+- The plugin now also refuses a btrfs root, disks, NFS and FUSE below `/run`, `/tmp`, `/dev` or `/boot`, and a machine whose LXD
+  or Docker snap has storage of its own. It accepted the first two before and left their data out without a word.
+- Install the new `arca`, the new plugin and its manifest, and make a new plan. Make it while everything on the source still
+  runs: Docker unmounts a volume that has its own disk when it stops, and Arca does not see the disk then.
+  [Import a Linux VM](docs/IMPORT-PLUGINS.md) has the steps.
+
+## 0.151.0 (2026-12-22)
+
+- **A node that makes changes and has no templates directory gets one when this release starts,** with the shipped
+  templates it can run. That is for Arca OS 2, where nobody can run `arca templates install`. A node that has the directory
+  keeps it as it is. A template you edit or delete stays that way at later starts.
+- **This gives tenants nothing new to create from.** A node with tenants is offered only the GPU templates, which no tenant
+  can use. On a node that adds tenants later, a tenant's `service_create` is refused until you delete the file
+  `.offered-by-arca` in the templates directory. See "Templates on a node without a shell" in `docs/OPERATING.md`.
+- New, and **not yet run on a real card**: a node without Incus can run your own services on its NVIDIA cards, in a container
+  on the host's kernel. **It is off** until root adds `"gpuServices": true` to `/etc/arca/firecracker.json` and the node's
+  config has `gpuServices`. It also needs `crun` 1.31 or newer. If you ran a draft of it, remove its services before you
+  update, because their data volumes are left behind.
+- **Install this release's `arca-fc-helper` before you add root's key, and remove the key before you go back to an older
+  helper.** Arca's own update does not install the helper. An older one refuses every command that needs its settings
+  while the key is in the file, also as `false`. No microVM can then be started or stopped, and an Arca whose config has
+  `workloads` or `gpuServices` does not start at its next restart.
+- `arca templates install` has three new templates for it: `gpu-look`, `gpu-look-all` and `gpu-llama`.
+- An app or function image whose packed layers are already over the 4 GiB limit is refused before the first layer is
+  fetched.
+
+- feat(gpu): run the owner's NVIDIA services with crun on a node without Incus (#611)
+
+## 0.150.0 (2026-12-22)
+
+- Arca now keeps a Firecracker app running by itself when the app was created from a template with `autostart`: from its
+  create, after each restart of Arca, and after a request to it has failed. `instance_stop` keeps it off.
+- **Every other Firecracker app stays idle after a restart of Arca, this update included,** until a request wakes it or you run
+  `instance_start`, as before: those created without `autostart`, and all that were moved from Incus, whatever their
+  `autostart` says. No request reaches a tunnel or a Tailscale connector, so one that was moved from Incus stays down after
+  each update until you run `instance_start` for it.
+- `instance_restart` of a Firecracker app keeps the app wanted. When its start fails, or Arca ends during the restart, an app
+  with `autostart` is started again by Arca, and any other by its next request. Before, it was left stopped.
+- A stop of a Firecracker app gives open streams 10 seconds and then the app 10 seconds of its own. Before, they shared 15.
+  `service_status` says `stopping` until the microVM is gone and nothing uses the data volume, and `starting` while it boots.
+- When Arca stops or restarts, it first stops its Firecracker apps cleanly, those that are still starting too. That can take
+  25 seconds.
+- `service_status` says in its `note` when the host has too little free memory for an app that Arca should run, and the overview
+  names the states `starting`, `stopping` and `idle`.
+- With a workload rootfs built from this release, a stop signals an app's entrypoint alone (`KillMode=mixed`), as a container
+  engine does. An entrypoint that starts other processes must pass the signal on.
+
+- feat(workloads): run a standalone Omni in one microVM (#609)
 
 ## 0.149.0 (2026-12-22)
 

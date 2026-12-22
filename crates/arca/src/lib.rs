@@ -58,6 +58,7 @@ pub mod github_repository;
 mod github_session;
 pub mod github_signer;
 pub mod gpu;
+pub mod gpu_services;
 mod group;
 pub mod guest_secrets;
 pub mod handlers;
@@ -144,7 +145,7 @@ const USAGE: &str = concat!("usage: arca <command>
 ", provider_usage!(), "  import plugins [--plugin-dir <dir>]
   import inspect --plugin <name> --source <ref> [--plugin-dir <dir>]
   import plan --plugin <name> --source <ref> [--rehearsal] [--out <file>] [--plugin-dir <dir>]
-  import apply --plan <file> [--plugin-dir <dir>] [--rehearsal | --source-fenced] [--dry-run] [--resume] [--peer <name> --token-file <file>] [--tenant <id>] [--config <file>]
+  import apply --plan <file> [--plugin-dir <dir>] [--rehearsal | --source-fenced] [--dry-run] [--resume] [--max-silence <minutes>] [--peer <name> --token-file <file>] [--tenant <id>] [--config <file>]
   fc-migrate prepare <source-peer> <workspace-id> --network <json> [--rootfs <image>] [--config <file>]
   fc-migrate send <target-peer> <workspace-id> [--no-precopy] [--config <file>]
   fc-migrate settle <target-peer> <workspace-id> [--config <file>]
