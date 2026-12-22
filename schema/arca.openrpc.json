@@ -7970,6 +7970,11 @@
                     ],
                     "type": "string"
                   },
+                  "stoppedBecause": {
+                    "description": "Only for a GPU service (runtime oci-gpu) that does not run, or whose removal did not finish: why, when its last start or removal failed. It never shows a secret. Kept until the next good start, a stop or a restart of Arca.",
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
                   "template": {
                     "description": "Its template (empty for an instance droidd did not create).",
                     "maxLength": 40,
@@ -8645,6 +8650,11 @@
                 "up",
                 "down"
               ],
+              "type": "string"
+            },
+            "stoppedBecause": {
+              "description": "Only for a GPU service (runtime oci-gpu) that does not run, or whose removal did not finish: why, when its last start or removal failed. It never shows a secret. Kept until the next good start, a stop or a restart of Arca.",
+              "maxLength": 4096,
               "type": "string"
             },
             "template": {

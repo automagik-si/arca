@@ -8051,6 +8051,11 @@ fn service_observation_schema() -> Value {
             "required": ["volume"]
         }
     });
+    view["properties"]["stoppedBecause"] = json!({
+        "description": "Only for a GPU service (runtime oci-gpu) that does not run, or whose removal did not finish: why, when its last start or removal failed. It never shows a secret. Kept until the next good start, a stop or a restart of Arca.",
+        "maxLength": 4096,
+        "type": "string"
+    });
     view["properties"]["labels"] = service_labels_schema(false);
     view["required"]
         .as_array_mut()

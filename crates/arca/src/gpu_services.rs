@@ -131,11 +131,24 @@ fn failure(unit: &Status) -> String {
     }
 }
 
+/// What the owner reads of a start that failed.
+pub(crate) fn not_started(why: &str) -> String {
+    format!("it did not start: {why}")
+}
+
+/// What the owner reads of a removal that did not finish. The approval is spent, so nothing goes on by itself.
+pub(crate) fn removal_failed(why: Option<&str>) -> String {
+    let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
+    format!("its removal did not finish{why}: approve service_remove again")
+}
+
 /// What a service is doing, in the words its status shows.
 pub(crate) struct Seen {
     pub state: &'static str,
     pub note: Option<String>,
     pub cards: Vec<Card>,
+    /// Why it does not run, when a start or a removal of it failed.
+    pub why: Option<String>,
 }
 
 /// A start that did not fail.
@@ -342,6 +355,8 @@ pub(crate) struct GpuServices {
     changing: Mutex<BTreeMap<String, Change>>,
     /// Told when a change is over.
     changed: Condvar,
+    /// Why a service does not run, or is still there, since its last start or removal failed.
+    failed: Mutex<BTreeMap<String, String>>,
     /// Held by the one image that is being fetched: each may take a third of what the disk can spare.
     fetching: Mutex<()>,
     /// Whether something may not be as recorded, so that it has to be looked at again.
@@ -408,6 +423,7 @@ impl GpuServices {
             edges,
             changing: Mutex::default(),
             changed: Condvar::new(),
+            failed: Mutex::default(),
             fetching: Mutex::default(),
             // What runs is as this start of Arca finds it.
             unsettled: AtomicBool::new(true),
@@ -492,6 +508,32 @@ impl GpuServices {
         if let Some(now) = changing.get_mut(&config.entry_id()) {
             now.doing = what;
         }
+    }
+
+    /// Keeps why a start or a removal failed, for the status and Arca's log: whoever asked may have stopped waiting
+    /// long before it ended. `None` forgets what an earlier one left.
+    pub(crate) fn failed(&self, config: &ServiceConfig, why: Option<&str>) {
+        if let Some(why) = why {
+            eprintln!("arca: GPU service {}: {why}", config.name);
+        }
+        self.keep_why(config, why);
+    }
+
+    fn keep_why(&self, config: &ServiceConfig, why: Option<&str>) {
+        let mut failed = self.failed.lock().expect("GPU service failures");
+        match why {
+            Some(why) => failed.insert(config.entry_id(), why.chars().take(4096).collect()),
+            None => failed.remove(&config.entry_id()),
+        };
+    }
+
+    /// Why a service that does not run, and that nobody changes now, is as it is.
+    fn why(&self, config: &ServiceConfig) -> Option<String> {
+        let failed = self.failed.lock().expect("GPU service failures");
+        failed
+            .get(&config.entry_id())
+            .cloned()
+            .or_else(|| config.removing.then(|| removal_failed(None)))
     }
 
     /// What ends the change of the service that runs now, if one does.
@@ -1007,13 +1049,17 @@ impl GpuServices {
                     state: "unknown",
                     note: Some(why),
                     cards: Vec::new(),
+                    why: None,
                 };
             }
         };
-        let busy_with = {
+        let (changing, busy_with) = {
             let changing = self.changing.lock().expect("GPU service turns");
             let change = changing.get(&config.entry_id());
-            change.map(|now| now.doing).unwrap_or_default()
+            (
+                change.is_some(),
+                change.map(|now| now.doing).unwrap_or_default(),
+            )
         };
         let (state, note) = match unit.state {
             UnitState::Stopped | UnitState::Failed if !busy_with.is_empty() => ("starting", Some(busy_with.into())),
@@ -1038,8 +1084,19 @@ impl GpuServices {
             UnitState::Stopped => ("stopped", None),
         };
         // A unit that ended keeps the record of its last cards and holds none.
-        let cards = if live(&unit) { unit.cards } else { Vec::new() };
-        Seen { state, note, cards }
+        let live = live(&unit);
+        let cards = if live { unit.cards } else { Vec::new() };
+        let why = if live || changing {
+            None
+        } else {
+            self.why(config)
+        };
+        Seen {
+            state,
+            note,
+            cards,
+            why,
+        }
     }
 
     fn volume(&self, config: &ServiceConfig) -> Result<String, String> {
@@ -1143,7 +1200,13 @@ impl GpuServices {
                 self.runs(record)
                     .and_then(|runs| match (runs, record.start && !record.removing) {
                         (true, wished) if !wished || ending => self.stop(record),
-                        (false, true) if !off => self.start(record).map(drop),
+                        (false, true) if !off => {
+                            let started = self.start(record).map(drop);
+                            let why = started.as_ref().err().map(|why| not_started(why));
+                            // The retry itself writes the log.
+                            self.keep_why(record, why.as_deref());
+                            started
+                        }
                         _ => Ok(()),
                     });
             if let Err(why) = settled {

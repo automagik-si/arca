@@ -9394,10 +9394,12 @@ On a node without Incus, a service can use the node's NVIDIA cards from a contai
 installs `crun`. The root helper, `arca-fc-helper gpu`, reads the driver's CDI spec, builds the container's OCI
 configuration, and runs it with `crun` in a systemd unit of its own.
 
-**No real card has run this yet.** The tests use a synthetic CDI spec, device files and stub programs. Arca's own verbs
-and the helper have also run in a disposable Debian 13 virtual machine with a real `crun`, systemd and NVIDIA's own hook
-program, but with a made-up driver. Until the [proof on a machine with cards](#proof-on-a-machine-with-cards) is done,
-treat it as unproven.
+**A real card has run this once, but not on Arca OS 2 and not in full.** In December 2026 the released Arca 0.151.0 ran
+`gpu-look` and a small `llama.cpp` server on one consumer card with driver 620.70.06. Arca was in an unprivileged
+container, where the kernel mounts no image file. So the image and the volume were folders there, and nothing enforced
+the unit's device rule. The driver, the CDI spec and its hooks, `crun`, the user namespace, the system call filter and
+CUDA were real. The mounts and the rest of the helper have run in a disposable Debian 13 virtual machine, with a made-up
+driver. Until the [proof on a machine with cards](#proof-on-a-machine-with-cards) is done, treat the whole as unproven.
 
 **It is off until root and the node's config both turn it on.** See [Root's setting](#roots-setting).
 
@@ -9411,7 +9413,8 @@ What it is, and what it is not:
   owner's own services. A tenant is always refused, and every `service_create` needs the owner's approval, the same
   class as `gpu_attach`. The card has an `NVIDIA cards` row that says so.
 - **Cold start only.** A stop or a restart loads the model again. There is no snapshot and no move to another node.
-- **Whole cards.** Two services never share a card. A card another program computes on is not taken.
+- **Whole cards.** Two services never share a card. A card another program computes on is not taken. `nvidia-smi` names
+  only the programs of the machine or container it runs in, so an Arca inside a container does not see those outside.
 - `service_update`, `service_reconfigure`, routes and links are refused for these services for now. To change one,
   remove it and create it again. **Removing it deletes its data volume.**
 - **An image may unpack to a third of what the disk of Arca's state has free** after 10 GiB are kept back, and never to
@@ -9441,6 +9444,11 @@ What it is, and what it is not:
 | `arca-fc-helper` of this release or newer | as for the Firecracker pools |
 | root's setting `"gpuServices": true` | `/etc/arca/firecracker.json` |
 | `gpuServices` in the node's config, below | such as `/etc/arca/node.json` |
+
+**It needs a machine, or a virtual machine with the card passed through.** In an unprivileged container the kernel gives
+no loop device and mounts no EROFS or ext4 file, so no service starts. The driver also lists every card of the host
+there. If the container was given only some, each start is refused with `the CDI spec does not list the cards the driver
+has now`, and writing the spec again does not help.
 
 The version of `crun` matters, and Debian 13 ships 1.21, which the node refuses:
 
@@ -9475,6 +9483,40 @@ format from the file's extension: `nvidia-ctk cdi generate --output=/run/cdi/nvi
 The name, the subnet (a `/28`, so four services) and the UID range belong to this pool alone. A service reaches public
 IPv4 addresses for DNS and HTTPS only. The host reaches the service at its own address, which `service_status` shows,
 and nothing else does.
+
+### On a Linux machine with a shell
+
+A release has no `arca-fc-helper` to download. Build it from the tag of the Arca that runs. These are the steps the real
+card was tried with, as root, for an Arca that runs as the user `arca`:
+
+```sh
+# In a checkout of Arca at the tag of the release, such as v0.151.0:
+cargo build --release --target x86_64-unknown-linux-musl -p arca-fc-helper
+install -m 0755 target/x86_64-unknown-linux-musl/release/arca-fc-helper /usr/local/sbin/
+install -d -m 0755 /etc/arca /srv/arca /srv/arca/jails /srv/arca/store /srv/arca/images
+echo 'arca ALL=(root) NOPASSWD: /usr/local/sbin/arca-fc-helper' > /etc/sudoers.d/arca
+chmod 0440 /etc/sudoers.d/arca
+nvidia-ctk cdi generate --output=/run/cdi/nvidia.json   # again after every boot and every change of the driver
+```
+
+`/etc/arca/firecracker.json`, with the number of the group `arca` as `gid`. The two programs need not be installed on a
+machine that runs only GPU services. Nothing else may use the 4,194,304 user IDs from `uidBase` on:
+
+```json
+{
+  "firecracker": "/usr/bin/firecracker",
+  "jailer": "/usr/bin/jailer",
+  "jails": "/srv/arca/jails",
+  "store": "/srv/arca/store",
+  "images": "/srv/arca/images",
+  "uidBase": 200000,
+  "gid": 986,
+  "gpuServices": true
+}
+```
+
+The node's config has no `incus`. Beside `gpuServices` it needs `"kernel": {"projects": [], "droiddProjects": []}`: a
+node with neither only looks and changes nothing.
 
 ### Root's setting
 
@@ -9547,6 +9589,10 @@ stopped, and the refusal carries its last lines without its secrets. A stop asks
 A start is refused, with every reason, when the node has no card, no CDI spec, no hook or no usable `crun`, or when the
 cards are taken. While root's setting is off, that is the only reason it gives. If `nvidia-smi` cannot say who uses the
 cards, the start is refused too. A refusal before the create leaves the owner's approval usable.
+
+**When a start or a removal fails, `service_status` says why in `stoppedBecause`**, and so does Arca's log. The fetch of
+a large image takes longer than many clients wait for an answer. The reason is kept until the next good start, a stop,
+or a restart of Arca. A removal that did not finish is not tried again by itself: approve `service_remove` once more.
 
 The registry is asked once for each pinned digest. The node keeps the image until the last service that holds it is
 removed, so a stop, a start or a restart works with the registry down. The helper copies the image only if its size and

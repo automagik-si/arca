@@ -94,6 +94,7 @@ fn helper(at: &Path, command: &Command, input: Input) -> Result<String, String> 
             return Ok(json!(names.map(|name| status(&name)).collect::<Vec<_>>()).to_string());
         }
         GpuCommand::Logs { .. } => return Ok(read("log")),
+        GpuCommand::VolumeRemove { .. } => refused("volume-remove")?,
         _ => {}
     }
     Ok(String::new())
@@ -998,6 +999,66 @@ async fn a_first_start_that_fails_is_not_tried_again() {
     let mut failed = 0;
     tokio::task::block_in_place(|| rig.node.retry(&mut failed));
     assert!(rig.asked().is_empty());
+}
+
+/// Whoever asked may have given up long before a fetch of a large image ends, so the answer alone does not tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_says_why_a_start_or_a_removal_failed() {
+    let why = |rig: &Rig| {
+        let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
+        let list = rig.call("service_list", json!({})).unwrap();
+        assert_eq!(
+            list["services"][0]["stoppedBecause"],
+            status["stoppedBecause"]
+        );
+        status["stoppedBecause"].as_str().map(String::from)
+    };
+    let rig = rig();
+    rig.template(&plain("llm", 'c'));
+    rig.put("image-large", "x");
+    let created = rig
+        .approved("service_create", json!({"name": "llm", "template": "llm"}))
+        .unwrap();
+    let large = created["stoppedBecause"].as_str().unwrap();
+    assert!(
+        large.starts_with("it did not start: the OCI layers exceed the byte limit"),
+        "{large}"
+    );
+    assert_eq!(why(&rig).as_deref(), Some(large));
+
+    // One that runs has none, and neither has one that the owner stopped.
+    fs::remove_file(rig.scratch.0.join("fc/image-large")).unwrap();
+    rig.call("instance_start", start_args()).unwrap();
+    assert_eq!(why(&rig), None);
+    rig.approved("instance_stop", start_args()).unwrap();
+    assert_eq!(why(&rig), None);
+
+    // Nobody asked for the node's own tries.
+    rig.call("instance_start", start_args()).unwrap();
+    for unit in fs::read_dir(rig.scratch.0.join("fc/units")).unwrap() {
+        fs::remove_file(unit.unwrap().path()).unwrap();
+    }
+    rig.put("refuse-start", "the data volume is in use");
+    assert_eq!(rig.settle().len(), 1);
+    assert!(why(&rig).unwrap().contains("the data volume is in use"));
+    rig.put("refuse-start", "");
+    assert!(rig.settle().is_empty());
+    assert_eq!(why(&rig), None);
+
+    let removal = json!({"name": "llm"});
+    rig.put("refuse-volume-remove", "the volume backs a loop device");
+    assert!(refusal(rig.approved("service_remove", removal.clone())).contains("loop device"));
+    let left = why(&rig).unwrap();
+    assert!(
+        left.contains("its removal did not finish") && left.contains("loop device"),
+        "{left}"
+    );
+    // The reason goes with an Arca that ends. That there is something left to do does not.
+    let rig = rig.reopen();
+    assert!(why(&rig).unwrap().contains("its removal did not finish"));
+    rig.put("refuse-volume-remove", "");
+    rig.approved("service_remove", removal).unwrap();
+    assert!(rig.records().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

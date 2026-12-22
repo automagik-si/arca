@@ -120,7 +120,9 @@ fn timeout_for_verb(verb: &str) -> Duration {
         | "os_update"
         | "instance_move"
         | "workspace_import"
-        | "instance_import" => LONG_TIMEOUT,
+        | "instance_import"
+        // It runs the approved one of these before it answers.
+        | "action_approve" => LONG_TIMEOUT,
         _ => TIMEOUT,
     }
 }
@@ -451,7 +453,15 @@ fn post(
     // Content-Length frames the POST. Keep the write side open while awaiting
     // the reply: forwarding an EOF can cancel the HTTP server's pending response.
     let mut reply = Vec::new();
-    stream.read_to_end(&mut reply).map_err(|_| unreachable())?;
+    stream
+        .read_to_end(&mut reply)
+        .map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => Failure::Runtime(format!(
+                "the node took the call and has not answered for {} s. It may still be working on it: look at what the call was about before you make it again",
+                timeout.as_secs()
+            )),
+            _ => unreachable(),
+        })?;
     split_reply(&reply)
 }
 
@@ -494,9 +504,36 @@ mod tests {
             "instance_move",
             "workspace_import",
             "instance_import",
+            // It runs any of the others before it answers.
+            "action_approve",
         ] {
             assert_eq!(timeout_for_verb(verb), Duration::from_secs(600), "{verb}");
         }
+    }
+
+    /// A node that is still busy with the call is not one that is not running.
+    #[test]
+    fn a_call_that_outlasts_the_wait_is_not_called_unanswered() {
+        let dir = std::env::temp_dir().join(format!("arca-call-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("arca.sock");
+        let node = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let addressed = Addressed {
+            config: "node.json".into(),
+            installed: false,
+            peer: false,
+        };
+        let wait = Duration::from_millis(50);
+        let failure = post(&socket, None, "arca_x", &json!({}), &addressed, wait).unwrap_err();
+        drop(node);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let Failure::Runtime(said) = failure else {
+            panic!("{failure:?}")
+        };
+        assert!(
+            said.contains("may still be working on it") && !said.contains("does not answer"),
+            "{said}"
+        );
     }
 
     #[test]
