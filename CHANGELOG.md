@@ -20,6 +20,22 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - Install the new `arca`, the new plugin and its manifest, and make a new plan. Make it while everything on the source still
   runs: Docker unmounts a volume that has its own disk when it stops, and Arca does not see the disk then.
   [Import a Linux VM](docs/IMPORT-PLUGINS.md) has the steps.
+- Arca now keeps a Firecracker app running by itself when the app was created from a template with `autostart`: from its
+  create, after each restart of Arca, and after a request to it has failed. `instance_stop` keeps it off.
+- **Every other Firecracker app stays idle after a restart of Arca, this update included,** until a request wakes it or you run
+  `instance_start`, as before: those created without `autostart`, and all that were moved from Incus, whatever their
+  `autostart` says. No request reaches a tunnel or a Tailscale connector, so one that was moved from Incus stays down after
+  each update until you run `instance_start` for it.
+- `instance_restart` of a Firecracker app keeps the app wanted. When its start fails, or Arca ends during the restart, an app
+  with `autostart` is started again by Arca, and any other by its next request. Before, it was left stopped.
+- A stop of a Firecracker app gives open streams 10 seconds and then the app 10 seconds of its own. Before, they shared 15.
+  `service_status` says `stopping` until the microVM is gone and nothing uses the data volume, and `starting` while it boots.
+- When Arca stops or restarts, it first stops its Firecracker apps cleanly, those that are still starting too. That can take
+  25 seconds.
+- `service_status` says in its `note` when the host has too little free memory for an app that Arca should run, and the overview
+  names the states `starting`, `stopping` and `idle`.
+- With a workload rootfs built from this release, a stop signals an app's entrypoint alone (`KillMode=mixed`), as a container
+  engine does. An entrypoint that starts other processes must pass the signal on.
 
 ## 0.149.0 (2026-12-22)
 

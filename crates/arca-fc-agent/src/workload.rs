@@ -262,6 +262,9 @@ impl Launch {
             "TimeoutStartSec=10s".into(),
             "TimeoutStopSec=10s".into(),
             "KillSignal=SIGTERM".into(),
+            // As a container engine stops an image: the entrypoint alone hears of it, and ends its own processes in the
+            // order they need. What is left when it has ended is killed.
+            "KillMode=mixed".into(),
         ];
         // PID 1 already runs as root. Leaving User= unset for UID 0 also
         // avoids initgroups("root", gid) when the OCI primary group differs.
@@ -878,6 +881,25 @@ mod tests {
         assert_eq!(machine.steps()[before..], [STOP, SYNC, UNMOUNT, SYNC]);
         assert!(app.mounted_data.is_none());
         assert!(app.health_endpoint().is_none());
+    }
+
+    #[test]
+    fn a_stop_signals_the_entrypoint_alone_and_gives_it_ten_seconds() {
+        let machine = Record::default();
+        Workload::default()
+            .start(&machine, ImageDevice::Erofs, &app_fixture())
+            .unwrap();
+        let steps = machine.steps();
+        let launch = steps
+            .iter()
+            .find(|step| step.starts_with("run systemd-run"))
+            .unwrap();
+        for property in ["KillSignal=SIGTERM", "KillMode=mixed", "TimeoutStopSec=10s"] {
+            assert!(
+                launch.contains(&format!("--property {property} ")),
+                "{property} in {launch}"
+            );
+        }
     }
 
     #[test]
