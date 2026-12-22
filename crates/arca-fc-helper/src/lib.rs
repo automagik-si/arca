@@ -457,6 +457,25 @@ pub fn table_name(pool: &str) -> String {
     format!("arca_fc_{}", pool_tag(pool))
 }
 
+/// Where this program is, for a start of itself. When its file was replaced while it runs, the kernel names the old one,
+/// `<path> (deleted)`: the new one at that path is meant.
+fn own_program() -> io::Result<PathBuf> {
+    std::env::current_exe().map(in_place_of_replaced)
+}
+
+fn in_place_of_replaced(path: PathBuf) -> PathBuf {
+    if path.exists() {
+        return path;
+    }
+    match path
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"))
+    {
+        Some(replaced) => replaced.into(),
+        None => path,
+    }
+}
+
 /// The last word of `jail-boot` and `jail-restore` for a class whose root file must never be copied in full.
 const REQUIRE_REFLINKS: &str = "--require-reflinks";
 
@@ -2979,6 +2998,34 @@ pub fn settings_file_is_roots(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    /// A start that is under way while the helper is replaced starts the new one: its own file has no name any more.
+    #[test]
+    fn a_helper_that_was_replaced_while_it_runs_starts_the_one_in_its_place() {
+        let dir = std::env::temp_dir().join(format!("arca-fc-replaced-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("folder");
+        let dir = fs::canonicalize(&dir).expect("folder");
+        // It keeps its name: one program may be all of the core utilities, and goes by the name it is started with.
+        let (helper, new) = (dir.join("sleep"), dir.join("new"));
+        fs::copy("/bin/sleep", &helper).expect("a program");
+        fs::copy("/bin/sleep", &new).expect("a program");
+        let mut running = std::process::Command::new(&helper)
+            .arg("60")
+            .spawn()
+            .expect("run it");
+        let own = || fs::read_link(format!("/proc/{}/exe", running.id())).expect("its own path");
+        assert_eq!(in_place_of_replaced(own()), helper);
+        fs::rename(&new, &helper).expect("replace it");
+        let named = own();
+        assert_ne!(named, helper, "the kernel names the old file");
+        assert_eq!(in_place_of_replaced(named.clone()), helper);
+        // A file that really has such a name is itself.
+        fs::write(&named, "").expect("a file");
+        assert_eq!(in_place_of_replaced(named.clone()), named);
+        running.kill().expect("end it");
+        running.wait().expect("ended");
+        fs::remove_dir_all(dir).expect("remove test directory");
+    }
 
     #[test]
     fn store_has_no_arguments() {

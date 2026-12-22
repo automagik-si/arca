@@ -43,7 +43,10 @@ fn helper(at: &Path, command: &Command, input: Input) -> Result<String, String> 
         let mut status = json!({"name": name, "state": state, "restarts": 0,
             "cards": [serde_json::from_str::<Value>(&read("card")).unwrap()]});
         if state == "failed" {
-            status["result"] = json!("exit-code");
+            status["result"] = json!(match read("result") {
+                result if result.is_empty() => "exit-code".into(),
+                result => result,
+            });
             status["exit"] = json!(3);
         }
         status
@@ -87,13 +90,17 @@ fn helper(at: &Path, command: &Command, input: Input) -> Result<String, String> 
             refused("stop")?;
             let _ = fs::remove_file(unit(name));
         }
-        GpuCommand::State { name, .. } => return Ok(status(name).to_string()),
+        GpuCommand::State { name, .. } => {
+            refused("state")?;
+            return Ok(status(name).to_string());
+        }
         GpuCommand::List { .. } => {
             let units = fs::read_dir(at.join("units")).unwrap();
             let names = units.map(|unit| unit.unwrap().file_name().into_string().unwrap());
             return Ok(json!(names.map(|name| status(&name)).collect::<Vec<_>>()).to_string());
         }
         GpuCommand::Logs { .. } => return Ok(read("log")),
+        GpuCommand::VolumeRemove { .. } => refused("volume-remove")?,
         _ => {}
     }
     Ok(String::new())
@@ -319,9 +326,14 @@ fn open_with(scratch: Scratch, real: Option<&[String]>) -> Rig {
     let edges = Edges {
         helper: {
             let (slow, at) = (dir.join("fc/copy-slow"), Mutex::new(dir.join("fc")));
+            let stopping = dir.join("fc/stop-slow");
             Arc::new(move |_, command, input| {
                 // Others are answered meanwhile.
                 while matches!(&input, Input::File(_, cancel) if slow.exists() && !cancel.is_cancelled())
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                while matches!(command, Command::Gpu(GpuCommand::Stop { .. })) && stopping.exists()
                 {
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -577,6 +589,26 @@ impl Rig {
         self.call("instance_start", start_args()).unwrap();
         self.asked();
         self.records().remove(0)
+    }
+
+    /// What the status gives as the reason, which the list gives as well.
+    fn why(&self) -> Option<String> {
+        let status = self.call("service_status", json!({"name": "llm"})).unwrap();
+        let list = self.call("service_list", json!({})).unwrap();
+        let listed = &list["services"][0]["stoppedBecause"];
+        assert_eq!(listed, &status["stoppedBecause"]);
+        status["stoppedBecause"].as_str().map(String::from)
+    }
+
+    /// The one unit there is becomes `state`, or is gone.
+    fn unit_becomes(&self, state: Option<&str>) {
+        for unit in fs::read_dir(self.scratch.0.join("fc/units")).unwrap() {
+            let unit = unit.unwrap().path();
+            match state {
+                Some(state) => fs::write(unit, state).unwrap(),
+                None => fs::remove_file(unit).unwrap(),
+            }
+        }
     }
 
     fn settle(&self) -> Vec<(String, String)> {
@@ -944,10 +976,13 @@ async fn a_program_that_ends_is_stopped_and_its_last_words_are_told_without_secr
     rig.put("log", &format!("no model for {TOKEN}\n"));
     let message = refusal(rig.approved("instance_restart", project));
     assert!(
-        message.contains("ended with 3") && message.contains("no model for"),
+        message.contains("ended with 3") && message.contains("service_logs"),
         "{message}"
     );
-    assert!(!message.contains(TOKEN));
+    let logs = rig.call("service_logs", json!({"name": "llm"})).unwrap();
+    let words = logs["lines"].to_string();
+    assert!(words.contains("no model for"), "{words}");
+    assert!(!message.contains(TOKEN) && !words.contains(TOKEN));
     assert_eq!(
         rig.asked(),
         [
@@ -998,6 +1033,358 @@ async fn a_first_start_that_fails_is_not_tried_again() {
     let mut failed = 0;
     tokio::task::block_in_place(|| rig.node.retry(&mut failed));
     assert!(rig.asked().is_empty());
+}
+
+/// Whoever asked may have given up long before a fetch of a large image ends, so the answer alone does not tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_says_why_a_start_failed() {
+    let rig = rig();
+    rig.template(&plain("llm", 'c'));
+    rig.put("image-large", "x");
+    let create = json!({"name": "llm", "template": "llm"});
+    let created = rig.approved("service_create", create.clone()).unwrap();
+    let large = "it did not start: the OCI layers exceed the byte limit";
+    let told = created["stoppedBecause"].as_str().unwrap();
+    assert!(told.starts_with(large), "{told}");
+    let too_large = || rig.why().is_some_and(|why| why.starts_with(large));
+    assert!(too_large());
+    rig.approved("instance_stop", start_args()).unwrap();
+    assert_eq!(rig.why(), None);
+
+    // A start and a restart that fail before anything starts.
+    rig.call("instance_start", start_args()).unwrap_err();
+    assert!(too_large());
+    rig.approved("instance_stop", start_args()).unwrap();
+    rig.approved("instance_restart", start_args()).unwrap_err();
+    assert!(too_large());
+
+    // A good start forgets it, also for when the program ends later.
+    fs::remove_file(rig.scratch.0.join("fc/image-large")).unwrap();
+    rig.call("instance_start", start_args()).unwrap();
+    assert_eq!(rig.why(), None);
+    rig.unit_becomes(Some("failed"));
+    assert_eq!(rig.why(), None);
+
+    // Nobody asked for the node's own tries.
+    rig.unit_becomes(None);
+    rig.put("refuse-start", "the data volume is in use");
+    assert_eq!(rig.settle().len(), 1);
+    assert!(rig.why().unwrap().contains("the data volume is in use"));
+    rig.put("refuse-start", "");
+    assert!(rig.settle().is_empty());
+    rig.unit_becomes(Some("failed"));
+    assert_eq!(rig.why(), None);
+
+    // A restart that is refused before it stops anything leaves nothing to tell.
+    rig.unit_becomes(Some("running"));
+    for image in rig.kept_images() {
+        fs::remove_file(rig.scratch.0.join("gpu-images").join(image)).unwrap();
+    }
+    rig.put("registry-down", "x");
+    let refused = refusal(rig.approved("instance_restart", start_args()));
+    assert!(
+        refused.contains("the registry does not answer"),
+        "{refused}"
+    );
+    rig.unit_becomes(Some("failed"));
+    assert_eq!(rig.why(), None);
+
+    // The next service of the name has nothing to do with the last one.
+    rig.unit_becomes(None);
+    assert_eq!(rig.settle().len(), 1);
+    assert!(rig.why().unwrap().contains("the registry does not answer"));
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap();
+    let mut stopped = create;
+    stopped["start"] = json!(false);
+    rig.approved("service_create", stopped).unwrap();
+    assert_eq!(rig.why(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_comes_up_after_its_start_failed_leaves_no_old_reason() {
+    let rig = rig();
+    rig.running();
+    rig.unit_becomes(None);
+    rig.put("becomes", "failed");
+    rig.put("refuse-stop", "the unit does not end");
+    assert_eq!(rig.settle().len(), 1);
+    assert!(rig.why().unwrap().contains("ended with 3"));
+    rig.unit_becomes(Some("running"));
+    assert_eq!(rig.why(), None);
+    assert!(rig.settle().is_empty());
+    rig.unit_becomes(Some("failed"));
+    assert_eq!(rig.why(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_says_that_a_removal_did_not_finish_whatever_the_program_does() {
+    let removal = json!({"name": "llm"});
+    let unfinished = |rig: &Rig, state: &str, why: &str| {
+        let status = rig.call("service_status", json!({"name": "llm"})).unwrap();
+        assert_eq!(status["state"], state);
+        let said = rig.why().unwrap_or_default();
+        assert!(
+            said.contains("its removal did not finish")
+                && said.contains(why)
+                && said.ends_with("approve service_remove again"),
+            "{said}"
+        );
+    };
+    let rig = rig();
+    rig.running();
+    rig.put("refuse-stop", "the unit does not end");
+    let refused = refusal(rig.approved("service_remove", removal.clone()));
+    assert!(refused.contains("does not end"), "{refused}");
+    unfinished(&rig, "running", "the unit does not end");
+    rig.put("refuse-state", "systemd does not answer");
+    unfinished(&rig, "unknown", "the unit does not end");
+    rig.put("refuse-state", "");
+
+    // The reason goes with an Arca that ends. That there is something left to do does not.
+    let rig = rig.reopen();
+    unfinished(&rig, "running", "");
+    // However long the reason is, what to do about it is in the answer.
+    rig.put(
+        "refuse-stop",
+        &format!("the unit still runs {}", "x".repeat(5000)),
+    );
+    assert_eq!(rig.settle().len(), 1);
+    unfinished(&rig, "running", "the unit still runs");
+    rig.put("refuse-stop", "");
+
+    // It is told while the node itself tries to stop the program, and not while a removal is under way.
+    let handle = tokio::runtime::Handle::current();
+    let changing = || {
+        let record = rig.records().remove(0);
+        rig.node.turn(&record).is_err()
+    };
+    rig.put("stop-slow", "x");
+    std::thread::scope(|scope| {
+        let settled = scope.spawn(|| rig.node.settle().unwrap());
+        wait_for(changing);
+        let told = rig.why();
+        // Before any check: a failed one would leave the other thread waiting.
+        fs::remove_file(rig.scratch.0.join("fc/stop-slow")).unwrap();
+        assert!(settled.join().unwrap().is_empty());
+        assert!(told.unwrap().contains("the unit still runs"));
+    });
+    unfinished(&rig, "stopped", "");
+    rig.put("stop-slow", "x");
+    rig.put("refuse-volume-remove", "the volume backs a loop device");
+    std::thread::scope(|scope| {
+        let removed = scope.spawn(|| {
+            let _node = handle.enter();
+            rig.approved("service_remove", removal.clone())
+        });
+        wait_for(changing);
+        let told = rig.why();
+        fs::remove_file(rig.scratch.0.join("fc/stop-slow")).unwrap();
+        assert!(refusal(removed.join().unwrap()).contains("loop device"));
+        assert_eq!(told, None);
+    });
+    unfinished(&rig, "stopped", "loop device");
+    rig.put("refuse-volume-remove", "");
+    rig.approved("service_remove", removal).unwrap();
+    assert!(rig.records().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_that_fails_at_its_last_steps_is_not_hidden_by_an_old_start() {
+    let rig = rig();
+    rig.template(&plain("llm", 'c'));
+    rig.put("image-large", "x");
+    rig.approved("service_create", json!({"name": "llm", "template": "llm"}))
+        .unwrap();
+    assert!(rig.why().unwrap().contains("exceed the byte limit"));
+    // Not a folder, so it cannot be removed as one.
+    let secrets = rig.scratch.0.join("secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    let secrets = secrets.join(rig.records()[0].entry_id());
+    fs::write(&secrets, "").unwrap();
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap_err();
+    let left = rig.why().unwrap();
+    assert!(
+        left.contains("its removal did not finish (the service's secrets could not be removed)"),
+        "{left}"
+    );
+    let rig = rig.reopen();
+    assert!(rig.why().unwrap().contains("its removal did not finish"));
+    fs::remove_file(&secrets).unwrap();
+    rig.approved("service_remove", json!({"name": "llm"}))
+        .unwrap();
+    assert!(rig.records().is_empty());
+}
+
+/// What a program wrote is for `service_logs` alone. A linked node asks with a token of its own, so its answer reaches
+/// callers this node does not know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_answer_but_the_log_has_what_the_program_wrote() {
+    use arca_mcp::{Server, TokenStore, mint_with_tools, serve_unix};
+    use std::io::{Read as _, Write as _};
+    const MARK: &str = "RuntimeError: CUDA out of memory";
+    let rig = rig();
+    rig.template(&plain("llm", 'c'));
+    rig.put("becomes", "failed");
+    rig.put("log", &format!("{MARK}\n"));
+    let why = "it did not start: its program ended with 3: see service_logs";
+    let created = rig
+        .approved("service_create", json!({"name": "llm", "template": "llm"}))
+        .unwrap();
+    assert_eq!(created["stoppedBecause"], why);
+    assert_eq!(rig.why().as_deref(), Some(why));
+    for refused in [
+        rig.call("instance_start", start_args()),
+        rig.approved("instance_restart", start_args()),
+    ] {
+        let refused = refusal(refused);
+        assert!(refused.contains("ended with 3"), "{refused}");
+        assert!(!refused.contains(MARK), "{refused}");
+    }
+
+    // Two doors to the node: its own, and that of a node it is linked to, whose token may read the log.
+    let private = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    let at = rig.scratch.0.join("doors");
+    private(&at);
+    let write = |name: &str, text: &str, mode: u32| {
+        let path = at.join(name);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+    let mint = |tools: &[&str]| {
+        let tools: Vec<_> = tools.iter().map(|tool| tool.to_string()).collect();
+        mint_with_tools(Scope::Viewer, Some(&tools))
+    };
+    let (link, link_hash) = mint(&["service_list", "service_status", "service_logs"]);
+    let (asks, asks_hash) = mint(&["service_list", "service_status"]);
+    let door = |name: &str| {
+        private(&at.join(name));
+        write(&format!("{name}/link.hash"), &link_hash, 0o400);
+        write(&format!("{name}/asks.hash"), &asks_hash, 0o400);
+        let tokens = TokenStore::load(&at.join(name)).unwrap();
+        let mut server = Server::new(arca_api::verbs(), tokens);
+        for (verb, handler) in &rig.handlers {
+            if ["service_list", "service_status", "service_logs"].contains(verb) {
+                server = server.handle(verb, handler.clone());
+            }
+        }
+        server
+    };
+    let (near, far) = (at.join("near.sock"), at.join("far.sock"));
+    let linked = crate::linked::LinkedNodes {
+        hosts: vec![crate::config::LinkedHost {
+            name: "beta".into(),
+            socket: far.clone(),
+            token_file: write("link.secret", &format!("{link}\n"), 0o600),
+            incus_socket: None,
+            ceph: None,
+        }],
+    };
+    for (door, socket) in [
+        (door("far").router(), far.clone()),
+        (
+            door("near").linked_nodes(Arc::new(linked)).router(),
+            near.clone(),
+        ),
+    ] {
+        tokio::spawn(async move { serve_unix(door, &socket).await });
+    }
+    wait_for(|| near.exists() && far.exists());
+    let ask = |socket: &Path, token: &str, verb: &str, args: Value| {
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": verb, "arguments": args}})
+        .to_string();
+        tokio::task::block_in_place(|| {
+            let mut door = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            door.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(
+                door,
+                "POST /mcp HTTP/1.1\r\nHost: arca\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut answer = String::new();
+            door.read_to_string(&mut answer).unwrap();
+            answer
+        })
+    };
+    for (socket, verb, args) in [
+        (&far, "service_status", json!({"name": "llm"})),
+        (&far, "service_list", json!({})),
+        (
+            &near,
+            "service_status",
+            json!({"name": "llm", "node": "beta"}),
+        ),
+        (&near, "service_list", json!({"node": "beta"})),
+    ] {
+        for token in [&asks, &link] {
+            let answer = ask(socket, token, verb, args.clone());
+            assert!(answer.contains(why) && !answer.contains(MARK), "{answer}");
+        }
+    }
+    // The mark is there to be found.
+    let args = json!({"name": "llm", "node": "beta"});
+    assert!(ask(&near, &link, "service_logs", args.clone()).contains(MARK));
+    assert!(ask(&near, &asks, "service_logs", args).starts_with("HTTP/1.1 403"));
+
+    rig.put("result", "signal");
+    rig.call("instance_start", start_args()).unwrap_err();
+    let said = rig.why().unwrap();
+    assert!(said.contains("signal 3 ended its program"), "{said}");
+}
+
+/// The examples of the guide are what the node and the root helper read.
+#[test]
+fn the_guides_examples_are_taken() {
+    let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/OPERATING.md");
+    let guide = fs::read_to_string(guide).unwrap();
+    let section = guide
+        .split("\n## ")
+        .find(|part| part.starts_with("GPU services\n"));
+    let examples: Vec<Value> = section
+        .unwrap()
+        .split("```json\n")
+        .skip(1)
+        .map(|part| serde_json::from_str(part.split("```").next().unwrap()).unwrap())
+        .collect();
+    let with = |key: &str| {
+        let found = examples.iter().find(|example| example.get(key).is_some());
+        found
+            .unwrap_or_else(|| panic!("no example with {key}"))
+            .clone()
+    };
+
+    let settings = serde_json::from_value::<arca_mvm_engine::helper::Settings>(with("uidBase"));
+    assert!(settings.unwrap().gpu_services);
+
+    let mut config = node_config(Path::new("/var/lib/arca"));
+    config["kernel"] = with("kernel")["kernel"].clone();
+    config["gpuServices"] = with("kernel")["gpuServices"].clone();
+    let read = serde_json::from_value::<NodeConfig>(config.clone()).unwrap();
+    read.gpu_services.as_ref().unwrap().check(&read).unwrap();
+    config.as_object_mut().unwrap().remove("kernel");
+    let refused = serde_json::from_value::<NodeConfig>(config).err().unwrap();
+    assert!(
+        refused.to_string().contains("missing field `kernel`"),
+        "{refused}"
+    );
+
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("arca-gpu-{}", &fresh_nonce().unwrap()[..12])));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch.0)
+        .unwrap();
+    let mut template = with("ociGpu");
+    template["digest"] = json!(DIGEST);
+    fs::write(scratch.0.join("llm.json"), template.to_string()).unwrap();
+    service::load_template_content(&scratch.0, "llm")
+        .map_err(|error| error.message)
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

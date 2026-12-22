@@ -3,7 +3,7 @@
 
 use super::workload_handlers::{INCUS_CREATE_ONLY, base, caller_allowed, gate, put};
 use super::*;
-use crate::gpu_services::{GpuServices, Ready, Started, Turn};
+use crate::gpu_services::{GpuServices, Ready, Started, Turn, not_started};
 use crate::service::{self, Runtime, ServiceConfig, TemplateContent};
 
 /// What every owner's card and every status of a GPU service says.
@@ -190,6 +190,9 @@ fn view(node: &GpuServices, record: &ServiceConfig) -> Value {
         "cards": cards,
         "coldStartOnly": true,
     });
+    if let Some(why) = seen.why {
+        view["stoppedBecause"] = json!(why);
+    }
     view
 }
 
@@ -292,6 +295,7 @@ pub(crate) fn power(
             turn.unsettled = true;
             service_refused(why)
         })?;
+        node.forget_why(&record);
         return Ok(Some(answer(&record, true, "stopped; its cards are free")));
     }
     record.ensure_not_removing().map_err(service_refused)?;
@@ -311,7 +315,13 @@ pub(crate) fn power(
     }
     // Before anything stops or an approval is spent: a node that lost its driver, its CDI spec or its registry keeps
     // what still runs.
-    let ready = node.prepare(&record).map_err(service_refused)?;
+    let ready = node.prepare(&record).map_err(|why| {
+        // A restart of one that runs changed nothing.
+        if action == ActionKind::InstanceStart || node.runs(&record) == Ok(false) {
+            node.start_failed(&record, &why);
+        }
+        service_refused(why)
+    })?;
     if action == ActionKind::InstanceRestart {
         gate(&mut *lock(kernel)?, verb, args)?;
         node.stop(&record).map_err(|why| {
@@ -340,6 +350,10 @@ fn launch(
     turn.unsettled = true;
     save(kernel, record, now)?;
     let started = node.launch(record, ready);
+    match &started {
+        Ok(_) => node.forget_why(record),
+        Err(why) => node.start_failed(record, why),
+    }
     match started {
         Err(why) if meant_to_run => Ok(Err(format!(
             "{why}. It is still meant to run: Arca tries again by itself until instance_stop"
@@ -471,17 +485,19 @@ impl ServiceHandler {
                 record.start = false;
                 record.removing = true;
                 save(&self.kernel, &record, now)?;
+                let failed = |why: String| {
+                    node.removal_failed(&record, &why);
+                    service_refused(why)
+                };
                 node.stop(&record).map_err(|why| {
                     turn.unsettled = true;
-                    service_refused(why)
+                    failed(why)
                 })?;
-                node.delete_data(&record).map_err(service_refused)?;
+                node.delete_data(&record).map_err(failed)?;
                 let id = record.entry_id();
                 match std::fs::remove_dir_all(node.state_dir().join("secrets").join(&id)) {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(service_refused(
-                            "the service's secrets could not be removed",
-                        ));
+                        return Err(failed("the service's secrets could not be removed".into()));
                     }
                     _ => {}
                 }
@@ -492,7 +508,11 @@ impl ServiceHandler {
                         vec![crate::desired_store::EntryChange::Remove(EntryId(id))],
                         now,
                     )
-                    .map_err(|_| internal())?;
+                    .map_err(|_| {
+                        failed("the service's record could not be removed".into());
+                        internal()
+                    })?;
+                node.forget_why(&record);
                 json!({"removed": true})
             }
             verb => {
@@ -548,9 +568,12 @@ impl ServiceHandler {
         } else {
             let started = match node.prepare(&record) {
                 Ok(ready) => launch(&self.kernel, node, &mut turn, &mut record, &ready, now)?,
-                Err(why) => Err(why),
+                Err(why) => {
+                    node.start_failed(&record, &why);
+                    Err(why)
+                }
             };
-            started.err().map(|why| format!("it did not start: {why}"))
+            started.err().map(|why| not_started(&why))
         };
         drop(turn);
         let mut view = view(node, &record);

@@ -17,6 +17,9 @@ root. It runs on x86_64 or aarch64 Linux, and builds for the machine it runs on.
 `objdump`.
 It prints the zig it used, the binary's path, its SHA-256 and the highest GLIBC symbol version the binary needs, and fails when that version is above 2.34 or cannot be read.
 It also fails when the binary names a path of the build machine (under the home directory, cargo's home, the checkout, the build's own directories, the toolchain or the tools), and lists the paths it found. A line of a committed file the binary is built from is not such a path. `scripts/build-portable.sh --check-paths <file>` runs that check alone, against the same directories.
+`scripts/build-portable.sh --fc-helper` builds the root helper of Firecracker microVMs, `arca-fc-helper`, instead: one static
+program for x86_64 (the target `x86_64-unknown-linux-musl`, which `rustup target add` installs). It fails when that program
+needs a library, or names a path of the build machine.
 
 ## Releasing
 
@@ -36,8 +39,9 @@ ships has changed:
    `scripts/release.sh`.
 4. The publish job pushes `dev` and the tag together and publishes the GitHub release with
    `arca-<version>-linux-x86_64`, `arca-<version>-linux-aarch64` (built by its own job on GitHub's arm64 runner, with
-   the same script), `install.sh` (the installer as the release commit holds it, which installs that release) and
-   `SHA256SUMS`, the checksums of those three.
+   the same script), `arca-fc-helper-<version>-linux-x86_64` (the root helper, for x86_64 alone: Arca runs no
+   Firecracker on aarch64), `install.sh` (the installer as the release commit holds it, which installs that release) and
+   `SHA256SUMS`, the checksums of those four.
 5. `main` moves to the release commit. `main` holds released commits and nothing else.
    GitHub refuses that push when the release carries a change to a workflow file: the job's own token may not move a
    branch across one, and no other credential is kept for it. The release is already published by then; the job
@@ -59,14 +63,14 @@ release commit against the copy of each file from the `dev` commit used to cut:
 - in `CHANGELOG.md`, no line removed or changed, and the added lines being the one heading, right under `Unreleased`
   and outside any comment, and blank lines and list lines (`- ...`) inside that section, with no control character
   and no `<`;
-- the release files being the four expected; `SHA256SUMS` holding two lines, the binary's and then `install.sh`'s,
-  written as `sha256sum` writes them (the sum, two spaces, the name), and both files matching it; and `install.sh` being, byte for byte, the release commit's `scripts/install.sh`, whose
+- the release files being the five expected; `SHA256SUMS` holding three lines, the binary's, the root helper's and then
+  `install.sh`'s, written as `sha256sum` writes them (the sum, two spaces, the name), and the three files matching it; and `install.sh` being, byte for byte, the release commit's `scripts/install.sh`, whose
   `ARCA_VERSION` line names the version being released. An installer at another version stops the release.
 
 What this does not stop: code that runs in the first job, a hostile dependency among it, can still shape the binary
-that job builds, the words of the changelog's list lines and of the release notes (a line may hold a link), and which
+and the root helper that job builds, the words of the changelog's list lines and of the release notes (a line may hold a link), and which
 version number the release takes. The split keeps such code away from `dev`, `main` and every release already
-published; it does not make the new release's binary trustworthy by itself.
+published; it does not make the new release's binaries trustworthy by themselves.
 
 If `dev` advanced during the build, the publish job merges the release commit into the current `dev` tip. It pushes
 that merge and the original tag atomically, then publishes the files built at the tag. If the merge conflicts, the
@@ -81,6 +85,22 @@ keeps a single waiting run: a waiting run is replaced by a newer one. For a push
 run releases everything since the last tag. A waiting dispatch with `prerelease=true` that a push's run replaces did
 not happen, and that run publishes a normal release: dispatch a prerelease when no run is waiting or in progress, and
 look at the run afterwards.
+
+**One tag that the next run cannot publish.** A tag that an older form of the workflow pushed, from before releases had the
+root helper, builds no helper. If it was not published before the helper's change landed on `dev`, each later run stops at
+"Hand over" and names the tag. Nothing is lost; the release only waits. The way out is the run that pushed the tag, run again
+as a whole and not only its failed jobs. A rerun uses the workflow file of its own commit, so it finds the tag unpublished
+and publishes it in the older form:
+
+```sh
+git for-each-ref --format='%(creatordate:iso-strict)' refs/tags/v<version>    # when that run made the tag
+gh run list --workflow release.yml --status failure --json databaseId,createdAt,displayTitle    # it started before that
+gh run rerun <its id>
+```
+
+GitHub allows this for 30 days after the run. When the tag is published, start the release of what came after with
+`gh workflow run release.yml --ref dev`. To never need this, merge such a change only when the newest tag has its release:
+`git ls-remote --tags --sort=-v:refname origin 'v*'` against `gh release list`.
 
 **What a contributor writes.** Commit subjects in the form `type(scope): what changed`, in plain words: the release
 lists them in `CHANGELOG.md`, one line per change that landed on `dev`. A change that needs more than its line gets a
@@ -97,7 +117,8 @@ self-hosted one, whose kept cache beside a write token would give a pull request
 `scripts/release.sh` is the one way the release files are built, and it publishes nothing. From a clean tree whose
 HEAD is the tag `v<version>` it runs `scripts/build-portable.sh`, checks that the binary's `--version` names that
 version and commit, and writes `dist/arca-<version>-linux-<architecture>` (the machine's own: x86_64 or aarch64),
-`dist/install.sh` (a copy of `scripts/install.sh`), `dist/SHA256SUMS` (the checksums of those two) and
+on x86_64 `dist/arca-fc-helper-<version>-linux-x86_64` (its `--version` must name that version too),
+`dist/install.sh` (a copy of `scripts/install.sh`), `dist/SHA256SUMS` (the checksums of those) and
 `dist/RELEASE-NOTES.md` (that version's section of `CHANGELOG.md`). It refuses, before it builds, an installer whose
 `ARCA_VERSION` line does not name the version. `scripts/release.sh --rehearse` builds and checks the same files without
 the tag, to try a build by hand.

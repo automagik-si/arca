@@ -1002,7 +1002,7 @@ fn lay_out(
 }
 
 fn own_program() -> Result<String, String> {
-    std::env::current_exe()
+    crate::own_program()
         .ok()
         .and_then(|path| path.to_str().map(String::from))
         .ok_or_else(|| "the helper's own path is unknown".into())

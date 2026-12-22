@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
+use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread;
@@ -315,30 +315,53 @@ fn local_metrics_pool(
 }
 
 fn probe_helper_store(helper: &[String]) -> Option<HelperStore> {
+    let (status, said) = ask_helper(
+        helper,
+        &HelperCommand::Store.args(),
+        false,
+        Duration::from_secs(5),
+    )?;
+    HelperStore::parse(&said).filter(|_| status.success())
+}
+
+/// Runs the root helper with `words` and gives how it ended and what it printed, with what it wrote to its standard
+/// error too when `errors` is set. `None` when it cannot be run, prints 32 KiB or more, or has not ended within `wait`.
+pub(crate) fn ask_helper(
+    helper: &[String],
+    words: &[String],
+    errors: bool,
+    wait: Duration,
+) -> Option<(ExitStatus, Vec<u8>)> {
     use std::io::Read as _;
 
     const REPLY_LIMIT: u64 = 32 * 1024;
     let (program, prefix) = helper.split_first()?;
+    let (reader, writer) = io::pipe().ok()?;
+    let stderr = if errors {
+        Stdio::from(writer.try_clone().ok()?)
+    } else {
+        Stdio::null()
+    };
+    // The command, and with it this process's writing ends, is gone once the child is there.
     let mut child = ProcessCommand::new(program)
         .args(prefix)
-        .args(HelperCommand::Store.args())
+        .args(words)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdout(writer)
+        .stderr(stderr)
         .spawn()
         .ok()?;
     let reply = (|| {
-        let stdout = child.stdout.take()?;
-        rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK).ok()?;
-        let mut stdout = stdout.take(REPLY_LIMIT);
+        rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).ok()?;
+        let mut reader = reader.take(REPLY_LIMIT);
         let mut raw = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + wait;
         loop {
-            match stdout.read_to_end(&mut raw) {
-                Ok(_) if stdout.limit() == 0 => return None,
+            match reader.read_to_end(&mut raw) {
+                Ok(_) if reader.limit() == 0 => return None,
                 Ok(_) => {
                     if let Some(status) = child.try_wait().ok()? {
-                        return HelperStore::parse(&raw).filter(|_| status.success());
+                        return Some((status, std::mem::take(&mut raw)));
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}

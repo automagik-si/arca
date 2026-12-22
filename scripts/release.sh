@@ -18,9 +18,13 @@
 #      architecture with glibc 2.34 or newer (Enterprise Linux 9, Ubuntu 22.04, Debian 12, and newer). The release
 #      workflow runs this script on an x86_64 machine and on an aarch64 one, and publishes both binaries;
 #   3. checks that the binary answers `--version` with this version and this commit;
-#   4. writes dist/arca-<version>-linux-<architecture>, dist/install.sh (a copy of scripts/install.sh, the installer),
-#      dist/SHA256SUMS (the checksums of those two) and dist/RELEASE-NOTES.md (this version's CHANGELOG.md section);
-#   5. prints the `gh release create` command for those files (not with --rehearse).
+#   4. on x86_64, builds the root helper of the microVMs, arca-fc-helper, as one static program with the same script,
+#      and checks that it answers `--version` with this version. There is none for aarch64: Arca's pinned Firecracker
+#      and its guest kernel are x86_64 only (images/firecracker);
+#   5. writes dist/arca-<version>-linux-<architecture>, dist/arca-fc-helper-<version>-linux-x86_64, dist/install.sh (a
+#      copy of scripts/install.sh, the installer), dist/SHA256SUMS (the checksums of those three, or of two on aarch64)
+#      and dist/RELEASE-NOTES.md (this version's CHANGELOG.md section);
+#   6. prints the `gh release create` command for those files (not with --rehearse).
 #
 # It refuses, before it builds, an installer that does not install this version: the ARCA_VERSION line of
 # scripts/install.sh must name it. scripts/version.sh set writes that line with every other.
@@ -98,14 +102,29 @@ expected="Automagik Arca $version ($commit, $arch-unknown-linux-gnu)"
 said="$("$binary" --version)" || fail "$binary --version failed"
 [ "$said" = "$expected" ] || fail "the binary says \"$said\", not \"$expected\""
 
-asset="arca-$version-linux-$arch"
+assets=("arca-$version-linux-$arch")
+
+# The root helper, for the one architecture Arca runs Firecracker on.
+helper=""
+if [ "$arch" = x86_64 ]; then
+    report="$(scripts/build-portable.sh --fc-helper | tee /dev/stderr)" || fail "scripts/build-portable.sh --fc-helper failed"
+    helper="$(printf '%s\n' "$report" | sed -n 's/^helper: *//p')"
+    [ -x "$helper" ] || fail "the build reported no root helper"
+    helper_said="$("$helper" --version)" || fail "$helper --version failed"
+    [ "$helper_said" = "arca-fc-helper $version" ] ||
+        fail "the root helper says \"$helper_said\", not \"arca-fc-helper $version\""
+    assets+=("arca-fc-helper-$version-linux-$arch")
+fi
+
 dist="$repo/dist"
 rm -rf "$dist"
 mkdir "$dist"
-install -m 0755 "$binary" "$dist/$asset"
+install -m 0755 "$binary" "$dist/${assets[0]}"
+[ -z "$helper" ] || install -m 0755 "$helper" "$dist/${assets[1]}"
 # The installer as the tag holds it: the tree is clean, so this file is the commit's.
 install -m 0755 scripts/install.sh "$dist/install.sh"
-(cd "$dist" && sha256sum "$asset" install.sh >SHA256SUMS && sha256sum --check --strict --quiet SHA256SUMS) ||
+assets+=(install.sh)
+(cd "$dist" && sha256sum "${assets[@]}" >SHA256SUMS && sha256sum --check --strict --quiet SHA256SUMS) ||
     fail "could not write or check dist/SHA256SUMS"
 {
     printf '%s\n' "$notes" | sed -e '/./,$!d'
@@ -113,6 +132,8 @@ install -m 0755 scripts/install.sh "$dist/install.sh"
         "$version" "$version"
     printf ' Each is built against glibc 2.34 and needs glibc %s or newer.' "$glibc"
     printf ' `install.sh` sets up a read-only node with this release: read it, then run `sh install.sh`.'
+    printf ' `arca-fc-helper-%s-linux-x86_64` is the root helper for Firecracker microVMs: on a host that has one, root replaces it with `sudo sh install.sh --fc-helper`.' \
+        "$version"
     printf ' Check what you downloaded with `sha256sum --check --ignore-missing SHA256SUMS`, and stop unless it prints `arca-%s-linux-x86_64: OK` or `arca-%s-linux-aarch64: OK`, for the file you took.\n' \
         "$version" "$version"
 } >"$dist/RELEASE-NOTES.md"
@@ -121,10 +142,10 @@ echo
 [ -z "$rehearse_note" ] || echo "$rehearse_note"
 echo "version:  $said"
 echo "glibc:    the binary needs glibc $glibc or newer"
-echo "assets:   dist/$asset"
-echo "          dist/install.sh"
-echo "          dist/SHA256SUMS"
-echo "          dist/RELEASE-NOTES.md"
+echo "assets:   dist/${assets[0]}"
+for asset in "${assets[@]:1}" SHA256SUMS RELEASE-NOTES.md; do
+    echo "          dist/$asset"
+done
 echo "sha256:   $(sed -n 1p "$dist/SHA256SUMS" | cut -d ' ' -f 1)"
 echo
 if [ "$rehearse" = 1 ]; then
@@ -136,4 +157,4 @@ echo "Nothing was published. To publish, push the tag $tag, then run:"
 echo
 echo "  gh release create $tag --repo automagik-si/arca --verify-tag --latest \\"
 echo "    --title \"Automagik Arca $version\" --notes-file dist/RELEASE-NOTES.md \\"
-echo "    dist/$asset dist/install.sh dist/SHA256SUMS"
+echo "    ${assets[*]/#/dist/} dist/SHA256SUMS"

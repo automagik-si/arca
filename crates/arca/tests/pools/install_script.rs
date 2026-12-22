@@ -13,7 +13,8 @@
 //! is written where and at which mode, that a config the script did not write is not changed and that no node is
 //! started for one, the HTTP door's port and the connect lines, that the script's own earlier config gains the door
 //! and loses it again under an older program, the service's commands in order, the report and how the script ends,
-//! the uninstall, and that the token reaches no output. It does not prove GitHub, a real download, the
+//! the uninstall, that the token reaches no output, and that the root helper of the microVMs is replaced only by
+//! `--fc-helper`, as root. It does not prove GitHub, a real download, the
 //! real `arca`, systemd, Incus or a machine that never had Arca.
 //!
 //! The tests need `sh`, `bash` and the usual core utilities on the machine that runs them, and a user who is not
@@ -36,6 +37,8 @@ use templates_before::postgres_file_of_0_12_0;
 /// A token of the real shape, which is no node's.
 const TOKEN: &str = "arca_c3ludGhldGljLXRva2VuLWZvci10ZXN0cy1vbmx5LTAwMDA";
 const NEXT: &str = "0.1.0-alpha.99";
+/// A release after the one the script installs.
+const NEWER: &str = "99.0.0";
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn repo() -> PathBuf {
@@ -147,6 +150,14 @@ fn program(version: &str) -> String {
         .replace("@VERSION@", version)
 }
 
+/// The release's root helper for `version`: a stand-in that says that version, and logs that it was run.
+fn helper_program(version: &str) -> String {
+    format!(
+        "#!{}\necho \"$*\" >>\"$FAKE_DIR/helper.log\"\necho 'arca-fc-helper {version}'\n",
+        which("bash").display()
+    )
+}
+
 /// A directory's entries by name: the mode, and a file's bytes.
 type Tree = BTreeMap<String, (u32, Option<Vec<u8>>)>;
 
@@ -241,13 +252,17 @@ impl Machine {
             "the installer refuses root, so these tests cannot run as root"
         );
         let _ = fs::remove_dir_all(&dir);
-        for sub in ["bin", "home", "run", "fake", "tmp", "cwd"] {
+        for sub in ["bin", "home", "run", "fake", "tmp", "cwd", "sbin"] {
             fs::create_dir_all(dir.join(sub)).expect("scratch");
         }
         // The directory the script is started in and the system's temporary directory are not its to write: here
         // it cannot, so a script that tried would fail.
         for sub in ["tmp", "cwd"] {
             fs::set_permissions(dir.join(sub), fs::Permissions::from_mode(0o555)).expect("0555");
+        }
+        // Root's folder is closed to others, whatever the umask here.
+        for sub in ["", "home", "sbin"] {
+            fs::set_permissions(dir.join(sub), fs::Permissions::from_mode(0o755)).expect("0755");
         }
         // A runtime directory is its user's alone.
         fs::set_permissions(dir.join("run"), fs::Permissions::from_mode(0o700)).expect("0700");
@@ -263,6 +278,17 @@ impl Machine {
             fs::copy(fake(&format!("fake-{tool}.sh")), &path).expect("a stand-in");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("0755");
         }
+        // Nobody but root may give a file to root, so `chown` is a stand-in: it notes what it was asked, and fails when
+        // `fake/chown-fails` is there.
+        executable(
+            &machine.dir.join("bin/chown"),
+            &format!(
+                "#!{}\n[ ! -e \"$FAKE_DIR/chown-fails\" ] || exit 1\necho \"$*\" >>\"$FAKE_DIR/chown.log\"\n",
+                which("bash").display()
+            ),
+        );
+        // `--fc-helper` alone uses it, and says so when it is missing.
+        std::os::unix::fs::symlink(which("flock"), machine.dir.join("bin/flock")).expect("a link");
         machine.uname("Linux", "x86_64");
         machine.glibc("glibc 2.34");
         for program in constant("INSTALL_PROGRAMS").split_whitespace() {
@@ -299,6 +325,37 @@ impl Machine {
         );
     }
 
+    /// This is root's run on root's machine: `id` says so, and what is this user's under the scratch machine is root's.
+    fn root(&self) {
+        self.id("0", "root");
+        self.is_roots();
+    }
+
+    /// Makes `find -user 0` take this user's files under the scratch machine for root's, since a test can give root
+    /// none. The folders above the scratch machine are the test runner's, not the test's: they pass every question.
+    fn is_roots(&self) {
+        let path = self.dir.join("bin/find");
+        fs::remove_file(&path).expect("the link to find");
+        executable(
+            &path,
+            &format!(
+                "#!{}\ncase $1 in {}/* | {}/*) ;; *) echo \"$1\"; exit ;; esac\n\
+                 words=()\nfor word; do\n  [[ $last != -user || $word != 0 ]] || word={}\n  words+=(\"$word\"); last=$word\ndone\n\
+                 exec {} \"${{words[@]}}\"\n",
+                which("bash").display(),
+                self.dir.display(),
+                fs::canonicalize(&self.dir).expect("the machine").display(),
+                uid(),
+                which("find").display()
+            ),
+        );
+    }
+
+    /// Puts `text` in the root helper's place, as a program that root alone may write.
+    fn has_helper(&self, text: &str) {
+        executable(&self.helper(), text);
+    }
+
     /// The user's runtime directory where the system keeps it, for a shell with no `XDG_RUNTIME_DIR`.
     fn make_runtime_dir(&self) {
         fs::create_dir_all(self.runtime_dir()).expect("the runtime directory");
@@ -326,16 +383,26 @@ impl Machine {
         );
     }
 
-    /// Publishes `version`: its program, and a `SHA256SUMS` that also lists a file the installer does not download.
+    /// Publishes `version` as the release workflow does: the program, the root helper, and a `SHA256SUMS` of all its
+    /// files, which also lists two the installer does not download here.
     fn release(&self, version: &str) {
-        let asset = format!("arca-{version}-linux-x86_64");
         let text = program(version);
+        let helper = helper_program(version);
         let sums = format!(
-            "{}  install.sh\n{}  {asset}\n",
+            "{}  arca-{version}-linux-x86_64\n{}  arca-{version}-linux-aarch64\n{}  arca-fc-helper-{version}-linux-x86_64\n{}  install.sh\n",
+            sha256_hex(text.as_bytes()),
+            sha256_hex(b"the program for another machine"),
+            sha256_hex(helper.as_bytes()),
             sha256_hex(b"another file of the release"),
-            sha256_hex(text.as_bytes())
         );
         self.release_with(version, &text, &sums);
+        fs::write(self.published_helper(version), helper).expect("the root helper");
+    }
+
+    fn published_helper(&self, version: &str) -> PathBuf {
+        self.dir.join(format!(
+            "fake/release/v{version}/arca-fc-helper-{version}-linux-x86_64"
+        ))
     }
 
     fn release_with(&self, version: &str, program: &str, sums: &str) {
@@ -387,6 +454,22 @@ impl Machine {
         self.dir.join("home").join(path)
     }
 
+    /// The root helper's place on this machine: root's folder is a scratch one here.
+    fn helper(&self) -> PathBuf {
+        self.dir.join("sbin/arca-fc-helper")
+    }
+
+    /// What is in the root helper's folder, by name.
+    fn helper_folder(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.dir.join("sbin"))
+            .expect("the root helper's folder")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
     fn runtime_dir(&self) -> PathBuf {
         if self.session {
             self.dir.join("run")
@@ -406,6 +489,7 @@ impl Machine {
             .env("INCUS_SOCKET", self.dir.join("incus.socket"))
             .env("ARCA_INSTALL_WAIT", "1")
             .env("ARCA_INSTALL_RUN_ROOT", self.dir.join("run-root"))
+            .env("ARCA_INSTALL_FC_HELPER", self.helper())
             .env(
                 "ARCA_INSTALL_TCP_TABLES",
                 format!(
@@ -1770,6 +1854,460 @@ fn a_wrong_checksum_stops_before_anything_is_installed() {
         .says("is wrong")
         .says("Nothing was installed.");
     assert_eq!(machine.home_tree(), before);
+}
+
+/// `--fc-helper` is the one way this script writes a root helper: root asks for it, the file is checked against the
+/// release's checksums before it is root's or runs, the helper before it is kept, and the printed way back works.
+#[test]
+fn root_installs_the_root_helper_when_asked_and_the_one_before_is_kept() {
+    let version = current();
+    let before = "#!/bin/sh\necho the helper before\n";
+    let machine = Machine::new();
+    machine.root();
+    fs::write(machine.helper(), before).expect("a helper");
+    fs::set_permissions(machine.helper(), fs::Permissions::from_mode(0o775)).expect("0775");
+    let previous = machine.dir.join("sbin/arca-fc-helper.previous");
+
+    let run = machine.run(&["--fc-helper"]);
+    run.ok()
+        .says(&format!("arca-fc-helper {version}"))
+        .says(&format!("the one before is kept: {}", previous.display()));
+    let read = |path: &Path| fs::read_to_string(path).expect("a helper");
+    assert_eq!(read(&machine.helper()), helper_program(&version));
+    assert_eq!(read(&previous), before);
+    assert_eq!((mode(&machine.helper()), mode(&previous)), (0o755, 0o755));
+    assert_eq!(
+        machine.helper_folder(),
+        ["arca-fc-helper", "arca-fc-helper.previous"],
+        "nothing else is left"
+    );
+    // Both are given to root before they take their names, in the helper's own folder.
+    let owned = machine.log("chown");
+    let made = format!(
+        "root:root {}/.arca-install.",
+        machine.dir.join("sbin").display()
+    );
+    assert_eq!(owned.len(), 2, "{owned:?}");
+    assert!(
+        owned.iter().all(|line| line.starts_with(&made)),
+        "{owned:?}"
+    );
+    // It is the helper alone: no program, no config, no service, and no other download.
+    assert_eq!(machine.home_names(), Vec::<String>::new());
+    assert!(machine.log("systemctl").is_empty() && machine.log("arca").is_empty());
+    let asked: Vec<String> = machine
+        .log("curl")
+        .iter()
+        .map(|line| line.rsplit('/').next().expect("a name").to_string())
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            format!("arca-fc-helper-{version}-linux-x86_64"),
+            "SHA256SUMS".to_string()
+        ]
+    );
+    machine.wrote_only_where_it_may();
+
+    // Asked again, it replaces nothing, so the way back still leads to the helper before.
+    machine
+        .run(&["--fc-helper"])
+        .ok()
+        .says("is that release's already");
+    assert_eq!(read(&previous), before);
+    assert_eq!(read(&machine.helper()), helper_program(&version));
+
+    // The way back is the command it printed.
+    let back = run
+        .out
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("mv -f "))
+        .unwrap_or_else(|| panic!("a way back: {}", run.all()));
+    let went = Command::new("sh").args(["-c", back]).status().expect("sh");
+    assert!(went.success());
+    assert_eq!(read(&machine.helper()), before);
+    assert_eq!(machine.helper_folder(), ["arca-fc-helper"]);
+
+    // Another release, by its version; and a machine that had no helper, which is told so.
+    machine.release(NEXT);
+    fs::remove_file(machine.helper()).expect("remove");
+    let first = machine.run(&["--fc-helper", "--version", NEXT]);
+    first
+        .ok()
+        .says(&format!("arca-fc-helper {NEXT}"))
+        .says("there was no helper there before")
+        .never_says("mv -f");
+    assert_eq!(read(&machine.helper()), helper_program(NEXT));
+    assert_eq!(machine.helper_folder(), ["arca-fc-helper"]);
+}
+
+#[test]
+fn a_root_helper_that_cannot_be_put_in_place_safely_is_refused_and_the_old_one_stays() {
+    let version = current();
+    let asset = format!("arca-fc-helper-{version}-linux-x86_64");
+    let before = "the helper before\n";
+    let rooted = || {
+        let machine = Machine::new();
+        machine.root();
+        fs::write(machine.helper(), before).expect("a helper");
+        machine
+    };
+    let unchanged = |machine: &Machine, run: &Run| {
+        run.refused();
+        assert_eq!(
+            fs::read_to_string(machine.helper()).expect("the helper"),
+            before,
+            "{}",
+            run.all()
+        );
+        assert_eq!(machine.helper_folder(), ["arca-fc-helper"], "{}", run.all());
+        assert!(
+            machine.log("helper").is_empty(),
+            "the download was run: {}",
+            run.all()
+        );
+    };
+
+    // Not root.
+    let machine = Machine::new();
+    fs::write(machine.helper(), before).expect("a helper");
+    let run = machine.run(&["--fc-helper"]);
+    unchanged(&machine, &run);
+    run.says("only root may")
+        .says("sudo sh install.sh --fc-helper");
+
+    // A file that is not the one SHA256SUMS names is neither given to root nor run.
+    let machine = rooted();
+    fs::write(
+        machine.published_helper(&version),
+        "#!/bin/sh\necho other\n",
+    )
+    .expect("write");
+    let run = machine.run(&["--fc-helper"]);
+    unchanged(&machine, &run);
+    run.says(&format!("the checksum of the downloaded {asset} is wrong"));
+    assert!(machine.log("chown").is_empty());
+
+    // A SHA256SUMS without the helper, and a release from before releases had one.
+    let machine = rooted();
+    let sums = machine
+        .dir
+        .join(format!("fake/release/v{version}/SHA256SUMS"));
+    fs::write(&sums, format!("{}  arca\n", "0".repeat(64))).expect("write");
+    let run = machine.run(&["--fc-helper"]);
+    unchanged(&machine, &run);
+    run.says(&format!("has no checksum for {asset}"));
+    let machine = rooted();
+    fs::remove_file(machine.published_helper(&version)).expect("remove");
+    let run = machine.run(&["--fc-helper"]);
+    unchanged(&machine, &run);
+    run.says("could not download");
+
+    // A file that cannot be given to root does not take the helper's name.
+    let machine = rooted();
+    machine.switch("chown-fails", true);
+    let run = machine.run(&["--fc-helper"]);
+    run.refused().says("could not make");
+    assert_eq!(
+        fs::read_to_string(machine.helper()).expect("the helper"),
+        before
+    );
+    assert_eq!(machine.helper_folder(), ["arca-fc-helper"]);
+
+    // A machine no helper is published for.
+    let machine = rooted();
+    machine.uname("Linux", "aarch64");
+    let run = machine.run(&["--fc-helper"]);
+    unchanged(&machine, &run);
+    run.says("no release has a root helper for aarch64");
+
+    // A link: replacing it would leave the file it leads to, which may be the one that is used, as it was.
+    let machine = rooted();
+    let real = machine.dir.join("real-helper");
+    fs::rename(machine.helper(), &real).expect("rename");
+    std::os::unix::fs::symlink(&real, machine.helper()).expect("a link");
+    let run = machine.run(&["--fc-helper"]);
+    run.refused().says("is not a plain file");
+    assert!(machine.helper().is_symlink());
+    assert_eq!(fs::read_to_string(&real).expect("the helper"), before);
+
+    // A folder that is not there is not made, and a helper elsewhere on root's PATH is named, not doubled.
+    let machine = Machine::new();
+    machine.root();
+    fs::remove_dir(machine.dir.join("sbin")).expect("remove");
+    machine
+        .run(&["--fc-helper"])
+        .refused()
+        .says("there is no folder");
+    assert!(!machine.dir.join("sbin").exists());
+    let machine = Machine::new();
+    machine.root();
+    let elsewhere = machine.dir.join("bin/arca-fc-helper");
+    executable(&elsewhere, before);
+    machine
+        .run(&["--fc-helper"])
+        .refused()
+        .says(&format!("the root helper is {}", elsewhere.display()));
+    assert_eq!(machine.helper_folder(), Vec::<String>::new());
+}
+
+/// A normal run refuses to put an older program over a newer one unless `--version` names it, and so does this one: an
+/// older helper can refuse the settings file, and Arca then does not start.
+#[test]
+fn an_older_root_helper_replaces_a_newer_one_only_when_its_version_is_named() {
+    let version = current();
+    let machine = Machine::new();
+    machine.root();
+    machine.release(NEWER);
+    machine.has_helper(&helper_program(NEWER));
+    let previous = machine.dir.join("sbin/arca-fc-helper.previous");
+    let read = |path: &Path| fs::read_to_string(path).expect("a helper");
+    let helper = machine.helper();
+    let insist = format!(
+        "sudo ARCA_INSTALL_FC_HELPER={} sh install.sh --fc-helper --version {version}",
+        helper.display()
+    );
+    let back = format!("mv -f {} {}", previous.display(), helper.display());
+
+    machine
+        .run(&["--fc-helper"])
+        .refused()
+        .says(&format!("is {NEWER}, which is newer than {version}"))
+        .says("can keep Arca from starting")
+        .says("gpuServices")
+        .says(&insist)
+        .never_says("mv -f");
+    assert_eq!(read(&helper), helper_program(NEWER));
+    assert_eq!(machine.helper_folder(), ["arca-fc-helper"]);
+    assert!(machine.log("curl").is_empty(), "nothing was downloaded");
+
+    // Told to, it does, and the newer one is the way back.
+    machine
+        .run(&["--fc-helper", "--version", &version])
+        .ok()
+        .says(&back);
+    assert_eq!(read(&helper), helper_program(&version));
+    assert_eq!(read(&previous), helper_program(NEWER));
+
+    // The helper before may be the older one: a refusal names it as the way back, and leaves it there.
+    machine.run(&["--fc-helper", "--version", NEWER]).ok();
+    machine
+        .run(&["--fc-helper"])
+        .refused()
+        .says(&insist)
+        .says(&back);
+    assert_eq!(read(&previous), helper_program(&version));
+
+    // One that says no version is from before helpers did. One that others may write is not run to be asked.
+    for (text, mode) in [
+        ("#!/bin/sh\nexit 2\n".to_string(), 0o755),
+        (helper_program(NEWER), 0o775),
+    ] {
+        machine.has_helper(&text);
+        fs::set_permissions(&helper, fs::Permissions::from_mode(mode)).expect("a mode");
+        machine.switch("helper.log", false);
+        machine.run(&["--fc-helper"]).ok();
+        assert_eq!(read(&helper), helper_program(&version));
+        assert_eq!(machine.log("helper"), ["--version"], "the new one alone");
+    }
+}
+
+/// Who may write the helper's folder, or one above it, can put another file in the helper's place.
+#[test]
+fn a_root_helper_is_not_put_in_a_folder_that_others_may_write() {
+    let machine = Machine::new();
+    machine.root();
+    let folder = machine.dir.join("sbin");
+    let refused = |path: &Path, open: &Path| {
+        let mut command = machine.command("sh");
+        command
+            .arg(script())
+            .arg("--fc-helper")
+            .env("ARCA_INSTALL_FC_HELPER", path)
+            .stdin(Stdio::piped());
+        let run = Machine::finish(command);
+        run.refused()
+            .says(&format!("others than root may write {}", open.display()))
+            .says(&format!("chmod go-w {}", open.display()));
+        assert!(!path.exists(), "{}", run.all());
+        assert!(machine.log("curl").is_empty(), "nothing was downloaded");
+    };
+    for mode in [0o775, 0o757, 0o1777, 0o2775] {
+        fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).expect("a mode");
+        refused(&machine.helper(), &folder);
+    }
+    // A closed folder in an open one, and a link to it from a closed one.
+    let inner = folder.join("inner");
+    fs::create_dir(&inner).expect("a folder");
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o755)).expect("0755");
+    refused(&inner.join("arca-fc-helper"), &folder);
+    let link = machine.dir.join("home/link");
+    std::os::unix::fs::symlink(&inner, &link).expect("a link");
+    let real = fs::canonicalize(&folder).expect("the folder");
+    refused(&link.join("arca-fc-helper"), &real);
+    // One on the way that is shared as /tmp is: nobody can take another's folder away there.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o1777)).expect("a mode");
+    let mut command = machine.command("sh");
+    command
+        .arg(script())
+        .arg("--fc-helper")
+        .env("ARCA_INSTALL_FC_HELPER", inner.join("arca-fc-helper"))
+        .stdin(Stdio::piped());
+    Machine::finish(command).ok();
+    fs::remove_dir_all(&inner).expect("remove");
+
+    // Closed, and another user's.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("a mode");
+    let machine = Machine::new();
+    machine.id("0", "root");
+    machine
+        .run(&["--fc-helper"])
+        .refused()
+        .says("others than root may write");
+    assert_eq!(machine.helper_folder(), Vec::<String>::new());
+}
+
+/// Two runs at once would each take the helper for the one before, and the second would keep the first one's.
+#[test]
+fn one_run_at_a_time_replaces_the_root_helper() {
+    let version = current();
+    let machine = Machine::new();
+    machine.root();
+    machine.has_helper("#!/bin/sh\nexit 2\n");
+    let folder = machine.dir.join("sbin");
+    let other = fs::File::open(&folder).expect("the folder");
+    other.lock().expect("the lock");
+    machine
+        .run(&["--fc-helper"])
+        .refused()
+        .says("another run is replacing the root helper");
+    assert_eq!(machine.helper_folder(), ["arca-fc-helper"]);
+    assert!(machine.log("curl").is_empty(), "nothing was downloaded");
+    drop(other);
+
+    // It holds the same lock itself while it downloads, and leaves none behind.
+    let curl = machine.dir.join("bin/curl");
+    let real = machine.dir.join("bin/curl-stand-in");
+    fs::rename(&curl, &real).expect("rename");
+    executable(
+        &curl,
+        &format!(
+            "#!{}\nexec 8<{}\nflock -n 8 && echo free >>\"$FAKE_DIR/lock.log\" || echo held >>\"$FAKE_DIR/lock.log\"\nexec {} \"$@\"\n",
+            which("bash").display(),
+            folder.display(),
+            real.display()
+        ),
+    );
+    machine.run(&["--fc-helper"]).ok();
+    assert_eq!(machine.log("lock"), ["held", "held"]);
+    assert_eq!(
+        fs::read_to_string(machine.helper()).expect("the helper"),
+        helper_program(&version)
+    );
+    fs::File::open(&folder)
+        .expect("the folder")
+        .try_lock()
+        .expect("the lock is free");
+
+    fs::remove_file(machine.dir.join("bin/flock")).expect("remove");
+    machine
+        .run(&["--fc-helper"])
+        .refused()
+        .says("`flock` is not on PATH");
+}
+
+/// `--fc-helper` does one thing. Beside a word that asks for another, the last one would win without a sound.
+#[test]
+fn fc_helper_beside_another_errand_is_refused_and_nothing_is_done() {
+    let machine = Machine::new();
+    machine.run(&[]).ok();
+    machine.root();
+    machine.has_helper("#!/bin/sh\nexit 2\n");
+    let before = machine.home_tree();
+    for other in [
+        "--uninstall",
+        "--install-incus",
+        "--enable-changes",
+        "--open",
+        "--door",
+        "--no-door",
+    ] {
+        for arguments in [[other, "--fc-helper"], ["--fc-helper", other]] {
+            let run = machine.run(&arguments);
+            run.refused().says(&format!(
+                "--fc-helper goes with --version alone, not with {other}"
+            ));
+            assert_eq!(machine.helper_folder(), ["arca-fc-helper"], "{arguments:?}");
+            assert!(machine.home_tree() == before, "{arguments:?}");
+        }
+    }
+    machine
+        .run(&["--uninstall", "--fc-helper"])
+        .refused()
+        .says(&format!("rm {}", machine.helper().display()));
+}
+
+/// Every other run leaves root's file alone: a machine without a helper gets none, and one whose helper is another
+/// release's is told the command that replaces it.
+#[test]
+fn no_other_run_writes_a_root_helper_and_an_upgrade_says_when_it_is_not_the_releases() {
+    let version = current();
+    let command = format!("sudo sh install.sh --fc-helper --version {version}");
+    let runs: [&[&str]; 4] = [&[], &["--no-door"], &["--version", NEXT], &["--uninstall"]];
+
+    let machine = Machine::new();
+    machine.release(NEXT);
+    for arguments in runs {
+        machine.run(arguments).ok().never_says("fc-helper");
+        assert_eq!(machine.helper_folder(), Vec::<String>::new());
+    }
+
+    let machine = Machine::new();
+    machine.release(NEXT);
+    fs::write(machine.helper(), "the helper before\n").expect("a helper");
+    machine
+        .run(&[])
+        .ok()
+        .says(&format!(
+            "{} is not this release's",
+            machine.helper().display()
+        ))
+        .says(&command);
+    for arguments in runs {
+        machine.run(arguments).ok();
+        assert_eq!(
+            fs::read_to_string(machine.helper()).expect("the helper"),
+            "the helper before\n"
+        );
+        assert_eq!(machine.helper_folder(), ["arca-fc-helper"]);
+    }
+    assert!(
+        machine
+            .log("curl")
+            .iter()
+            .all(|line| !line.contains("fc-helper")),
+        "it is not even downloaded"
+    );
+    assert!(machine.log("chown").is_empty());
+
+    // Neither does a newer one need a word: the helper is replaced before Arca is.
+    machine.is_roots();
+    machine.has_helper(&helper_program(NEWER));
+    machine.run(&[]).ok().never_says("fc-helper");
+    machine.has_helper(&helper_program("0.1.0"));
+    machine.run(&[]).ok().says(&command);
+
+    // The release's own helper needs no word, and neither does a release that has none.
+    fs::write(machine.helper(), helper_program(&version)).expect("a helper");
+    machine.run(&[]).ok().never_says("fc-helper");
+    fs::write(machine.helper(), "the helper before\n").expect("a helper");
+    let sums = format!(
+        "{}  arca-{version}-linux-x86_64\n",
+        sha256_hex(program(&version).as_bytes())
+    );
+    machine.release_with(&version, &program(&version), &sums);
+    machine.run(&[]).ok().never_says("fc-helper");
 }
 
 #[test]

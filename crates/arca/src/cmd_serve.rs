@@ -298,6 +298,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     if kernel_mode && (cfg.workloads.is_some() || cfg.gpu_services.is_some()) {
         crate::runners::remove_gone_pools(&cfg).map_err(Failure::Runtime)?;
     }
+    if kernel_mode {
+        crate::runners::say_older_helpers(&cfg);
+    }
     let trial = Trial::new(crate::os2_update::Os2Updates::installed(&cfg, None));
     // What runs needs no template, so a node whose templates cannot be written still starts. On trial they wait: the
     // version before takes a file it did not ship for one the owner edited, which it never replaces.
