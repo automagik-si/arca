@@ -14,8 +14,8 @@ use arca_runners::config::{FirecrackerConfig, LauncherKind, PoolConfig};
 use arca_runners::fake::{FakeGitHub, JobSpec};
 use arca_runners::firecracker::fake::FakeHelper;
 use arca_runners::firecracker::helper::{Command, Helper, ROOT_DISK, Subnet, tap_name};
-use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED, Waits};
-use arca_runners::launcher::{LaunchError, Launcher, MachineSpec, RunnerStart};
+use arca_runners::firecracker::{FirecrackerLauncher, MACHINE_ENDED, Place, Waits};
+use arca_runners::launcher::{AnyLauncher, LaunchError, Launcher, MachineSpec, RunnerStart};
 use arca_runners::record::Recorder;
 use arca_runners::scaleset::{Http, ScaleSetClient};
 use arca_runners::{Pool, Secret, SignInBoard, Timing};
@@ -395,6 +395,30 @@ fn old_jails_of_the_pool_are_ended_before_anything_runs() {
     drop(first);
     let _again = launcher(&helper);
     assert!(helper.jails().is_empty(), "the left jail was ended");
+}
+
+#[test]
+fn any_launcher_forwards_every_method() {
+    let dir = scratch();
+    let helper = FakeHelper::new(&dir);
+    let launcher = launcher(&helper);
+    let name = "acme-0-0000000a";
+    launcher.create(&spec(name)).expect("create");
+    let place = launcher.place(name).expect("a place");
+    assert_eq!(place.slot, 0);
+    assert!(
+        place.root.ends_with("acme-0-0000000a/root"),
+        "{:?}",
+        place.root
+    );
+    let memory = launcher.memory_used_mib(name);
+    let any = AnyLauncher::Firecracker(launcher);
+    assert_eq!(any.place(name), Some(place));
+    assert_eq!(any.place("acme-0-0000000b"), None);
+    assert!(any.disk_free_mib().is_some_and(|mib| mib > 0));
+    // A test host has no cgroup for the jail, so this answer cannot tell a forward from the default: the lint on the
+    // impl (`clippy::missing_trait_methods`) refuses a method left out.
+    assert_eq!(any.memory_used_mib(name), memory);
 }
 
 #[test]
@@ -1545,4 +1569,156 @@ fn a_listing_of_a_snapshot_name_never_ends_a_try_under_way_or_a_job() {
     drop(go_a);
     assert!(launcher.wait_classes(Duration::from_secs(10)));
     end_all(helper, &launcher, &[job]);
+}
+
+/// The pool of two-vCPU jobs on `helper`'s microVMs as one start of the daemon makes it: the launcher keeps the jails
+/// of the machines on record in `records`, as the daemon's own start does.
+async fn daemon_start(
+    github: &FakeGitHub,
+    helper: &FakeHelper,
+    records: &std::path::Path,
+) -> Arc<Pool<RegistrationAccess, FirecrackerLauncher>> {
+    let recorder = Recorder::open(records.to_path_buf(), 7).expect("recorder");
+    let kept: Vec<_> = recorder
+        .machines()
+        .expect("records")
+        .machines
+        .into_iter()
+        .map(|record| {
+            let place = Place {
+                slot: record.slot,
+                root: record.root,
+            };
+            (record.name, place)
+        })
+        .collect();
+    let made = helper.clone();
+    let launcher = tokio::task::spawn_blocking(move || {
+        let launcher = FirecrackerLauncher::with_kept(
+            Box::new(made),
+            POOL,
+            &config(),
+            &[(2, 8192)],
+            waits(),
+            &kept,
+        )
+        .expect("launcher");
+        assert!(launcher.wait_classes(Duration::from_secs(10)));
+        launcher
+    })
+    .await
+    .expect("join");
+    let mut value = pool_json();
+    value["url"] = json!("https://github.com/acme");
+    value["runnerGroupId"] = json!(3);
+    value["firecracker"]["subnet"] = json!("10.217.0.0/24");
+    value["classes"] = json!([{ "labels": [LABEL], "cpu": 2, "memory": "8GiB", "max": 3 }]);
+    let config: PoolConfig = serde_json::from_value(value).expect("a pool");
+    let http = Http::new().expect("http");
+    let access = RegistrationAccess::new(
+        http.clone(),
+        github.api_url(),
+        "https://github.com/acme",
+        Secret::new(TOKEN),
+    )
+    .expect("access");
+    let client = Arc::new(ScaleSetClient::new(http, Arc::new(access), &config.binding));
+    Pool::new(
+        config,
+        client,
+        Arc::new(launcher),
+        SignInBoard::new(),
+        recorder,
+        "arca-node-test",
+    )
+}
+
+/// Waits for `check`, fifteen seconds at most.
+async fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(15);
+    while !check() {
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_keeps_the_jails_on_record_in_their_slots() {
+    let dir = scratch();
+    let github = FakeGitHub::start(TOKEN).await.expect("fake GitHub");
+    let helper = FakeHelper::with_github(&dir.join("fc"), github.clone());
+    let records = dir.join("records");
+    let job = |name: &str, seconds| JobSpec {
+        name: name.to_string(),
+        repo: "app".to_string(),
+        labels: vec![LABEL.to_string()],
+        seconds,
+        ..JobSpec::default()
+    };
+    let on_record = || {
+        Recorder::open(records.clone(), 7)
+            .expect("recorder")
+            .machines()
+            .expect("records")
+            .machines
+    };
+
+    // A first daemon, on a runtime of its own so it can be ended as a killed one.
+    let first = tokio::runtime::Runtime::new().expect("runtime");
+    {
+        let (github, helper, records) = (github.clone(), helper.clone(), records.clone());
+        first.spawn(async move {
+            let pool = daemon_start(&github, &helper, &records).await;
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            pool.run(stopped).await;
+        });
+    }
+    wait_for("the session", || github.session_open(LABEL)).await;
+    github.queue_job(job("one", 3.0));
+    github.queue_job(job("two", 3.0));
+    wait_for("both jobs on record", || {
+        on_record()
+            .iter()
+            .filter(|record| record.job.is_some())
+            .count()
+            == 2
+    })
+    .await;
+    first.shutdown_background();
+    let before: Vec<(String, u32)> = on_record()
+        .into_iter()
+        .map(|record| (record.name, record.slot))
+        .collect();
+    assert_ne!(before[0].1, before[1].1);
+    let seen = helper.commands().len();
+
+    let pool = daemon_start(&github, &helper, &records).await;
+    let jails = helper.jail_slots();
+    for (name, slot) in &before {
+        assert_eq!(jails.get(name), Some(slot), "{name} goes on in its slot");
+    }
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(Arc::clone(&pool).run(stopped));
+    github.queue_job(job("three", 0.2));
+    wait_for("all three jobs", || github.finished().len() == 3).await;
+    let finished = github.finished();
+    assert!(
+        finished.iter().all(|job| job.result == "succeeded"),
+        "{finished:?}"
+    );
+    let third = helper.commands()[seen..]
+        .iter()
+        .find_map(|command| match command {
+            Command::JailRestore { slot, .. } => Some(*slot),
+            _ => None,
+        })
+        .expect("a machine for the third job");
+    assert!(
+        before.iter().all(|(_, slot)| *slot != third),
+        "slot {third} is a kept job's: {before:?}"
+    );
+    wait_for("every jail gone", || helper.jails().is_empty()).await;
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
+    let _ = std::fs::remove_dir_all(dir);
 }
