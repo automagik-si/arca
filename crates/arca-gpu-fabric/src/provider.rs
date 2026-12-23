@@ -27,6 +27,10 @@ use std::{
 };
 use tokio::{sync::Mutex, time::Instant};
 
+/// Verda can take many seconds to name a new machine. Without that answer, the machine may
+/// run while the slot stays blocked, so a create waits longer than any other request.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The transport rules of every client: no redirects, no environment proxy.
 pub(crate) fn http_client(connect: Duration) -> ClientBuilder {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -457,7 +461,10 @@ impl Control {
         body: Value,
         admit: Admit<'_>,
     ) -> Result<(reqwest::Result<Response>, Access)> {
-        let call = self.authorize(method, path, Some(body)).await?;
+        let mut call = self.authorize(method, path, Some(body)).await?;
+        if call.request.method() == Method::POST {
+            *call.request.timeout_mut() = Some(CREATE_TIMEOUT);
+        }
         if !admit() {
             return Err("provider start no longer wanted");
         }

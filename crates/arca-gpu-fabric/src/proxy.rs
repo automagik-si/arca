@@ -14,10 +14,11 @@ use axum::{
 };
 use futures_util::stream;
 use serde_json::{Map, Value, json};
-use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, pin::pin, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
+    time::Instant,
 };
 
 const STATUS: &str = "/_arca/fabric/status";
@@ -37,10 +38,14 @@ fn refuse(status: StatusCode, reason: &str) -> Response {
 fn cold_start(retry_after_s: u64) -> Response {
     let minutes = retry_after_s.div_ceil(60).max(1);
     let reason = format!("starting, try again in {minutes} minutes");
-    let mut response = refuse(StatusCode::SERVICE_UNAVAILABLE, &reason);
+    unavailable(&reason, retry_after_s.max(1))
+}
+
+fn unavailable(reason: &str, retry_after_s: u64) -> Response {
+    let mut response = refuse(StatusCode::SERVICE_UNAVAILABLE, reason);
     response
         .headers_mut()
-        .insert(header::RETRY_AFTER, retry_after_s.max(1).into());
+        .insert(header::RETRY_AFTER, retry_after_s.into());
     response
 }
 
@@ -373,17 +378,28 @@ async fn gateway(
             return cold_start(seconds);
         }
         if lease.floor() {
-            match tokio::time::timeout(
-                Duration::from_millis(policy.wake_queue_ms),
-                f.slots.clone().acquire_owned(),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => lease.permit = Some(permit),
-                _ if lease.burst_eligible => {
-                    f.press_for_profile(profile, requested.as_deref(), heavy, &excluded)
+            let limit = policy.tier0_queue_timeout_s.map(Duration::from_secs);
+            let wake_wait = Duration::from_millis(policy.wake_queue_ms);
+            let first_wait = limit.map_or(wake_wait, |limit| wake_wait.min(limit));
+            let queued = Instant::now();
+            // Both waits share one place in the queue.
+            let mut slot = pin!(f.slots.clone().acquire_owned());
+            let mut permit = tokio::time::timeout(first_wait, &mut slot).await;
+            // A request that is refused before the wake time must not start paid work.
+            if permit.is_err() && first_wait == wake_wait {
+                if lease.burst_eligible {
+                    f.press_for_profile(profile, requested.as_deref(), heavy, &excluded);
                 }
-                _ => {}
+                if let Some(limit) = limit {
+                    let rest = limit.saturating_sub(queued.elapsed());
+                    permit = tokio::time::timeout(rest, slot).await;
+                }
+            }
+            if let Ok(Ok(permit)) = permit {
+                lease.permit = Some(permit);
+                lease.activate_floor();
+            } else if let Some(seconds) = policy.tier0_queue_timeout_s {
+                return unavailable("floor busy, try again shortly", seconds.clamp(1, 30));
             }
         }
         let (mut headers, mut body) = (headers.clone(), bytes.clone());
