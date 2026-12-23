@@ -10,7 +10,7 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - **When the host stops or restarts, also into a new Arca OS version, Arca first shuts down all workspaces and imported VMs,** all at
   once and within about 85 seconds. They start again with Arca, as before. An update or a restart of Arca alone leaves them running.
 - A VM keeps the kernel it started with. After this update, put the new `vmlinux` in place and start each imported VM once more. That
-  one stop is still forced, unless you shut the VM down from inside.
+  one stop is still forced, unless you run `reboot` inside the VM first, which ends it cleanly.
 
 ## 0.162.0 (2026-12-23)
 

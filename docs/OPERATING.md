@@ -7738,9 +7738,12 @@ once, without stopping its services.
 
 The guest sees the keys only if its kernel has the keyboard drivers. The changelog says which release added them to the
 kernel that Arca builds ("An imported Linux VM is now shut down properly"). A VM keeps the kernel it started with. So one
-that still runs on an older kernel gets a forced shutdown one last time, at its next stop or restart, unless you shut it
-down from inside. From its next start with the new `vmlinux` in the image folder on, it shuts down cleanly. A workspace is
-stopped by its agent, with any kernel.
+that still runs on an older kernel gets a forced shutdown one last time, at its next stop or restart. To avoid that, run
+`reboot` inside the VM: it stops its services and Firecracker ends. Then start it with `instance_start`. From its first start
+with the new `vmlinux` in the image folder on, it shuts down cleanly. A workspace is stopped by its agent, with any kernel.
+
+`poweroff` inside a VM shuts the guest down too, but on x86 it cannot tell Firecracker, which stays until Stop kills it. For
+a guest that has halted already this does no harm.
 
 ### When the host stops or restarts
 
