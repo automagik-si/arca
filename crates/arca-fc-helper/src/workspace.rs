@@ -2,6 +2,7 @@ use super::*;
 use serde::Serialize;
 use std::fmt::Write as _;
 
+mod cold;
 mod import;
 mod local;
 mod migration;
@@ -39,6 +40,27 @@ pub enum WorkspaceCommand {
         id: String,
         peer: String,
     },
+    /// One round of a cold move from here. The last one stops with the machine given away.
+    ColdSend {
+        id: String,
+        peer: String,
+        plan: String,
+        last: bool,
+    },
+    ColdPrepare {
+        id: String,
+        peer: String,
+        plan: String,
+        bytes: u64,
+    },
+    ColdDiscard(String),
+    ColdBegin(String),
+    ColdDecide {
+        id: String,
+        peer: String,
+        word: String,
+    },
+    ColdStatus(String),
     HotPrepare {
         id: String,
         peer: String,
@@ -203,6 +225,36 @@ impl WorkspaceCommand {
                     precopy: precopy.is_empty(),
                 }
             }
+            ["cold-send", name, peer, plan, round]
+                if migration::valid_peer(peer)
+                    && migration::valid_peer(plan)
+                    && ["last", "running"].contains(round) =>
+            {
+                Self::ColdSend {
+                    id: id(name)?,
+                    peer: (*peer).into(),
+                    plan: (*plan).into(),
+                    last: *round == "last",
+                }
+            }
+            ["cold-prepare", name, peer, plan, bytes]
+                if migration::valid_peer(peer) && migration::valid_peer(plan) =>
+            {
+                Self::ColdPrepare {
+                    id: id(name)?,
+                    peer: (*peer).into(),
+                    plan: (*plan).into(),
+                    bytes: number(bytes, "disk size")?,
+                }
+            }
+            ["cold-discard", name] => Self::ColdDiscard(id(name)?),
+            ["cold-begin", name] => Self::ColdBegin(id(name)?),
+            ["cold-decide", name, peer, word] if migration::valid_peer(peer) => Self::ColdDecide {
+                id: id(name)?,
+                peer: (*peer).into(),
+                word: (*word).into(),
+            },
+            ["cold-status", name] => Self::ColdStatus(id(name)?),
             ["hot-receive", name, peer] if migration::valid_peer(peer) => Self::HotReceive {
                 id: id(name)?,
                 peer: (*peer).into(),
@@ -333,6 +385,36 @@ impl WorkspaceCommand {
                 }
                 words
             }
+            Self::ColdSend {
+                id,
+                peer,
+                plan,
+                last,
+            } => vec![
+                "cold-send".into(),
+                id.clone(),
+                peer.clone(),
+                plan.clone(),
+                if *last { "last" } else { "running" }.into(),
+            ],
+            Self::ColdPrepare {
+                id,
+                peer,
+                plan,
+                bytes,
+            } => vec![
+                "cold-prepare".into(),
+                id.clone(),
+                peer.clone(),
+                plan.clone(),
+                bytes.to_string(),
+            ],
+            Self::ColdDiscard(id) => args("cold-discard", id),
+            Self::ColdBegin(id) => args("cold-begin", id),
+            Self::ColdDecide { id, peer, word } => {
+                vec!["cold-decide".into(), id.clone(), peer.clone(), word.clone()]
+            }
+            Self::ColdStatus(id) => args("cold-status", id),
             Self::HotReceive { id, peer } => vec!["hot-receive".into(), id.clone(), peer.clone()],
             Self::HotPrepare {
                 id,
@@ -1478,6 +1560,24 @@ pub fn execute(
         WorkspaceCommand::HotSend { id, peer, precopy } => {
             migration::send(settings, cgroups, id, peer, *precopy)
         }
+        WorkspaceCommand::ColdSend {
+            id,
+            peer,
+            plan,
+            last,
+        } => cold::send(settings, cgroups, id, peer, plan, *last),
+        WorkspaceCommand::ColdPrepare {
+            id,
+            peer,
+            plan,
+            bytes,
+        } => cold::prepare(settings, cgroups, id, peer, plan, *bytes),
+        WorkspaceCommand::ColdDiscard(id) => cold::discard(settings, id),
+        WorkspaceCommand::ColdBegin(id) => cold::begin(settings, id),
+        WorkspaceCommand::ColdDecide { id, peer, word } => {
+            cold::decide(settings, cgroups, id, peer, word)
+        }
+        WorkspaceCommand::ColdStatus(id) => cold::status(settings, cgroups, id),
         WorkspaceCommand::HotReceive { id, peer } => {
             migration::receive(settings, cgroups, id, peer)
         }

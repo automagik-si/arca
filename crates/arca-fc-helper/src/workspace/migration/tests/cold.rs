@@ -1,0 +1,245 @@
+//! A cold move on this helper's durable records and files.
+use super::super::super::cold;
+use super::*;
+
+const PLAN: &str = "0505050505050505050505050505050505050505050505050505050505050505";
+
+fn end(fixture: &Fixture, word: &str) -> Result<String, String> {
+    cold::decide(&fixture.0, &fixture.0.store, ID, &peer(), word)
+}
+
+fn prepare_cold(fixture: &Fixture) -> Result<String, String> {
+    cold::prepare(&fixture.0, &fixture.0.store, ID, &peer(), PLAN, 4)
+}
+
+fn status(fixture: &Fixture) -> serde_json::Value {
+    let text = cold::status(&fixture.0, &fixture.0.store, ID).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn bootable(fixture: &Fixture) -> bool {
+    require_bootable(&DiskOwnership::lock(&fixture.0, ID).unwrap()).is_ok()
+}
+
+/// The kernel removed the group of the guest's processes.
+fn dead(fixture: &Fixture) {
+    let _ = fs::remove_dir_all(fixture.group(""));
+}
+
+/// The jail of a guest whose disk is there already.
+fn jail(fixture: &Fixture) -> PathBuf {
+    new_jail(&fixture.0, MARK, &name(ID)).unwrap().0
+}
+
+/// The source is fenced and stopped, and the target holds the verified copy under its unfinished name.
+fn trying(source: &Fixture, target: &Fixture) -> AttemptTuple {
+    source.guest();
+    source.group("populated 0\n");
+    let tuple = source.activated(target);
+    local::ensure_directory(&target.0).unwrap();
+    fs::write(cold::stage_path(&target.0, ID), "copy").unwrap();
+    let (_, mut ledger) = target.records();
+    let admitted = LedgerEntry::Admitted(tuple);
+    ledger
+        .cas(
+            &tuple.migration_id,
+            Some(&admitted),
+            LedgerEntry::Trying(tuple),
+        )
+        .unwrap();
+    tuple
+}
+
+#[test]
+fn cold_commands_round_trip() {
+    let id = || ID.to_owned();
+    let mut commands = vec![
+        WorkspaceCommand::ColdPrepare {
+            id: id(),
+            peer: peer(),
+            plan: PLAN.into(),
+            bytes: 7,
+        },
+        WorkspaceCommand::ColdDiscard(id()),
+        WorkspaceCommand::ColdBegin(id()),
+        WorkspaceCommand::ColdDecide {
+            id: id(),
+            peer: peer(),
+            word: "runs".into(),
+        },
+        WorkspaceCommand::ColdStatus(id()),
+    ];
+    for last in [true, false] {
+        commands.push(WorkspaceCommand::ColdSend {
+            id: id(),
+            peer: peer(),
+            plan: PLAN.into(),
+            last,
+        });
+    }
+    for command in commands {
+        let words = Command::Workspace(command.clone()).args();
+        assert_eq!(Command::parse(&words).unwrap(), Command::Workspace(command));
+    }
+}
+
+#[test]
+fn only_a_guest_on_trial_gets_its_disk_and_may_boot() {
+    let (source, target) = (Fixture::new(), Fixture::new());
+    prepare_cold(&target).unwrap();
+    assert!(
+        cold::begin(&target.0, ID)
+            .unwrap_err()
+            .contains("no machine is on trial")
+    );
+    let tuple = trying(&source, &target);
+    assert_eq!(status(&source)["mark"], "activated");
+    assert!(!bootable(&source));
+    // A crash may come between any two steps, so the step can run again.
+    for _ in 0..2 {
+        cold::begin(&target.0, ID).unwrap();
+        assert_eq!(
+            fs::read_to_string(disk_path(&target.0, ID)).unwrap(),
+            "copy"
+        );
+    }
+    assert!(bootable(&target) && prepare_cold(&target).is_err());
+    assert!(
+        source
+            .settle(&target)
+            .unwrap_err()
+            .contains("still checking")
+    );
+
+    let server = api(&jail(&target), &[RUNNING]);
+    end(&target, "runs").unwrap();
+    server.join().unwrap();
+    let (_, ledger) = target.records();
+    assert_eq!(
+        ledger.get(&tuple.migration_id),
+        Ok(Some(LedgerEntry::Resumed(tuple)))
+    );
+    assert!(source.settle(&target).unwrap().moved);
+    assert_eq!(status(&source)["mark"], "retired");
+    assert_eq!(status(&target)["arrival"], serde_json::Value::Null);
+    assert!(bootable(&target) && !bootable(&source));
+}
+
+#[test]
+fn a_guest_that_never_served_leaves_the_target_and_may_start_on_the_source() {
+    let (source, target) = (Fixture::new(), Fixture::new());
+    trying(&source, &target);
+    cold::begin(&target.0, ID).unwrap();
+    let server = api(&jail(&target), &[RUNNING]);
+    assert!(
+        end(&target, "never-served").is_err(),
+        "the guest still runs"
+    );
+    server.join().unwrap();
+    dead(&target);
+    end(&target, "never-served").unwrap();
+    assert!(absent(&disk_path(&target.0, ID)).unwrap());
+    assert!(!bootable(&source));
+    let settled = source.settle(&target).unwrap();
+    assert!(!settled.moved && settled.source_state == SourceState::Stopped);
+    assert!(bootable(&source) && disk_path(&source.0, ID).is_file());
+}
+
+#[test]
+fn a_guest_that_may_have_worked_starts_nowhere_until_the_owner_chose() {
+    for keep in ["keep-target", "keep-source"] {
+        let (source, target) = (Fixture::new(), Fixture::new());
+        trying(&source, &target);
+        cold::begin(&target.0, ID).unwrap();
+        jail(&target);
+        dead(&target);
+        end(&target, "undecided").unwrap();
+        assert_eq!(status(&target)["arrival"], "held");
+        for word in ["runs", "never-served", "undecided"] {
+            assert!(end(&target, word).is_err());
+        }
+        // Nothing else may start either copy, take the ID or remove a disk.
+        assert!(!bootable(&source) && !bootable(&target));
+        assert!(prepare_cold(&target).is_err() && cold::discard(&target.0, ID).is_err());
+        let owner = DiskOwnership::lock(&target.0, ID).unwrap();
+        assert!(remove_local(&owner, || panic!("removed the disk")).is_err());
+        drop(owner);
+        assert!(
+            source
+                .settle(&target)
+                .unwrap_err()
+                .contains("chooses which disk")
+        );
+        assert!(disk_path(&source.0, ID).is_file() && disk_path(&target.0, ID).is_file());
+
+        end(&target, keep).unwrap();
+        // Without the fence there is no disk here either.
+        assert_eq!(
+            bootable(&target) && disk_path(&target.0, ID).is_file(),
+            keep == "keep-target"
+        );
+        assert!(!bootable(&source));
+        if keep == "keep-source" {
+            assert!(!source.settle(&target).unwrap().moved && bootable(&source));
+            assert!(absent(&disk_path(&target.0, ID)).unwrap());
+        }
+    }
+}
+
+#[test]
+fn a_machine_may_come_back_to_the_host_that_gave_it_away() {
+    let (away, home) = (Fixture::new(), Fixture::new());
+    let old = away.activated(&home);
+    local::ensure_directory(&home.0).unwrap();
+    fs::write(disk_path(&home.0, ID), "old").unwrap();
+    dead(&home);
+    // A mark that is not settled still fences the old copy.
+    home.mark()
+        .cas(None, Some(SourceMark::Activated(old)))
+        .unwrap();
+    let (_, mut ledger) = home.records();
+    ledger
+        .clear_dest_fence(&workspace(), DestFence::from(&old))
+        .unwrap();
+    assert!(prepare_cold(&home).unwrap_err().contains("fenced"));
+    home.mark()
+        .cas(
+            Some(&SourceMark::Activated(old)),
+            Some(SourceMark::Retired(old)),
+        )
+        .unwrap();
+    prepare_cold(&home).unwrap();
+    assert!(prepare(&home.0, &home.0.store, ID, &peer(), &network(), None).is_err());
+
+    // An attempt that ends before the hand over leaves the old copy as it was.
+    let tuple = AttemptTuple {
+        migration_id: MigrationId([8; 16]),
+        ..old
+    };
+    let (keys, _) = home.records();
+    fs::write(cold::stage_path(&home.0, ID), "part").unwrap();
+    admit(&mut ledger, &keys, &SystemClock, tuple).unwrap();
+    prepare_cold(&home).unwrap();
+    assert_eq!(fs::read_to_string(disk_path(&home.0, ID)).unwrap(), "old");
+
+    let tuple = AttemptTuple {
+        migration_id: MigrationId([9; 16]),
+        ..old
+    };
+    admit(&mut ledger, &keys, &SystemClock, tuple).unwrap();
+    let admitted = LedgerEntry::Admitted(tuple);
+    ledger
+        .cas(
+            &tuple.migration_id,
+            Some(&admitted),
+            LedgerEntry::Trying(tuple),
+        )
+        .unwrap();
+    // The old move's end must not delete the disk that is now the newest one.
+    assert!(finish(&home.0, &home.0.store, ID, Path::new("/sys/block")).is_err());
+    fs::write(cold::stage_path(&home.0, ID), "new").unwrap();
+    cold::begin(&home.0, ID).unwrap();
+    assert_eq!(fs::read_to_string(disk_path(&home.0, ID)).unwrap(), "new");
+    assert_eq!(status(&home)["mark"], serde_json::Value::Null);
+    assert!(bootable(&home));
+}

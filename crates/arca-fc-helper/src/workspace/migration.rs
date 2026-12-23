@@ -2,7 +2,7 @@
 //!
 //! The unprivileged process that connects both hosts only relays bytes. What
 //! decides who owns the guest is signed by one helper and checked by the other.
-use super::records::{Keys, Ledger, MarkFile, arrival_owns_disk};
+use super::records::{Keys, Ledger, MarkFile, arrival, arrival_owns_disk};
 use super::*;
 use arca_fc_migrate::{
     handover::{self, Arrival, Guest, Signer},
@@ -20,13 +20,15 @@ use rustix::fs::{Mode, OFlags};
 use std::fs::File;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-type Pipes = FramedStream<tokio::io::Join<tokio::io::Stdin, tokio::io::Stdout>>;
+pub(super) type Pipes = FramedStream<tokio::io::Join<tokio::io::Stdin, tokio::io::Stdout>>;
 
-fn pipes() -> Pipes {
+pub(super) fn pipes() -> Pipes {
     FramedStream::new(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()))
 }
 
-fn run<T>(work: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+pub(super) fn run<T>(
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -83,7 +85,7 @@ fn new_file(path: &Path) -> Result<File, String> {
 
 // The authorization stages through <id>.tmp like the records of this ID. Only
 // the ownership guard or its successor Transfer may reap that file.
-fn write_authorization(path: &Path, contents: &str) -> Result<(), String> {
+pub(super) fn write_authorization(path: &Path, contents: &str) -> Result<(), String> {
     remove_file(&path.with_extension("tmp"))?;
     write_durable_mark(path, contents).map_err(err)
 }
@@ -95,7 +97,7 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn remove_durably(path: &Path) -> Result<(), String> {
+pub(super) fn remove_durably(path: &Path) -> Result<(), String> {
     remove_file(path)?;
     File::open(path.parent().expect("record directory"))
         .and_then(|dir| dir.sync_all())
@@ -133,20 +135,28 @@ pub(super) fn check_transfer(marker: &Path) -> Result<(), String> {
     let path = marker.with_extension("transfer");
     if !absent(&path)? {
         let previous = read_file(&path)?;
-        previous.try_lock().map_err(|_| IN_PROGRESS)?;
+        // A program that another thread starts holds every open lock until its exec.
+        let mut tries = 20;
+        while previous.try_lock().is_err() {
+            tries -= 1;
+            if tries == 0 {
+                return Err(IN_PROGRESS.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Also reaps the lock file left by a crashed helper.
         fs::remove_file(path).map_err(err)?;
     }
     Ok(())
 }
 
-struct Transfer {
+pub(super) struct Transfer {
     marker: PathBuf,
     _lock: File,
 }
 
 impl Transfer {
-    fn begin(owner: DiskOwnership) -> Result<Self, String> {
+    pub(super) fn begin(owner: DiskOwnership) -> Result<Self, String> {
         let lock = new_file(&owner.marker.with_extension("transfer"))?;
         lock.try_lock().map_err(err)?;
         Ok(Self {
@@ -212,6 +222,8 @@ enum Next {
     Settle,
     SettleOnSource,
     Finish,
+    /// The owner chooses between two disks.
+    Choose,
 }
 
 /// Say what this host's records allow, and what to do. Changes nothing.
@@ -269,6 +281,10 @@ fn decide(
                 Next::SettleOnSource,
                 "this host owns the guest; settle the move on the source, which still waits for the answer",
             ),
+            Some(false) if matches!(arrival(&owner.marker)?, Some(Some(LedgerEntry::Held(_)))) => (
+                Next::Choose,
+                "the guest ran here, may have done work and is stopped on both hosts; its owner chooses which disk to keep",
+            ),
             Some(false) => (
                 Next::Nothing,
                 "a move to this host did not finish and the guest is not here; the source says whether to settle it, and a new move clears what is left",
@@ -306,7 +322,7 @@ fn tsc() -> Result<Tsc, String> {
     }))
 }
 
-struct SystemClock;
+pub(super) struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_unix_s(&self) -> u64 {
@@ -315,17 +331,17 @@ impl Clock for SystemClock {
 }
 
 /// The jail of one workspace. The caller holds its transfer lock.
-struct HostVm<'a> {
+pub(super) struct HostVm<'a> {
     settings: &'a Settings,
     cgroups: &'a Path,
     id: &'a str,
     api: Firecracker,
     /// The published disk belongs to an attempt that may still be undone.
-    arriving: bool,
+    pub(super) arriving: bool,
 }
 
 impl<'a> HostVm<'a> {
-    fn new(settings: &'a Settings, cgroups: &'a Path, id: &'a str) -> Self {
+    pub(super) fn new(settings: &'a Settings, cgroups: &'a Path, id: &'a str) -> Self {
         Self {
             settings,
             cgroups,
@@ -387,7 +403,13 @@ impl VmControl for HostVm<'_> {
             &name(self.id),
         );
         self.step("stopping", stopped)?;
-        if self.arriving {
+        // A cold copy that has no bootable name yet leaves an older disk of this ID as it was.
+        let staged = absent(&super::cold::stage_path(self.settings, self.id));
+        if self.arriving
+            && self
+                .step("looking for the copy of", staged.clone().map(|_| ()))
+                .map(|()| staged == Ok(true))?
+        {
             let disk = remove_durably(&disk_path(self.settings, self.id));
             self.step("removing the arrived disk of", disk)?;
         }
@@ -401,7 +423,7 @@ impl Guest for HostVm<'_> {
     }
 }
 
-fn disk_path(settings: &Settings, id: &str) -> PathBuf {
+pub(super) fn disk_path(settings: &Settings, id: &str) -> PathBuf {
     local::directory(settings).join(format!("ws-{id}.img"))
 }
 
@@ -502,7 +524,7 @@ fn tap_address(id: &str) -> Option<[u8; 6]> {
     bytes.try_into().ok()
 }
 
-fn workspace_id(id: &str) -> Result<WorkspaceId, String> {
+pub(super) fn workspace_id(id: &str) -> Result<WorkspaceId, String> {
     id.try_into().map_err(|_| "invalid workspace ID".into())
 }
 
@@ -711,7 +733,11 @@ pub(super) fn prepare(
 }
 
 /// This host's key and ledger, for one workspace whose lock the caller holds.
-fn records(marker: &Path, workspace: WorkspaceId, peer: &str) -> Result<(Keys, Ledger), String> {
+pub(super) fn records(
+    marker: &Path,
+    workspace: WorkspaceId,
+    peer: &str,
+) -> Result<(Keys, Ledger), String> {
     let keys = Keys::open(marker.parent().expect("marker directory"), peer)?;
     let mut ledger = Ledger::open(marker, workspace)?;
     // No attempt can name a key made just now, so its ledger forgot nothing.
@@ -725,7 +751,10 @@ fn records(marker: &Path, workspace: WorkspaceId, peer: &str) -> Result<(Keys, L
 
 /// Bring the ledger's clock floor up to date before it admits anything.
 /// `peer_clock` is the other host's time, already compared with this one.
-fn refresh_floor(ledger: &mut impl TargetLedger, peer_clock: Option<u64>) -> Result<(), CoreError> {
+pub(super) fn refresh_floor(
+    ledger: &mut impl TargetLedger,
+    peer_clock: Option<u64>,
+) -> Result<(), CoreError> {
     // Without a floor the ledger may have forgotten attempts, which end with
     // the longest window.
     if ledger.floor()? == 0 {
@@ -744,7 +773,7 @@ fn refresh_floor(ledger: &mut impl TargetLedger, peer_clock: Option<u64>) -> Res
 /// The caller holds the workspace's lock, so the attempt's own helper is gone
 /// and nothing can activate it any more. Never touches a disk that this host
 /// owns.
-fn clear_stale(
+pub(super) fn clear_stale(
     settings: &Settings,
     cgroups: &Path,
     id: &str,
@@ -881,6 +910,9 @@ async fn accept(
         MigrateFrame::HotStart { request } => request,
         MigrateFrame::Proof { cert, .. } => {
             return answer(settings, cgroups, id, peer, &cert, stream).await;
+        }
+        MigrateFrame::ColdStart { request } => {
+            return super::cold::accept(settings, cgroups, id, peer, &request).await;
         }
         _ => return Err("missing hot migration request".into()),
     };
@@ -1160,6 +1192,8 @@ pub(super) fn receive(
 
 #[cfg(test)]
 mod tests {
+    mod cold;
+
     use super::*;
     use arca_fc_migrate::{
         transport::TransportError,
@@ -1554,7 +1588,8 @@ mod tests {
         for host in [&source, &target] {
             require_unfenced(&DiskOwnership::lock(&host.0, ID).unwrap()).unwrap();
         }
-        assert!(source.settle(&target).unwrap_err().contains("no move"));
+        let error = source.settle(&target).unwrap_err();
+        assert!(error.contains("no move"), "{error}");
     }
 
     #[test]
@@ -1648,7 +1683,8 @@ mod tests {
         );
         let settled = source.settle(&target).unwrap();
         assert!(!settled.moved && settled.source_state == SourceState::Running);
-        assert!(source.settle(&target).unwrap_err().contains("no move"));
+        let error = source.settle(&target).unwrap_err();
+        assert!(error.contains("no move"), "{error}");
         server.join().unwrap();
     }
 

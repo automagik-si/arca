@@ -312,8 +312,9 @@ impl TargetLedger for Ledger {
     }
 }
 
+/// The move to this host that is not over: its ledger entry, or `None` inside if the entry is missing.
 /// The caller holds the workspace's lock, or only wants a refusal.
-pub(super) fn arrival_owns_disk(marker: &Path) -> Result<Option<bool>, String> {
+pub(super) fn arrival(marker: &Path) -> Result<Option<Option<LedgerEntry>>, String> {
     let sentence = |error| err(CoreError::from(error));
     let Some(fence) = load::<DestFence>(&marker.with_extension("arriving")).map_err(sentence)?
     else {
@@ -322,10 +323,17 @@ pub(super) fn arrival_owns_disk(marker: &Path) -> Result<Option<bool>, String> {
     let entry = marker
         .with_file_name("moves")
         .join(format!("{}.json", fence.migration_id));
-    Ok(Some(matches!(
-        load(&entry).map_err(sentence)?,
-        Some(LedgerEntry::Committed(_) | LedgerEntry::Uncertain(_))
-    )))
+    load(&entry).map(Some).map_err(sentence)
+}
+
+/// Whether this host may boot the disk of a move to it that is not over.
+pub(super) fn arrival_owns_disk(marker: &Path) -> Result<Option<bool>, String> {
+    Ok(arrival(marker)?.map(|entry| {
+        matches!(
+            entry,
+            Some(LedgerEntry::Committed(_) | LedgerEntry::Uncertain(_) | LedgerEntry::Trying(_))
+        )
+    }))
 }
 
 /// This host's key, and the key it trusts for one paired host.
