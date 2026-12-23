@@ -723,6 +723,70 @@ async fn only_a_request_that_reaches_the_floor_keeps_the_rental() {
 }
 
 #[tokio::test]
+async fn only_a_request_that_reaches_the_floor_ends_the_drain_of_an_unready_rental() {
+    for case in ["none", "refused", "disconnected", "served"] {
+        let policy = json!({"dailyBudgetUsd":50,"bootGraceS":4,"idleStopS":10,"drainGraceS":5,
+            "tier0Slots":1,"wakeConcurrency":3,"wakeQueueMs":5000,"tier0QueueTimeoutS":1});
+        let b = bench(policy, shared()).await;
+        // The machine boots, but never lists its models.
+        b.burst.list(&[]);
+        send_plain(&b.f, &b.gateways[0], SPEECH, &speech()).await;
+        until(&b.f, "unready", 10).await;
+        assert_eq!(b.f.status()["tier1"]["billable"], true, "{case}");
+        elapsed(12).await;
+        step(&b.f, true).await;
+        assert_eq!(state(&b.f), "draining", "{case}");
+        let mut held = hold(&b.f);
+        let activity = b.f.lock().rentals[0].activity;
+        elapsed(4).await;
+        if case != "none" {
+            let request = b.f.upstream.post(format!("{}{CHAT}", b.gateways[0]));
+            let request = tokio::spawn(reply(request.json(&text(LARGE))));
+            floor_streams(&b.f, 2).await;
+            // The request waits, and the drain goes on.
+            assert_eq!(state(&b.f), "draining", "{case}");
+            match case {
+                "refused" => {
+                    elapsed(1).await;
+                    assert_floor_busy(&request.await.unwrap());
+                }
+                "disconnected" => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    request.abort();
+                }
+                _ => {
+                    held.permit = None;
+                    assert_eq!(request.await.unwrap(), served("floor"));
+                }
+            }
+        }
+        floor_streams(&b.f, 1).await;
+        let reached = case == "served";
+        assert_eq!(b.floor.take().len(), usize::from(reached), "{case}");
+        let kept = b.f.lock().rentals[0].activity == activity;
+        assert_eq!(kept, !reached, "{case}");
+        // The drain that started before the request is due now.
+        elapsed(2).await;
+        for _ in 0..2 {
+            step(&b.f, true).await;
+        }
+        let expected = if reached { "unready" } else { "stopped" };
+        assert_eq!(state(&b.f), expected, "{case}");
+        assert_eq!(b.f.status()["tier1"]["billable"], reached, "{case}");
+        assert_eq!(b.f.lock().rentals[0].floor_streams, 0, "{case}");
+        {
+            let api = b.api.lock().unwrap();
+            let sent = (api.posts.len(), api.puts.len());
+            assert_eq!(sent, (1, usize::from(!reached)), "{case}");
+            api.assert_safe();
+        }
+        drop(held);
+        floor_streams(&b.f, 0).await;
+        assert_eq!(b.f.slots.available_permits(), 1, "{case}");
+    }
+}
+
+#[tokio::test]
 async fn a_request_that_the_rental_failed_also_waits_for_a_floor_slot() {
     let policy = json!({"dailyBudgetUsd":50,"tier0Slots":1,"tier0QueueTimeoutS":1});
     let b = bench(policy, json!({})).await;

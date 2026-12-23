@@ -545,7 +545,16 @@ impl Lease {
     /// The request has its floor slot. Only now does it count as activity on a rental.
     pub fn activate_floor(&mut self) {
         if let Some(idx) = self.pending_warms.take() {
-            self.fabric.lock().rentals[idx].warm();
+            let mut s = self.fabric.lock();
+            let blocked = s.blocked(idx);
+            let r = &mut s.rentals[idx];
+            r.warm();
+            // Admission left the drain of an unready rental alone.
+            if matches!(r.phase, Phase::Draining(_)) && r.trusted && !r.wake_from_sleep && !blocked
+            {
+                r.phase = r.before_drain;
+            }
+            drop(s);
             self.warms = Some(idx);
         }
     }
@@ -1022,10 +1031,17 @@ impl Fabric {
                 || rewrite.is_some()
                 || !fits
                 || self.floor_busy(s)
-                || matches!(
-                    s.rentals[idx].phase,
-                    Phase::Draining(_) | Phase::Sleeping | Phase::SoftSleeping
-                ))
+                || match s.rentals[idx].phase {
+                    Phase::Sleeping | Phase::SoftSleeping => true,
+                    // An unready rental cannot serve this request, and a bounded floor
+                    // queue may refuse it. Its drain ends only once the floor serves it.
+                    Phase::Draining(_) => {
+                        self.cfg.policy.tier0_queue_timeout_s.is_none()
+                            || s.rentals[idx].before_drain == Phase::Ready
+                            || s.rentals[idx].wake_from_sleep
+                    }
+                    _ => false,
+                })
         {
             self.wake(s, idx, model);
         }

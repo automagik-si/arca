@@ -2372,7 +2372,7 @@ async fn create_for(f: &Fabric, api: &Api, seconds: &[u64], check: impl Fn(u64))
 
 #[tokio::test]
 async fn a_create_may_take_a_minute_to_answer() {
-    for (delay, seconds) in [(6, [5, 2]), (90, [50, 11])] {
+    for (delay, seconds) in [(6, [5, 2]), (20, [15, 6]), (90, [50, 11])] {
         let dir = Scratch::new();
         let (url, api) = verda(vec![]).await;
         api.lock().unwrap().create = Create::Slow(delay);
