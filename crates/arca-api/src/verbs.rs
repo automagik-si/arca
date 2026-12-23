@@ -3694,6 +3694,14 @@ fn instance_move_plan_params() -> Value {
                 "type": "integer"
             }),
         ),
+        (
+            "lowerLimits",
+            false,
+            json!({
+                "description": "Imported virtual machines only: where the tenants' limits do not fit the target together, give new tenants there lower ones, at least what their moved machines need. The card names each. Absent: false, and such a batch is not planned.",
+                "type": "boolean"
+            }),
+        ),
     ])
 }
 
@@ -3778,7 +3786,7 @@ fn instance_move_status_result() -> Value {
         (
             "result",
             true,
-            nullable_enum(&["moved", "rolled_back", "failed", "finished"]),
+            nullable_enum(&["moved", "rolled_back", "failed", "held", "finished"]),
         ),
         ("roundsDone", true, at_least(0)),
         ("roundsTotal", true, at_least(0)),
@@ -3808,6 +3816,22 @@ fn instance_move_status_result() -> Value {
             ])),
         ),
         ("finalRoundBytes", true, nullable(int())),
+        // The rest is told of imported virtual machines only.
+        (
+            "stop",
+            false,
+            nullable_enum(&["guest_powered_off", "power_cut", "was_stopped"]),
+        ),
+        ("oldAddress", false, nullable(string())),
+        ("newAddress", false, nullable(string())),
+        (
+            "choices",
+            false,
+            array(result(vec![
+                ("keep", true, one_of(&["source", "target"])),
+                ("loses", true, string()),
+            ])),
+        ),
     ]);
     let one = result(vec![
         ("move", true, string()),
@@ -3860,6 +3884,28 @@ pub fn summary_move_status(v: &Value) -> String {
 fn instance_move_finish_params() -> Value {
     with_confirm(params(vec![
         ("move", true, move_id_schema()),
+        (
+            "keep",
+            false,
+            json!({
+                "description": "Imported virtual machines only: the owner's choice for a machine whose move is held, because it may have run on the target and failed its check there. target starts it there again, source gives it back and starts it here; what the other copy wrote is lost. Nothing else is finished.",
+                "enum": ["source", "target"],
+                "type": "string"
+            }),
+        ),
+        (
+            "instances",
+            false,
+            json!({
+                "description": "With keep: the held machines that the choice is for. Absent: every held one of the move.",
+                "items": params(vec![
+                    ("project", true, move_project_schema()),
+                    ("name", true, instance_name_schema()),
+                ]),
+                "maxItems": 50,
+                "type": "array"
+            }),
+        ),
         ("approval", true, approval_schema()),
     ]))
 }
