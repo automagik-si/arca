@@ -4,10 +4,15 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.161.0 (2026-12-23)
+
 - **New command `arca git`: every Arca release now brings the Lander.** It needs no Arca node, and there is nothing more to
   install. The separate `arca-git` program stays, with the same commands.
 - **A copy of somebody's repository can follow it.** Each update is merged, tested with your own checks, and waits for your
   yes. [How it works](docs/GIT.md).
+
+- feat(git): arca git, so every release brings the Lander (#632)
+- fix(gpu-fabric): rent one recorded Verda spot machine per demand (#640)
 
 ## 0.160.0 (2026-12-23)
 
