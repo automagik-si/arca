@@ -344,3 +344,90 @@ fn a_move_never_touches_the_image_or_a_neighbour_that_was_made_from_it() {
     assert!(absent(&cold::stage_path(&source.0, ID)).unwrap());
     assert!(before == facts());
 }
+
+/// Whether a release from before the first move boots, changes or removes the disk of this machine. It knows no other
+/// record of a move, and refuses every word in the marker that is not an owner's.
+fn older_release_takes(host: &Fixture) -> bool {
+    match fs::read(host.0.jails.join("arca-workspace-disks").join(ID)) {
+        Ok(word) => [&b"rbd"[..], b"helper", b"backend"].contains(&&word[..]),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+#[test]
+fn an_older_release_keeps_off_a_disk_for_as_long_as_the_mark_is_there() {
+    for (word, moved) in [("runs", true), ("never-served", false)] {
+        let (source, target) = (Fixture::new(), Fixture::new());
+        assert!(older_release_takes(&source));
+        trying(&source, &target);
+        assert!(!older_release_takes(&source) && older_release_takes(&target));
+        cold::begin(&target.0, ID).unwrap();
+        if moved {
+            let server = api(&jail(&target), &[RUNNING]);
+            end(&target, word).unwrap();
+            server.join().unwrap();
+        } else {
+            jail(&target);
+            dead(&target);
+            end(&target, word).unwrap();
+        }
+        assert!(!older_release_takes(&source));
+        assert_eq!(source.settle(&target).unwrap().moved, moved);
+        // This release knows both, so the word is no owner's to it.
+        assert_eq!(bootable(&source), !moved);
+        assert_eq!(older_release_takes(&source), !moved);
+        let owner = DiskOwnership::lock(&source.0, ID).unwrap();
+        assert!(owner.owner().unwrap().is_none());
+        drop(owner);
+        if moved {
+            dead(&source);
+            let devices = source.0.store.join("block-devices");
+            fs::create_dir(&devices).unwrap();
+            finish(&source.0, &source.0.store, ID, &devices).unwrap();
+        }
+        // It may come back here, and nothing is left that would stop an older release then.
+        assert!(older_release_takes(&source) && status(&source).mark.is_none());
+        assert!(older_release_takes(&target) && !moved | bootable(&target));
+    }
+}
+
+#[test]
+fn a_machine_on_trial_where_it_once_lived_is_no_older_releases_loss() {
+    let (away, home) = (Fixture::new(), Fixture::new());
+    let old = away.activated(&home);
+    let (_, mut ledger) = home.records();
+    let retired = SourceMark::Retired(old);
+    home.mark().cas(None, Some(retired)).unwrap();
+    assert!(!older_release_takes(&home));
+    let admitted = LedgerEntry::Admitted(old);
+    ledger
+        .cas(&old.migration_id, Some(&admitted), LedgerEntry::Trying(old))
+        .unwrap();
+    fs::write(cold::stage_path(&home.0, ID), "new").unwrap();
+    cold::begin(&home.0, ID).unwrap();
+    // The other host is fenced, so this copy may boot here under any release.
+    assert!(older_release_takes(&home) && bootable(&home));
+}
+
+#[test]
+fn the_mark_is_never_there_without_the_word_for_older_releases() {
+    let (source, target) = (Fixture::new(), Fixture::new());
+    let tuple = source.activated(&target);
+    let mark = SourceMark::Activated(tuple);
+    let marker = source.marker();
+    source.mark().cas(Some(&mark), None).unwrap();
+    // A word that cannot be written stops the handover before the mark.
+    fs::write(&marker, "backend").unwrap();
+    assert!(source.mark().cas(None, Some(mark)).is_err());
+    assert!(absent(&marker.with_extension("moved")).unwrap());
+    assert_eq!(fs::read(&marker).unwrap(), b"backend");
+    fs::remove_file(&marker).unwrap();
+
+    // A helper that was cut between the two leaves the word alone, and the next step of this machine takes it away.
+    fs::write(&marker, "moved").unwrap();
+    assert_eq!(status(&source).mark, None);
+    assert!(older_release_takes(&source));
+    source.mark().cas(None, Some(mark)).unwrap();
+    assert_eq!(status(&source).mark, Some(Mark::Activated));
+    assert!(!older_release_takes(&source));
+}

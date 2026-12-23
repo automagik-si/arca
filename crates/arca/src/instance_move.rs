@@ -88,6 +88,7 @@ use crate::action_proposal::ActionKind;
 use crate::config::{LinkedCeph, NodeConfig, host_name_ok};
 use crate::handlers::Clock;
 use crate::handlers::cold_move::source::{self, Source};
+use crate::handlers::cold_move::target as arrivals;
 use crate::kernel::Kernel;
 use crate::move_preflight::{
     MovePreflightHandler, human, instance_ok, project_ok, seg, vm_config_bytes,
@@ -1448,6 +1449,8 @@ pub struct Moves {
     guest_probe: GuestProbe,
     /// Moves the imported virtual machines of a node without Incus.
     pub(crate) link: std::sync::OnceLock<Arc<Source>>,
+    /// Takes the machines that such a node moves here.
+    pub(crate) arrivals: std::sync::OnceLock<Arc<arrivals::Target>>,
 }
 
 /// Whether the guest behind an address answers (see [`guest_answers`]).
@@ -1514,6 +1517,7 @@ impl Moves {
             ceph: Arc::new(ProcessRunner),
             guest_probe: Arc::new(guest_answers),
             link: std::sync::OnceLock::new(),
+            arrivals: std::sync::OnceLock::new(),
         }
     }
 
@@ -5127,7 +5131,7 @@ impl ToolHandler for MoveStatusHandler {
         if let Some(id) = id
             && moves.is_empty()
         {
-            return Err(refused("NoSuchMove", format!("no move {id} on this node")));
+            return Err(arrivals::no_such_move(&self.moves.cfg.state_dir, id));
         }
         Ok(json!({ "moves": moves }))
     }
@@ -5166,10 +5170,12 @@ impl ToolHandler for MoveFinishHandler {
             .map_err(CallError::Invalid)?;
         let id = args["move"].as_str().unwrap_or_default().to_string();
         let records = fold(&self.moves.journal.lines());
-        let record = records
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| refused("NoSuchMove", format!("no move {id} on this node")))?;
+        let Some(record) = records.get(&id).cloned() else {
+            return match self.moves.arrivals.get() {
+                Some(target) => target.end(&id, args, &grant),
+                None => Err(refused("NoSuchMove", format!("no move {id} on this node"))),
+            };
+        };
         if let (Some(source), true) = (link, record.link) {
             return source.finish(&self.moves, &record, args, &grant);
         }

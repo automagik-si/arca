@@ -5,6 +5,10 @@
 //! host's signing key, the keys of paired hosts, the target's ledger and its
 //! clock floor. A file is replaced whole or not at all, and content that this
 //! version does not know is never read as "nothing there".
+//!
+//! Releases before the first move know none of these files. While `<id>.moved`
+//! is there, the ownership marker `<id>` therefore holds a word that they do not
+//! know, and they refuse to boot, change or remove such a disk.
 use super::migration::{absent, err, read_file};
 use arca_fc_migrate::v2_core::*;
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
@@ -81,6 +85,40 @@ fn erase(path: &Path) -> Result<(), StoreError> {
     sync_directory(path).map_err(|_| StoreError::Indeterminate)
 }
 
+/// The word in the ownership marker of a disk that a move has fenced on its source.
+pub(super) const MOVED: &[u8] = b"moved";
+
+fn has_word(marker: &Path) -> bool {
+    fs::read(marker).is_ok_and(|word| word == MOVED)
+}
+
+/// Keep older releases from the disk. Only a disk without a block-device owner moves, so no owner's word is lost.
+fn bar(marker: &Path) -> Result<(), StoreError> {
+    if has_word(marker) {
+        return Ok(());
+    }
+    match absent(marker) {
+        Ok(true) => publish(marker, MOVED),
+        _ => Err(StoreError::Conflict),
+    }
+}
+
+fn lift(marker: &Path) -> Result<(), StoreError> {
+    if has_word(marker) {
+        erase(marker)
+    } else {
+        Ok(())
+    }
+}
+
+/// A helper that was cut just before it wrote the mark leaves the word without it. The caller holds the disk's lock.
+pub(super) fn lift_stale(marker: &Path) -> Result<(), String> {
+    if absent(&marker.with_extension("moved"))? {
+        lift(marker).map_err(|error| err(CoreError::from(error)))?;
+    }
+    Ok(())
+}
+
 /// After a write of unknown durability this process trusts nothing it reads.
 /// The next one syncs the directory first, so it reads what is durable.
 #[derive(Default)]
@@ -133,9 +171,14 @@ impl SourceStore for MarkFile {
         if self.load()?.as_ref() != expected {
             return Err(StoreError::Conflict);
         }
+        let marker = self.path.with_extension("");
         self.doubt.note(match next {
-            Some(mark) => publish(&self.path, &json(&mark)),
-            None => erase(&self.path),
+            // The word comes first and goes first. So where the mark is written, no older release boots the disk, and
+            // where it is erased, the disk may boot here already.
+            Some(mark) => bar(&marker)
+                .map_err(|_| StoreError::Unavailable)
+                .and_then(|()| publish(&self.path, &json(&mark))),
+            None => lift(&marker).and_then(|()| erase(&self.path)),
         })
     }
 }

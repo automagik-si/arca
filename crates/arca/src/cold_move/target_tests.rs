@@ -715,3 +715,69 @@ fn a_machine_that_never_started_here_goes_back_when_its_record_is_lost() {
     reason("no record");
     assert_eq!((bench.here().boots, bench.here().outcome), (1, None));
 }
+
+/// The first machine was given back, its source could not tell this node to forget it, and a new batch takes it.
+fn given_back_and_taken_again() -> (Bench, Value) {
+    let mut bench = Bench::new(1);
+    bench.world.change(1, &bench.ids[0], |copy| {
+        copy.guest = Some(Guest {
+            starts: false,
+            ..GOOD
+        });
+    });
+    bench.arrive(GOOD.answers, true);
+    assert_eq!(bench.trial().0, "given-back");
+    let first = bench.plan["digest"].clone();
+    bench
+        .world
+        .change(0, &bench.ids[0], |copy| copy.mark = None);
+    bench.world.change(1, &bench.ids[0], |copy| {
+        (copy.guest, copy.outcome) = (Some(GOOD), None);
+    });
+    let host = Side {
+        world: bench.world.clone(),
+        side: 1,
+    };
+    host.sleep(Duration::from_secs(1));
+    bench.plan_again();
+    (bench, first)
+}
+
+#[test]
+fn a_drop_that_comes_late_leaves_the_next_move_of_the_machine_alone() {
+    for arrived in [false, true] {
+        let (bench, first) = given_back_and_taken_again();
+        if arrived {
+            bench.arrive(GOOD.answers, true);
+            assert_eq!(bench.trial().0, "runs");
+        } else {
+            bench.target.answer(PEER, &bench.open_request()).unwrap();
+        }
+        let entries = bench.kernel.lock().unwrap().entries().to_vec();
+        assert_eq!(entries.len(), 2);
+        bench.ask("drop", json!({"digest": first})).unwrap();
+        assert_eq!(bench.kernel.lock().unwrap().entries(), entries);
+        let here = bench.here();
+        assert_eq!(
+            (here.admitted, here.up_since.is_some()),
+            (!arrived, arrived)
+        );
+        if !arrived {
+            // The machine is still expected, and this move is dropped like any other.
+            bench
+                .ask(
+                    "stopping",
+                    json!({"answers": GOOD.answers, "running": true}),
+                )
+                .unwrap();
+            bench.ask("drop", json!({})).unwrap();
+            // The tenant was there when the second move was planned, so it is not that move's to remove.
+            let left = bench.kernel.lock().unwrap().entries().to_vec();
+            let tenant = arca_kernel::ownership::tenant_entry(TENANT);
+            assert_eq!(
+                left.iter().map(|one| &one.id.0).collect::<Vec<_>>(),
+                [&tenant]
+            );
+        }
+    }
+}

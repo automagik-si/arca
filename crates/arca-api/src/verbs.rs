@@ -3899,7 +3899,7 @@ fn instance_move_finish_params() -> Value {
             "keep",
             false,
             json!({
-                "description": "Imported virtual machines only: the owner's choice for a machine whose move is held, because it may have run on the target and failed its check there. target starts it there again, source gives it back and starts it here; what the other copy wrote is lost. Nothing else is finished.",
+                "description": "Imported virtual machines only: the owner's choice for a machine whose move is held, because it may have run on the target and failed its check there. target starts it there again, source gives it back and starts it here; what the other copy wrote is lost. Nothing else is finished. On the node that a machine was to go to, source ends a move whose source node is gone for good, for machines that were not handed over yet.",
                 "enum": ["source", "target"],
                 "type": "string"
             }),
