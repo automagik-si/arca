@@ -110,12 +110,16 @@ const TOKEN_SECRET_LEN: usize = 43;
 /// The name of the `approval` argument, which may be passed only in the arguments file.
 const APPROVAL_KEY: &str = "approval";
 
-fn timeout_for_verb(verb: &str) -> Duration {
-    match verb {
+/// The calls that may take as long as a step of the node, here and on a linked node.
+pub(crate) fn runs_long(verb: &str) -> bool {
+    matches!(
+        verb,
         "instance_start"
-        // A guest that does not shut down is only killed after more than a minute.
+        // A guest that does not shut down is only killed after more than a minute. A removal stops it first.
         | "instance_stop"
         | "instance_restart"
+        | "service_remove"
+        | "tenant_remove"
         | "service_create"
         | "service_update"
         | "service_reconfigure"
@@ -124,8 +128,15 @@ fn timeout_for_verb(verb: &str) -> Duration {
         | "workspace_import"
         | "instance_import"
         // It runs the approved one of these before it answers.
-        | "action_approve" => LONG_TIMEOUT,
-        _ => TIMEOUT,
+        | "action_approve"
+    )
+}
+
+fn timeout_for_verb(verb: &str) -> Duration {
+    if runs_long(verb) {
+        LONG_TIMEOUT
+    } else {
+        TIMEOUT
     }
 }
 
@@ -506,6 +517,8 @@ mod tests {
             "instance_start",
             "instance_stop",
             "instance_restart",
+            "service_remove",
+            "tenant_remove",
             "service_create",
             "service_update",
             "service_reconfigure",
