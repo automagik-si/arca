@@ -24,6 +24,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
   asks the target for its signed record. Settle any open move with the old release before you update.
 
+## 0.164.0 (2026-12-23)
+
+- fix(gpu-fabric): meter Verda spot slots from live price_per_hour plus disk (#646)
+
 ## 0.163.0 (2026-12-23)
 
 - fix(gpu-fabric): bound floor queue and add cold-start boot hint (#644)

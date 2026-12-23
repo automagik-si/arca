@@ -105,6 +105,8 @@ struct Rental {
     kind: Kind,
     slot_id: String,
     paid: bool,
+    // The configured hourly rate, and the one that charges each machine now.
+    base_compute: u64,
     compute: u64,
     storage: u64,
     meter: Meter,
@@ -130,6 +132,8 @@ struct Rental {
     phase: Phase,
     billable: bool,
     rate: f64,
+    // The rate of a Verda machine that is gone, for the receipt of its stop.
+    gone_rate: Option<f64>,
     receipt_id: String,
     watchdog_due: bool,
     // The clock of the machine, for its readiness.
@@ -170,6 +174,7 @@ impl Rental {
             kind: slot.provider,
             slot_id: slot.instance_id.clone(),
             paid: slot.paid(),
+            base_compute: slot.compute_micros()?,
             compute: slot.compute_micros()?,
             storage: slot.storage_micros()?,
             recorded_unconfirmed: meter.unconfirmed_start,
@@ -187,6 +192,7 @@ impl Rental {
             phase: Phase::Unready,
             billable: true,
             rate: slot.dph_usd,
+            gone_rate: None,
             receipt_id: slot.instance_id.clone(),
             watchdog_due: false,
             boot: Instant::now(),
@@ -1275,7 +1281,10 @@ impl Fabric {
             let off = info.off(slot.provider);
             let r = &mut s.rentals[idx];
             r.billable = unsettled || !off;
-            r.rate = info.rate;
+            // See `settle` for the rate of a Verda slot.
+            if slot.provider != Kind::Verda {
+                r.rate = info.rate;
+            }
             r.receipt_id.clone_from(&info.id);
             if off {
                 r.phase = Phase::Stopped;
@@ -1549,7 +1558,9 @@ impl Fabric {
             }
             if !info.off(slot.provider) {
                 r.receipt_id.clone_from(&info.id);
-                r.rate = info.rate;
+                if slot.provider != Kind::Verda {
+                    r.rate = info.rate;
+                }
                 if !r.billable && phase == Phase::Stopped {
                     r.boot = Instant::now();
                 }
@@ -1927,7 +1938,7 @@ impl Fabric {
         }
         let mut s = self.lock();
         let r = &mut s.rentals[idx];
-        let saved = r.rate;
+        let saved = r.gone_rate.take().unwrap_or(r.rate);
         r.billable = false;
         r.receipt_id.clone_from(&info.id);
         r.phase = Phase::Stopped;

@@ -43,7 +43,7 @@ Read `GET /_arca/fabric/status` on the loopback listener. To expose inference on
 
 ## Budget and rental lifetime
 
-Paid burst is disabled by default. Set `policy.dailyBudgetUsd` to a positive amount to allow it. The UTC week starts on Monday and defaults to seven daily budgets. Set `weeklyBudgetUsd` or `perRunBudgetUsd` for additional limits. A run covers all burst slots in the service and continues across restarts with an active lease. The ledger uses configured `dphUsd` for active compute, `storageDphUsd` for stopped disks and recorded `transfer_micros` charges. These are estimates, so configure rates for each paid slot. The gateway warns at 80%, refuses paid wakes at 100% and drains active paid rentals for destruction. A degraded journal also blocks paid wakes. Spend is counted and checked against each budget every second. The journal itemizes it as one `spend_tick` per slot every `reconcileIntervalS`, before each lifecycle receipt and at shutdown. After a crash, billing resumes from the last recorded time.
+Paid burst is disabled by default. Set `policy.dailyBudgetUsd` to a positive amount to allow it. The UTC week starts on Monday and defaults to seven daily budgets. Set `weeklyBudgetUsd` or `perRunBudgetUsd` for additional limits. A run covers all burst slots in the service and continues across restarts with an active lease. The ledger uses configured `dphUsd` for active compute, `storageDphUsd` for stopped disks and recorded `transfer_micros` charges. Vast and Verda slots also use [the rates that the provider reports](#burst-providers). These are estimates, so configure rates for each paid slot. The gateway warns at 80%, refuses paid wakes at 100% and drains active paid rentals for destruction. A degraded journal also blocks paid wakes. Spend is counted and checked against each budget every second. The journal itemizes it as one `spend_tick` per slot every `reconcileIntervalS`, before each lifecycle receipt and at shutdown. After a crash, billing resumes from the last recorded time.
 
 Both `leaseTtlS` and `stoppedDiskTtlS` default to 7200 seconds. Set either in `policy` or override it per slot. A lease can last at most 21600 seconds. Set `pinned` with a nonblank `pinReason` to retain a stopped disk and receive an alert instead of a budget-triggered deletion. Lease expiry still applies. During a forced drain, new traffic stays on the floor and existing streams have up to `drainGraceS` seconds to finish. Use `dryRun` to report these destruction decisions without issuing them.
 
@@ -189,7 +189,7 @@ Each create has the description `fabric-<instanceId>-<generation>` with a new nu
 
 Before each create, the gateway reads the instance list. It accepts only a complete answer with status 200. If the read fails, or any active machine has a description that starts with `fabric-<instanceId>-`, it creates nothing.
 
-An active machine with such a description that is not on record blocks the slot. The gateway never uses it, never deletes it, and counts it against the budget at `dphUsd`. Requests for the slot's model get a 503 or the floor. The slot works again after you delete or rename that machine. Its own machine still ends at the idle stop, the lease limit or the budget limit.
+An active machine with such a description that is not on record blocks the slot. The gateway never uses it, never deletes it, and counts it against the budget. Requests for the slot's model get a 503 or the floor. The slot works again after you delete or rename that machine. Its own machine still ends at the idle stop, the lease limit or the budget limit.
 
 If a recorded machine returns after it went missing, it also blocks the slot and counts, whatever its description says by then. The gateway deletes it by its recorded ID. It also charges the machine for the whole time that it left uncharged, even if another machine ran meanwhile. After an acknowledged deletion, that time starts at the first read without the machine.
 
@@ -198,6 +198,12 @@ The slot remembers up to four earlier machines, across restarts. Each stays on r
 Other machines with the name of the slot have no record. When the list shows fewer of them, their count falls only after reads that satisfy the same rule, and only to the most that any of these reads found.
 
 The slot also stops serving when the list cannot be read, when its machine is missing from the list, and when Verda does not report the machine as spot. It serves again after a clean read and a readiness check. If Verda limits the rate of reads, that holds for every slot at the same `apiBase`. Due deletions of recorded machines still go out.
+
+#### What a machine costs
+
+The gateway charges each active machine at the `price_per_hour` that Verda lists for it, plus the configured `storageDphUsd` for its OS volume. This rate can be below or above `dphUsd`. The gateway uses `dphUsd` alone, as an estimate that includes the disk, until the list first shows the machine and when its price is missing or invalid. A price too large to count exhausts the budget.
+
+If several machines count, the highest rate among them applies to each. While one of them is missing from the list, that rate is at least `dphUsd` and never falls. A new rate applies from the read that shows it. The journal records it as `rate_updated`, with the rate in `rate_micros`, so a restart charges the time in between at the same rate. When no machine is left, the slot returns to `dphUsd`.
 
 #### When a machine ends
 
