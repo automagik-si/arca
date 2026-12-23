@@ -11,7 +11,7 @@ use crate::{
     journal::{Journal, Recent},
     provider::{
         CreateOutcome, InspectOutcome, Inspection, NOT_SPOT, Provider, ProviderStatus,
-        RATE_LIMITED, StartOutcome,
+        RATE_LIMITED, StartOutcome, http_client,
     },
 };
 use arca_provider::compute_profile::{BackendTier, ComputeProfile, evaluate_placement};
@@ -485,6 +485,19 @@ pub(crate) struct Fabric {
     registered: Notify,
 }
 
+/// What routing needs to know about one request.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Ask<'a> {
+    pub model: Option<&'a str>,
+    // Prefers a rental, which it also wakes.
+    pub heavy: bool,
+    // The prompt does not fit the floor, which must never get it.
+    pub too_long: bool,
+    pub image: bool,
+    // The floor never answers for another model here: no chat model can speak.
+    pub audio: bool,
+}
+
 pub(crate) struct Lease {
     pub fabric: Arc<Fabric>,
     pub burst: Option<usize>,
@@ -494,6 +507,8 @@ pub(crate) struct Lease {
     pub burst_eligible: bool,
     // Seconds until a waking rental can serve this request, when the floor cannot.
     pub starting: Option<u64>,
+    // The floor model that answers instead of the requested one.
+    pub rewrite_model: Option<String>,
     profile_listener: bool,
     // The rental that this legacy floor stream keeps warm, chosen at admission.
     warms: Option<usize>,
@@ -569,23 +584,15 @@ fn valid_completion(v: &Value) -> bool {
 
 impl Fabric {
     pub fn new(cfg: Config) -> Result<Arc<Self>> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = |connect| {
-            Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .http1_only()
-                .connect_timeout(connect)
-        };
         // Limit only the connection. Streams have their own inactivity timeout.
-        let upstream = client(UPSTREAM_CONNECT_TIMEOUT)
+        let upstream = http_client(UPSTREAM_CONNECT_TIMEOUT)
             .build()
             .map_err(|_| "cannot build proxy client")?;
-        let probe = client(UPSTREAM_CONNECT_TIMEOUT)
+        let probe = http_client(UPSTREAM_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|_| "cannot build probe client")?;
-        let control = client(Duration::from_secs(5))
+        let control = http_client(Duration::from_secs(5))
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|_| "cannot build control client")?;
@@ -599,18 +606,20 @@ impl Fabric {
             .zip(hydrated.meters)
             .map(|(slot, meter)| Rental::new(slot, meter, hydrated.now, boot_grace))
             .collect::<Result<Vec<_>>>()?;
-        // The demand behind an adopted boot is unknown. Assume it was for tier1's model.
-        rentals[0].spills = cfg
-            .fallback
-            .as_ref()
-            .is_some_and(|f| f.model.is_none() || f.model == cfg.tier1.model);
+        // The demand behind an adopted boot is unknown. It spills only if the fallback
+        // serves every model of tier1.
+        rentals[0].spills = cfg.fallback.as_ref().is_some_and(|f| {
+            let wanted = cfg.tier1.declared_models();
+            f.declared_models().is_empty()
+                || (!wanted.is_empty() && wanted.iter().all(|m| f.declares(m)))
+        });
         let mut scopes = HashMap::new();
         let mut providers = Vec::new();
         for slot in burst {
             let scope = scopes
                 .entry((slot.provider, slot.api_base()?))
                 .or_insert_with(Arc::default);
-            providers.push(Provider::new(control.clone(), slot, Arc::clone(scope)));
+            providers.push(Provider::new(control.clone(), slot, Arc::clone(scope))?);
         }
         Ok(Arc::new(Self {
             cfg,
@@ -653,8 +662,8 @@ impl Fabric {
     }
 
     fn serves(&self, idx: usize, model: Option<&str>) -> bool {
-        let served = self.slot(idx).model.as_deref();
-        model.is_none() || served.is_none() || served == model
+        let served = self.slot(idx).declared_models();
+        served.is_empty() || model.is_none_or(|m| served.contains(&m))
     }
     /// The rental that demand for this model may wake. Prefer the selected one.
     fn eligible(&self, s: &State, model: Option<&str>) -> Option<usize> {
@@ -723,23 +732,70 @@ impl Fabric {
         self.lock().floor_available()
     }
 
+    fn burst_declares(&self, model: &str) -> bool {
+        let mut slots = std::iter::once(&self.cfg.tier1).chain(self.cfg.fallback.iter());
+        slots.any(|slot| slot.declares(model))
+    }
+
+    /// Whether the floor may see this request. It never gets a prompt beyond its
+    /// context, and a text-only floor never gets an image.
+    fn floor_fits(&self, ask: &Ask) -> bool {
+        !ask.too_long && self.floor_sees(ask)
+    }
+
+    fn floor_sees(&self, ask: &Ask) -> bool {
+        !(ask.image && self.cfg.tier0.text_only)
+    }
+
+    /// Whether this image names a model that only the text-only floor answers on this
+    /// listener. Waiting cannot help then, whatever the state of the floor.
+    pub fn cannot_read(&self, profile: Option<&ComputeProfile>, ask: &Ask) -> bool {
+        let Some(model) = ask.model else {
+            return false;
+        };
+        if self.floor_sees(ask) || self.burst_declares(model) {
+            return false;
+        }
+        let floor = &self.cfg.tier0;
+        // The default listener also sends the floor any name that no rental may serve.
+        let floor_answers = floor.declares(model)
+            || if profile.is_some() {
+                floor.fallback_rewrites.contains_key(model)
+            } else {
+                (0..self.providers.len()).all(|idx| !self.serves(idx, Some(model)))
+            };
+        floor_answers && !self.lock().registry.owns(model)
+    }
+
+    /// The floor model that may answer this request until a rental can.
+    fn rewrite(&self, ask: &Ask) -> Option<&String> {
+        let target = self.cfg.tier0.fallback_rewrites.get(ask.model?)?;
+        (!ask.audio && self.floor_fits(ask)).then_some(target)
+    }
+
+    /// Whether the floor can take over this request when a rental fails it.
+    pub fn covers(&self, ask: &Ask) -> bool {
+        self.rewrite(ask).is_some() && self.lock().floor_available()
+    }
+
     /// Profile listeners require a declared match for a named model. The legacy
     /// listener retains its permissive floor and selected-rental behavior.
-    pub fn route_for_profile(
+    pub fn route_request(
         self: &Arc<Self>,
         profile: Option<&ComputeProfile>,
-        model: Option<&str>,
-        heavy: bool,
+        ask: &Ask,
         excluded: &HashSet<BackendId>,
     ) -> Option<Lease> {
         let Some(profile) = profile else {
-            return self.route(model, heavy);
+            return self.route_legacy(ask, excluded);
         };
+        let Ask { model, heavy, .. } = *ask;
         let mut s = self.lock();
-        let floor = s.floor_available()
+        let allowed = s.floor_available()
             && !excluded.contains(&BackendId::Static(BackendTier::Tier0))
-            && s.allows_static(Some(profile), &self.cfg.tier0, BackendTier::Tier0)
-            && (model.is_none() || model == self.cfg.tier0.model.as_deref());
+            && s.allows_static(Some(profile), &self.cfg.tier0, BackendTier::Tier0);
+        let floor = allowed && self.owners(model).0 && self.floor_fits(ask);
+        let rewrite = self.rewrite(ask).filter(|_| allowed);
         let registered = model.and_then(|m| s.pick_registered(m, Some(profile), excluded));
         let prefer_burst = heavy || self.floor_busy(&s);
         let eligible = self.profile_rental(
@@ -752,11 +808,12 @@ impl Fabric {
         let burst = eligible.filter(|&idx| s.burst_available(idx));
         let lease = |burst, dynamic| Lease {
             fabric: self.clone(),
-            profile_listener: true,
             burst,
             dynamic,
             burst_eligible: eligible.is_some(),
             starting: None,
+            rewrite_model: None,
+            profile_listener: true,
             warms: None,
             permit: None,
         };
@@ -772,7 +829,13 @@ impl Fabric {
                 return Some(lease(None, registered));
             }
         }
-        let idx = burst?;
+        let Some(idx) = burst else {
+            let floor_model = rewrite?.clone();
+            s.floor_streams += 1;
+            let mut lease = lease(None, None);
+            lease.rewrite_model = Some(floor_model);
+            return Some(lease);
+        };
         s.rentals[idx].active_streams += 1;
         s.burst_streams += 1;
         s.rentals[idx].activity = Instant::now();
@@ -792,18 +855,16 @@ impl Fabric {
             && !s.rentals[idx].retired
             && !excluded.contains(&BackendId::Static(tier))
             && s.allows_static(Some(profile), self.slot(idx), tier)
-            && (model.is_none() || self.slot(idx).model.as_deref() == model)
+            && model.is_none_or(|m| self.slot(idx).declares(m))
     }
 
     /// Whether the floor, or otherwise a burst slot, declares this model.
     fn owners(&self, model: Option<&str>) -> (bool, bool) {
-        let floor = model.is_none() || model == self.cfg.tier0.model.as_deref();
-        let burst = !floor
-            && [Some(&self.cfg.tier1), self.cfg.fallback.as_ref()]
-                .into_iter()
-                .flatten()
-                .any(|slot| slot.model.as_deref() == model);
-        (floor, burst)
+        let Some(model) = model else {
+            return (true, false);
+        };
+        let floor = self.cfg.tier0.declares(model);
+        (floor, !floor && self.burst_declares(model))
     }
 
     fn ready_in(
@@ -895,26 +956,30 @@ impl Fabric {
 
     /// Choose a backend for a request. None means that the model has an owner,
     /// but no healthy backend can serve it.
-    pub fn route(self: &Arc<Self>, model: Option<&str>, heavy: bool) -> Option<Lease> {
+    fn route_legacy(self: &Arc<Self>, ask: &Ask, excluded: &HashSet<BackendId>) -> Option<Lease> {
+        let Ask { model, heavy, .. } = *ask;
         let mut guard = self.lock();
         let s = &mut *guard;
         let lease = |burst, dynamic, burst_eligible| Lease {
             fabric: self.clone(),
-            profile_listener: false,
             burst,
             dynamic,
             burst_eligible,
             starting: None,
+            rewrite_model: None,
+            profile_listener: false,
             warms: None,
             permit: None,
         };
         let (floor_owns, burst_owns) = self.owners(model);
-        let registered = model.and_then(|m| s.pick_registered(m, None, &HashSet::new()));
+        let fits = self.floor_fits(ask);
+        let rewrite = self.rewrite(ask);
+        let registered = model.and_then(|m| s.pick_registered(m, None, excluded));
         if !floor_owns && !burst_owns {
             if registered.is_some() {
                 return Some(lease(None, registered, false));
             }
-            if model.is_some_and(|m| s.registry.owns(m)) {
+            if rewrite.is_none() && model.is_some_and(|m| s.registry.owns(m)) {
                 return None;
             }
         }
@@ -924,6 +989,8 @@ impl Fabric {
         if let Some(idx) = eligible
             && (heavy
                 || burst_owns
+                || rewrite.is_some()
+                || !fits
                 || self.floor_busy(s)
                 || matches!(
                     s.rentals[idx].phase,
@@ -934,45 +1001,73 @@ impl Fabric {
         }
         // Requests for models without any known owner may use a ready rental, but
         // never wake one.
-        let target = eligible.or((!floor_owns && !burst_owns).then_some(s.selected));
+        let ownerless = !floor_owns && !burst_owns && rewrite.is_none();
+        let target = eligible.or(ownerless.then_some(s.selected));
         if let Some(idx) = target
             && s.burst_available(idx)
+            && !excluded.contains(&BackendId::Static(burst_tier(idx)))
         {
             s.rentals[idx].active_streams += 1;
             s.burst_streams += 1;
             s.rentals[idx].activity = Instant::now();
             return Some(lease(Some(idx), None, true));
         }
-        if registered.is_some() && (burst_owns || !s.floor_available()) {
+        if registered.is_some() && (burst_owns || !fits || !s.floor_available()) {
             return Some(lease(None, registered, burst_eligible));
         }
         if s.floor_canary.evicted() {
             return None;
         }
         // A floor that declares no model may serve any of them.
-        let floor_serves = s.floor_available() && (!burst_owns || self.cfg.tier0.model.is_none());
-        let starting = if floor_serves {
+        let floor_serves = fits
+            && (!burst_owns
+                || self.cfg.tier0.declared_models().is_empty()
+                || (rewrite.is_some() && s.floor_available()));
+        let starting = if floor_serves && s.floor_available() {
             None
         } else {
             self.ready_in(s, None, model, &HashSet::new())
         };
         // A floor that declares another model would answer with the wrong one.
-        if starting.is_none() && burst_owns && self.cfg.tier0.model.is_some() {
+        if !floor_serves && starting.is_none() {
             return None;
         }
         let mut lease = lease(None, None, burst_eligible);
         lease.starting = starting;
-        if starting.is_none() {
+        lease.rewrite_model = rewrite.cloned();
+        // A cold start reaches no backend, so it holds no stream and keeps nothing warm.
+        if lease.starting.is_none() {
             s.floor_streams += 1;
             s.legacy_floor_streams += 1;
-            // Demand for another model must not keep a paid rental awake.
-            lease.warms = Some(s.selected).filter(|&idx| self.serves(idx, model));
+            // Demand for another model must not keep a paid rental awake. A rewritten
+            // request already woke it, and the next one moves there once it is ready.
+            lease.warms = Some(s.selected)
+                .filter(|&idx| lease.rewrite_model.is_none() && self.serves(idx, model));
             if let Some(idx) = lease.warms {
                 s.rentals[idx].floor_streams += 1;
                 s.rentals[idx].activity = Instant::now();
             }
         }
         Some(lease)
+    }
+    #[cfg(test)]
+    pub fn route(self: &Arc<Self>, model: Option<&str>, heavy: bool) -> Option<Lease> {
+        self.route_for_profile(None, model, heavy, &HashSet::new())
+    }
+    #[cfg(test)]
+    pub fn route_for_profile(
+        self: &Arc<Self>,
+        profile: Option<&ComputeProfile>,
+        model: Option<&str>,
+        heavy: bool,
+        excluded: &HashSet<BackendId>,
+    ) -> Option<Lease> {
+        let ask = Ask {
+            model,
+            heavy,
+            ..Ask::default()
+        };
+        self.route_request(profile, &ask, excluded)
     }
     #[cfg(test)]
     pub fn admit(self: &Arc<Self>, heavy: bool) -> Lease {
@@ -1036,9 +1131,19 @@ impl Fabric {
         let Some(models) = self.listed_models(&slot.endpoint).await else {
             return false;
         };
-        let Some(model) = models
+        // One machine can serve several models. It is ready only when it lists them all.
+        let declared = slot.declared_models();
+        if !declared
             .iter()
-            .find(|id| slot.model.as_ref().is_none_or(|want| want == *id))
+            .all(|want| models.iter().any(|id| id == want))
+        {
+            return false;
+        }
+        // The canary is a chat request, for the first declared model.
+        let Some(model) = declared
+            .first()
+            .copied()
+            .or(models.first().map(String::as_str))
         else {
             return false;
         };
@@ -1763,9 +1868,9 @@ impl Fabric {
         if !off {
             // A lost acknowledgement also needs readback before any retry.
             let acknowledged = if reason.destroy() {
-                self.providers[idx].submit_destroy(slot, request).await
+                self.providers[idx].submit_destroy(request).await
             } else {
-                self.providers[idx].submit_stop(slot, request).await
+                self.providers[idx].submit_stop(request).await
             };
             let r = &mut self.lock().rentals[idx];
             r.stop_acked |= acknowledged && r.phase == Phase::Stopping(reason);

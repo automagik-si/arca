@@ -1,11 +1,11 @@
 use crate::{
     Config, Result,
-    scaler::{Fabric, Lease, Registration, RegistryError},
+    scaler::{Ask, Fabric, Lease, Registration, RegistryError},
 };
 use arca_provider::compute_profile::ComputeProfile;
 use axum::{
     Extension, Json, Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, Method, StatusCode, header},
     middleware::{Next, from_fn},
@@ -13,7 +13,7 @@ use axum::{
     routing::{delete, get},
 };
 use futures_util::stream;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
@@ -145,10 +145,98 @@ fn audio_model(headers: &HeaderMap, body: &[u8]) -> Option<String> {
     form_model(boundary, body)
 }
 
+// A server may accept a part that has one of these fields and no type.
+const IMAGE_KEYS: [&str; 2] = ["image_url", "input_image"];
+// The fields of a message or content part that hold more content. Every other field is data,
+// such as the arguments of a tool call, whose names mean nothing here.
+const CONTENT_KEYS: [&str; 6] = [
+    "content",
+    "output",
+    "outputs",
+    "attachments",
+    "images",
+    "source",
+];
+// A stored prompt takes content under names that the caller chose.
+const VARIABLES: &str = "variables";
+const BYTES_PER_TOKEN: usize = 4;
+
+/// Whether this message or content part, or any content inside it, is an image input. Chat
+/// completions name the part `image_url`, responses `input_image` and Anthropic messages
+/// `image`.
+fn holds_image(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().any(holds_image),
+        Value::Object(part) => {
+            image_part(part)
+                || part.iter().any(|(key, v)| match (key.as_str(), v) {
+                    (VARIABLES, Value::Object(named)) => named.values().any(holds_image),
+                    (key, v) if IMAGE_KEYS.contains(&key) => !v.is_null(),
+                    (key, v) => CONTENT_KEYS.contains(&key) && holds_image(v),
+                })
+        }
+        _ => false,
+    }
+}
+
+fn image_part(part: &Map<String, Value>) -> bool {
+    part.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "input_image" || kind.starts_with("image"))
+}
+
+/// The size of the text in this message or content part, without its images.
+fn text_bytes(v: &Value) -> usize {
+    match v {
+        Value::Array(items) => items.iter().map(text_bytes).sum(),
+        Value::Object(part) if image_part(part) => 0,
+        Value::Object(part) => part
+            .iter()
+            .map(|(key, v)| match (key.as_str(), v) {
+                (VARIABLES, Value::Object(named)) => named
+                    .iter()
+                    .map(|(name, v)| name.len() + text_bytes(v))
+                    .sum(),
+                (key, _) if IMAGE_KEYS.contains(&key) => 0,
+                (key, v) if CONTENT_KEYS.contains(&key) => key.len() + text_bytes(v),
+                (key, v) => key.len() + data_bytes(v),
+            })
+            .sum(),
+        _ => data_bytes(v),
+    }
+}
+
+/// The size of data that a prompt repeats in full, such as a tool schema or the arguments of
+/// a tool call. A number counts as one token, because it can be a token ID.
+fn data_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(text) => text.len(),
+        Value::Number(_) => BYTES_PER_TOKEN,
+        Value::Array(items) => items.iter().map(data_bytes).sum(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, v)| key.len() + data_bytes(v))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Estimate the prompt of a request in tokens. The answer that it asks for does not count.
+fn prompt_tokens(input: &Value) -> usize {
+    let content = ["messages", "input", "prompt", "system", "instructions"];
+    let content = content.iter().filter_map(|key| input.get(key));
+    let bytes = content.map(text_bytes).sum::<usize>() + input.get("tools").map_or(0, data_bytes);
+    bytes.div_ceil(BYTES_PER_TOKEN)
+}
+
 fn inference(path: &str) -> bool {
     matches!(
         path,
-        "/v1/chat/completions" | "/v1/responses" | "/v1/embeddings" | "/v1/completions"
+        "/v1/chat/completions"
+            | "/v1/responses"
+            | "/v1/messages"
+            | "/v1/embeddings"
+            | "/v1/completions"
     ) || path.strip_prefix("/v1/audio/").is_some_and(|op| {
         !op.is_empty() && op.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
     })
@@ -245,28 +333,37 @@ async fn gateway(
             .and_then(|v| v["model"].as_str())
             .map(str::to_owned)
     };
-    let completion = input
+    let too_long = input
         .as_ref()
-        .and_then(|v| {
-            v.get("max_completion_tokens")
-                .or_else(|| v.get("max_output_tokens"))
-                .or_else(|| v.get("max_tokens"))
-        })
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let heavy = parts.headers.get("x-arca-tier").is_some_and(|v| v == "1")
-        || (!audio
-            && (bytes.len().div_ceil(4) as u64).saturating_add(completion)
-                > f.cfg.policy.tier0_max_context as u64);
+        .is_some_and(|v| prompt_tokens(v) > f.cfg.policy.tier0_max_context);
+    let heavy = too_long || parts.headers.get("x-arca-tier").is_some_and(|v| v == "1");
+    let ask = Ask {
+        model: requested.as_deref(),
+        heavy,
+        too_long,
+        // Only these fields carry content. A tool schema may name an image field too.
+        image: input.as_ref().is_some_and(|v| {
+            let content = ["messages", "input", "prompt"];
+            content.iter().filter_map(|key| v.get(key)).any(holds_image)
+        }),
+        audio,
+    };
+    // Not 400 or 413: callers answer those by sending the text again without the image.
+    if f.cannot_read(profile, &ask) {
+        return refuse(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "this model cannot read images",
+        );
+    }
     let uri = parts.uri.path_and_query().expect("inference path").as_str();
     let headers = end_to_end(parts.headers);
     let policy = &f.cfg.policy;
     let mut excluded = HashSet::new();
     let mut last_failure = None;
-    // Only a pinned listener has a placement policy under which replay is safe.
+    // Replay is safe only under the placement policy of a pinned listener, or onto the
+    // floor that the operator named as the fallback for this model.
     for _ in 0..policy.max_pre_first_byte_attempts {
-        let Some(mut lease) = f.route_for_profile(profile, requested.as_deref(), heavy, &excluded)
-        else {
+        let Some(mut lease) = f.route_request(profile, &ask, &excluded) else {
             if let Some(seconds) = f.starting(profile, requested.as_deref(), &excluded) {
                 return cold_start(seconds);
             }
@@ -289,11 +386,19 @@ async fn gateway(
                 _ => {}
             }
         }
+        let (mut headers, mut body) = (headers.clone(), bytes.clone());
+        if let Some((model, input)) = lease.rewrite_model.as_ref().zip(input.as_ref()) {
+            let mut input = input.clone();
+            input["model"] = json!(model);
+            body = Bytes::from(input.to_string());
+            headers.remove(header::CONTENT_LENGTH);
+        }
+        let replays = profile.is_some() || (lease.burst.is_some() && f.covers(&ask));
         let request = f
             .upstream
             .post(format!("{}{uri}", lease.endpoint().trim_end_matches('/')))
-            .headers(headers.clone())
-            .body(bytes.clone())
+            .headers(headers)
+            .body(body)
             .send();
         let failure = match tokio::time::timeout(
             Duration::from_secs(policy.response_header_timeout_s.into()),
@@ -302,7 +407,7 @@ async fn gateway(
         .await
         {
             Ok(Ok(response))
-                if profile.is_some() && matches!(response.status().as_u16(), 529 | 503 | 502) =>
+                if replays && matches!(response.status().as_u16(), 529 | 503 | 502) =>
             {
                 response.status()
             }
@@ -315,15 +420,29 @@ async fn gateway(
             Ok(Err(_)) => StatusCode::BAD_GATEWAY,
             Err(_) => StatusCode::GATEWAY_TIMEOUT,
         };
-        if profile.is_none() {
+        if !replays {
             return failure.into_response();
         }
-        lease.record_response(true);
+        if profile.is_some() {
+            lease.record_response(true);
+        }
         excluded.insert(lease.id());
         last_failure = Some(failure);
     }
     if let Some(status) = last_failure {
         return status.into_response();
+    }
+    if too_long {
+        // Waiting does not help, but a shorter chat does. Some clients compact on the code,
+        // and others only on the lowercase words "maximum context length".
+        let message = format!(
+            "This chat exceeds the maximum context length of {} tokens; \
+             shorten or compact the conversation",
+            policy.tier0_max_context
+        );
+        let error = json!({"type":"invalid_request_error","code":"context_length_exceeded",
+            "message":message});
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
     }
     refuse(
         StatusCode::SERVICE_UNAVAILABLE,

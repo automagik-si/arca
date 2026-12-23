@@ -20,10 +20,20 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   must keep managing. Restart a guest once before its first move: only then its clock follows and its pause is short.
 - `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
   asks the target for its signed record. Settle any open move with the old release before you update.
+
+## 0.162.0 (2026-12-23)
+
+- feat(gpu-fabric): add a watchdog, model lists and a floor fallback (#638)
+
+## 0.161.0 (2026-12-23)
+
 - **New command `arca git`: every Arca release now brings the Lander.** It needs no Arca node, and there is nothing more to
   install. The separate `arca-git` program stays, with the same commands.
 - **A copy of somebody's repository can follow it.** Each update is merged, tested with your own checks, and waits for your
   yes. [How it works](docs/GIT.md).
+
+- feat(git): arca git, so every release brings the Lander (#632)
+- fix(gpu-fabric): rent one recorded Verda spot machine per demand (#640)
 
 ## 0.160.0 (2026-12-23)
 

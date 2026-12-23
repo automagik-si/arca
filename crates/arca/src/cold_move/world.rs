@@ -21,6 +21,8 @@ pub(super) struct Guest {
     pub silent_ms: u64,
     pub dies_ms: u64,
     pub starts: bool,
+    /// How long the start takes.
+    pub start_ms: u64,
 }
 
 pub(super) const GOOD: Guest = Guest {
@@ -31,6 +33,7 @@ pub(super) const GOOD: Guest = Guest {
     silent_ms: u64::MAX,
     dies_ms: u64::MAX,
     starts: true,
+    start_ms: 0,
 };
 
 #[derive(Clone, Default)]
@@ -283,6 +286,8 @@ impl Host for Side {
         let id = record.id.as_deref().unwrap();
         self.world.step(self.side, "start", id, |state, now| {
             let one = copy(state, self.side, id);
+            let slow = one.guest.unwrap_or(GOOD).start_ms;
+            self.world.time.fetch_add(slow, Ordering::SeqCst);
             need(one.disk && one.mark.is_none(), "this copy is fenced")?;
             need(
                 matches!(one.arrival, None | Some("Trying" | "Resumed")),

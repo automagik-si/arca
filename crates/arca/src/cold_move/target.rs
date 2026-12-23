@@ -13,6 +13,8 @@ const MAX_MACHINES: usize = 50;
 const STEADY_MS: u64 = 60_000;
 const TRIAL_MS: u64 = 180_000;
 const LOOK: Duration = Duration::from_secs(2);
+/// In less than this a guest cannot boot, answer and go down again. After a longer gap nobody can say what it did.
+const UNSEEN_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -662,6 +664,7 @@ impl Target {
         let first = !machine.tried;
         change(&|machine| machine.tried = true)?;
         host.run(WorkspaceCommand::ColdBegin(id.into()))?;
+        let mut looked = host.now();
         let started = if host.disk(id)?.guest == "running" {
             drop(lock);
             Ok(())
@@ -698,8 +701,12 @@ impl Target {
                 if good && asked.saturating_sub(since) >= STEADY_MS {
                     break (true, false);
                 }
-            } else if guest == "stopped" {
-                break (false, true);
+                looked = host.now();
+            } else {
+                unsure |= asked.saturating_sub(looked) > UNSEEN_MS;
+                if guest == "stopped" {
+                    break (false, true);
+                }
             }
             if asked.saturating_sub(began) >= TRIAL_MS {
                 break (false, false);
@@ -721,7 +728,7 @@ impl Target {
         host.intend(&record, &lock, false)?;
         // The guest's network takes and gives nothing on another address than its own here. So a guest that answered on
         // its source and never here cannot have reached anyone. One that was silent there as well proves nothing.
-        let never_ran = started.is_err() && up.is_none();
+        let never_ran = started.is_err() && up.is_none() && !unsure;
         let silent = machine.saw.is_some_and(|saw| saw.arp) && !answered && !unsure;
         if first && (never_ran || silent) {
             decide("never-served")?;
