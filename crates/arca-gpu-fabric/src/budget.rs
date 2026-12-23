@@ -1,6 +1,10 @@
 //! Integer USD micros. Keep sub-micro remainders across ticks and restarts.
-use crate::{Result, config::Policy};
+use crate::{
+    Result,
+    config::{DiskMode, Policy},
+};
 use chrono::{DateTime, Datelike, Utc};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) type Time = DateTime<Utc>;
@@ -17,6 +21,54 @@ fn timestamp(v: &Value, field: &str, now: Time) -> Result<Option<Time>> {
     }
 }
 
+/// A create without a confirmed outcome. It is on record before Verda receives it, so
+/// that no restart can rent a second machine for it.
+pub(crate) struct PendingCreate {
+    pub generation: u64,
+    pub started: Time,
+    /// The demand behind it.
+    pub demanded: Time,
+    pub disk: DiskMode,
+    /// Machines with the same marker that existed before it.
+    pub before: Vec<String>,
+}
+
+impl PendingCreate {
+    fn restore(v: &Value, now: Time) -> Result<Option<Self>> {
+        if v.is_null() {
+            return Ok(None);
+        }
+        let invalid = "invalid pending create in journal";
+        let started = timestamp(v, "started_utc", now)?.ok_or(invalid)?;
+        Ok(Some(Self {
+            generation: v["generation"].as_u64().ok_or(invalid)?,
+            started,
+            demanded: timestamp(v, "demanded_utc", now)?.unwrap_or(started),
+            disk: DiskMode::deserialize(&v["disk_mode"]).map_err(|_| invalid)?,
+            before: Vec::deserialize(&v["before"]).map_err(|_| invalid)?,
+        }))
+    }
+
+    pub fn describe(&self) -> Value {
+        json!({"generation":self.generation,"started_utc":self.started.to_rfc3339(),
+            "demanded_utc":self.demanded.to_rfc3339(),"disk_mode":self.disk,
+            "before":self.before})
+    }
+}
+
+/// The machine that a Verda slot holds, and the disk mode that it was rented in.
+#[derive(Deserialize, PartialEq, Eq)]
+pub(crate) struct Machine {
+    pub id: String,
+    pub disk_mode: DiskMode,
+}
+
+impl Machine {
+    pub fn describe(&self) -> Value {
+        json!({"id":self.id,"disk_mode":self.disk_mode})
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Meter {
     pub lease: Option<Time>,
@@ -27,6 +79,8 @@ pub(crate) struct Meter {
     // The provider may have accepted a start that opened this lease without
     // acknowledging it. Persisted so that a restart keeps distrusting stopped reads.
     pub unconfirmed_start: bool,
+    pub create: Option<PendingCreate>,
+    pub machine: Option<Machine>,
 }
 
 impl Meter {
@@ -42,8 +96,21 @@ impl Meter {
             self.compute_remainder = v["compute_remainder"].as_u64().unwrap_or_default();
             self.storage_remainder = v["storage_remainder"].as_u64().unwrap_or_default();
             self.unconfirmed_start = v["unconfirmed_start"] == true;
+            self.create = PendingCreate::restore(&v["pending_create"], now)?;
+            self.machine = Option::deserialize(&v["machine"])
+                .map_err(|_| "invalid machine record in journal")?;
         }
         Ok(())
+    }
+
+    // The service may have stopped between sending a create and opening its lease.
+    pub fn lease_pending_create(&mut self) {
+        if let Some(create) = &self.create
+            && self.lease.is_none()
+        {
+            self.lease = Some(create.started);
+            self.through = Some(create.started);
+        }
     }
 
     pub fn accrue(&mut self, until: Time, compute: u64, storage: u64) -> Charge {

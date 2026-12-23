@@ -8,7 +8,7 @@ use arca_provider::{
 };
 use reqwest::Url;
 use rustix::fs::{CWD, Mode, OFlags, openat};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::Read,
@@ -16,6 +16,10 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
+
+const MAX_CREDENTIAL: usize = 8192;
+// The longest startup script that Verda accepts.
+const MAX_SCRIPT: usize = 65536;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
@@ -45,9 +49,128 @@ pub(crate) struct Deployment {
     pub instance_type: String,
     pub location_code: String,
     pub hostname: String,
-    pub os_volume_id: String,
+    // Either this retained volume, or `image` with `os_volume`. See `disk`.
+    pub os_volume_id: Option<String>,
+    pub image: Option<String>,
+    pub os_volume: Option<OsVolume>,
+    pub startup_script_id: Option<String>,
+    pub startup_script_file: Option<PathBuf>,
     #[serde(default)]
     pub ssh_key_ids: Vec<String>,
+    // Rent interruptible compute only. A refusal never falls back to on-demand.
+    #[serde(default)]
+    pub spot: bool,
+}
+
+/// The OS volume that Verda creates with a machine.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OsVolume {
+    pub name: String,
+    /// In GB.
+    pub size: u32,
+    #[serde(default, alias = "on_spot_discontinue")]
+    pub on_spot_discontinue: OnSpotDiscontinue,
+}
+
+/// What Verda does with the OS volume when it evicts a spot machine.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OnSpotDiscontinue {
+    KeepDetached,
+    MoveToTrash,
+    #[default]
+    DeletePermanently,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DiskMode {
+    Keep,
+    Ephemeral,
+}
+
+pub(crate) enum Disk<'a> {
+    /// Boot this existing OS volume, and leave it behind with every machine.
+    Keep(&'a str),
+    /// Create an OS volume from this image, and delete it with its machine.
+    Ephemeral {
+        image: &'a str,
+        volume: &'a OsVolume,
+    },
+}
+
+impl Deployment {
+    pub fn disk_mode(&self) -> DiskMode {
+        if self.os_volume_id.is_some() {
+            DiskMode::Keep
+        } else {
+            DiskMode::Ephemeral
+        }
+    }
+
+    pub fn disk(&self) -> Result<Disk<'_>> {
+        match (&self.os_volume_id, &self.image, &self.os_volume) {
+            (Some(id), None, None) => {
+                if self.startup_script_id.is_some() || self.startup_script_file.is_some() {
+                    return Err("a startup script requires image and osVolume");
+                }
+                if !valid_id(id) {
+                    return Err("invalid osVolumeId");
+                }
+                Ok(Disk::Keep(id))
+            }
+            (None, Some(image), Some(volume)) => {
+                if !valid_image(image) {
+                    return Err("invalid Verda image");
+                }
+                if volume.name.trim().is_empty()
+                    || volume.name.chars().any(char::is_control)
+                    || volume.size == 0
+                {
+                    return Err("osVolume requires a name and a positive size");
+                }
+                if self.spot && volume.on_spot_discontinue != OnSpotDiscontinue::DeletePermanently {
+                    return Err("a spot osVolume requires delete_permanently");
+                }
+                Ok(Disk::Ephemeral { image, volume })
+            }
+            _ => Err("Verda requires either osVolumeId, or image with osVolume"),
+        }
+    }
+
+    /// The create field for the startup script, and its value. This reads the file.
+    pub fn startup_script(&self) -> Result<Option<(&'static str, String)>> {
+        match (&self.startup_script_id, &self.startup_script_file) {
+            (None, None) => Ok(None),
+            (Some(id), None) if valid_id(id) => Ok(Some(("startup_script_id", id.clone()))),
+            (Some(_), None) => Err("invalid startupScriptId"),
+            (None, Some(path)) => Ok(Some(("startup_script", read_script(path)?))),
+            (Some(_), Some(_)) => Err("set only one of startupScriptId and startupScriptFile"),
+        }
+    }
+
+    // A volume that one slot keeps must not serve another slot, even as its image.
+    fn shares_volume(&self, other: &Self) -> bool {
+        let same = |a: &Option<String>, b: &Option<String>| {
+            a.as_ref()
+                .zip(b.as_ref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        };
+        same(&self.os_volume_id, &other.os_volume_id)
+            || same(&self.os_volume_id, &other.image)
+            || same(&self.image, &other.os_volume_id)
+    }
+}
+
+/// A Verda API client. It has no `Debug`, so that it cannot reach a log.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OauthCredentials {
+    #[serde(alias = "client_id")]
+    pub client_id: String,
+    #[serde(alias = "client_secret")]
+    pub client_secret: String,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +187,7 @@ pub(crate) struct Slot {
     pub instance_id: String,
     pub api_base: Option<String>,
     pub token_file: Option<PathBuf>,
+    pub oauth_credentials_file: Option<PathBuf>,
     pub deployment: Option<Deployment>,
     pub model: Option<String>,
     pub heartbeat_url: Option<String>,
@@ -199,6 +323,18 @@ pub(crate) fn endpoint(raw: &str, private: bool, credential: bool) -> Result<()>
     Ok(())
 }
 
+/// An OS image slug or ID. A slug may hold dots, such as in a version number.
+fn valid_image(image: &str) -> bool {
+    !image.is_empty()
+        && image.len() <= 128
+        && image
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !image.starts_with('.')
+        && !image.ends_with('.')
+        && !image.contains("..")
+}
+
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -254,6 +390,8 @@ pub(crate) fn instance_id_valid(kind: Kind, id: &str) -> bool {
 
 pub(crate) enum FileUse {
     Credential,
+    // Any regular file. It needs no owner-only permissions.
+    Script,
     JournalCheck,
     JournalAppend,
 }
@@ -277,7 +415,7 @@ pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> 
             .map_err(|_| "cannot open private file parent")?;
     }
     let access = match usage {
-        FileUse::Credential => OFlags::RDONLY,
+        FileUse::Credential | FileUse::Script => OFlags::RDONLY,
         FileUse::JournalCheck => OFlags::RDWR,
         FileUse::JournalAppend => OFlags::RDWR | OFlags::APPEND | OFlags::CREATE,
     };
@@ -287,6 +425,13 @@ pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> 
         Err(_) => return Err("cannot open private file"),
     };
     let m = f.metadata().map_err(|_| "cannot inspect private file")?;
+    if matches!(usage, FileUse::Script) {
+        return if m.is_file() {
+            Ok(Some(f))
+        } else {
+            Err("startup script requires a regular file")
+        };
+    }
     let mode = m.mode() & 0o7777;
     if !m.is_file()
         || m.uid() != rustix::process::geteuid().as_raw()
@@ -301,13 +446,50 @@ pub(crate) fn token(path: &Path) -> Result<String> {
     read_token(&private_file(path, FileUse::Credential)?.ok_or("missing credential")?)
 }
 
-fn read_token(file: &File) -> Result<String> {
+pub(crate) fn oauth_credentials(path: &Path) -> Result<OauthCredentials> {
+    let file = private_file(path, FileUse::Credential)?.ok_or("missing credential")?;
+    let credentials: OauthCredentials =
+        serde_json::from_str(&read_credential(&file)?).map_err(|_| "invalid credential file")?;
+    if !valid_secret(&credentials.client_id) || !valid_secret(&credentials.client_secret) {
+        return Err("invalid credential file");
+    }
+    Ok(credentials)
+}
+
+fn read_script(path: &Path) -> Result<String> {
+    let file = private_file(path, FileUse::Script)
+        .ok()
+        .flatten()
+        .ok_or("cannot open startup script")?;
+    let mut script = String::new();
+    file.take(MAX_SCRIPT as u64 + 1)
+        .read_to_string(&mut script)
+        .map_err(|_| "cannot read startup script")?;
+    if script.len() > MAX_SCRIPT || !script.starts_with("#!") {
+        return Err("startup script requires a #! line and at most 64 KiB");
+    }
+    Ok(script)
+}
+
+pub(crate) fn valid_secret(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_CREDENTIAL && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn read_credential(file: &File) -> Result<String> {
     let mut s = String::new();
-    file.take(8193)
+    file.take(MAX_CREDENTIAL as u64 + 1)
         .read_to_string(&mut s)
         .map_err(|_| "invalid credential file")?;
+    if s.len() > MAX_CREDENTIAL {
+        return Err("invalid credential file");
+    }
+    Ok(s)
+}
+
+fn read_token(file: &File) -> Result<String> {
+    let s = read_credential(file)?;
     let t = s.trim_end_matches(['\r', '\n']);
-    if s.len() > 8192 || t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic()) {
+    if !valid_secret(t) {
         return Err("invalid credential file");
     }
     Ok(t.into())
@@ -417,6 +599,26 @@ impl Slot {
             .to_owned())
     }
 
+    pub fn spot(&self) -> bool {
+        self.deployment.as_ref().is_some_and(|d| d.spot)
+    }
+
+    /// Every configured secret, for checks that no public field repeats one.
+    fn secrets(&self) -> Result<Vec<String>> {
+        let mut secrets = Vec::new();
+        if let Some(path) = &self.token_file {
+            secrets.push(token(path)?);
+        }
+        if let Some(path) = &self.oauth_credentials_file {
+            let OauthCredentials {
+                client_id,
+                client_secret,
+            } = oauth_credentials(path)?;
+            secrets.extend([client_id, client_secret]);
+        }
+        Ok(secrets)
+    }
+
     fn validate(&self, tier: BackendTier) -> Result<()> {
         let floor = tier == BackendTier::Tier0;
         let posture = self.posture(tier);
@@ -464,8 +666,19 @@ impl Slot {
         if let Some(base) = &self.api_base {
             endpoint(base, false, true)?;
         }
-        if matches!(self.provider, Kind::Vast | Kind::Verda) != self.token_file.is_some() {
-            return Err("Vast and Verda require tokenFile");
+        match (
+            self.provider,
+            self.token_file.is_some(),
+            self.oauth_credentials_file.is_some(),
+        ) {
+            (Kind::Vast, true, false) | (Kind::Verda, true, false) | (Kind::Verda, false, true) => {
+            }
+            (Kind::Vast, ..) => return Err("Vast requires tokenFile only"),
+            (Kind::Verda, ..) => {
+                return Err("Verda requires either tokenFile or oauthCredentialsFile");
+            }
+            (_, false, false) => {}
+            _ => return Err("credential files require a Vast or Verda slot"),
         }
         if self.mock_running && self.provider != Kind::Mock {
             return Err("mockRunning requires a mock provider");
@@ -480,14 +693,12 @@ impl Slot {
             let d = self
                 .deployment
                 .as_ref()
-                .ok_or("Verda requires a deployment with an existing OS volume")?;
-            if d.instance_type.is_empty()
-                || d.location_code.is_empty()
-                || d.hostname.is_empty()
-                || !valid_id(&d.os_volume_id)
-            {
+                .ok_or("Verda requires a deployment")?;
+            if d.instance_type.is_empty() || d.location_code.is_empty() || d.hostname.is_empty() {
                 return Err("incomplete Verda deployment");
             }
+            d.disk()?;
+            d.startup_script()?;
         } else if self.deployment.is_some() {
             return Err("deployment requires a Verda slot");
         }
@@ -525,7 +736,7 @@ impl Config {
     pub(crate) fn credential_paths(&self) -> impl Iterator<Item = &PathBuf> {
         std::iter::once(&self.tier1)
             .chain(self.fallback.iter())
-            .filter_map(|s| s.token_file.as_ref())
+            .flat_map(|s| s.token_file.iter().chain(&s.oauth_credentials_file))
     }
 
     fn check_journal(&self) -> Result<()> {
@@ -560,15 +771,16 @@ impl Config {
             f.validate(BackendTier::Fallback)?;
         }
         let slots = std::iter::once(&self.tier1).chain(self.fallback.iter());
-        for path in slots.clone().filter_map(|s| s.token_file.as_ref()) {
-            let credential = token(path)?;
-            if slots.clone().chain([&self.tier0]).any(|s| {
-                s.instance_id.contains(&credential)
-                    || s.pin_reason
-                        .as_ref()
-                        .is_some_and(|r| r.contains(&credential))
-            }) {
-                return Err("invalid instance identifier");
+        for slot in slots.clone() {
+            for credential in slot.secrets()? {
+                if slots.clone().chain([&self.tier0]).any(|s| {
+                    s.instance_id.contains(&credential)
+                        || s.pin_reason
+                            .as_ref()
+                            .is_some_and(|r| r.contains(&credential))
+                }) {
+                    return Err("invalid instance identifier");
+                }
             }
         }
         if let Some(f) = &self.fallback
@@ -578,7 +790,7 @@ impl Config {
                 || f.deployment
                     .as_ref()
                     .zip(self.tier1.deployment.as_ref())
-                    .is_some_and(|(a, b)| a.os_volume_id.eq_ignore_ascii_case(&b.os_volume_id)))
+                    .is_some_and(|(a, b)| a.shares_volume(b)))
         {
             return Err("fallback requires a distinct instance");
         }
@@ -629,6 +841,41 @@ mod tests {
         };
         assert!(policy.daily_budget_micros().is_ok());
         assert!(policy.weekly_budget_micros().is_err());
+    }
+
+    #[test]
+    fn an_image_slug_may_hold_dots_but_no_path_or_control_character() {
+        let longest = "a".repeat(128);
+        for image in [
+            "24.04.cuda12.9-v100.docker",
+            "00000000-0000-4000-8000-000000000001",
+            "disk-image",
+            "task-runner_2",
+            "a",
+            longest.as_str(),
+        ] {
+            assert!(valid_image(image), "{image}");
+        }
+        let oversized = "a".repeat(129);
+        for image in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "trailing.",
+            "24..04",
+            "a/b",
+            "../image",
+            "a\\b",
+            "an image",
+            " image",
+            "image\n",
+            "image\0",
+            "imagé",
+            oversized.as_str(),
+        ] {
+            assert!(!valid_image(image), "{image:?}");
+        }
     }
 
     #[test]
