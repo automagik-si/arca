@@ -10,6 +10,7 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   copy ever runs, and the old one stays until you finish the move. A guest that may have worked on the other node and
   failed its check is held until you choose a copy.
 - One machine can leave a shared tenant on the way and get a new one of its own.
+- While a move uses a machine, both nodes refuse to remove it or its tenant, and say which move it is.
 - Both nodes need this release. A moved machine gets a new address when the two nodes use different ranges. Machines with
   secrets, routes, links, published ports or extra volumes do not move yet; the plan names each. See "Moving imported virtual
   machines to a paired node" in `docs/OPERATING.md`.
@@ -20,6 +21,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   must keep managing. It is off by default: `kernel.workspaceMicrovm.liveMove` turns it on, and a guest must have started after that.
 - `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
   asks the target for its signed record. Settle any open move with the old release before you update.
+
+## 0.163.0 (2026-12-23)
+
+- fix(gpu-fabric): bound floor queue and add cold-start boot hint (#644)
 
 ## 0.162.0 (2026-12-23)
 
