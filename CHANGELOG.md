@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.162.0 (2026-12-23)
+
+- feat(gpu-fabric): add a watchdog, model lists and a floor fallback (#638)
+
 ## 0.161.0 (2026-12-23)
 
 - **New command `arca git`: every Arca release now brings the Lander.** It needs no Arca node, and there is nothing more to
