@@ -113,6 +113,8 @@ const APPROVAL_KEY: &str = "approval";
 fn timeout_for_verb(verb: &str) -> Duration {
     match verb {
         "instance_start"
+        // A guest that does not shut down is only killed after more than a minute.
+        | "instance_stop"
         | "instance_restart"
         | "service_create"
         | "service_update"
@@ -502,6 +504,7 @@ mod tests {
     fn lifecycle_calls_wait_for_the_daemon_step_deadline() {
         for verb in [
             "instance_start",
+            "instance_stop",
             "instance_restart",
             "service_create",
             "service_update",
@@ -557,7 +560,7 @@ mod tests {
 
     #[test]
     fn ordinary_calls_keep_the_socket_timeout() {
-        for verb in ["status", "instance_stop", "service_list", "workspace_list"] {
+        for verb in ["status", "service_list", "workspace_list"] {
             assert_eq!(timeout_for_verb(verb), Duration::from_secs(60), "{verb}");
         }
     }
