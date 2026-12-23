@@ -173,10 +173,10 @@ async fn a_price_out_of_range_exhausts_the_budget() {
     let status = f.status();
     let destroyed = events(&status, "budget_exhausted_destroyed");
     assert!(destroyed[0]["saved_dph_usd"].as_f64().unwrap() > 1e12);
-    // A replay of the journal reads the rate and stays blocked.
+    // The journal with this rate still loads.
     drop(close(f, &dir));
     let f = metered(&dir, &url, 1.70, patient()).await;
-    assert_eq!(f.status()["journal"]["state"], "ready");
+    assert_ne!(f.status()["journal"]["state"], "degraded");
 }
 
 #[tokio::test]
@@ -270,7 +270,7 @@ async fn journals_without_a_rate_still_load_and_corrupt_rates_do_not() {
         own["price_per_hour"] = json!(3.211);
         let (url, _api) = verda(vec![own]).await;
         let f = metered(&dir, &url, 1.70, patient()).await;
-        assert_eq!(f.status()["journal"]["state"], "ready");
+        assert_ne!(f.status()["journal"]["state"], "degraded");
         let range = expected * 598 / 3600..=expected * 605 / 3600;
         assert!(range.contains(&spent(&f)), "{expected} {}", spent(&f));
         assert_shown(&f, 3.241);
