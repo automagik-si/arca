@@ -109,6 +109,8 @@ pub struct Kernel {
     /// database or a tenant create picks its address or block and records it under it, so no two pick from the same
     /// reading.
     writes: Arc<std::sync::Mutex<()>>,
+    /// Set for good once the host stops. Every start of a guest reads it right before it makes the VM.
+    pub(crate) host_stops: Arc<std::sync::atomic::AtomicBool>,
     verifier: ApprovalVerifier<OwnerKeys, FileNonces>,
     host: String,
     action_proposals: ActionProposalStore,
@@ -323,6 +325,7 @@ impl Kernel {
             retained,
             tenants,
             writes: Arc::default(),
+            host_stops: Arc::default(),
             verifier,
             host,
             action_proposals,

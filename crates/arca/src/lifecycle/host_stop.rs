@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -72,7 +73,7 @@ impl InstanceLifecycle {
     /// `serve`, and must not touch a guest, so without an answer none is stopped.
     pub(crate) fn end_with_host(&self) {
         match host_stops() {
-            // The locks are held until this process is gone, so that nothing starts a guest again.
+            // The locks are held until this process is gone.
             Ok(true) => std::mem::forget(self.stop_guests(LIMITS)),
             Ok(false) => {}
             Err(why) if !self.guests().is_empty() => {
@@ -97,12 +98,13 @@ impl InstanceLifecycle {
             .collect()
     }
 
-    /// Shuts every running guest down, all at once, and kills in the end what still runs. While the caller keeps the
-    /// locks it gets, no guest can be started.
+    /// Shuts every running guest down, all at once, and kills in the end what still runs. From now on this process starts
+    /// none, not even with a restart that is waiting for its guest to end. The caller keeps the locks it gets.
     fn stop_guests(&self, limits: Limits) -> Vec<File> {
         let Some((node, _)) = &self.workspace else {
             return Vec::new();
         };
+        self.host_stops.store(true, Ordering::SeqCst);
         let guests = self.guests();
         let began = Instant::now();
         let (done, stops) = mpsc::channel::<Stop>();
@@ -112,8 +114,14 @@ impl InstanceLifecycle {
             left.insert(place);
             // Not joined: a helper that hangs must not hold the host up.
             thread::spawn(move || {
-                let lock = workspace::start_lock_by(&node, &guest, began + limits.lock);
-                let outcome = workspace::shut_down(&node, &guest);
+                let mut lock = workspace::start_lock_by(&node, &guest, began + limits.lock);
+                let mut outcome = workspace::shut_down(&node, &guest);
+                if lock.is_none() && matches!(outcome, Ok(StopOutcome::AlreadyStopped)) {
+                    // A start that asked just before the host stopped may still be making the VM. It lets go of the
+                    // lock when it has one, or none.
+                    lock = workspace::start_lock_by(&node, &guest, began + limits.guests);
+                    outcome = workspace::shut_down(&node, &guest);
+                }
                 let _ = done.send((place, lock, outcome));
             });
         }
@@ -212,27 +220,31 @@ impl InstanceLifecycle {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Write as _;
     use std::io::{BufRead as _, BufReader};
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Barrier, Mutex};
 
-    use arca_incus::FakeIncus;
+    use arca_incus::{FakeIncus, StateAction};
     use arca_runners::firecracker::helper::API_SOCKET;
     use serde_json::Value;
 
-    use super::super::tests::{answer_firecracker, workspace_fixture};
+    use super::super::tests::{firecracker_body, workspace_fixture};
     use super::*;
     use crate::config::NodeConfig;
     use crate::desired_store::EntryChange;
     use crate::kernel::Kernel;
 
-    /// A guest's folder is the last digit of its ID. It runs while the folder has the file `up`.
+    /// A guest's folder is the last digit of its ID. It runs while the folder has the file `up`. While `slow` is there, a
+    /// boot does not get as far as that, and `seen` tells that somebody looked meanwhile.
     const HELPER: &str = r#"
         dir=$1; shift
         root=$dir/${3#"${3%?}"}
         case "$1 $2" in
             'workspace inspect')
+                [ ! -e "$dir/booting" ] || touch "$dir/seen"
                 running=false; [ ! -e "$root/up" ] || running=true
                 printf '{"root":"%s","running":%s}' "$root" "$running";;
             'workspace wait')
@@ -242,8 +254,13 @@ mod tests {
                 printf 'kill %s\n' "$3" >> "$dir/calls"
                 rm "$root/up"; printf true;;
             'workspace clean') test ! -e "$root/up";;
+            'workspace rootfs-exists') printf true;;
             'workspace boot-imported')
                 printf 'boot %s\n' "$3" >> "$dir/calls"
+                if [ -e "$dir/slow" ]; then
+                    touch "$dir/booting"
+                    while [ -e "$dir/slow" ]; do sleep 0.02; done
+                fi
                 touch "$root/up"; printf '{"root":"%s"}' "$root";;
             *) exit 1;;
         esac"#;
@@ -309,8 +326,10 @@ mod tests {
             }
         }
 
-        /// What one process of Arca has.
+        /// What one process of Arca has. A new one knows nothing of a stop of the host.
         fn lifecycle(&self) -> InstanceLifecycle {
+            let host_stops = Arc::clone(&self.kernel.lock().unwrap().host_stops);
+            host_stops.store(false, Ordering::SeqCst);
             InstanceLifecycle::without_incus(&self.dir)
                 .with_workspace(Arc::clone(&self.node), Arc::clone(&self.kernel))
         }
@@ -321,29 +340,60 @@ mod tests {
         }
 
         /// Runs a guest. At Ctrl+Alt+Del it calls `asked` and then shuts down, unless that says that it does not.
-        fn run(&self, guest: &ServiceConfig, asked: impl Fn() -> bool + Send + 'static) {
-            let root = self.root(guest);
+        fn run(&self, guest: &ServiceConfig, asked: impl Fn() -> bool + Send + Sync + 'static) {
+            self.firecracker(guest, move |action| action == "InstanceStart" || asked());
+            fs::write(self.root(guest).join("up"), []).unwrap();
+        }
+
+        /// The Firecracker of a guest, which may not run yet. An action that `does` refuses has no effect; a boot does not
+        /// even get an answer then.
+        fn firecracker(
+            &self,
+            guest: &ServiceConfig,
+            does: impl Fn(&str) -> bool + Send + Sync + 'static,
+        ) {
+            let (root, does) = (self.root(guest), Arc::new(does));
             fs::create_dir(&root).unwrap();
-            fs::write(root.join("up"), []).unwrap();
             let api = UnixListener::bind(root.join(API_SOCKET)).unwrap();
             thread::spawn(move || {
                 for stream in api.incoming() {
-                    let mut stream = BufReader::new(stream.unwrap());
-                    let mut request = String::new();
-                    if stream.read_line(&mut request).unwrap() == 0 {
-                        continue;
-                    }
-                    let up = root.join("up");
-                    // The only action a running guest gets is Ctrl+Alt+Del. The one of a boot starts the guest.
-                    let stops =
-                        request.starts_with("PUT /actions ") && !root.join("stopped").exists();
-                    answer_firecracker(&request, stream);
-                    if stops && asked() {
-                        fs::write(root.join("stopped"), []).unwrap();
-                        fs::remove_file(up).unwrap();
-                    }
+                    let (up, does) = (root.join("up"), Arc::clone(&does));
+                    thread::spawn(move || {
+                        let mut stream = BufReader::new(stream.unwrap());
+                        let mut request = String::new();
+                        if stream.read_line(&mut request).unwrap() == 0 {
+                            return;
+                        }
+                        let body = firecracker_body(&request, &mut stream);
+                        let action = body["action_type"].as_str().unwrap_or_default();
+                        if action == "InstanceStart" && !does(action) {
+                            return;
+                        }
+                        stream
+                            .get_mut()
+                            .write_all(b"HTTP/1.1 204 OK\r\n\r\n")
+                            .unwrap();
+                        if action == "SendCtrlAltDel" && does(action) {
+                            // Two that ask at once end it once.
+                            let _ = fs::remove_file(up);
+                        }
+                    });
                 }
             });
+        }
+
+        /// The owner's call for a guest, which waits for its answer.
+        fn call(
+            &self,
+            lifecycle: &Arc<InstanceLifecycle>,
+            guest: &ServiceConfig,
+            action: StateAction,
+        ) -> thread::JoinHandle<Result<Value, CallError>> {
+            let (lifecycle, guest) = (Arc::clone(lifecycle), guest.clone());
+            thread::spawn(move || {
+                let now = crate::handlers::now_ms();
+                lifecycle.run(action, &guest.project, &guest.instance, "owner", None, now)
+            })
         }
 
         fn runs(&self, guest: &ServiceConfig) -> bool {
@@ -366,6 +416,14 @@ mod tests {
                 .collect();
             ends.sort();
             ends
+        }
+    }
+
+    fn until(what: &str, holds: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !holds() {
+            assert!(Instant::now() < end, "{what}");
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -451,6 +509,99 @@ mod tests {
         assert_eq!(rig.ends(), [("machine-1".into(), "clean".into())]);
 
         drop(starting);
+        rig.lifecycle().recover_workspaces();
+        assert!(rig.runs(guest));
+    }
+
+    /// The owner restarts a guest that takes long to end, and the host stops meanwhile.
+    #[test]
+    fn a_restart_under_way_does_not_start_the_guest_again_while_the_host_stops() {
+        let rig = Rig::new("restart", 1);
+        let guest = &rig.guests[0];
+        // It ends only once the host's stop has asked it too.
+        let both = Barrier::new(2);
+        rig.run(guest, move || {
+            both.wait();
+            true
+        });
+        let lifecycle = Arc::new(rig.lifecycle());
+        let restart = rig.call(&lifecycle, guest, StateAction::Restart);
+        until("the restart begins", || !rows(&rig.dir).is_empty());
+        drop(lifecycle.stop_guests(QUICK));
+        let refusal = restart.join().unwrap().unwrap_err();
+        assert!(!rig.runs(guest) && rig.calls().is_empty());
+        assert_eq!(rig.ends(), [("machine-1".into(), "clean".into())]);
+        assert!(format!("{refusal:?}").contains("the host stops"));
+        // Nor does a new call.
+        let start = rig.call(&lifecycle, guest, StateAction::Start);
+        assert!(start.join().unwrap().is_err() && !rig.runs(guest));
+
+        rig.lifecycle().recover_workspaces();
+        assert!(rig.runs(guest));
+    }
+
+    /// The guest was off. The host stops before its start is through, whether that is the owner's or the one that Arca
+    /// repeats after a crash.
+    #[test]
+    fn a_start_that_the_host_cuts_short_is_done_at_the_next_start_of_arca() {
+        for repeated in [false, true] {
+            let rig = Rig::new(&format!("cut-{repeated}"), 1);
+            let guest = &rig.guests[0];
+            let lifecycle = Arc::new(rig.lifecycle());
+            let stop = rig.call(&lifecycle, guest, StateAction::Stop);
+            stop.join().unwrap().unwrap();
+            let (up, first) = (rig.root(guest).join("up"), AtomicBool::new(true));
+            rig.firecracker(guest, move |action| {
+                // The first boot is still at it when the guest is ended.
+                if action == "InstanceStart" && first.swap(false, Ordering::SeqCst) {
+                    until("the guest ends", || !up.exists());
+                    return false;
+                }
+                true
+            });
+            let start = if repeated {
+                lifecycle
+                    .append(&json!({
+                        "kind": "begin", "id": "ia-1", "at_ms": crate::handlers::now_ms(), "action": "start",
+                        "project": guest.project, "instance": guest.instance, "workspace_id": guest.id,
+                    }))
+                    .unwrap();
+                let lifecycle = Arc::clone(&lifecycle);
+                thread::spawn(move || lifecycle.recover_workspaces())
+            } else {
+                let start = rig.call(&lifecycle, guest, StateAction::Start);
+                thread::spawn(move || assert!(start.join().unwrap().is_err()))
+            };
+            until("the guest runs", || rig.runs(guest));
+            drop(lifecycle.stop_guests(QUICK));
+            start.join().unwrap();
+            assert!(!rig.runs(guest));
+
+            rig.lifecycle().recover_workspaces();
+            assert!(rig.runs(guest), "repeated: {repeated}");
+        }
+    }
+
+    /// The start asked whether the host stops just before it did, and makes the VM after that.
+    #[test]
+    fn a_guest_whose_vm_is_only_being_made_is_shut_down_too() {
+        let rig = Rig::new("slow", 1);
+        let guest = &rig.guests[0];
+        rig.firecracker(guest, |_| true);
+        fs::write(rig.dir.join("slow"), []).unwrap();
+        let lifecycle = Arc::new(rig.lifecycle());
+        let start = rig.call(&lifecycle, guest, StateAction::Start);
+        until("the boot begins", || rig.dir.join("booting").exists());
+        let stop = thread::spawn(move || drop(lifecycle.stop_guests(QUICK)));
+        until("the host's stop finds no VM", || {
+            rig.dir.join("seen").exists()
+        });
+        fs::remove_file(rig.dir.join("slow")).unwrap();
+        start.join().unwrap().unwrap();
+        stop.join().unwrap();
+        assert!(!rig.runs(guest));
+        assert_eq!(rig.ends(), [("machine-1".into(), "clean".into())]);
+
         rig.lifecycle().recover_workspaces();
         assert!(rig.runs(guest));
     }

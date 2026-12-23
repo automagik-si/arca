@@ -3,7 +3,8 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use arca_fc_agent::{Identity, WorkspaceStart};
@@ -645,6 +646,19 @@ impl Starting {
     }
 }
 
+/// Refuses to make a VM once the host stops. A start that is under way asks as late as it can: a guest that boots now
+/// would be cut off with the host. The next start of Arca starts it.
+fn ensure_host_stays(kernel: &Mutex<Kernel>) -> Result<(), LaunchError> {
+    let kernel = kernel.lock().unwrap_or_else(PoisonError::into_inner);
+    if kernel.host_stops.load(Ordering::SeqCst) {
+        return Err(LaunchError(
+            "the host stops, so nothing is started any more; the next start of Arca starts it"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn start(
     node: &NodeConfig,
     kernel: &Mutex<Kernel>,
@@ -656,7 +670,10 @@ pub(crate) fn start(
         let rules = network(node, config, None)?;
         let dir = state_dir(node, config);
         set_intended_running(node, config, &lock, true)?;
-        with(node, config, |w| w.start_imported(vcpu, mem_mib, rules))?;
+        with(node, config, |w| {
+            ensure_host_stays(kernel)?;
+            w.start_imported(vcpu, mem_mib, rules)
+        })?;
         fs::write(dir.join("started"), iso_utc(now_ms())).map_err(refused)?;
         return Ok(Starting {
             guest: None,
@@ -713,6 +730,7 @@ pub(crate) fn start(
     start_progress(&progress, "working")?;
     let result = with(node, config, |workspace| {
         let (file, refusal) = root_file(node, &workspace, rootfs);
+        ensure_host_stays(kernel)?;
         let guest = workspace
             .start(
                 file,
