@@ -116,9 +116,9 @@ impl InstanceLifecycle {
             thread::spawn(move || {
                 let mut lock = workspace::start_lock_by(&node, &guest, began + limits.lock);
                 let mut outcome = workspace::shut_down(&node, &guest);
-                if lock.is_none() && matches!(outcome, Ok(StopOutcome::AlreadyStopped)) {
-                    // A start that asked just before the host stopped may still be making the VM. It lets go of the
-                    // lock when it has one, or none.
+                if lock.is_none() && matches!(outcome, Ok(StopOutcome::AlreadyStopped) | Err(_)) {
+                    // A start that asked just before the host stopped may still be making the VM, or has made it since
+                    // this looked. It lets go of the lock when it has one, or none.
                     lock = workspace::start_lock_by(&node, &guest, began + limits.guests);
                     outcome = workspace::shut_down(&node, &guest);
                 }
@@ -238,15 +238,15 @@ mod tests {
     use crate::kernel::Kernel;
 
     /// A guest's folder is the last digit of its ID. It runs while the folder has the file `up`. While `slow` is there, a
-    /// boot does not get as far as that, and `seen` tells that somebody looked meanwhile. With `sigterm` the next call that
-    /// takes a while gets what systemd sends to every process of a service that stops.
+    /// boot does not get as far as that, and `seen` tells that a stop found no VM meanwhile. With `late` the VM comes up
+    /// before that stop has cleaned up. With `sigterm`, one for all, the next call that takes a while gets what systemd
+    /// sends to every process of a service that stops.
     const HELPER: &str = r#"
         dir=$1; shift
         root=$dir/${3#"${3%?}"}
         ends_with_arca() { [ ! -e "$dir/sigterm" ] || { rm "$dir/sigterm"; kill -TERM $$; }; }
         case "$1 $2" in
             'workspace inspect')
-                [ ! -e "$dir/booting" ] || touch "$dir/seen"
                 running=false; [ ! -e "$root/up" ] || running=true
                 printf '{"root":"%s","running":%s}' "$root" "$running";;
             'workspace wait')
@@ -256,14 +256,20 @@ mod tests {
             'workspace kill')
                 printf 'kill %s\n' "$3" >> "$dir/calls"
                 rm "$root/up"; printf true;;
-            'workspace clean') test ! -e "$root/up";;
+            'workspace clean')
+                if [ -e "$root/late" ] && [ -e "$root/booting" ]; then
+                    rm "$root/late" "$root/slow"
+                    while [ -d "$root" ] && [ ! -e "$root/up" ]; do sleep 0.02; done
+                fi
+                [ ! -e "$root/booting" ] || touch "$root/seen"
+                test ! -e "$root/up";;
             'workspace rootfs-exists') printf true;;
             'workspace boot-imported')
                 ends_with_arca
                 printf 'boot %s\n' "$3" >> "$dir/calls"
-                if [ -e "$dir/slow" ]; then
-                    touch "$dir/booting"
-                    while [ -e "$dir/slow" ]; do sleep 0.02; done
+                if [ -e "$root/slow" ]; then
+                    touch "$root/booting"
+                    while [ -e "$root/slow" ]; do sleep 0.02; done
                 fi
                 touch "$root/up"; printf '{"root":"%s"}' "$root";;
             *) exit 1;;
@@ -319,6 +325,7 @@ mod tests {
                     .unwrap();
                 let lock = workspace::start_lock(&node, guest).unwrap();
                 workspace::set_intended_running(&node, guest, &lock, true).unwrap();
+                lock.unlock().unwrap();
             }
             fs::write(dir.join("calls"), []).unwrap();
             Self {
@@ -480,7 +487,7 @@ mod tests {
         }
         let lock = workspace::start_lock(&rig.node, stopped).unwrap();
         workspace::set_intended_running(&rig.node, stopped, &lock, false).unwrap();
-        drop(lock);
+        lock.unlock().unwrap();
 
         let locks = rig.lifecycle().stop_guests(QUICK);
         assert!(!rig.runs(first) && !rig.runs(second));
@@ -637,27 +644,34 @@ mod tests {
         }
     }
 
-    /// The start asked whether the host stops just before it did, and makes the VM after that.
+    /// The start asked whether the host stops just before it did, and makes the VM after that. The host's stop finds none,
+    /// and with `late` it finds one when it cleans up.
     #[test]
     fn a_guest_whose_vm_is_only_being_made_is_shut_down_too() {
-        let rig = Rig::new("slow", 1);
-        let guest = &rig.guests[0];
-        rig.firecracker(guest, |_| true);
-        fs::write(rig.dir.join("slow"), []).unwrap();
-        let lifecycle = Arc::new(rig.lifecycle());
-        let start = rig.call(&lifecycle, guest, StateAction::Start);
-        until("the boot begins", || rig.dir.join("booting").exists());
-        let stop = thread::spawn(move || drop(lifecycle.stop_guests(QUICK)));
-        until("the host's stop finds no VM", || {
-            rig.dir.join("seen").exists()
-        });
-        fs::remove_file(rig.dir.join("slow")).unwrap();
-        start.join().unwrap().unwrap();
-        stop.join().unwrap();
-        assert!(!rig.runs(guest));
-        assert_eq!(rig.ends(), [("machine-1".into(), "clean".into())]);
+        for late in [false, true] {
+            let rig = Rig::new(&format!("slow-{late}"), 1);
+            let guest = &rig.guests[0];
+            rig.firecracker(guest, |_| true);
+            let root = rig.root(guest);
+            fs::write(root.join("slow"), []).unwrap();
+            if late {
+                fs::write(root.join("late"), []).unwrap();
+            }
+            let lifecycle = Arc::new(rig.lifecycle());
+            let start = rig.call(&lifecycle, guest, StateAction::Start);
+            until("the boot begins", || root.join("booting").exists());
+            let stop = thread::spawn(move || drop(lifecycle.stop_guests(QUICK)));
+            until("the host's stop finds no VM", || root.join("seen").exists());
+            if !late {
+                fs::remove_file(root.join("slow")).unwrap();
+            }
+            start.join().unwrap().unwrap();
+            stop.join().unwrap();
+            assert!(!rig.runs(guest), "late: {late}");
+            assert_eq!(rig.ends(), [("machine-1".into(), "clean".into())]);
 
-        rig.lifecycle().recover_workspaces();
-        assert!(rig.runs(guest));
+            rig.lifecycle().recover_workspaces();
+            assert!(rig.runs(guest));
+        }
     }
 }
