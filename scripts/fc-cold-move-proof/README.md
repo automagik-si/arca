@@ -89,6 +89,7 @@ Take one of these rules away, and the case must fail.
 | `card/in-a-round` | `target.rs`, `end`: the look at the disk before the approval is spent |
 | `card/after-the-stop`, `card/during-the-copy` | `cold.rs`, `accept`: no round without an admission; `source.rs`, `round`: a round that gets nowhere ends |
 | `older/` | `records.rs`: `bar`, the word in the ownership marker |
+| `older/refused-removal` | also `source.rs`, `not_removed`: a removal that an older release refused does not stay in the record |
 
 A case whose verb Arca does not know yet ends as `NOT IMPLEMENTED`, never as
 passed.
