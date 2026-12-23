@@ -511,11 +511,16 @@ fn lock_guest(settings: &Settings, id: &str) -> Result<Option<FileLock>, String>
     Ok(lock)
 }
 
-fn tap_address(id: &str) -> Option<[u8; 6]> {
+fn tap_address(id: &str) -> Option<Mac> {
     let path = Path::new(NET_DEVICES)
         .join(workspace_tap(id))
         .join("address");
-    let text = fs::read_to_string(path).ok()?;
+    mac(&fs::read_to_string(path).ok()?)
+}
+
+pub(super) type Mac = [u8; 6];
+
+pub(super) fn mac(text: &str) -> Option<Mac> {
     let bytes: Vec<u8> = text
         .trim()
         .split(':')

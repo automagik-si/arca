@@ -68,6 +68,10 @@ fn cold_commands_round_trip() {
             word: "runs".into(),
         },
         WorkspaceCommand::ColdStatus(id()),
+        WorkspaceCommand::GuestAnswers {
+            id: id(),
+            address: network().address,
+        },
     ];
     for last in [true, false] {
         commands.push(WorkspaceCommand::ColdSend {

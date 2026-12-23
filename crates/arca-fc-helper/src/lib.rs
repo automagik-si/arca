@@ -25,6 +25,8 @@ mod digest_cache;
 pub mod gpu;
 #[allow(unsafe_code)]
 mod loop_status;
+#[allow(unsafe_code)]
+mod packet_socket;
 pub mod raw_image;
 mod shipped;
 #[allow(unsafe_code)]

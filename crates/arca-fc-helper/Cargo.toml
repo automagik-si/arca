@@ -23,8 +23,8 @@ arca-fc-migrate = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["io-std", "rt"] }
 ed25519-dalek.workspace = true
 getrandom.workspace = true
-linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["loop_device", "std"] }
-rustix.workspace = true
+linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["if_packet", "loop_device", "std"] }
+rustix = { workspace = true, features = ["net"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

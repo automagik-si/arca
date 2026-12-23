@@ -2,6 +2,7 @@ use super::*;
 use serde::Serialize;
 use std::fmt::Write as _;
 
+mod answers;
 mod cold;
 mod import;
 mod local;
@@ -61,6 +62,11 @@ pub enum WorkspaceCommand {
         word: String,
     },
     ColdStatus(String),
+    /// Say whether the running guest answers on its address: to ARP, and to a connection to its SSH port.
+    GuestAnswers {
+        id: String,
+        address: Ipv4Addr,
+    },
     HotPrepare {
         id: String,
         peer: String,
@@ -255,6 +261,12 @@ impl WorkspaceCommand {
                 word: (*word).into(),
             },
             ["cold-status", name] => Self::ColdStatus(id(name)?),
+            ["guest-answers", name, address] => Self::GuestAnswers {
+                id: id(name)?,
+                address: address
+                    .parse()
+                    .map_err(|_| format!("{address:?} is not an IPv4 address"))?,
+            },
             ["hot-receive", name, peer] if migration::valid_peer(peer) => Self::HotReceive {
                 id: id(name)?,
                 peer: (*peer).into(),
@@ -415,6 +427,9 @@ impl WorkspaceCommand {
                 vec!["cold-decide".into(), id.clone(), peer.clone(), word.clone()]
             }
             Self::ColdStatus(id) => args("cold-status", id),
+            Self::GuestAnswers { id, address } => {
+                vec!["guest-answers".into(), id.clone(), address.to_string()]
+            }
             Self::HotReceive { id, peer } => vec!["hot-receive".into(), id.clone(), peer.clone()],
             Self::HotPrepare {
                 id,
@@ -1578,6 +1593,14 @@ pub fn execute(
             cold::decide(settings, cgroups, id, peer, word)
         }
         WorkspaceCommand::ColdStatus(id) => cold::status(settings, cgroups, id),
+        WorkspaceCommand::GuestAnswers { id, address } => answers::ask(
+            &settings.jail(&name(id)),
+            Path::new(NET_DEVICES),
+            id,
+            *address,
+            packet_socket::open,
+        )
+        .map(|answers| json!(answers).to_string()),
         WorkspaceCommand::HotReceive { id, peer } => {
             migration::receive(settings, cgroups, id, peer)
         }

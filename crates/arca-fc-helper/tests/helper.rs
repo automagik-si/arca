@@ -341,6 +341,34 @@ fn imported_disk_adoption_checks_size_and_preserves_both_existing_files() {
     assert_eq!(fs::read(source).unwrap()[0], 0);
 }
 
+#[test]
+fn guest_answers_takes_only_the_address_that_the_workspace_has() {
+    let lab = Lab::user();
+    let id = "svc_0123456789abcdef0123456789abcdef";
+    let ask = |id, address| lab.helper(&["workspace", "guest-answers", id, address]);
+    let nobody = |output: Output| {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"{\"arp\":false,\"ssh\":false}\n");
+    };
+    nobody(ask(id, "192.0.2.2"));
+    let jail = lab.jail(&format!("ws-{}", &id[4..]), "workspace/", &[]);
+    fs::write(jail.join("arca-workspace-address"), "192.0.2.2").unwrap();
+    // It has an address and no tap: a stop is at work.
+    nobody(ask(id, "192.0.2.2"));
+    let other = ask(id, "192.0.2.3");
+    assert_eq!(other.status.code(), Some(1));
+    let why = String::from_utf8_lossy(&other.stderr);
+    assert!(why.contains("another address"), "{why}");
+    for (id, address) in [
+        (id, "::1"),
+        (id, "192.0.2"),
+        (id, "192.0.2.2/32"),
+        ("svc_1", "192.0.2.2"),
+    ] {
+        assert_eq!(ask(id, address).status.code(), Some(2), "{id} {address}");
+    }
+}
+
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).expect("metadata").mode() & 0o7777
 }
