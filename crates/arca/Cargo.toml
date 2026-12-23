@@ -67,6 +67,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 
+idna.workspace = true
 iroh.workspace = true
 blake3.workspace = true
 hex.workspace = true

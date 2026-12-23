@@ -3080,6 +3080,10 @@ fn route_view_schema() -> Value {
                 "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
                 "enum": ["waiting", "requested", "issued", "failed"],
                 "type": "string"
+            },
+            "certificateNote": {
+                "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+                "type": "string"
             }
         },
         "required": ["hostname", "url", "instance", "project", "address", "port", "reach"],
@@ -3102,7 +3106,6 @@ fn route_result() -> Value {
     properties.insert("note".into(), json!({ "type": "string" }));
     properties.insert("cloudflareSynced".into(), json!({ "type": "boolean" }));
     properties.insert("cloudflareNote".into(), json!({ "type": "string" }));
-    properties.insert("certificateNote".into(), json!({ "type": "string" }));
     schema["required"].as_array_mut().expect("a list").extend([
         json!("edge"),
         json!("applied"),

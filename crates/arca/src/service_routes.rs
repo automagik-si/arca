@@ -3,15 +3,16 @@
 //! A route is kept in the desired-state record of the edge, so an add or a remove is a change of that record like any
 //! other: the reconciler writes the edge's NIC rules from it (each route's target opened on its port). Then the kernel
 //! renders the whole Caddyfile from the record, writes it into the edge through the Incus files API, and, when the edge
-//! runs, reloads Caddy in it. A reload Caddy refuses leaves the old config serving; the route stays recorded and the
-//! answer says the reload failed, so the next change, or the same add again, writes it once more.
+//! runs, has Caddy load it from beside the file the edge starts from. Only a config Caddy took becomes that file. One it
+//! refuses leaves the old config serving and saved; the route stays recorded and the answer says the reload failed, so
+//! the next change, or the same add again, writes it once more.
 //!
 //! Route writes take a doctor token or run from a proposal the owner approved (`action_propose`).
 //! Configuring the tailnet listener takes a doctor token. `route_list` is a read.
 use super::*;
 use crate::desired_store::EntryChange;
 use crate::kernel::{PendingRoute, RouteBeforeChange, RouteRecovery};
-use crate::own_domain;
+use crate::own_domain::{self, Asked};
 use crate::route::{
     self, CloudflareIngress, EdgeRecord, PortCertificate, Reach, Route, TailnetEdge,
 };
@@ -113,7 +114,7 @@ impl ServiceHandler {
 
         let tenant = tenant
             .ok_or_else(|| CallError::Invalid("tenant is required for standalone routes".into()))?;
-        let host = hostname_arg(args)?;
+        let host = hostname_arg(self.verb, args)?;
         let target = |cfg: &ServiceConfig| {
             cfg.tenant
                 .as_ref()
@@ -560,8 +561,8 @@ fn standalone_row(
     })
 }
 
-fn hostname_arg(args: &Value) -> Result<String, CallError> {
-    args["hostname"]
+fn hostname_arg(verb: &str, args: &Value) -> Result<String, CallError> {
+    let name = args["hostname"]
         .as_str()
         .map(str::to_ascii_lowercase)
         .filter(|name| route::hostname_ok(name))
@@ -570,7 +571,19 @@ fn hostname_arg(args: &Value) -> Result<String, CallError> {
                 "hostname: expected a DNS name such as app.example.com (letters, digits and -, at least two labels, no wildcard)"
                     .into(),
             )
-        })
+        })?;
+    readable_punycode(verb, &name)?;
+    Ok(name)
+}
+
+/// A route recorded before this check can still be removed.
+pub(super) fn readable_punycode(verb: &str, name: &str) -> Result<(), CallError> {
+    if verb == "route_remove" || route::punycode_ok(name) {
+        return Ok(());
+    }
+    Err(CallError::Invalid(format!(
+        "hostname: {name} has a label that begins with xn-- and is no punycode, which the edge cannot read"
+    )))
 }
 
 pub(super) fn edge_of(entries: &[Entry]) -> Option<(Entry, ServiceConfig)> {
@@ -732,7 +745,22 @@ pub(super) fn edge_socket(cfg: &ServiceConfig) -> Option<SocketAddr> {
 /// Before each write of the edge's config, which always loads it ([`ExecCommand::EdgeReload`]).
 fn count_load(edge: &ServiceConfig, record: &mut EdgeRecord) {
     let address = edge_socket(edge);
-    record.count_load(|host| address.is_some_and(|address| own_domain::issued(host, address)));
+    record.count_load(|host| own_domain::issued(host, address?));
+}
+
+/// Why the edge did not take a config, and whether its Caddy may have loaded it all the same.
+struct NotApplied {
+    why: String,
+    maybe_loaded: bool,
+}
+
+impl From<String> for NotApplied {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            maybe_loaded: false,
+        }
+    }
 }
 
 /// A node without Incus has no edge, so nothing there can get or serve a route's own certificate.
@@ -841,7 +869,9 @@ impl ServiceHandler {
             return self.configure_cloudflare(args, caller, entries, now);
         }
         let configuring = self.verb == "edge_tailnet_configure";
-        let hostname = (!configuring).then(|| hostname_arg(args)).transpose()?;
+        let hostname = (!configuring)
+            .then(|| hostname_arg(self.verb, args))
+            .transpose()?;
         let adopt = route::adopt_unmanaged_dns(args).map_err(CallError::Invalid)?;
         let own_certificate = route::certificate_arg(args).map_err(CallError::Invalid)?;
         if workload.is_none()
@@ -929,7 +959,12 @@ impl ServiceHandler {
                 route.certificate = match (own_certificate, held) {
                     (Some(false), _) | (None, None) => None,
                     (_, Some(held)) => Some(own_domain::again(held, now)),
-                    (Some(true), None) => Some(PortCertificate::Waiting),
+                    // The authority still counts what an earlier route of the name asked for.
+                    (Some(true), None) => Some(
+                        Asked::read(&self.cfg.state_dir, now)
+                            .map_err(service_refused)?
+                            .resume(hostname, now),
+                    ),
                 };
                 if route.certificate.is_some() {
                     if route.reach != Reach::Public {
@@ -954,6 +989,13 @@ impl ServiceHandler {
                 }
                 if workload.is_none() && !record.group_tunnels.is_empty() {
                     self.assign_group_routes(entries, &record, std::slice::from_mut(&mut route))?;
+                }
+                if record.by_dns(&route) && !self.dns_token(&edge) {
+                    return Err(service_refused(format!(
+                        "{hostname} would get its certificate by the Cloudflare DNS challenge, and the edge has no {}: set it with service_secret_set, or give a public route certificate {}. Nothing was changed",
+                        route::ACME_TOKEN,
+                        route::TLS_ALPN
+                    )));
                 }
                 let view = route.view();
                 record.put(route);
@@ -1053,21 +1095,17 @@ impl ServiceHandler {
                 workspaces: workspace.as_ref().as_slice(),
             },
         )?;
-        if let Some((host, held)) = hostname.as_deref().and_then(|host| {
-            record
-                .find(host)?
-                .port_certificate()
-                .map(|held| (host, held))
-        }) {
-            answer["certificateState"] = json!(held.as_str());
-            // The node write gate is held meanwhile, so every look in the note has a short deadline.
-            let note = if applied.as_ref().is_ok_and(|applied| applied.reloaded) {
-                edge_socket(&edge).and_then(|address| own_domain::note(held, host, address, now))
-            } else {
-                Some("Nothing was asked of the certificate authority for this change: the edge does not serve the route as it is now.".into())
-            };
-            if let Some(note) = note {
-                answer["certificateNote"] = json!(note);
+        if let Some(route) = hostname
+            .as_deref()
+            .and_then(|host| record.find(host))
+            .filter(|route| route.port_certificate().is_some())
+        {
+            route.show_certificate(&mut answer);
+            // What the name still needs is looked up later ([`Self::note_certificate`]), without the write gate.
+            if !applied.as_ref().is_ok_and(|applied| applied.reloaded) {
+                answer["certificateNote"] = json!(
+                    "Nothing was asked of the certificate authority for this change: the edge does not serve the route as it is now."
+                );
             }
         }
         if sync {
@@ -1089,7 +1127,7 @@ impl ServiceHandler {
             ),
             Ok(Applied { reloaded: true, kept: true }) => None,
             Ok(Applied { reloaded: true, kept: false }) => Some(
-                "Caddy took the new config, but its copy on the edge's data volume could not be written: an update of the edge would serve the routes as they were before this change until the next route change"
+                "Caddy took the new config, but it could not be saved in the edge: after a restart or an update the edge would serve the routes as they were before this change until the next route change"
                     .to_string(),
             ),
             Ok(Applied { reloaded: false, .. }) => Some(
@@ -1116,9 +1154,29 @@ impl ServiceHandler {
         Ok(answer)
     }
 
+    /// Adds to the answer of a `route_add` what the name still needs for its certificate. The look at the name waits for
+    /// somebody else's DNS and servers, so the write gate is not held.
+    pub(super) fn note_certificate(&self, answer: &mut Value) {
+        if !answer["certificateState"].is_string() || !answer["certificateNote"].is_null() {
+            return;
+        }
+        let Ok(entries) = lock(&self.kernel).map(|kernel| kernel.entries().to_vec()) else {
+            return;
+        };
+        let note = edge_of(&entries).and_then(|(_, edge)| {
+            let host = answer["hostname"].as_str()?;
+            let held = edge.edge.as_ref()?.find(host)?.port_certificate()?;
+            own_domain::note(held, host, edge_socket(&edge)?, (self.clock)())
+        });
+        if let Some(note) = note {
+            answer["certificateNote"] = json!(note);
+        }
+    }
+
     /// The look this node takes by itself, every minute ([`spawn_certificate_watch`]): a name whose DNS record was
     /// changed gets its certificate with nobody at the node, and a request that comes to nothing ends. `issued` looks at
-    /// the certificates that are there too. The network is read without the write gate.
+    /// the certificates that are there too; one that the last look did not see is looked at each time. The network is
+    /// read without the write gate.
     pub(super) fn look_at_certificates(&self, issued: bool) -> Result<(), CallError> {
         let entries = lock(&self.kernel)?.entries().to_vec();
         let Some((_, edge)) = edge_of(&entries) else {
@@ -1127,16 +1185,15 @@ impl ServiceHandler {
         let Some((address, record)) = edge_socket(&edge).zip(edge.edge.as_ref()) else {
             return Ok(());
         };
-        let now = (self.clock)();
         let mut moved = Vec::new();
         for route in &record.routes {
             let Some(held) = route.port_certificate() else {
                 continue;
             };
-            if held == PortCertificate::Issued && !issued {
+            if held == PortCertificate::ISSUED && !issued {
                 continue;
             }
-            let next = own_domain::step(held, &route.hostname, address, now);
+            let next = own_domain::step(held, &route.hostname, address, (self.clock)());
             if next != held {
                 moved.push((route.hostname.clone(), held, next));
             }
@@ -1151,7 +1208,24 @@ impl ServiceHandler {
         };
         let mut record = edge.edge.clone().unwrap_or_default();
         let loaded = self.caddyfile(&edge, &record, &edge.incoming);
-        for (host, held, next) in moved {
+        let now = (self.clock)();
+        let asked = Asked::read(&self.cfg.state_dir, now).map_err(service_refused)?;
+        let mut begun = 0;
+        for (host, held, mut next) in moved {
+            if let PortCertificate::Requested { since, .. } = &mut next {
+                if !asked.room(begun) {
+                    continue;
+                }
+                begun += 1;
+                // The looks at the other names took their time.
+                *since = now;
+            }
+            // The certificate may have come while this waited for the write gate.
+            if matches!(next, PortCertificate::Failed { .. })
+                && own_domain::issued(&host, address) != Some(false)
+            {
+                continue;
+            }
             // A route that changed meanwhile is looked at again in a minute.
             if let Some(route) = record
                 .routes
@@ -1163,6 +1237,10 @@ impl ServiceHandler {
         }
         if self.caddyfile(&edge, &record, &edge.incoming) == loaded {
             // Issued: Caddy does the same as before, and a load would be one more order for every name still asked for.
+            if edge.edge.as_ref() == Some(&record) {
+                return Ok(());
+            }
+            Asked::keep(&self.cfg.state_dir, &record, now).map_err(service_refused)?;
             edge.edge = Some(record);
             edge.environment_patch = Some(BTreeSet::new());
             return self.put(&[edge], now);
@@ -1263,8 +1341,9 @@ impl ServiceHandler {
         apply: EdgeApply<'_>,
     ) -> Result<Result<Applied, String>, CallError> {
         let before = edge.edge.clone().unwrap_or_default();
-        let rendered_before = self.caddyfile(edge, &before, &edge.incoming);
+        let uncounted = record.clone();
         count_load(edge, record);
+        Asked::keep(&self.cfg.state_dir, record, now).map_err(service_refused)?;
         if *record != before
             || apply.force
             || apply.workload_update.is_some()
@@ -1309,17 +1388,56 @@ impl ServiceHandler {
             workspace_result = workspace_result.and(result);
         }
         if workspace_result.is_err() {
+            self.uncount_load(edge, record, &uncounted, now);
             return Ok(Err(
                 "The workspace firewall could not be applied. Retry with ingress_sync".into(),
             ));
         }
-        Ok(self.write_edge(
-            entry,
-            edge,
-            &self.caddyfile(edge, record, &edge.incoming),
-            &rendered_before,
-            caller,
-        ))
+        Ok(self.load_edge(entry, edge, record, &uncounted, caller, now))
+    }
+
+    /// Writes the config of `record` into the edge ([`Self::write_edge`]). `uncounted` is the record before
+    /// [`count_load`]: when Caddy did not load the config, nothing was asked of the authority, and it says so again.
+    fn load_edge(
+        &self,
+        entry: &Entry,
+        edge: &mut ServiceConfig,
+        record: &mut EdgeRecord,
+        uncounted: &EdgeRecord,
+        caller: &Caller,
+        now: u64,
+    ) -> Result<Applied, String> {
+        let rendered = self.caddyfile(edge, record, &edge.incoming);
+        self.write_edge(entry, edge, &rendered, caller)
+            .map_err(|failed| {
+                if !failed.maybe_loaded {
+                    self.uncount_load(edge, record, uncounted, now);
+                }
+                failed.why
+            })
+    }
+
+    fn uncount_load(
+        &self,
+        edge: &mut ServiceConfig,
+        record: &mut EdgeRecord,
+        uncounted: &EdgeRecord,
+        now: u64,
+    ) {
+        record.uncount_load(uncounted);
+        if edge.edge.as_ref() == Some(&*record) {
+            return;
+        }
+        edge.edge = Some(record.clone());
+        edge.environment_patch = Some(BTreeSet::new());
+        // The record goes first: a name that waits is not in the file, and one in the file is not asked for early.
+        let saved = self
+            .put(std::slice::from_ref(edge), now)
+            .map_err(|error| words(&error))
+            .and_then(|()| Asked::keep(&self.cfg.state_dir, record, now));
+        if let Err(why) = saved {
+            eprintln!("arca: a load the edge refused still counts for its certificates: {why}");
+        }
     }
 
     pub(super) fn reconcile_cloudflare(
@@ -1553,13 +1671,12 @@ impl ServiceHandler {
 
     /// After the services linked to the edge of the entry `id` changed (a connect to it, a disconnect from it, or the removal of a
     /// service linked to it): writes its Caddyfile again from its record as the kernel holds it now, and reloads Caddy
-    /// when it runs, as a route change does. `before` is the linked addresses the edge had, whose render goes back on a
-    /// reload Caddy refuses. What it did, for the answer: `None` when the entry is not an edge. The link itself is made or
-    /// gone either way; a write the edge did not take is said, and the next change on the edge writes the file again.
+    /// when it runs, as a route change does. What it did, for the answer: `None` when the entry is not an edge. The link
+    /// itself is made or gone either way; a write the edge did not take is said, and the next change on the edge writes
+    /// the file again.
     pub(super) fn edge_relinked(
         &self,
         id: &arca_kernel::desired::EntryId,
-        before: &[ServiceGrant],
         caller: &Caller,
     ) -> Option<Value> {
         let held = lock(&self.kernel).ok().and_then(|kernel| {
@@ -1568,26 +1685,22 @@ impl ServiceHandler {
                 .find(|(entry, cfg)| entry.id == *id && cfg.edge.is_some())
         })?;
         let (entry, mut edge) = held;
-        let mut record = edge.edge.clone().unwrap_or_default();
-        let rendered_before = self.caddyfile(&edge, &record, before);
+        let now = (self.clock)();
+        let uncounted = edge.edge.clone().unwrap_or_default();
+        let mut record = uncounted.clone();
         count_load(&edge, &mut record);
         if edge.edge.as_ref() != Some(&record) {
             edge.edge = Some(record.clone());
             edge.environment_patch = Some(BTreeSet::new());
-            if let Err(error) = self.put(&[edge.clone()], (self.clock)()) {
-                eprintln!(
-                    "arca: a load of the edge's config was not counted: {}",
-                    words(&error)
-                );
+            let counted = Asked::keep(&self.cfg.state_dir, &record, now).and_then(|()| {
+                self.put(&[edge.clone()], now)
+                    .map_err(|error| words(&error))
+            });
+            if let Err(why) = counted {
+                eprintln!("arca: a load of the edge's config was not counted: {why}");
             }
         }
-        let applied = self.write_edge(
-            &entry,
-            &edge,
-            &self.caddyfile(&edge, &record, &edge.incoming),
-            &rendered_before,
-            caller,
-        );
+        let applied = self.load_edge(&entry, &mut edge, &mut record, &uncounted, caller, now);
         let mut view = json!({
             "name": edge.name,
             "applied": applied.is_ok(),
@@ -1596,7 +1709,7 @@ impl ServiceHandler {
         let note = match applied {
             Ok(Applied { reloaded: true, kept: true }) => None,
             Ok(Applied { reloaded: true, kept: false }) => Some(
-                "Caddy took the edge's new config, but its copy on the edge's data volume could not be written: an update of the edge would allow the PROXY header from the linked services as before this change until the next change on the edge"
+                "Caddy took the edge's new config, but it could not be saved in the edge: after a restart or an update the edge would allow the PROXY header from the linked services as before this change until the next change on the edge"
                     .to_string(),
             ),
             Ok(Applied { reloaded: false, .. }) => Some(
@@ -1612,18 +1725,17 @@ impl ServiceHandler {
         Some(view)
     }
 
-    /// Writes the Caddyfile `rendered` into the edge, and reloads Caddy when the edge runs. Once Caddy took it, the copy
-    /// on the data volume is written too, so the volume only ever keeps a config Caddy accepted. A reload Caddy refuses
-    /// puts `before` back on the root, so the edge still starts on the config it serves. `reloaded` is false
-    /// when the edge does not run: the file is there for its next start.
+    /// Has the edge take the Caddyfile `rendered`. A running Caddy loads it from [`ServiceFile::EdgeConfigNext`], and only
+    /// once it took it does the file the edge starts from get it, and the copy on the data volume: what Caddy refuses is
+    /// in neither. `reloaded` is false when the edge does not run: the file is there for its next start, and the
+    /// template's entrypoint has Caddy check it then.
     fn write_edge(
         &self,
         entry: &Entry,
         edge: &ServiceConfig,
         rendered: &str,
-        before: &str,
         caller: &Caller,
-    ) -> Result<Applied, String> {
+    ) -> Result<Applied, NotApplied> {
         let owned = self
             .live_owned(entry, edge)
             .map_err(|error| words(&error))?;
@@ -1634,46 +1746,52 @@ impl ServiceHandler {
             .exec
             .writer(&target, Duration::from_secs(10))
             .map_err(|_| "this node could not reach Incus".to_string())?;
-        writer
-            .write_service_file(&owned, &ServiceFile::EdgeConfig, rendered.as_bytes())
-            .map_err(|_| "Incus did not take the edge's config file".to_string())?;
         let (state, _) = writer
             .get_etag(owned.target())
             .map_err(|_| "this node could not read the edge's state".to_string())?;
+        let write = |file| writer.write_service_file(&owned, &file, rendered.as_bytes());
+        let not_written = |_| "Incus did not take the edge's config file".to_string();
         if state["status"] != "Running" {
+            write(ServiceFile::EdgeConfig).map_err(not_written)?;
             return Ok(Applied {
                 reloaded: false,
                 kept: false,
             });
         }
+        write(ServiceFile::EdgeConfigNext).map_err(not_written)?;
         let secrets = service_secret_values(&self.cfg.state_dir.join("secrets"));
-        let reload = self.exec.run(
-            &target,
-            &caller.token_id,
-            self.verb,
-            &ExecCommand::EdgeReload,
-            &secrets,
-            None,
-        );
-        if let Err(error) = reload {
-            let restored = writer
-                .write_service_file(&owned, &ServiceFile::EdgeConfig, before.as_bytes())
-                .is_ok();
-            return Err(match error {
-                crate::service_exec::ExecError::Failed(why) if restored => {
-                    format!(
-                        "Caddy refused the reload ({why}); the old config still serves, and is back in its file"
-                    )
+        self.exec
+            .run(
+                &target,
+                &caller.token_id,
+                self.verb,
+                &ExecCommand::EdgeReload,
+                &secrets,
+                None,
+            )
+            .map_err(|error| match error {
+                // Caddy's own exit. Any other end says nothing about what Caddy did.
+                crate::service_exec::ExecError::Failed(why)
+                    if why.split(';').next() == Some("edge_reload exited 1") =>
+                {
+                    NotApplied::from(format!(
+                        "Caddy refused the reload ({why}); the old config still serves, and the edge starts with it"
+                    ))
                 }
-                crate::service_exec::ExecError::Failed(why) => format!(
-                    "Caddy refused the reload ({why}); the old config still serves, but the refused one stays in its file until the next change"
-                ),
-                other => words(&other.call_error()),
-            });
-        }
-        let kept = writer
-            .write_service_file(&owned, &ServiceFile::EdgeConfigKept, rendered.as_bytes())
-            .is_ok();
+                crate::service_exec::ExecError::Failed(why) => NotApplied {
+                    why: format!(
+                        "the reload did not end as it should ({why}), so Caddy may serve the old config or the new one; the edge starts with the old one until the next change"
+                    ),
+                    maybe_loaded: true,
+                },
+                other => NotApplied {
+                    why: words(&other.call_error()),
+                    maybe_loaded: true,
+                },
+            })?;
+        // The copy first: the edge's start copies a newer file of its root over it, never the other way.
+        let kept = write(ServiceFile::EdgeConfigKept).is_ok();
+        let kept = write(ServiceFile::EdgeConfig).is_ok() && kept;
         Ok(Applied {
             reloaded: true,
             kept,
@@ -1687,9 +1805,13 @@ impl ServiceHandler {
         record: &EdgeRecord,
         incoming: &[ServiceGrant],
     ) -> String {
-        let dns_token = secret_reference_in(&self.cfg, edge, route::ACME_TOKEN).is_some()
-            || edge.environment.contains_key(route::ACME_TOKEN);
-        route::service_caddyfile(record, incoming, &edge.ipv4, dns_token)
+        route::service_caddyfile(record, incoming, &edge.ipv4, self.dns_token(edge))
+    }
+
+    /// Whether the edge has the token of the Cloudflare DNS challenge.
+    fn dns_token(&self, edge: &ServiceConfig) -> bool {
+        secret_reference_in(&self.cfg, edge, route::ACME_TOKEN).is_some()
+            || edge.environment.contains_key(route::ACME_TOKEN)
     }
 
     fn route_list(&self, entries: &[Entry]) -> Value {

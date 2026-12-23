@@ -80,6 +80,11 @@ pub const SHIPPED: &[(&str, &str)] = shipped![
 /// v<previous>:templates/<name> | sha256sum`). A test checks the list against the release tags where the checkout has
 /// them. A hash is of a file exactly as a release shipped it, so an owner's edit never matches one.
 pub const EARLIER: &[(&str, &str)] = &[
+    // 0.164.0, before the edge had Caddy check an untried config at its start.
+    (
+        "arca-edge.sh",
+        "39db21ce62d57e421843e75fcae5fdb2cd42e737fd484155597b2d905a392b07",
+    ),
     // 0.139.0, before the Alex image update to sha-1837433.
     (
         "alex.json",

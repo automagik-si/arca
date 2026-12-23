@@ -133,6 +133,7 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
+ "idna",
  "iroh",
  "iroh-base",
  "iroh-gossip",

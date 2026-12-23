@@ -102,24 +102,31 @@ pub enum PortCertificate {
     Waiting,
     /// Asked for since `since` (ms), over `loads` loads of the edge's config.
     Requested { since: u64, loads: u8 },
-    /// The authority gave it. Caddy renews it by itself.
-    Issued,
+    /// The authority gave it, and Caddy renews it by itself. No look takes this back: a look that fails says nothing
+    /// about the certificate, and to serve the name with the edge's own CA again would take a working site down.
+    Issued {
+        /// Whether the last look did not see the certificate.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unseen: bool,
+    },
     /// Asked for at `since` (ms) and not given. Only a person's `route_add` starts over.
     Failed { since: u64 },
 }
 
 impl PortCertificate {
+    pub(crate) const ISSUED: Self = Self::Issued { unseen: false };
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Waiting => "waiting",
             Self::Requested { .. } => "requested",
-            Self::Issued => "issued",
+            Self::Issued { .. } => "issued",
             Self::Failed { .. } => "failed",
         }
     }
 
     fn asks(self) -> bool {
-        matches!(self, Self::Requested { .. } | Self::Issued)
+        matches!(self, Self::Requested { .. } | Self::Issued { .. })
     }
 }
 
@@ -255,6 +262,11 @@ impl Route {
         if let Some(certificate) = self.port_certificate() {
             view["certificate"] = json!(TLS_ALPN);
             view["certificateState"] = json!(certificate.as_str());
+            if certificate == (PortCertificate::Issued { unseen: true }) {
+                view["certificateNote"] = json!(
+                    "The node's last look at this certificate failed: the edge did not answer or finish the handshake, or showed a certificate this node does not trust, such as one that has run out. The edge keeps the certificate it has, and the node looks again every minute."
+                );
+            }
         }
     }
 }
@@ -486,21 +498,38 @@ impl EdgeRecord {
     }
 
     /// Counts one more load of the edge's config against every certificate still asked for, and ends the requests that
-    /// have had [`MAX_LOADS`]. `issued` says of a name whether its certificate is there by now. Without the count, each
-    /// change of another route would be one more failed order for a name the authority cannot check.
-    pub(crate) fn count_load(&mut self, issued: impl Fn(&str) -> bool) {
+    /// have had [`MAX_LOADS`]. `issued` says of a name whether its certificate is there by now, or `None` when the edge
+    /// did not say: such a request goes on, since its certificate may be there. Without the count, each change of
+    /// another route would be one more failed order for a name the authority cannot check.
+    pub(crate) fn count_load(&mut self, issued: impl Fn(&str) -> Option<bool>) {
         for route in &mut self.routes {
             if let Some(PortCertificate::Requested { since, loads }) = route.certificate {
-                route.certificate = Some(if issued(&route.hostname) {
-                    PortCertificate::Issued
-                } else if loads < MAX_LOADS {
-                    PortCertificate::Requested {
+                route.certificate = Some(match issued(&route.hostname) {
+                    Some(true) => PortCertificate::ISSUED,
+                    Some(false) if loads >= MAX_LOADS => PortCertificate::Failed { since },
+                    _ => PortCertificate::Requested {
                         since,
-                        loads: loads + 1,
-                    }
-                } else {
-                    PortCertificate::Failed { since }
+                        loads: loads.saturating_add(1),
+                    },
                 });
+            }
+        }
+    }
+
+    /// Takes back what was counted for a load that did not happen. `uncounted` is this record before
+    /// [`Self::count_load`]. A name that was not asked for in an earlier load waits again.
+    pub(crate) fn uncount_load(&mut self, uncounted: &Self) {
+        for route in &mut self.routes {
+            if route.certificate == Some(PortCertificate::ISSUED) {
+                continue;
+            }
+            if let Some(before) = uncounted.find(&route.hostname) {
+                route.certificate = match before.certificate {
+                    Some(PortCertificate::Requested { loads: 0, .. }) => {
+                        Some(PortCertificate::Waiting)
+                    }
+                    held => held,
+                };
             }
         }
     }
@@ -560,6 +589,13 @@ pub(crate) fn dns_label_ok(label: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !label.starts_with('-')
         && !label.ends_with('-')
+}
+
+/// Whether Caddy can read every `xn--` label of `name`. It refuses a whole config over one it cannot.
+pub(crate) fn punycode_ok(name: &str) -> bool {
+    name.split('.')
+        .filter_map(|label| label.strip_prefix("xn--"))
+        .all(|label| idna::punycode::decode(label).is_some())
 }
 
 /// Whether `project` is an Incus project name a route may name: 1 to 63 of letters, digits, `-` and `_`.
@@ -704,6 +740,8 @@ fn render(
         .iter()
         .filter(|route| {
             route.ok()
+                // One recorded by an earlier Arca, which did not refuse it.
+                && punycode_ok(&route.hostname)
                 && (route.certificate.is_none() || route.reach == Reach::Public)
                 && (route.reach != Reach::Tailnet || tailnet.is_some())
                 && (route.reach != Reach::Public || !record.invalid_group_tunnel(route))
@@ -1639,7 +1677,7 @@ mod tests {
         for (certificate, asks) in [
             (PortCertificate::Waiting, false),
             (REQUESTED, true),
-            (PortCertificate::Issued, true),
+            (PortCertificate::ISSUED, true),
             (PortCertificate::Failed { since: 1 }, false),
         ] {
             let mut record = EdgeRecord::default();
@@ -1728,6 +1766,59 @@ mod tests {
     }
 
     #[test]
+    fn a_name_caddy_cannot_read_does_not_reach_the_file() {
+        // What the edge's Caddy 2.11.9 says of each.
+        for good in [
+            "app.example.com",
+            "xn--bcher-kva.example",
+            "xn--ls8h.example.com",
+            "xn--mgbh0fb.xn--kgbechtv",
+            "ab--c.example.com",
+        ] {
+            assert!(punycode_ok(good), "{good}");
+        }
+        let mut record = EdgeRecord::default();
+        record.put(route("app.example.com", Reach::Private));
+        let before = caddyfile(&record, &[]);
+        for bad in [
+            "xn--0.example.com",
+            "xn--a-0.example.com",
+            "www.xn--99999999.com",
+        ] {
+            assert!(hostname_ok(bad) && !punycode_ok(bad), "{bad}");
+            record.put(route(bad, Reach::Private));
+        }
+        assert_eq!(caddyfile(&record, &[]), before);
+    }
+
+    #[test]
+    fn a_load_that_did_not_happen_is_taken_back() {
+        let asked = |loads| PortCertificate::Requested { since: 1, loads };
+        let failed = PortCertificate::Failed { since: 1 };
+        let issued = PortCertificate::ISSUED;
+        let of = |certificate| {
+            let mut record = EdgeRecord::default();
+            record.put(own("www.example.com", certificate));
+            record
+        };
+        for (before, says, counted, after) in [
+            // The first load would have asked.
+            (asked(0), Some(false), asked(1), PortCertificate::Waiting),
+            (asked(2), Some(false), asked(3), asked(2)),
+            (asked(4), Some(false), failed, asked(4)),
+            // The edge did not say, so the request does not end.
+            (asked(4), None, asked(5), asked(4)),
+            (asked(2), Some(true), issued, issued),
+        ] {
+            let mut record = of(before);
+            record.count_load(|_| says);
+            assert_eq!(record, of(counted));
+            record.uncount_load(&of(before));
+            assert_eq!(record, of(after));
+        }
+    }
+
+    #[test]
     fn a_record_without_an_own_domain_is_written_as_it_always_was() {
         let route = serde_json::to_value(route("app.example.com", Reach::Public)).unwrap();
         assert!(route.get("certificate").is_none());
@@ -1740,6 +1831,8 @@ mod tests {
             serde_json::from_value::<Route>(route).unwrap().certificate,
             Some(REQUESTED)
         );
+        let issued = serde_json::to_value(own("www.example.com", PortCertificate::ISSUED)).unwrap();
+        assert_eq!(issued["certificate"], json!({"state":"issued"}));
     }
 }
 

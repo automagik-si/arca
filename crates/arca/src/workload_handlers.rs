@@ -2352,6 +2352,7 @@ impl ServiceHandler {
             .map(str::to_ascii_lowercase)
             .filter(|host| crate::route::hostname_ok(host))
             .ok_or_else(|| CallError::Invalid("invalid route hostname".into()))?;
+        service_routes::readable_punycode(self.verb, &host)?;
         // A private route never reaches the edge, whose handler checks the argument too.
         crate::route::certificate_arg(args).map_err(CallError::Invalid)?;
         let previous = records

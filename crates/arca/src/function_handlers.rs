@@ -492,15 +492,15 @@ impl ServiceHandler {
                     )));
                 }
                 let id = entry.id.clone();
-                // The edges this function is linked to, with the addresses they allow the PROXY header from now: the
-                // removal takes its grant off each, and each one's Caddyfile is written again once it ran.
+                // The edges this function is linked to: the removal takes its grant off each, and each one's Caddyfile
+                // is written again once it ran.
                 let edges = service_entries(entries)
                     .into_iter()
                     .filter(|(_, other)| {
                         other.edge.is_some()
                             && other.incoming.iter().any(|grant| grant.consumer == name)
                     })
-                    .map(|(edge, cfg)| (edge.id, cfg.incoming.clone()))
+                    .map(|(edge, _)| edge.id)
                     .collect::<Vec<_>>();
                 let removal = {
                     let _write = self.writes.lock().map_err(|_| internal())?;
@@ -538,8 +538,8 @@ impl ServiceHandler {
                 // The image it was fetched from with a registry's credential goes with its last user.
                 self.drop_fetched_images(read, &config);
                 // What the edge did is not part of this answer: a write it did not take is made by its next change.
-                for (edge, before) in &edges {
-                    let _ = self.edge_relinked(edge, before, caller);
+                for edge in &edges {
+                    let _ = self.edge_relinked(edge, caller);
                 }
                 Ok(json!({ "removed": true }))
             }
@@ -753,7 +753,7 @@ impl ServiceHandler {
         else {
             return Err(internal());
         };
-        // The edges among the linked services, with the addresses they allowed the PROXY header from before this one.
+        // The edges among the linked services.
         let mut edges = Vec::new();
         let opened: Result<(), CallError> = (|| {
             if linked.is_empty() {
@@ -768,7 +768,7 @@ impl ServiceHandler {
                     return Err(service_refused("a linked service is gone"));
                 };
                 if provider.edge.is_some() {
-                    edges.push((provider_entry.id.clone(), provider.incoming.clone()));
+                    edges.push(provider_entry.id.clone());
                 }
                 provider.environment_patch = Some(BTreeSet::new());
                 provider.incoming.retain(|grant| grant.consumer != name);
@@ -794,8 +794,8 @@ impl ServiceHandler {
         }
         // Each linked edge allows the PROXY header from the function's address too. What the edge did is not part of the
         // function's answer: a write it did not take is made by its next change.
-        for (edge, before) in &edges {
-            let _ = self.edge_relinked(edge, before, caller);
+        for edge in &edges {
+            let _ = self.edge_relinked(edge, caller);
         }
         let runner = self.runner()?;
         let mut view = function_view(&config, runner);

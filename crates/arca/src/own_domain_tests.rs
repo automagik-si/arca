@@ -24,8 +24,12 @@ struct Outside {
     names: BTreeMap<String, Vec<IpAddr>>,
     /// The local port that answers for an address. Nobody is at one that is not here.
     servers: BTreeMap<SocketAddr, u16>,
+    /// What answers there from the connection after the next one on.
+    later: BTreeMap<SocketAddr, u16>,
     roots: Vec<CertificateDer<'static>>,
     connected: Vec<SocketAddr>,
+    /// Called at each lookup.
+    during_lookup: Option<Box<dyn Fn()>>,
 }
 
 impl Outside {
@@ -38,8 +42,12 @@ impl Outside {
 
     fn connect(&mut self, to: SocketAddr) -> io::Result<TcpStream> {
         self.connected.push(to);
-        match self.servers.get(&to) {
-            Some(port) => TcpStream::connect((Ipv4Addr::LOCALHOST, *port)),
+        let now = self.servers.get(&to).copied();
+        if let Some(port) = self.later.remove(&to) {
+            self.servers.insert(to, port);
+        }
+        match now {
+            Some(port) => TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
             None => Err(io::ErrorKind::ConnectionRefused.into()),
         }
     }
@@ -68,7 +76,12 @@ fn outside<T>(look: impl FnOnce(&mut Outside) -> T) -> Option<T> {
 }
 
 pub(super) fn faked_resolve(host: &str) -> Option<Result<Vec<IpAddr>, String>> {
-    outside(|net| net.resolve(host))
+    outside(|net| {
+        if let Some(seen) = &net.during_lookup {
+            seen();
+        }
+        net.resolve(host)
+    })
 }
 
 pub(super) fn faked_connect(to: SocketAddr) -> Option<io::Result<TcpStream>> {
@@ -102,6 +115,15 @@ impl Net {
         outside(|net| net.servers.insert(at, server.port));
     }
 
+    /// `server` takes over at `at` after one more connection.
+    pub(crate) fn put_later(&self, at: SocketAddr, server: &Server) {
+        outside(|net| net.later.insert(at, server.port));
+    }
+
+    pub(crate) fn during_lookup(&self, seen: impl Fn() + 'static) {
+        outside(|net| net.during_lookup = Some(Box::new(seen)));
+    }
+
     fn take(&self, at: SocketAddr) {
         outside(|net| net.servers.remove(&at));
     }
@@ -130,6 +152,15 @@ impl Drop for Authority {
 
 impl Authority {
     pub(crate) fn new() -> Self {
+        Self::named("test")
+    }
+
+    /// The CA that Caddy makes for itself.
+    pub(crate) fn of_caddy() -> Self {
+        Self::named("Caddy Local Authority - 2026 ECC Root")
+    }
+
+    fn named(name: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "arca-authority-{}-{}",
@@ -143,8 +174,17 @@ impl Authority {
             dir,
             root: CertificateDer::from(Vec::new()),
         };
+        let subject = format!("/CN={name}");
         authority.root = authority
-            .make("ca", &["-addext", "basicConstraints=critical,CA:TRUE"])
+            .make(
+                "ca",
+                &[
+                    "-subj",
+                    &subject,
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                ],
+            )
             .0;
         authority
     }
@@ -204,13 +244,14 @@ impl Authority {
             "-nodes",
             "-days",
             "2",
-            "-subj",
-            "/CN=test",
             "-keyout",
             &key,
             "-out",
             &pem,
         ];
+        if !extra.contains(&"-subj") {
+            args.extend(["-subj", "/CN=test"]);
+        }
         args.extend(extra);
         self.openssl(&args);
         self.openssl(&["x509", "-in", &pem, "-outform", "DER", "-out", &der]);
@@ -288,6 +329,17 @@ impl Server {
         server
     }
 
+    /// One that takes connections and never says a word, as an overloaded edge does.
+    pub(crate) fn silent() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server = Self::at(listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(64).collect();
+            drop(held);
+        });
+        server
+    }
+
     /// Another program that already answers on a local port.
     pub(crate) fn at(port: u16) -> Self {
         Self {
@@ -318,7 +370,7 @@ struct Site {
 }
 
 fn site() -> Site {
-    let (net, public, own) = (Net::new(), Authority::new(), Authority::new());
+    let (net, public, own) = (Net::new(), Authority::new(), Authority::of_caddy());
     let server = Server::new(Some(own.certificate(HOST)));
     net.trust(&public);
     net.point(HOST, &[NODE.into()]);
@@ -497,7 +549,7 @@ fn a_request_ends_as_issued_only_with_a_certificate_a_browser_takes() {
         .show(Some(site.public.certificate("other.example.com")));
     assert_eq!(at(NOW + MINUTE), ASKED, "another name's");
     site.server.show(Some(site.public.certificate(HOST)));
-    assert_eq!(at(NOW + MINUTE), PortCertificate::Issued);
+    assert_eq!(at(NOW + MINUTE), PortCertificate::ISSUED);
 }
 
 #[test]
@@ -518,20 +570,128 @@ fn a_request_that_gets_nothing_ends_and_only_a_person_starts_over_after_an_hour(
     assert!(site.net.connected().is_empty());
     assert_eq!(again(failed, NOW + 60 * MINUTE - 1), failed);
     assert_eq!(again(failed, NOW + 60 * MINUTE), PortCertificate::Waiting);
-    for held in [PortCertificate::Waiting, ASKED, PortCertificate::Issued] {
+    for held in [PortCertificate::Waiting, ASKED, PortCertificate::ISSUED] {
         assert_eq!(again(held, NOW + 600 * MINUTE), held);
     }
 }
 
-#[test]
-fn an_issued_certificate_that_is_gone_starts_over_from_the_look() {
-    let site = site();
-    let at = || step(PortCertificate::Issued, HOST, edge(), NOW);
-    site.server.show(Some(site.public.certificate(HOST)));
-    assert_eq!(at(), PortCertificate::Issued);
-    site.server.show(None);
-    assert_eq!(at(), PortCertificate::Waiting);
-    // An edge that is stopped says nothing about its certificate.
+/// Every way a look at the edge fails to say whether the certificate is there.
+fn failed_looks(site: &Site, look: impl Fn(&str)) {
     site.net.take(edge());
-    assert_eq!(at(), PortCertificate::Issued);
+    look("no connection");
+    site.net.put(edge(), &Server::silent());
+    look("a handshake that does not finish");
+    site.net.put(edge(), &site.server);
+    site.server.show(Some(Authority::new().certificate(HOST)));
+    look("an authority this node does not know");
+}
+
+#[test]
+fn no_look_takes_an_issued_certificate_back() {
+    let site = site();
+    let at = |held| step(held, HOST, edge(), NOW);
+    let unseen = PortCertificate::Issued { unseen: true };
+    let stays = |what: &str| {
+        assert_eq!(at(PortCertificate::ISSUED), unseen, "{what}");
+        assert_eq!(at(unseen), unseen, "{what}");
+    };
+    failed_looks(&site, stays);
+    site.server.show(None);
+    stays("no certificate");
+    site.server.show(Some(site.own.certificate(HOST)));
+    stays("the edge's own CA");
+    site.server.show(Some(site.public.certificate(HOST)));
+    assert_eq!(at(PortCertificate::ISSUED), PortCertificate::ISSUED);
+    assert_eq!(at(unseen), PortCertificate::ISSUED);
+}
+
+#[test]
+fn a_request_ends_only_when_the_edge_shows_that_it_has_no_certificate() {
+    let site = site();
+    let late = || step(ASKED, HOST, edge(), NOW + 600 * MINUTE);
+    failed_looks(&site, |what| assert_eq!(late(), ASKED, "{what}"));
+    site.server.show(Some(site.own.certificate(HOST)));
+    assert_eq!(late(), PortCertificate::Failed { since: NOW });
+}
+
+#[test]
+fn all_the_addresses_of_a_name_share_one_deadline() {
+    let site = site();
+    let silent = Server::silent();
+    let addresses: Vec<IpAddr> = (1..=8)
+        .map(|last| Ipv4Addr::new(203, 0, 113, last).into())
+        .collect();
+    for address in &addresses {
+        site.net.put(https(*address), &silent);
+    }
+    // The first one is the edge, so the look goes on to the next.
+    site.net.put(https(addresses[0]), &site.server);
+    site.net.point(HOST, &addresses);
+    let start = Instant::now();
+    assert!(reaches(HOST, edge()).is_err());
+    assert!(start.elapsed() < CONNECT, "{:?}", start.elapsed());
+}
+
+fn record(states: &[(&str, PortCertificate)]) -> EdgeRecord {
+    let mut record = EdgeRecord::default();
+    for (host, certificate) in states {
+        record.put(
+            serde_json::from_value(serde_json::json!({
+                "hostname":host, "instance":"app", "project":"other", "address":"192.0.2.10", "port":8080,
+                "reach":"public", "certificate":certificate,
+            }))
+            .unwrap(),
+        );
+    }
+    record
+}
+
+#[test]
+fn what_was_asked_outlives_the_route_for_an_hour_and_stays_bounded() {
+    // Its folder goes with it.
+    let folder = Authority::new();
+    let state = folder.dir.join("state");
+    let keep = |states: &[(&str, PortCertificate)], now| {
+        Asked::keep(&state, &record(states), now).unwrap();
+    };
+    let resume = |host: &str, now| Asked::read(&state, now).unwrap().resume(host, now);
+    let failed = PortCertificate::Failed { since: NOW };
+
+    // Nothing is written for names that were not asked for.
+    keep(&[(HOST, PortCertificate::Waiting)], NOW);
+    assert!(!state.exists());
+
+    keep(&[(HOST, ASKED), ("bad.example.com", failed)], NOW);
+    // The routes are gone. The request goes on where it was, and ends when it would have.
+    keep(&[], NOW);
+    assert_eq!(resume(HOST, NOW + MINUTE), ASKED);
+    assert_eq!(resume(HOST, NOW + 10 * MINUTE), failed);
+    assert_eq!(resume("bad.example.com", NOW + 60 * MINUTE - 1), failed);
+    assert_eq!(
+        resume("bad.example.com", NOW + 60 * MINUTE),
+        PortCertificate::Waiting
+    );
+    assert_eq!(resume("other.example.com", NOW), PortCertificate::Waiting);
+
+    // One that came is not held against the name, and a name whose hour is over leaves the file.
+    keep(&[(HOST, PortCertificate::ISSUED)], NOW + MINUTE);
+    assert_eq!(resume(HOST, NOW + MINUTE), PortCertificate::Waiting);
+    let end = NOW + 60 * MINUTE;
+    let later = PortCertificate::Failed { since: end };
+    keep(&[(HOST, later)], end);
+    let file = state.join(Asked::FILE);
+    assert!(!fs::read_to_string(&file).unwrap().contains("bad."));
+
+    let names: Vec<String> = (0..MAX_ASKED - 1)
+        .map(|index| format!("n{index}.example.com"))
+        .collect();
+    let states: Vec<_> = names.iter().map(|name| (name.as_str(), later)).collect();
+    keep(&states, end);
+    let room = |now| Asked::read(&state, now).unwrap().room(0);
+    assert!(!room(end));
+    assert!(room(end + 60 * MINUTE));
+
+    // A file that cannot be read is not taken for an empty one.
+    fs::write(&file, "{").unwrap();
+    assert!(Asked::read(&state, NOW).is_err());
 }

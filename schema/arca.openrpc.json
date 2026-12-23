@@ -22414,6 +22414,7 @@
               "type": "string"
             },
             "certificateNote": {
+              "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
               "type": "string"
             },
             "certificateState": {
@@ -22542,6 +22543,7 @@
               "type": "string"
             },
             "certificateNote": {
+              "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
               "type": "string"
             },
             "certificateState": {
@@ -22728,6 +22730,10 @@
                     "enum": [
                       "tls-alpn"
                     ],
+                    "type": "string"
+                  },
+                  "certificateNote": {
+                    "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
                     "type": "string"
                   },
                   "certificateState": {
@@ -23322,6 +23328,10 @@
                             ],
                             "type": "string"
                           },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+                            "type": "string"
+                          },
                           "certificateState": {
                             "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
                             "enum": [
@@ -23395,6 +23405,10 @@
                             "enum": [
                               "tls-alpn"
                             ],
+                            "type": "string"
+                          },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
                             "type": "string"
                           },
                           "certificateState": {
@@ -23472,6 +23486,10 @@
                             ],
                             "type": "string"
                           },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+                            "type": "string"
+                          },
                           "certificateState": {
                             "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
                             "enum": [
@@ -23545,6 +23563,10 @@
                             "enum": [
                               "tls-alpn"
                             ],
+                            "type": "string"
+                          },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
                             "type": "string"
                           },
                           "certificateState": {

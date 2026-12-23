@@ -8,8 +8,13 @@
 //!
 //! What this cannot see is a firewall that lets this node through and the internet not. The authority then refuses, and
 //! the request ends as [`PortCertificate::Failed`] after [`WINDOW`] instead of going on.
+//!
+//! What was asked and not given is also kept in a file of the node ([`Asked`]), since a route takes its state with it
+//! when it is removed and the authority does not forget.
+use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -21,18 +26,20 @@ use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 
-use crate::route::PortCertificate;
+use crate::route::{EdgeRecord, PortCertificate};
 
 /// How long Caddy may try for one certificate, in ms. It retries after 1, 3, 5 and 10 minutes, on the authority's
 /// staging service after the first failure.
 const WINDOW: u64 = 10 * 60_000;
 /// How long after a request that failed the next one may start, in ms.
 const HOLD: u64 = 60 * 60_000;
+/// How many names may be asked for and not given in one [`HOLD`]. Others wait, so [`Asked`] stays small.
+const MAX_ASKED: usize = 100;
 
 const LOOKUP: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(3);
 /// For all the addresses of one name together.
-const PROBE: Duration = Duration::from_secs(10);
+const PROBE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long the edge has for the certificate of its own CA after the reload that names the site.
 const OWN_CERTIFICATE: Duration = Duration::from_secs(3);
 
@@ -40,8 +47,10 @@ const OWN_CERTIFICATE: Duration = Duration::from_secs(3);
 enum Answer {
     /// No connection.
     Nothing,
-    /// A connection, and no certificate for the name.
+    /// A connection, and no word about a certificate: it closed, or took too long.
     Bare,
+    /// A TLS alert: the server has no certificate for the name, as Caddy says while it waits for one.
+    Refused,
     Certificate {
         leaf: CertificateDer<'static>,
         /// Whether a browser would take it: a public authority's, for this name, valid now.
@@ -62,26 +71,120 @@ pub(crate) fn step(
             since: now,
             loads: 0,
         },
-        PortCertificate::Requested { .. } if issued(host, edge) => PortCertificate::Issued,
-        PortCertificate::Requested { since, .. } if now >= since.saturating_add(WINDOW) => {
-            PortCertificate::Failed { since }
-        }
-        // Caddy renews it for the last third of its life. One that ran out, or is gone with the edge's volume, starts
-        // over from the look, so a name that left this node is not asked for without end.
-        PortCertificate::Issued => match answer(edge, host, CONNECT) {
-            Answer::Nothing | Answer::Certificate { trusted: true, .. } => held,
-            _ => PortCertificate::Waiting,
+        PortCertificate::Requested { since, .. } => match issued(host, edge) {
+            Some(true) => PortCertificate::ISSUED,
+            Some(false) if now >= since.saturating_add(WINDOW) => PortCertificate::Failed { since },
+            _ => held,
+        },
+        PortCertificate::Issued { .. } => PortCertificate::Issued {
+            unseen: issued(host, edge) != Some(true),
         },
         _ => held,
     }
 }
 
-/// Whether the edge serves `host` with a certificate a browser takes.
-pub(crate) fn issued(host: &str, edge: SocketAddr) -> bool {
-    matches!(
-        answer(edge, host, CONNECT),
-        Answer::Certificate { trusted: true, .. }
-    )
+/// Whether the edge serves `host` with a certificate a browser takes. `Some(false)` only when the edge itself shows it
+/// has none: `None` when it did not say, or shows one that only this node may not trust.
+pub(crate) fn issued(host: &str, edge: SocketAddr) -> Option<bool> {
+    match answer(edge, host, CONNECT) {
+        Answer::Certificate { trusted: true, .. } => Some(true),
+        Answer::Certificate { leaf, .. } if by_edges_own_ca(&leaf) => Some(false),
+        Answer::Refused => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether Caddy's own CA signed `leaf`, by the name that CA has in every Caddy.
+fn by_edges_own_ca(leaf: &[u8]) -> bool {
+    const NAME: &[u8] = b"Caddy Local Authority";
+    leaf.windows(NAME.len()).any(|part| part == NAME)
+}
+
+/// The names of an edge that the authority was asked for in the last [`HOLD`] and gave no certificate, with where each
+/// stands. It is a file of the node beside its state, not a part of the edge's record: it outlives the route, the edge
+/// and the process.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Asked(BTreeMap<String, PortCertificate>);
+
+impl Asked {
+    const FILE: &str = "edge-certificates/asked.json";
+
+    pub(crate) fn read(state_dir: &Path, now: u64) -> Result<Self, String> {
+        let names: BTreeMap<String, PortCertificate> =
+            match std::fs::read(state_dir.join(Self::FILE)) {
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+                Err(error) => Err(error.to_string()),
+            }
+            .map_err(|why| {
+                format!(
+                    "this node cannot read which certificates it asked for ({}: {why})",
+                    Self::FILE
+                )
+            })?;
+        Ok(Self(
+            names
+                .into_iter()
+                .filter(|(_, held)| open(*held, now))
+                .collect(),
+        ))
+    }
+
+    /// Takes over where the routes of `record` stand, and writes the file when that changes it.
+    pub(crate) fn keep(state_dir: &Path, record: &EdgeRecord, now: u64) -> Result<(), String> {
+        let states: Vec<_> = record
+            .routes
+            .iter()
+            .filter_map(|route| Some((&route.hostname, route.port_certificate()?)))
+            .collect();
+        if states.is_empty() {
+            return Ok(());
+        }
+        let mut asked = Self::read(state_dir, now)?;
+        let before = asked.0.clone();
+        for (host, held) in states {
+            if open(held, now) {
+                asked.0.insert(host.clone(), held);
+            } else {
+                asked.0.remove(host);
+            }
+        }
+        if asked.0 == before {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&asked.0).map_err(|error| error.to_string())?;
+        crate::github_signer::write_private(&state_dir.join(Self::FILE), &bytes)
+            .map_err(|error| error.message())
+    }
+
+    /// Where a name stands that gets a route: what became of the last request for it, if that still counts.
+    pub(crate) fn resume(&self, host: &str, now: u64) -> PortCertificate {
+        match self.0.get(host) {
+            Some(PortCertificate::Requested { since, .. })
+                if now >= since.saturating_add(WINDOW) =>
+            {
+                PortCertificate::Failed { since: *since }
+            }
+            Some(held) => *held,
+            None => PortCertificate::Waiting,
+        }
+    }
+
+    /// Whether one more name may be asked for, beside `more` that begin in the same load.
+    pub(crate) fn room(&self, more: usize) -> bool {
+        self.0.len() + more < MAX_ASKED
+    }
+}
+
+/// Whether the authority may still count what it was asked in this state.
+fn open(held: PortCertificate, now: u64) -> bool {
+    match held {
+        PortCertificate::Requested { since, loads } => {
+            loads > 0 && now < since.saturating_add(HOLD)
+        }
+        PortCertificate::Failed { since } => now < since.saturating_add(HOLD),
+        PortCertificate::Waiting | PortCertificate::Issued { .. } => false,
+    }
 }
 
 /// The state after a person adds the same route again: a request that failed long enough ago starts over.
@@ -120,7 +223,7 @@ pub(crate) fn note(
                 .saturating_sub(now)
                 .div_ceil(60_000)
         )),
-        PortCertificate::Issued => None,
+        PortCertificate::Issued { .. } => None,
     }
 }
 
@@ -144,10 +247,10 @@ fn reaches(host: &str, edge: SocketAddr) -> Result<(), String> {
         match answer(edge, host, CONNECT) {
             Answer::Certificate { leaf, .. } => break leaf,
             Answer::Nothing => return Err(format!("the edge does not answer at {edge}")),
-            Answer::Bare if start.elapsed() < OWN_CERTIFICATE => {
+            _ if start.elapsed() < OWN_CERTIFICATE => {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Answer::Bare => return Err(format!("the edge does not serve {host} at {edge} yet")),
+            _ => return Err(format!("the edge does not serve {host} at {edge} yet")),
         }
     };
     let start = Instant::now();
@@ -242,17 +345,21 @@ fn answer(to: SocketAddr, host: &str, within: Duration) -> Answer {
     let Ok(mut stream) = connect(to, within) else {
         return Answer::Nothing;
     };
-    handshake(&mut stream, host, end).map_or(Answer::Bare, |(leaf, trusted)| Answer::Certificate {
-        leaf,
-        trusted,
-    })
+    let mut refused = false;
+    match handshake(&mut stream, host, end, &mut refused) {
+        Some((leaf, trusted)) => Answer::Certificate { leaf, trusted },
+        None if refused => Answer::Refused,
+        None => Answer::Bare,
+    }
 }
 
-/// The certificate the other side proves it holds the key of, whoever signed it.
+/// The certificate the other side proves it holds the key of, whoever signed it. `refused` is set when it answers with
+/// a TLS alert instead.
 fn handshake(
     stream: &mut TcpStream,
     host: &str,
     end: Instant,
+    refused: &mut bool,
 ) -> Option<(CertificateDer<'static>, bool)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let seen = Arc::new(Seen {
@@ -281,7 +388,10 @@ fn handshake(
             if tls.read_tls(stream).ok()? == 0 {
                 return None;
             }
-            tls.process_new_packets().ok()?;
+            if let Err(error) = tls.process_new_packets() {
+                *refused = matches!(error, rustls::Error::AlertReceived(_));
+                return None;
+            }
         }
     }
     let leaf = tls.peer_certificates()?.first()?.clone().into_owned();

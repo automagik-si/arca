@@ -1225,7 +1225,7 @@ impl ActionKind {
                 match args["certificate"].as_str() {
                     Some(crate::route::TLS_ALPN) => rows.push(row(
                         "Certificate",
-                        "From the public certificate authority Let's Encrypt, which connects to this address on port 443 (TLS-ALPN-01). The route is served there directly, also when a Cloudflare tunnel is configured. The domain's owner points one DNS record at this node; until it reaches this edge nothing is asked. The name appears in the public certificate logs.",
+                        "From the public certificate authority Let's Encrypt, which connects to this address on port 443 (TLS-ALPN-01). The route is served there directly, also when a Cloudflare tunnel is configured. The domain's owner points one DNS record at this node; until it reaches this edge nothing is asked. Arca checks that the name leads here, not who owns the domain: a wildcard record of another tenant's domain leads here too. The name appears in the public certificate logs.",
                     )),
                     Some(_) => rows.push(row(
                         "Certificate",

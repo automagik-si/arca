@@ -1222,6 +1222,20 @@ mod tests {
             assert_eq!(setup["cloudflare"]["linked"], true);
         }
 
+        /// Gives the edge of this rig the token of the DNS challenge, which Caddy needs for every site that gets its
+        /// certificate that way. As a plain value it never stands in for the ingress token.
+        fn with_dns_token(self) -> Self {
+            let path = self.dir.0.join("templates/arca-edge.json");
+            let mut edge: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            edge["env"][ACME_TOKEN] = json!("synthetic-credential");
+            edge["secrets"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|key| key != ACME_TOKEN);
+            fs::write(path, edge.to_string()).unwrap();
+            self
+        }
+
         fn set_token(&self) {
             self.call(
                 "service_secret_set",
@@ -1308,7 +1322,8 @@ mod tests {
                         "endpoint":"203.0.113.3:51821","allowedIps":["198.51.100.85/32"]}
                 ]}
             }
-        }));
+        }))
+        .with_dns_token();
         let requests = run_against_mock([], move || {
             rig.seed_group(&group, &peer, &peer);
             let synced = rig.call("ingress_sync", json!({}));
@@ -1343,7 +1358,8 @@ mod tests {
         let rig = rig_with(json!({
             "groupTunnels":[{"group":"blue","accountId":ACCOUNT,"tunnelId":TUNNEL,
                 "tunnelService":"group-tunnel","tunnelPort":9080,"owner":true,"originHost":"edge"}]
-        }));
+        }))
+        .with_dns_token();
         let fail = || (StatusCode::SERVICE_UNAVAILABLE, json!({}), Duration::ZERO);
         let responses = [fail(), fail(), fail(), fail()]
             .into_iter()
@@ -1390,7 +1406,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_retries_managed_dns_and_reconciles_only_public_routes() {
-        let rig = rig();
+        let rig = rig().with_dns_token();
         let tag = rig.tag();
         let responses = [
             (StatusCode::SERVICE_UNAVAILABLE, json!({}), Duration::ZERO),
@@ -1617,7 +1633,7 @@ mod tests {
     async fn ingress_sync_adopts_only_listed_public_routes_and_does_not_keep_the_opt_in() {
         const FIRST: &str = "first.example.com";
         const LAST: &str = "last.example.com";
-        let rig = rig();
+        let rig = rig().with_dns_token();
         let tag = rig.tag();
         let first = json!([{"id":DNS,"name":FIRST,"type":"CNAME"}]);
         let last = json!([{"id":"d".repeat(32),"name":LAST,"type":"CNAME"}]);
@@ -1798,7 +1814,7 @@ mod tests {
             http::{HeaderMap, Request},
         };
         const HOST: &str = "workit.automagik.si";
-        let rig = rig();
+        let rig = rig().with_dns_token();
         let (router, peer) = setup_workit_edge(&rig);
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = backend.local_addr().unwrap();
@@ -1915,7 +1931,7 @@ mod tests {
         use axum::{body::Body, http::Request};
 
         const HOST: &str = "workit.example.com";
-        let rig = rig();
+        let rig = rig().with_dns_token();
         let (router, peer) = setup_workit_edge(&rig);
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = backend.local_addr().unwrap().port();
@@ -1989,7 +2005,7 @@ mod tests {
     #[tokio::test]
     async fn firecracker_route_cannot_take_a_hostname_already_routed_to_incus() {
         const HOST: &str = "shared.example.com";
-        let rig = rig();
+        let rig = rig().with_dns_token();
         let (_router, _) = setup_workit_edge(&rig);
         seed_workit(&rig, "workit", "1", 8080);
         rig.reload();
@@ -2218,7 +2234,7 @@ mod tests {
         fn site(rig: Rig) -> Site {
             rig.fake.set_instance_status(PROJECT, "edge", "Running");
             let (net, public) = (Net::new(), Authority::new());
-            let server = Server::new(Some(Authority::new().certificate(HOST)));
+            let server = Server::new(Some(Authority::of_caddy().certificate(HOST)));
             let edge = edge_of(rig.kernel.lock().unwrap().entries()).unwrap().1;
             net.trust(&public);
             net.put(service_routes::edge_socket(&edge).unwrap(), &server);
@@ -2241,6 +2257,32 @@ mod tests {
             rig
         }
 
+        /// The same with the token of the DNS challenge, so that it can serve the other kinds of route.
+        fn plain_with_token() -> Rig {
+            let rig = plain();
+            set_dns_token(&rig);
+            rig
+        }
+
+        fn set_dns_token(rig: &Rig) {
+            rig.call(
+                "service_secret_set",
+                json!({"name":"edge","key":ACME_TOKEN,"value":TEST_SECRET}),
+            );
+        }
+
+        /// The next reload ends with this exit code.
+        fn reload_exits(rig: &Rig, code: i64) {
+            rig.fake
+                .script_exec(ExecScript::new(ExecCommand::EdgeReload.argv(), code, ""));
+        }
+
+        fn private_route(hostname: &str) -> Value {
+            let mut args = public_route(hostname);
+            args["reach"] = json!("private");
+            args
+        }
+
         fn own_route(hostname: &str) -> Value {
             let mut args = public_route(hostname);
             args["certificate"] = json!("tls-alpn");
@@ -2254,6 +2296,21 @@ mod tests {
         impl Site {
             fn points_here(&self) {
                 self.net.point(HOST, &[NODE.into()]);
+            }
+
+            fn edge_socket(&self) -> SocketAddr {
+                let edge = edge_of(self.rig.kernel.lock().unwrap().entries())
+                    .unwrap()
+                    .1;
+                service_routes::edge_socket(&edge).unwrap()
+            }
+
+            /// The certificate is there, and the node saw it.
+            fn issued(&self) {
+                self.asked();
+                self.server.show(Some(self.public.certificate(HOST)));
+                self.look();
+                assert_eq!(self.certificate(), Some(PortCertificate::ISSUED));
             }
 
             fn certificate(&self) -> Option<PortCertificate> {
@@ -2332,7 +2389,7 @@ mod tests {
 
             site.server.show(Some(site.public.certificate(HOST)));
             site.look();
-            assert_eq!(site.certificate(), Some(PortCertificate::Issued));
+            assert_eq!(site.certificate(), Some(PortCertificate::ISSUED));
             assert_eq!(site.rig.caddyfile(), text);
             let listed = site.rig.call("route_list", json!({}));
             assert_eq!(listed["routes"][0]["certificateState"], "issued");
@@ -2380,14 +2437,239 @@ mod tests {
         }
 
         #[test]
-        fn every_load_of_the_config_while_a_name_is_asked_for_counts_and_few_are_allowed() {
+        fn a_look_that_fails_leaves_a_working_site_alone_and_the_route_says_so() {
             let site = site(plain());
+            site.issued();
+            let served = site.rig.caddyfile();
+            let listed = || site.rig.call("route_list", json!({}))["routes"][0].clone();
+            assert_eq!(listed()["certificateNote"], Value::Null);
+
+            // No reload is scripted, so one would fail the look.
+            site.net.put(site.edge_socket(), &Server::silent());
+            site.look();
+            let route = listed();
+            assert_eq!(route["certificateState"], "issued");
+            let note = route["certificateNote"].as_str().unwrap();
+            assert!(
+                note.contains("last look at this certificate failed"),
+                "{note}"
+            );
+            assert_eq!(site.rig.caddyfile(), served);
+
+            // A change of another route during the trouble does not take the site down either.
+            site.rig.reload();
+            site.rig
+                .call("route_remove", json!({"hostname":"gone.example.com"}));
+            assert_eq!(site.rig.caddyfile(), served);
+
+            // The next minute looks again, not only the next hour.
+            site.net.put(site.edge_socket(), &site.server);
+            site.rig.watcher.look_at_certificates(false).unwrap();
+            assert_eq!(listed()["certificateNote"], Value::Null);
+            assert_eq!(site.certificate(), Some(PortCertificate::ISSUED));
+        }
+
+        #[test]
+        fn an_issued_certificate_is_looked_at_only_in_the_hourly_pass() {
+            let site = site(plain());
+            site.issued();
+            site.net.connected();
+            site.rig.watcher.look_at_certificates(false).unwrap();
+            assert!(site.net.connected().is_empty());
+            site.look();
+            assert_eq!(site.net.connected(), [site.edge_socket()]);
+        }
+
+        #[test]
+        fn a_name_that_failed_is_not_asked_for_earlier_by_a_new_route() {
+            let site = site(plain_with_token());
+            site.asked();
+            let minute = |minute: u64| {
+                site.rig
+                    .clock
+                    .store(NOW + minute * 60_000, Ordering::Relaxed);
+            };
+            let call = |verb: &str, args: Value| {
+                site.rig.reload();
+                site.rig.call(verb, args)
+            };
+            let mut cloudflare = public_route(HOST);
+            cloudflare["certificate"] = json!("cloudflare");
+            // During the request: its time and its loads go on.
+            call("route_remove", json!({"hostname":HOST}));
+            call("route_add", own_route(HOST));
+            assert_eq!(site.certificate(), Some(requested(2)));
+
+            minute(10);
+            site.rig.reload();
+            site.look();
+            for (verb, args) in [
+                ("route_remove", json!({"hostname":HOST})),
+                ("route_add", cloudflare),
+            ] {
+                call(verb, args);
+                let added = call("route_add", own_route(HOST));
+                assert_eq!(added["certificateState"], "failed", "{verb}");
+                let note = added["certificateNote"].as_str().unwrap();
+                assert!(note.contains("in 50 minutes"), "{note}");
+                assert!(site.rig.caddyfile().contains(WAITS));
+            }
+            minute(60);
+            call("route_remove", json!({"hostname":HOST}));
+            let added = call("route_add", own_route(HOST));
+            assert_eq!(added["certificateState"], "waiting");
+        }
+
+        #[test]
+        fn a_load_that_caddy_refuses_asked_the_authority_for_nothing() {
+            let site = site(plain_with_token());
+            site.rig.reload();
+            site.rig.call("route_add", own_route(HOST));
+            let served = site.rig.caddyfile();
+            site.points_here();
+            reload_exits(&site.rig, 1);
+            let why = site.rig.watcher.look_at_certificates(true).unwrap_err();
+            assert!(words(&why).contains("Caddy refused the reload"));
+            assert_eq!(site.certificate(), Some(PortCertificate::Waiting));
+            assert_eq!(site.rig.caddyfile(), served);
+
+            // The request that then starts is a whole one, also when another change is refused during it.
+            site.rig.reload();
+            site.look();
+            assert_eq!(site.certificate(), Some(requested(1)));
+            reload_exits(&site.rig, 1);
+            let added = site.rig.call("route_add", private_route("app.example.com"));
+            assert_eq!(added["applied"], false);
+            assert_eq!(site.certificate(), Some(requested(1)));
+
+            // Caddy may have taken a reload that its time limit cut off, so it counts.
+            reload_exits(&site.rig, 124);
+            let added = site.rig.call("route_add", private_route("app.example.com"));
+            let note = added["note"].as_str().unwrap();
+            assert!(note.contains("did not end as it should"), "{note}");
+            assert_eq!(site.certificate(), Some(requested(2)));
+        }
+
+        #[test]
+        fn a_look_that_is_out_of_date_ends_no_request_and_shortens_none() {
+            let site = site(plain());
+            site.rig.reload();
+            site.rig.call("route_add", own_route(HOST));
+            site.points_here();
+            // The look itself takes five minutes: the request begins after it.
+            let clock = site.rig.clock.clone();
+            let begun = NOW + 5 * 60_000;
+            site.net
+                .during_lookup(move || clock.store(begun, Ordering::Relaxed));
+            site.rig.reload();
+            site.look();
+            let asked = PortCertificate::Requested {
+                since: begun,
+                loads: 1,
+            };
+            assert_eq!(site.certificate(), Some(asked));
+
+            // The certificate comes between the look that ends the request and the write.
+            site.rig.clock.store(begun + 600_000, Ordering::Relaxed);
+            site.net.put_later(
+                site.edge_socket(),
+                &Server::new(Some(site.public.certificate(HOST))),
+            );
+            site.look();
+            assert_eq!(site.certificate(), Some(asked));
+            site.look();
+            assert_eq!(site.certificate(), Some(PortCertificate::ISSUED));
+        }
+
+        #[test]
+        fn names_that_arrive_together_share_one_load() {
+            const SECOND: &str = "shop.example.com";
+            let site = site(plain());
+            for host in [HOST, SECOND] {
+                site.rig.reload();
+                site.rig.call("route_add", own_route(host));
+            }
+            for host in [HOST, SECOND] {
+                site.net.point(host, &[NODE.into()]);
+            }
+            // One reload is scripted. A second would fail the look.
+            site.rig.reload();
+            site.look();
+            assert_eq!(site.rig.caddyfile().matches("issuer acme").count(), 2);
+            assert_eq!(site.certificate(), Some(requested(1)));
+        }
+
+        #[test]
+        fn a_link_to_the_edge_loads_its_config_and_counts() {
+            let rig = rig();
+            rig.configure();
+            let site = site(rig);
+            site.asked();
+            let edge = edge_of(site.rig.kernel.lock().unwrap().entries())
+                .unwrap()
+                .1;
+            let connector = edge.incoming[0].consumer.clone();
+            for (verb, loads) in [("service_disconnect", 2), ("service_connect", 3)] {
+                site.rig.reload();
+                site.rig.call(verb, json!({"from":connector,"to":"edge"}));
+                assert_eq!(site.certificate(), Some(requested(loads)), "{verb}");
+            }
+        }
+
+        #[test]
+        fn a_route_add_does_not_hold_the_write_gate_while_it_looks_at_the_name() {
+            let site = site(plain());
+            let writes = site.rig.watcher.writes.clone();
+            let lookups = Arc::new(AtomicUsize::new(0));
+            let seen = lookups.clone();
+            site.net.during_lookup(move || {
+                assert!(writes.try_lock().is_ok(), "the write gate is held");
+                seen.fetch_add(1, Ordering::Relaxed);
+            });
+            site.rig.reload();
+            let added = site.rig.call("route_add", own_route(HOST));
+            assert!(added["certificateNote"].is_string(), "{added}");
+            assert_eq!(lookups.load(Ordering::Relaxed), 1);
+        }
+
+        #[test]
+        fn a_route_that_the_edge_could_not_load_is_refused() {
+            const UNREADABLE: &str = "xn--0.example.com";
+            let site = site(plain());
+            for args in [
+                public_route("app.example.com"),
+                private_route("app.example.com"),
+            ] {
+                let why = site.refused(args);
+                assert!(why.contains("service_secret_set"), "{why}");
+            }
+            for args in [own_route(UNREADABLE), private_route(UNREADABLE)] {
+                let why = site.refused(args);
+                assert!(why.contains("no punycode"), "{why}");
+            }
+            // One that an earlier Arca took can still be removed.
+            site.rig.reload();
+            let gone = site
+                .rig
+                .call("route_remove", json!({"hostname":UNREADABLE}));
+            assert_eq!(gone["applied"], true);
+
+            set_dns_token(&site.rig);
+            site.rig.reload();
+            let added = site.rig.call("route_add", private_route("app.example.com"));
+            assert_eq!(added["applied"], true);
+        }
+
+        #[test]
+        fn every_load_of_the_config_while_a_name_is_asked_for_counts_and_few_are_allowed() {
+            let site = site(plain_with_token());
             site.asked();
             let other = |index: u8| {
-                let mut args = public_route(&format!("app{index}.example.com"));
-                args["reach"] = json!("private");
                 site.rig.reload();
-                site.rig.call("route_add", args);
+                site.rig.call(
+                    "route_add",
+                    private_route(&format!("app{index}.example.com")),
+                );
             };
             other(1);
             assert_eq!(site.certificate(), Some(requested(2)));
@@ -2414,12 +2696,12 @@ mod tests {
             site.rig.reload();
             site.rig
                 .call("route_remove", json!({"hostname":"gone.example.com"}));
-            assert_eq!(site.certificate(), Some(PortCertificate::Issued));
+            assert_eq!(site.certificate(), Some(PortCertificate::ISSUED));
         }
 
         #[test]
         fn the_certificate_of_a_name_never_passes_from_one_tenant_to_another() {
-            let site = site(plain());
+            let site = site(plain_with_token());
             site.rig
                 .kernel
                 .lock()
@@ -2469,6 +2751,12 @@ mod tests {
             }
             held(public_route(HOST));
 
+            // The rule is for the name itself: Arca cannot tell whose domain a name below or beside it is.
+            let mut below = of(OTHER_TENANT, Some("tls-alpn"));
+            below["hostname"] = json!(format!("shop.{HOST}"));
+            site.rig.reload();
+            assert_eq!(site.rig.call("route_add", below)["applied"], true);
+
             // Its own route may still change, and the name is free once its route is gone.
             site.rig.reload();
             site.rig.call("route_add", of(TENANT, None));
@@ -2482,7 +2770,7 @@ mod tests {
 
         #[test]
         fn a_route_keeps_its_kind_of_certificate_until_another_is_named() {
-            let site = site(plain());
+            let site = site(plain_with_token());
             site.asked();
             // The same route again, without the argument: neither its kind nor its request starts over.
             site.rig.reload();
@@ -2543,11 +2831,6 @@ mod tests {
             site.rig.reload();
             site.rig.call("route_add", own_route(HOST));
             assert!(!missing().to_string().contains(ACME_TOKEN));
-            let mut private = public_route("app.example.com");
-            private["reach"] = json!("private");
-            site.rig.reload();
-            site.rig.call("route_add", private);
-            assert!(missing().to_string().contains(ACME_TOKEN));
         }
 
         #[tokio::test]
@@ -2781,12 +3064,12 @@ mod tests {
             load();
             until("the certificate is issued", || {
                 site.look();
-                site.certificate() == Some(PortCertificate::Issued)
+                site.certificate() == Some(PortCertificate::ISSUED)
             });
             assert_eq!(orders(), 1);
             load();
             site.look();
-            assert_eq!(site.certificate(), Some(PortCertificate::Issued));
+            assert_eq!(site.certificate(), Some(PortCertificate::ISSUED));
             assert_eq!(orders(), 1, "the certificate on the volume is used again");
         }
     }

@@ -7211,13 +7211,18 @@ on, and records the steps in `group-rollouts.jsonl`.
 The answer of a write says `applied` (the edge took the new config: it was written into the edge, and reloaded when the
 edge runs) and `reloaded` (Caddy reloaded it). An edge that is stopped gets the file and reads it when it starts, and
 an update of the stopped edge writes it again onto the rebuilt root, so the change is not lost (see below). A
-config Caddy refuses keeps the old one serving, and the old one is put back in its file, so a restart serves it too: the
-change stays recorded, the answer says why, and the same call again, or the next route change, writes it once more.
+running Caddy loads a new config from a file of its own, and only a config it took becomes the one the edge starts from.
+So one it refuses keeps the old one serving, after a restart too: the change stays recorded, the answer says why, and the
+same call again, or the next route change, writes it once more. Two kinds of route that Caddy would refuse are refused
+before anything is recorded: one that needs the Cloudflare DNS challenge on an edge without `CLOUDFLARE_API_TOKEN`, and a
+name with an `xn--` label that is no punycode.
 
 Once Caddy takes a config, the edge keeps a copy on its data volume (`/data/Caddyfile`), and the edge copies an Arca
 config on its root there each time it starts. An update of the edge rebuilds its root from the new image, and the update
 writes the config of the edge's routes onto the new root before it starts it (its journal shows the step `edge
-config`). A re-created edge starts from the image, and the template's entrypoint puts the kept copy back before Caddy
+config`). A config written while the edge was stopped was never tried, so at its start the entrypoint has Caddy check one
+that differs from the kept copy, and goes back to the copy when Caddy refuses it. An edge made before this check has it
+once `service_reconfigure` gave it the template's entrypoint. A re-created edge starts from the image, and the template's entrypoint puts the kept copy back before Caddy
 starts. A route changed while the edge was stopped, and an instance deleted before the edge started again, is the one
 case that comes back without that change; the next route change, or the same call again, writes it.
 
@@ -7317,7 +7322,7 @@ What the node needs once:
 | --- | --- |
 | `waiting` | The name does not reach this edge yet. Nothing was asked of the authority. |
 | `requested` | The authority was asked, and the certificate is not there yet. |
-| `issued` | A certificate that browsers trust is served. Caddy renews it. |
+| `issued` | A certificate that browsers trust is there, and Caddy renews it. No look takes this back (see below). |
 | `failed` | The authority was asked and gave none. Only the same `route_add` again starts over, at most once an hour. |
 
 Before anything is asked, Arca looks up every address of the name, refuses one that the internet cannot reach, and
@@ -7327,12 +7332,25 @@ closed port, a record that still names another server, and a proxy in front apar
 domain that does not allow `letsencrypt.org`: those end as `failed`.
 
 Let's Encrypt limits failed checks of a name to five an hour. Caddy starts over each time the edge's config is loaded,
-also when nothing in it changed. So a request ends as `failed` after ten minutes, or when the config would be loaded a
-fifth time before the certificate is there. Leave the node's other routes alone for a minute while a name is
-`requested`. An issued certificate that is gone or has run out goes back to `waiting` within an hour.
+also when nothing in it changed. So a request ends as `failed` after ten minutes, or when Arca would load the config a
+fifth time before the certificate is there, and the next one starts at the earliest an hour after the last one began. The node keeps
+this per name for that hour, also when the route is removed and added again or Arca or the edge restarts. At most 100 names
+may be asked for without success in an hour; others stay `waiting`. A request goes on past its end only while the edge does
+not say whether the certificate is there. Leave the node's other routes alone for a minute while a name is `requested`.
+
+This keeps failed checks few. It does not promise to stay inside every limit of the authority: a start of the edge during
+the ten minutes is one more try that Arca does not count, Caddy may try twice in one load, and the limits per registered
+domain and per account are not followed.
+
+The node looks at issued certificates every hour. A look that fails, because the edge is slow, closed, or shows a
+certificate this node does not trust, never switches the site back to the edge's own certificate. `route_list` then has a
+`certificateNote` that says so, and the node looks every minute until it sees the certificate again. So a certificate that
+ran out also shows as `issued` with that note: look at the domain's DNS, and remove the route if the name has left.
 
 A name with such a certificate does not pass from one tenant's route to another's, or to or from a route of the node
-itself, by adding it again: `route_remove` it first. When a customer leaves, remove the route and have the owner take the
+itself, by adding it again: `route_remove` it first. The rule is for the exact name. Arca sees that a name leads here, not
+who owns the domain: when one tenant's domain has a wildcard record that leads to this node, a route of another tenant for
+a name under it would get a certificate. Whoever approves the route has to know whose domain it is. When a customer leaves, remove the route and have the owner take the
 DNS record away. A `route_add` that leaves `certificate` out keeps what the route has, and `"certificate": "cloudflare"`
 switches back. A live site has no trusted certificate between such a switch and the new certificate, usually one or two
 minutes.
