@@ -4386,7 +4386,8 @@ same image, because a twin that wakes up may do their work a second time.
 
 **3. When the check fails.** If the guest never started or never answered on the target, although it answered on the source, nobody
 can have used it. Its copy there is deleted, and it runs on the source again. In every other case the machine is `held`: stopped
-on both nodes, with both disks kept. `choices` in the status says what each choice loses. Propose `instance_move_finish` with
+on both nodes, with both disks kept. That is also so when the target could not look at the guest for more than five seconds,
+because then nobody knows what it did. `choices` in the status says what each choice loses. Propose `instance_move_finish` with
 `{"move": "mv-...", "keep": "source"}` or `"target"`; `instances` limits it to some of the held machines. If a machine fails after
 its stop, the ones after it are not started.
 

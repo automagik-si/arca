@@ -268,8 +268,13 @@ fn a_guest_goes_back_only_if_nobody_can_have_reached_it() {
         assert_eq!(bench.records().len(), 0);
         assert_eq!(bench.kernel.lock().unwrap().entries().len(), 0);
     }
-    // It answered and fell silent, it answered and died, or it may have run for a while before its start failed.
+    // It answered and fell silent, it answered and died, or it may have run for a while before anybody looked.
     for guest in [
+        Guest {
+            start_ms: 30_000,
+            silent_ms: 20_000,
+            ..GOOD
+        },
         Guest {
             starts: false,
             start_ms: 30_000,
@@ -397,6 +402,38 @@ fn a_restart_anywhere_in_a_trial_ends_the_same() {
             assert!(here.disk && here.up_since.is_some() && here.boots == 1);
         }
     }
+}
+
+#[test]
+fn a_restart_right_after_a_guest_was_given_back_does_not_claim_it_again() {
+    let arrived = || {
+        let bench = Bench::new(1);
+        let silent = Guest {
+            answers: Answers::default(),
+            ..GOOD
+        };
+        bench
+            .world
+            .change(1, &bench.ids[0], |copy| copy.guest = Some(silent));
+        bench.arrive(GOOD.answers, true);
+        bench
+    };
+    // One question starts the trial. More of them would be steps as well.
+    let bench = arrived();
+    bench.ask("trial", json!({})).unwrap();
+    let given = wait_for(|| {
+        let state = bench.world.state();
+        let mut calls = state.calls.iter();
+        calls.position(|call| call.starts_with("1 decide never-served"))
+    }) as u64;
+    // The helper gave it back, and the node stopped before it wrote that down.
+    let mut bench = arrived();
+    bench.world.state().crash = Some((given + 1, true));
+    let _ = bench.ask("trial", json!({}));
+    wait_for(|| bench.world.state().crash.is_none().then_some(()));
+    bench.restart();
+    assert_eq!(bench.trial().0, "given-back");
+    assert!(!bench.here().disk);
 }
 
 #[test]

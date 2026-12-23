@@ -30,7 +30,7 @@ pub(crate) mod target;
 
 /// The `mode` of a plan that this module made.
 const MODE: &str = "link";
-/// How long a machine's lock may stay with something else, such as the start-up recovery.
+/// How long a machine's lock or records may stay with something else, such as the start-up recovery.
 const LOCK_WAIT: Duration = Duration::from_secs(120);
 
 /// Whether the card of this action needs the owner's passkey because the other node must check the approval too.
@@ -111,6 +111,18 @@ fn lock_patiently(host: &dyn Host, record: &ServiceConfig) -> Result<File, Strin
     loop {
         match host.lock(record) {
             Ok(lock) => return Ok(lock),
+            Err(why) if host.now() >= end => return Err(why),
+            Err(_) => host.sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
+/// Read the machine's state, and ask again while a step of another machine keeps the records busy.
+fn disk_patiently(host: &dyn Host, id: &str) -> Result<Status, String> {
+    let end = host.now() + LOCK_WAIT.as_millis() as u64;
+    loop {
+        match host.disk(id) {
+            Ok(disk) => return Ok(disk),
             Err(why) if host.now() >= end => return Err(why),
             Err(_) => host.sleep(Duration::from_secs(1)),
         }

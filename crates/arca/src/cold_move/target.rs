@@ -681,12 +681,13 @@ impl Target {
         };
         let began = host.now();
         let (mut up, mut answered, mut now) = (None, machine.answered, Answers::default());
-        // A question that failed is not a silent guest.
+        // A question that failed, or came late, does not show a silent guest.
         let mut unsure = false;
         let (runs, gone) = loop {
             // Taken before the questions, so that the last look also counts when this host was slow.
             let asked = host.now();
             let guest = host.disk(id).map(|disk| disk.guest);
+            unsure |= asked.saturating_sub(looked) > UNSEEN_MS;
             if guest == Ok(GuestState::Running) {
                 let since = *up.get_or_insert(asked);
                 now = host.answers(id, &record.ipv4).unwrap_or_else(|_| {
@@ -702,11 +703,8 @@ impl Target {
                     break (true, false);
                 }
                 looked = host.now();
-            } else {
-                unsure |= asked.saturating_sub(looked) > UNSEEN_MS;
-                if guest == Ok(GuestState::Stopped) {
-                    break (false, true);
-                }
+            } else if guest == Ok(GuestState::Stopped) {
+                break (false, true);
             }
             if asked.saturating_sub(began) >= TRIAL_MS {
                 break (false, false);

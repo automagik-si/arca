@@ -715,13 +715,10 @@ impl Source {
     ) -> Result<Option<u64>, Failed> {
         let id = &record.id;
         let disk = loop {
-            match self.host.disk(vm.id()) {
+            match disk_patiently(&*self.host, vm.id()) {
                 Ok(disk) => break disk,
                 Err(why) if one.stopping_at.is_none() => return Err(Failed::Back(why)),
-                Err(why) => {
-                    show(moves, id, one, "cutover", &why);
-                    self.host.sleep(Duration::from_secs(10));
-                }
+                Err(why) => show(moves, id, one, "cutover", &why),
             }
         };
         if disk.mark.is_some() {
@@ -813,8 +810,8 @@ impl Source {
         let lock = {
             let mut lock = Some(lock);
             loop {
-                let guest = self.host.disk(vm.id()).map(|disk| disk.guest);
-                if guest == Ok(planned) {
+                let guest = disk_patiently(&*self.host, vm.id())?.guest;
+                if guest == planned {
                     break match lock {
                         Some(lock) => lock,
                         None => lock_patiently(&*self.host, &vm.record)?,
@@ -822,13 +819,11 @@ impl Source {
                 }
                 if self.host.now() >= end {
                     return Err(match guest {
-                        Err(why) => format!("whether it runs is not known: {why}"),
-                        Ok(GuestState::Unknown) => "whether it runs is not known".into(),
-                        Ok(_) if vm.running => {
-                            "it ran when the plan was made and does not run now".into()
-                        }
-                        Ok(_) => "it was stopped when the plan was made and is not now".into(),
-                    });
+                        GuestState::Unknown => "whether it runs is not known",
+                        _ if vm.running => "it ran when the plan was made and does not run now",
+                        _ => "it was stopped when the plan was made and is not now",
+                    }
+                    .into());
                 }
                 drop(lock.take());
                 self.host.sleep(Duration::from_secs(2));
