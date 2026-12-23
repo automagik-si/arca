@@ -257,12 +257,12 @@ impl World {
             *left -= 1;
             return Err(format!("{name} failed"));
         }
+        let ran = |copy: &Copy| copy.up_since.is_some();
+        let ran = side == 1 && state.copies.get(&(1, id.to_string())).is_some_and(ran);
         let result = act(&mut state, now);
-        let runs = |copy: &Copy| copy.up_since.is_some();
-        if side == 1
-            && state.copies.get(&(1, id.to_string())).is_some_and(runs)
+        if ran
             && let Some((what, before, ms)) = &mut state.slow
-            && name == *what
+            && name.starts_with(*what)
         {
             if *before == 0 {
                 self.clock.pass(*ms);
@@ -334,6 +334,7 @@ impl Host for Side {
             WorkspaceCommand::ColdBegin(id) => ("begin", id, String::new()),
             WorkspaceCommand::ColdDecide { id, word, .. } => ("decide", id, word),
             WorkspaceCommand::HotFinish(id) => ("finish", id, String::new()),
+            WorkspaceCommand::Kill(id) => ("kill", id, String::new()),
             other => panic!("{other:?}"),
         };
         self.world
@@ -369,6 +370,7 @@ impl Host for Side {
                     ("decide", "keep-target", Some(Arrival::Held)) => {
                         one.arrival = Some(Arrival::Trying);
                     }
+                    ("kill", ..) => one.up_since = None,
                     ("finish", ..) => {
                         need(one.mark == Some(Mark::Retired), "it was not moved")?;
                         one.disk = false;
@@ -443,7 +445,10 @@ impl Host for Side {
         let id = record.id.as_deref().unwrap();
         self.world.step(self.side, "stop", id, |state, _| {
             let was = copy(state, self.side, id).up_since.take();
-            Ok(was.map_or(StopOutcome::AlreadyStopped, |_| StopOutcome::Guest))
+            Ok(was.map_or(StopOutcome::AlreadyStopped, |_| {
+                self.world.clock.pass(35_000);
+                StopOutcome::Guest
+            }))
         })
     }
 

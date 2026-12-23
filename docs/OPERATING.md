@@ -4385,11 +4385,11 @@ A machine that was stopped is started on the target for the check and stopped ag
 same image, because a twin that wakes up may do their work a second time.
 
 **3. When the check fails.** If the guest never started or never answered on the target, although it answered on the source, nobody
-can have used it. Its copy there is deleted, and it runs on the source again. In every other case the machine is `held`: stopped
-on both nodes, with both disks kept. That is also so when the target could not look at the guest for more than five seconds,
-because then nobody knows what it did. `choices` in the status says what each choice loses. Propose `instance_move_finish` with
-`{"move": "mv-...", "keep": "source"}` or `"target"`; `instances` limits it to some of the held machines. If a machine fails after
-its stop, the ones after it are not started.
+can have used it. Its copy there is switched off at once and deleted, and it runs on the source again. In every other case the
+machine is `held`: stopped on both nodes, with both disks kept. That is also so when the target could not look at the guest for
+more than five seconds, because then nobody knows what it did. `choices` in the status says what each choice loses. Propose
+`instance_move_finish` with `{"move": "mv-...", "keep": "source"}` or `"target"`; `instances` limits it to some of the held
+machines. If a machine fails after its stop, the ones after it are not started.
 
 **4. Finishing.** The source keeps each moved machine, stopped and fenced, until you approve `instance_move_finish` with
 `{move}`. It deletes a source only while the target says that it has the running copy's disk. The image that the machine was

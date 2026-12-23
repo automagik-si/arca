@@ -724,14 +724,19 @@ impl Target {
             return self.settled(digest, id, machine);
         }
         let lock = lock_patiently(host, &record)?;
-        unsure |= !gone && host.now().saturating_sub(looked) > UNSEEN_MS;
-        host.stop(&record, &lock)?;
-        host.intend(&record, &lock, false)?;
+        let late = || !gone && host.now().saturating_sub(looked) > UNSEEN_MS;
+        unsure |= late();
         // The guest's network takes and gives nothing on another address than its own here. So a guest that answered on
         // its source and never here cannot have reached anyone. One that was silent there as well proves nothing.
-        let never_ran = started.is_err() && up.is_none() && !unsure;
-        let silent = machine.saw.is_some_and(|saw| saw.arp) && !answered && !unsure;
-        if first && (never_ran || silent) {
+        let silent = first && machine.saw.is_some_and(|saw| saw.arp) && !answered;
+        if silent && !gone && !unsure {
+            // This copy goes. An orderly stop would only give the guest time to come up unseen.
+            unsure = host.run(WorkspaceCommand::Kill(id.into())).is_err() || late();
+        }
+        host.stop(&record, &lock)?;
+        host.intend(&record, &lock, false)?;
+        let never_ran = first && started.is_err() && up.is_none();
+        if (never_ran || silent) && !unsure {
             decide("never-served")?;
             let why = match started {
                 Err(why) if never_ran => {

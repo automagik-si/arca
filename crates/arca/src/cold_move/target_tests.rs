@@ -316,7 +316,7 @@ fn a_step_that_failed_before_the_start_is_no_trial() {
 
 #[test]
 fn one_slow_step_leaves_time_in_which_nobody_looked() {
-    for (what, before) in [("status", 6), ("answers", 6), ("lock", 0)] {
+    for (what, before) in [("status", 6), ("answers", 6), ("lock", 0), ("kill", 0)] {
         for (ms, end) in [(2_000, "given-back"), (8_000, "held")] {
             let bench = Bench::new(1);
             let silent = Guest {
@@ -330,6 +330,9 @@ fn one_slow_step_leaves_time_in_which_nobody_looked() {
             bench.world.state().slow = Some((what, before, ms));
             assert_eq!(bench.trial().0, end, "{what} took {ms} ms");
             assert!(bench.world.state().slow.is_none());
+            // It goes at once and gets no time to come up. A copy that stays is stopped in order.
+            let at_once = usize::from(end == "given-back" || what == "kill");
+            assert_eq!(bench.world.calls(1, "kill"), at_once);
         }
     }
 }
@@ -350,19 +353,21 @@ fn silence_proves_nothing_of_a_guest_that_was_silent_on_its_source() {
 }
 
 #[test]
-fn a_question_that_failed_is_no_proof_of_silence() {
-    let bench = Bench::new(1);
-    let guest = Guest {
-        answers: Answers::default(),
-        dies_ms: 20_000,
-        ..GOOD
-    };
-    bench
-        .world
-        .change(1, &bench.ids[0], |copy| copy.guest = Some(guest));
-    bench.arrive(GOOD.answers, true);
-    bench.world.state().fail = Some(("answers", 1));
-    assert_eq!(bench.trial().0, "held");
+fn a_question_or_an_end_that_failed_is_no_proof_of_silence() {
+    for (what, dies_ms) in [("answers", 20_000), ("kill", u64::MAX)] {
+        let bench = Bench::new(1);
+        let guest = Guest {
+            answers: Answers::default(),
+            dies_ms,
+            ..GOOD
+        };
+        bench
+            .world
+            .change(1, &bench.ids[0], |copy| copy.guest = Some(guest));
+        bench.arrive(GOOD.answers, true);
+        bench.world.state().fail = Some((what, 1));
+        assert_eq!(bench.trial().0, "held", "{what}");
+    }
 }
 
 #[test]
