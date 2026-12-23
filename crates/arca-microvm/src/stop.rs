@@ -214,6 +214,7 @@ mod tests {
             id: "test-id",
             storage: Default::default(),
             kernel: "vmlinux",
+            live_move: false,
         };
         let (result, elapsed) = std::thread::scope(|scope| {
             if let Some(guest) = guest {

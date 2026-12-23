@@ -4330,6 +4330,107 @@ makes a longer cutover; a pool other than btrfs on both hosts gets no delta at a
 has been run on live daemons; dir, zfs, ceph and lvm have not); Incus may not report the bytes of a delta round; and two
 hosts that list one snapshot's time in different zones read as not sharing it, which costs a whole round.
 
+## Moving imported virtual machines to a paired node: `instance_move`
+
+On a node without Incus the same four verbs move an imported virtual machine (template `cloud-imported-vm`), with its whole
+disk, to another such node over Arca Link. The guest is stopped for the last part, so this is a cold move: it boots again on
+the target.
+
+One rule holds on every path: at most one copy runs, and the only copy is never deleted. The root helpers of the two nodes
+sign each handover, and their records, not this node's journal, say which copy may boot.
+
+**What it needs.** Both nodes run this release, have tenants and virtual machine workspaces switched on, are paired over Arca
+Link, and trust one owner passkey in common: the target checks your approval of the source's card itself. The target needs
+the used size of each disk plus 1 GiB, and the memory of every machine. Installing a release on the source stops
+its guests, at present without asking them to shut down first. Plan that stop as well.
+
+A plan needs no approval on the target. A paired node that asks for one learns the target's free capacity, and for each tenant
+that it names the limits and the names of its services. So pair only nodes that have the same owner.
+
+**1. The plan.** `instance_move_plan` takes 1 to 50 `{project, name}` references, the paired `target`, and `rounds`. It asks
+the target what it would do with the whole batch, and changes nothing. When the answer is no, it lists every reason of every
+machine at once (`blocked`), the reasons that belong to the batch (`reasons`), and the tenants that would fit without the
+others (`fitting`). What this node or the target cannot read is a reason too: it says that it is not known.
+
+A machine with any of these does not move yet, and each is named: secrets in Arca, a published or private port, routes, links
+in either direction, access to private addresses or to Arca, another data volume or mount, a release that it follows. An
+imported virtual machine on such a node has no snapshots in Arca.
+
+**Tenants.** A machine keeps its tenant: the target makes it with the same ID, label and limits, or uses the one with that ID.
+The rest of the tenant stays on the source. When the limits do not fit the target's capacity together, the plan is refused
+with the numbers. `lowerLimits: true` gives new tenants less, never below what their moved machines need, and the card names
+each change. To take one machine out of a shared tenant, give its reference a `tenant`:
+
+```sh
+arca call instance_move_plan '{"instances":[{"project":"arcak-t-abcdefgh","name":"web","tenant":{"label":"Web"}}],"target":"node-b"}'
+```
+
+A label alone makes a new tenant, with the target's default limits if they fit and are enough. An `id` names one, which may be
+there already; the card says who is in it. The machine keeps its ID and disk. It loses its private network to the others of its
+old tenant, and access rights are given per tenant, so give them again.
+
+**Addresses.** The card shows the old and the new address of each machine. A guest that takes its address from Arca at boot
+gets the new one. A guest that has its old address fixed inside fails the check, because the target's network drops every packet
+from another address. Expect such a machine to end `held`, stopped on both nodes until you choose: its kernel starts with the new
+address and answers on it until the guest's own setup replaces it. The guest runs on the source again by
+itself only if it set the old address before the target's first question. So let a guest take its address from Arca before you
+move it, or be there to choose.
+
+**2. The move.** After the card (`action_propose` with `instance_move`; it takes the owner's passkey), machines go one after the
+other:
+
+1. The disk is copied while the guest runs, `rounds` times. Only blocks that differ go over, and empty ones not at all.
+   `instance_move_status` shows the bytes, the rate and the time left. A cut copy goes on by itself. After 30 minutes
+   without progress the machine's move ends, and the guest never stopped.
+2. The guest is asked to shut down. After 35 seconds its power is cut. The status says which it was (`stop`).
+3. A last round sends what changed since. To find it, both nodes read all that is in use on the disk once more while the guest
+   is stopped. So the downtime grows with the size of the disk, also when little changed. The time of the round before is a good
+   guess. Then the source signs the machine over and can no longer boot its copy.
+4. The target boots it. It must stay up for a minute and answer on its address as it did on the source, on the network and on
+   the SSH port, within 3 minutes. Arca does not look inside the guest.
+
+While a move uses a machine, both nodes refuse `service_remove` and `tenant_remove` for it (`InstanceMoving`, with the move's ID
+and the node that has its status). When a move ends without the machine, the source tells the target to clear what it has of it:
+the record, the part of the disk that came, and the tenant if the move made it. If the two nodes cannot reach each other then,
+the source asks again until it is done, also after a restart. Until then the target goes on refusing, because it cannot know
+that the move is over.
+
+If the source is gone for good, or no longer paired, propose `instance_move_finish` with `{"move": "mv-...", "keep": "source"}`
+on the target, with the ID that the refusal names. It takes the owner's passkey and clears the same things there. This works
+only for a machine that was not handed over to the target yet. If the source is there after all, its move ends and the machine
+stays on it.
+
+A machine that was stopped is started on the target for the check and stopped again. The card names other services from the
+same image, because a twin that wakes up may do their work a second time.
+
+**3. When the check fails.** If the guest never started or never answered on the target, although it answered on the source, nobody
+can have used it. Its copy there is switched off at once and deleted, and it runs on the source again. In every other case the
+machine is `held`: stopped on both nodes, with both disks kept. That is also so when the target could not look at the guest for
+more than five seconds, because then nobody knows what it did. `choices` in the status says what each choice loses. Propose
+`instance_move_finish` with `{"move": "mv-...", "keep": "source"}` or `"target"`; `instances` limits it to some of the held
+machines. If a machine fails after its stop, the ones after it are not started.
+
+**4. Finishing.** The source keeps each moved machine, stopped and fenced, until you approve `instance_move_finish` with
+`{move}`. It deletes a source only while the target says that it has the running copy's disk. The image that the machine was
+imported from stays. A finish that was cut can be repeated. A machine that is on its way back here is kept until that move has
+ended (`kept` says so), and once it is back, nothing of the first move is left to finish.
+
+**Going back** is the same move in the other direction. It also works before you finish; then only the blocks that changed go
+over. A machine that got a tenant of its own returns to the one that it left. If that one is gone, the plan says so, and you name
+another.
+
+**After a restart** of either node the move goes on where it was. A move whose target did not have the approval yet ends
+instead, with nothing stopped; plan it again. If the target is away after the handover, the machine waits stopped until the
+target is back, because only the target knows whether it ran. Arca has no command yet for a target that never comes back: the
+source's disk is whole, but it stays fenced. Do not delete it. The same is true the other way round for a machine that is `held`
+when its source is lost for good: the choice is made on the source, and the target keeps its copy stopped.
+
+**Before you go back to a release without this move**, on either node, let every move end, and finish it or bring the machines home.
+An older release cannot go on with a move. On the source it keeps every machine stopped that was handed over, also if you start it
+by hand, and it does not remove its disk: it says `invalid workspace disk ownership marker`. So no machine runs twice, but one
+that waited for the target's answer stays stopped on the source until this release is back there. Install it again, and the move
+goes on. A removal that the older release refused is forgotten when the machine comes back to the source.
+
 ## Snapshot storage and snapshots
 
 The owner plugs a disk (normally USB) into any Arca machine, picks it as snapshot storage, and copies every app and data
@@ -10508,6 +10609,102 @@ which host owns the volume and confirm the previous migration and pager have
 stopped using the files. Preserve them while ownership or post-copy completion
 is uncertain. Once recovery is settled, remove only those files from the
 source jail root and verify that the paths are clear before retrying.
+
+### Move a running workspace between two linked hosts
+
+`arca fc-migrate` moves a running workspace or imported machine whose disk is a
+local file. The guest keeps its memory, its processes, its address and its open
+files. It pauses twice: once for the first memory copy and once for the switch.
+Both hosts need this release's `arca` and `arca-fc-helper`, and a paired Link.
+
+This is an experiment and off by default. `kernel.workspaceMicrovm.liveMove: true`
+on both hosts turns on `prepare` and `send`. It also changes how guests boot
+(memory tracking and the clock source), so a guest can move only if it started
+after that. To move an imported virtual machine, use `instance_move`, which does
+not need this setting.
+
+1. On the target, approve this one arrival, with the network the guest has:
+   `arca fc-migrate prepare <source-peer> <workspace-id> --network <json>`.
+   Add `--rootfs <image>` for a workspace that runs on a shared root image.
+2. On the source, run `arca fc-migrate send <target-peer> <workspace-id>`.
+3. Check the guest on the target. Then, on the source,
+   `arca fc-migrate finish <workspace-id>` deletes the old copy of the disk.
+
+`arca fc-migrate status <workspace-id>` works on both hosts at any time and
+changes nothing. It says whether the guest runs here, and what to do next.
+
+Nobody but an operator with a shell on both hosts can start a move. The command
+does not move routes, records or approvals: the target's Arca does not list
+the guest yet, so do not use it for a guest that Arca must keep managing.
+
+**What cannot move while it runs.** The source refuses each of these, with the
+reason, before it asks the target or pauses anything:
+
+| Guest | Why |
+|---|---|
+| Workspace on Ceph RBD or DRBD | Its disk is a network block device, and this copies local files only |
+| App from a container image | It lives in a pool with its own disks, address range and lifecycle, which the move does not know |
+| Runner job, CX session | They are short-lived. Start a new one on the other host |
+| Service or machine with a GPU of its host | What is on the card is in no snapshot |
+
+Stop such a service and create it on the other host.
+
+**What the two hosts must share.** The target refuses before the guest is
+paused, and says why, when:
+
+- it did not approve this workspace, source and address;
+- the Firecracker version, the kernel series or the CPU model differ, or its
+  CPU lacks a feature that the source has. A paused program may be in the middle
+  of an instruction that the other CPU does not have;
+- its CPU's counter (TSC) runs at another speed and the CPU cannot adapt. The
+  guest reads time from that counter, so its clock would run too fast or too slow;
+- the two clocks differ by more than 30 seconds. Each step of the handover ends at
+  a set time, and both hosts have to agree when that is;
+- it lacks the memory or the disk space, or already uses the guest's address;
+- the source's key is not the one it saw first from that peer.
+
+When both hosts keep time with the CPU's counter (`current_clocksource` is
+`tsc`, as on a real server), the guest's clock is stepped over the pause.
+Otherwise it stays behind by the pause until the guest's own time service corrects
+it, and so does the clock of a guest that an older release started. A small
+difference between the two hosts' clocks goes into the guest's clock too, so let
+both hosts run a time service.
+
+Open vsock connections end at the switch, so an exec session has to reconnect. A
+guest that an older release started pauses for longer, because none of its memory
+can be copied early. Restart it once to shorten that and to give it a clock that
+follows the move.
+
+**After a cut.** Run `arca fc-migrate status <workspace-id>` on both hosts and do
+what it says. At most one of them says that it may start the guest.
+
+- The source stops the guest for good only once the target has signed that the
+  guest runs there. Before the source has authorized the target, a failed move
+  resumes the guest on the source by itself.
+- `settle` in the status means `arca fc-migrate settle <target-peer> <workspace-id>`
+  on the source. It is safe to repeat. It asks the target for its signed record
+  and then either retires the source's copy or resumes the guest. When the
+  records on the source already decide it, such as after a source that was killed during the
+  copy, it does not need the target.
+- After the authorization, a source without a signed answer keeps its guest
+  paused, because the target may be running it. If the target is down, bring it back
+  first. No command resumes the source on an operator's word. If
+  the target is lost for good in that moment, the guest stays paused and its disk stays
+  intact on the source, and no command recovers it yet.
+- `start` on the target means that the guest belongs there and died with its
+  host. It starts from its disk, which holds every confirmed write. No `arca`
+  command does that yet. It takes the target's helper and the Firecracker API.
+- While a move is open, the source's disk cannot be booted, exported or
+  removed.
+
+The helper keeps its records in `arca-workspace-disks`, in the folder of the jails:
+`<id>.moved` on the source, and `moves/` and `<id>.arriving` on the target.
+While `<id>.moved` is there, the file `<id>` holds the word `moved`. Releases that do
+not know the other files read only this one, and then refuse to use the disk.
+`moves/key` signs this host's answers and `moves/peer-*` holds the keys of its
+peers. Never delete or copy these files: they are what stops a guest from running
+twice. The key of a peer is trusted at first use, and it travels through the
+unprivileged `arca`.
 
 For a cross-cluster `cluster_move`, use the same framed transfer over a trusted
 storage TCP link or the paired `arca-link` Iroh QUIC protocol

@@ -878,6 +878,48 @@ fn only_the_whole_image_that_was_built_is_published_and_never_onto_a_full_disk()
 }
 
 #[test]
+fn a_gpu_service_is_refused_for_a_live_move_and_nothing_changes() {
+    let lab = Lab::published();
+    let hex = "0123456789abcdef0123456789abcdef";
+    let name = format!("gpu-{hex}");
+    lab.ok(
+        &format!("gpu start gpu {name}"),
+        &request(1, json!(1)).to_string(),
+    );
+    lab.calls();
+    let every_file = || {
+        let list = Command::new("/usr/bin/find")
+            .arg(&lab.top)
+            .args(["-printf", "%p %i %m %s %T@\\n"])
+            .output()
+            .unwrap();
+        assert!(list.status.success());
+        let mut files: Vec<_> = String::from_utf8(list.stdout)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        files.sort();
+        files
+    };
+    let before = every_file();
+    let peer = "a".repeat(64);
+    let answer = lab.output(&format!("workspace hot-send svc_{hex} {peer}"), "");
+    let answer = String::from_utf8_lossy(&answer.stdout);
+    assert!(
+        answer.contains("uses a GPU of this host and cannot move while it runs"),
+        "{answer:?}"
+    );
+    // Not one file, lock or mark is new, and no program ran.
+    assert_eq!(every_file(), before);
+    assert!(lab.calls().is_empty());
+    assert_eq!(
+        lab.json(&format!("gpu state gpu {name}"), "")["state"],
+        "running"
+    );
+}
+
+#[test]
 fn a_volume_is_kept_where_no_microvm_finds_it() {
     let lab = Lab::new();
     // `mkfs.ext4` is run by its own path, so the volume is put there by hand: it is taken as it is or refused.

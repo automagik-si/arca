@@ -3657,6 +3657,13 @@ fn move_instances_schema() -> Value {
 }
 
 fn instance_move_plan_params() -> Value {
+    let mut tenant = params(vec![
+        ("id", false, tenant_id_schema()),
+        ("label", false, tenant_label_schema()),
+    ]);
+    tenant["description"] = json!(
+        "Imported virtual machines only: take this one out of its tenant. A label alone makes a new tenant for it on the target; an id names one, which may be there already. The card names who is in it and what the machine loses. Absent: its own tenant, and the rest of that tenant stays where it is."
+    );
     let reference = params(vec![
         ("project", true, move_project_schema()),
         ("name", true, instance_name_schema()),
@@ -3671,13 +3678,14 @@ fn instance_move_plan_params() -> Value {
                 "type": "string"
             }),
         ),
+        ("tenant", false, tenant),
     ]);
     params(vec![
         (
             "instances",
             true,
             json!({
-                "description": "The containers to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
+                "description": "The containers or imported virtual machines to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
                 "items": reference,
                 "maxItems": 50,
                 "type": "array"
@@ -3692,6 +3700,14 @@ fn instance_move_plan_params() -> Value {
                 "maximum": 5,
                 "minimum": 1,
                 "type": "integer"
+            }),
+        ),
+        (
+            "lowerLimits",
+            false,
+            json!({
+                "description": "Imported virtual machines only: where the tenants' limits do not fit the target together, give new tenants there lower ones, at least what their moved machines need. The card names each. Absent: false, and such a batch is not planned.",
+                "type": "boolean"
             }),
         ),
     ])
@@ -3714,6 +3730,9 @@ fn instance_move_plan_result() -> Value {
                 ("reasons", true, array(string())),
             ])),
         ),
+        // What speaks against the whole batch, and the tenants that would fit without the others.
+        ("reasons", false, array(string())),
+        ("fitting", false, array(string())),
         ("preflight", true, json!({ "type": "object" })),
         ("message", true, string()),
     ])
@@ -3778,7 +3797,7 @@ fn instance_move_status_result() -> Value {
         (
             "result",
             true,
-            nullable_enum(&["moved", "rolled_back", "failed", "finished"]),
+            nullable_enum(&["moved", "rolled_back", "failed", "held", "finished"]),
         ),
         ("roundsDone", true, at_least(0)),
         ("roundsTotal", true, at_least(0)),
@@ -3808,6 +3827,22 @@ fn instance_move_status_result() -> Value {
             ])),
         ),
         ("finalRoundBytes", true, nullable(int())),
+        // The rest is told of imported virtual machines only.
+        (
+            "stop",
+            false,
+            nullable_enum(&["guest_powered_off", "power_cut", "was_stopped"]),
+        ),
+        ("oldAddress", false, nullable(string())),
+        ("newAddress", false, nullable(string())),
+        (
+            "choices",
+            false,
+            array(result(vec![
+                ("keep", true, one_of(&["source", "target"])),
+                ("loses", true, string()),
+            ])),
+        ),
     ]);
     let one = result(vec![
         ("move", true, string()),
@@ -3860,6 +3895,28 @@ pub fn summary_move_status(v: &Value) -> String {
 fn instance_move_finish_params() -> Value {
     with_confirm(params(vec![
         ("move", true, move_id_schema()),
+        (
+            "keep",
+            false,
+            json!({
+                "description": "Imported virtual machines only: the owner's choice for a machine whose move is held, because it may have run on the target and failed its check there. target starts it there again, source gives it back and starts it here; what the other copy wrote is lost. Nothing else is finished. On the node that a machine was to go to, source ends a move whose source node is gone for good, for machines that were not handed over yet.",
+                "enum": ["source", "target"],
+                "type": "string"
+            }),
+        ),
+        (
+            "instances",
+            false,
+            json!({
+                "description": "With keep: the held machines that the choice is for. Absent: every held one of the move.",
+                "items": params(vec![
+                    ("project", true, move_project_schema()),
+                    ("name", true, instance_name_schema()),
+                ]),
+                "maxItems": 50,
+                "type": "array"
+            }),
+        ),
         ("approval", true, approval_schema()),
     ]))
 }

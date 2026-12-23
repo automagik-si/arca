@@ -123,6 +123,7 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
         now_ms: u64,
     ) -> Result<Spent, ApprovalRefusal> {
         self.check_proved(
+            None,
             action,
             target,
             args,
@@ -143,11 +144,28 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
         approval: &str,
         now_ms: u64,
     ) -> Result<Spent, ApprovalRefusal> {
-        self.check_proved(action, target, args, approval, now_ms, true)
+        self.check_proved(None, action, target, args, approval, now_ms, true)
     }
 
+    /// [`ApprovalVerifier::check_passkey`] for a card of the node named `host`, which this node takes part in: it is the
+    /// other end of a move that the owner approved there. The caller knows from the plan which node that is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_passkey_of(
+        &mut self,
+        host: &str,
+        action: ArcaAction,
+        target: &str,
+        args: &Value,
+        approval: &str,
+        now_ms: u64,
+    ) -> Result<Spent, ApprovalRefusal> {
+        self.check_proved(Some(host), action, target, args, approval, now_ms, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_proved(
         &mut self,
+        host: Option<&str>,
         action: ArcaAction,
         target: &str,
         args: &Value,
@@ -155,7 +173,9 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
         now_ms: u64,
         passkey: bool,
     ) -> Result<Spent, ApprovalRefusal> {
-        let (parsed, key) = self.checked(action, target, args, approval, now_ms, false, passkey)?;
+        let host = host.unwrap_or(&self.host);
+        let (parsed, key) =
+            self.checked(host, action, target, args, approval, now_ms, false, passkey)?;
         self.nonces.spend(&parsed.nonce, now_ms)?;
         Ok(Spent {
             nonce: parsed.nonce,
@@ -176,6 +196,7 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
         now_ms: u64,
     ) -> Result<Spent, ApprovalRefusal> {
         let (parsed, key) = self.checked(
+            &self.host,
             action,
             target,
             args,
@@ -200,6 +221,7 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
     #[allow(clippy::too_many_arguments)]
     fn checked(
         &self,
+        host: &str,
         action: ArcaAction,
         target: &str,
         args: &Value,
@@ -229,7 +251,7 @@ impl<V: SignatureVerifier, N: NonceStore> ApprovalVerifier<V, N> {
                 .verify(ARCA_NAMESPACE, &statement, &signature)?
         };
 
-        if parsed.host != self.host {
+        if parsed.host != host {
             return Err(ApprovalRefusal::WrongHost);
         }
         if parsed.action != action {

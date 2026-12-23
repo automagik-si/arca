@@ -5,13 +5,14 @@ use crate::lz4;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt, future::Future, io};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Join};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MIGRATE_ALPN: &[u8] = b"arca/fc-migrate/1";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const _: () = assert!(arca_uffd::MAX_PAGE_BYTES as usize <= MAX_CHUNK_BYTES);
-const MAX_HEADER_BYTES: usize = 4096;
+// A move request carries the CPU's feature list.
+const MAX_HEADER_BYTES: usize = 16 << 10;
 const DIGEST_BYTES: usize = 32;
 
 #[derive(Debug)]
@@ -81,9 +82,80 @@ impl Chunk {
     }
 }
 
+/// Why a target cannot prove how an attempt ended. The source changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoProof {
+    Uncertain,
+    Busy,
+    Unknown,
+    /// A cold move: the guest boots there on trial.
+    Trying,
+    /// A cold move: the guest may have done work there. The owner decides.
+    Held,
+}
+
+impl fmt::Display for NoProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Uncertain => {
+                "the target took the guest but does not see it running; start it there, then settle the move"
+            }
+            Self::Busy => "the target is still working on this move; settle it again in a moment",
+            Self::Unknown => "the target has no record of this move",
+            Self::Trying => "the target is still checking the guest; settle it again in a moment",
+            Self::Held => {
+                "the guest ran on the target, may have done work there and is stopped on both hosts; the owner chooses which disk to keep"
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum MigrateFrame {
+    HotStart {
+        request: crate::hot_snapshot::Request,
+    },
+    MemoryChecksum {
+        bytes: u64,
+        sha256: [u8; DIGEST_BYTES],
+    },
+    /// The target may take the guest and names its key.
+    Accepted {
+        key: crate::v2_core::KeyId,
+    },
+    /// One round of a cold move, see [`crate::cold`].
+    ColdStart {
+        request: crate::cold::Request,
+    },
+    /// The hashes of the blocks that the target holds, from block `first` on.
+    BlockHashes {
+        first: u64,
+        chunk: Chunk,
+    },
+    // Used between the source helper and its caller.
+    ColdResult {
+        result: Result<crate::cold::Round, String>,
+    },
+    Attempt {
+        tuple: crate::v2_core::AttemptTuple,
+    },
+    Proof {
+        cert: crate::v2_core::Certificate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    NoProof {
+        reason: NoProof,
+    },
+    // Used between the source helper and operator CLI.
+    HotResult {
+        result: crate::hot_snapshot::Outcome,
+    },
+    SettleResult {
+        result: Result<crate::handover::Settled, String>,
+    },
     MemoryHeader {
         bytes: u64,
     },
@@ -144,6 +216,7 @@ impl MigrateFrame {
             | Self::DiffPage { chunk, .. }
             | Self::VmState { chunk }
             | Self::FetchPageResponse { chunk, .. }
+            | Self::BlockHashes { chunk, .. }
             | Self::ExtentChunk { chunk, .. } => Some(chunk),
             _ => None,
         }
@@ -249,8 +322,11 @@ fn frame_sizes(header: usize, payload: usize) -> Result<[u8; 8], TransportError>
     Ok(sizes)
 }
 
-pub type QuicStream = FramedStream<Join<iroh::endpoint::RecvStream, iroh::endpoint::SendStream>>;
+#[cfg(feature = "link")]
+pub type QuicStream =
+    FramedStream<tokio::io::Join<iroh::endpoint::RecvStream, iroh::endpoint::SendStream>>;
 
+#[cfg(feature = "link")]
 pub fn quic_stream(
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
@@ -259,6 +335,7 @@ pub fn quic_stream(
 }
 
 /// The connection must stay open for the lifetime of the migration.
+#[cfg(feature = "link")]
 pub async fn connect(
     link: &arca_link::Link,
     peer: &str,
@@ -271,6 +348,7 @@ pub async fn connect(
     Ok((connection, quic_stream(send, recv)))
 }
 
+#[cfg(feature = "link")]
 pub fn protocol(handler: arca_link::StreamHandler) -> (&'static [u8], arca_link::StreamHandler) {
     (MIGRATE_ALPN, handler)
 }

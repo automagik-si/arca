@@ -4806,6 +4806,43 @@
                     "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
                     "type": "boolean"
                   },
+                  "instances": {
+                    "description": "With keep: the held machines that the choice is for. Absent: every held one of the move.",
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "name": {
+                          "description": "The Incus instance name.",
+                          "maxLength": 63,
+                          "minLength": 1,
+                          "pattern": "^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$",
+                          "type": "string"
+                        },
+                        "project": {
+                          "description": "The Incus project the instance is in, on this node.",
+                          "maxLength": 63,
+                          "minLength": 1,
+                          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "project",
+                        "name"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                  },
+                  "keep": {
+                    "description": "Imported virtual machines only: the owner's choice for a machine whose move is held, because it may have run on the target and failed its check there. target starts it there again, source gives it back and starts it here; what the other copy wrote is lost. Nothing else is finished. On the node that a machine was to go to, source ends a move whose source node is gone for good, for machines that were not handed over yet.",
+                    "enum": [
+                      "source",
+                      "target"
+                    ],
+                    "type": "string"
+                  },
                   "move": {
                     "description": "The move's id, as instance_move answered it: mv- and twelve hex digits.",
                     "maxLength": 15,
@@ -18861,7 +18898,7 @@
           "name": "instances",
           "required": true,
           "schema": {
-            "description": "The containers to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
+            "description": "The containers or imported virtual machines to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -18885,6 +18922,24 @@
                   "minLength": 2,
                   "pattern": "^/[A-Za-z0-9._/-]+$",
                   "type": "string"
+                },
+                "tenant": {
+                  "additionalProperties": false,
+                  "description": "Imported virtual machines only: take this one out of its tenant. A label alone makes a new tenant for it on the target; an id names one, which may be there already. The card names who is in it and what the machine loses. Absent: its own tenant, and the rest of that tenant stays where it is.",
+                  "properties": {
+                    "id": {
+                      "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                      "pattern": "^[a-z2-7]{8}$",
+                      "type": "string"
+                    },
+                    "label": {
+                      "description": "The tenant's display label, on one line without surrounding whitespace or control characters.",
+                      "maxLength": 63,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
                 }
               },
               "required": [
@@ -18906,6 +18961,14 @@
             "minLength": 1,
             "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$",
             "type": "string"
+          }
+        },
+        {
+          "name": "lowerLimits",
+          "required": false,
+          "schema": {
+            "description": "Imported virtual machines only: where the tenants' limits do not fit the target together, give new tenants there lower ones, at least what their moved machines need. The card names each. Absent: false, and such a batch is not planned.",
+            "type": "boolean"
           }
         },
         {
@@ -18971,6 +19034,12 @@
                 "null"
               ]
             },
+            "fitting": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "go": {
               "type": "boolean"
             },
@@ -18992,6 +19061,12 @@
             },
             "preflight": {
               "type": "object"
+            },
+            "reasons": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "target": {
               "type": "string"
@@ -19278,6 +19353,28 @@
                           },
                           "type": "array"
                         },
+                        "choices": {
+                          "items": {
+                            "properties": {
+                              "keep": {
+                                "enum": [
+                                  "source",
+                                  "target"
+                                ],
+                                "type": "string"
+                              },
+                              "loses": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "keep",
+                              "loses"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
                         "downtimeMs": {
                           "type": [
                             "integer",
@@ -19296,6 +19393,18 @@
                         },
                         "name": {
                           "type": "string"
+                        },
+                        "newAddress": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "oldAddress": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
                         },
                         "phase": {
                           "type": "string"
@@ -19322,6 +19431,7 @@
                                 "moved",
                                 "rolled_back",
                                 "failed",
+                                "held",
                                 "finished"
                               ],
                               "type": "string"
@@ -19396,6 +19506,21 @@
                         "roundsTotal": {
                           "minimum": 0,
                           "type": "integer"
+                        },
+                        "stop": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "guest_powered_off",
+                                "power_cut",
+                                "was_stopped"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         },
                         "timeLeftMs": {
                           "type": [
@@ -19504,6 +19629,51 @@
           "schema": {
             "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
             "type": "boolean"
+          }
+        },
+        {
+          "name": "instances",
+          "required": false,
+          "schema": {
+            "description": "With keep: the held machines that the choice is for. Absent: every held one of the move.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "description": "The Incus instance name.",
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$",
+                  "type": "string"
+                },
+                "project": {
+                  "description": "The Incus project the instance is in, on this node.",
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "project",
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          }
+        },
+        {
+          "name": "keep",
+          "required": false,
+          "schema": {
+            "description": "Imported virtual machines only: the owner's choice for a machine whose move is held, because it may have run on the target and failed its check there. target starts it there again, source gives it back and starts it here; what the other copy wrote is lost. Nothing else is finished. On the node that a machine was to go to, source ends a move whose source node is gone for good, for machines that were not handed over yet.",
+            "enum": [
+              "source",
+              "target"
+            ],
+            "type": "string"
           }
         }
       ],

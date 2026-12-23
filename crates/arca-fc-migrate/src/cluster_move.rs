@@ -468,7 +468,7 @@ async fn receive(
                 return Err("attached device differs from the verified staging device".into());
             }
         } else {
-            arca_mvm_engine::helper::workspace::validate_block_device_path(&device)?;
+            arca_fc_api::validate_block_device_path(&device)?;
             if device
                 .as_os_str()
                 .as_encoded_bytes()

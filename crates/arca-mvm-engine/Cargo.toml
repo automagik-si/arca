@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Firecracker microVM lifecycle, snapshot classes, and host and guest clients"
 
 [dependencies]
+arca-fc-api.workspace = true
 arca-fc-agent.workspace = true
 arca-fc-helper.workspace = true
 getrandom.workspace = true

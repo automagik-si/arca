@@ -33,7 +33,8 @@ use arca_metrics::{
     Sampler, SamplerConfig, choose_host_mode, metrics_row,
 };
 use arca_mvm_engine::helper::{
-    Command as HelperCommand, HelperStore, SETTINGS_PATH, settings_path,
+    Command as HelperCommand, ExecHelper, Helper as _, HelperStore, SETTINGS_PATH,
+    WorkspaceCommand, settings_path,
 };
 use arca_providers::ReadOnlyIncusProvider;
 use arca_reconcile::{Outcome, PLAN_TTL_MS};
@@ -2131,6 +2132,8 @@ impl ToolHandler for ActionPropose {
         if self.node.as_ref().is_some_and(|node| node.incus.is_none()) {
             match action {
                 ActionKind::GithubLink | ActionKind::HostNetworkRestore => {}
+                // Its own check below refuses a node that cannot move machines either.
+                ActionKind::InstanceMove | ActionKind::InstanceMoveFinish => {}
                 ActionKind::TenantCreate
                 | ActionKind::TenantCapsSet
                 | ActionKind::TenantRemove
@@ -7187,6 +7190,8 @@ pub use service_update::{
     STEP_DEADLINE, UpdateOptions, digest_ok as service_digest_ok,
 };
 pub(crate) use service_wiring::failure_reason as service_apply_failure;
+#[path = "cold_move.rs"]
+pub(crate) mod cold_move;
 #[path = "tenant_images.rs"]
 mod tenant_images;
 #[path = "tenants.rs"]
