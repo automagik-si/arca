@@ -3962,10 +3962,7 @@ impl Moves {
 
     /// The status of one move, or of the recent ones.
     pub fn status(&self, id: Option<&str>) -> Vec<Value> {
-        let mut records = fold(&self.journal.lines());
-        for record in records.values_mut() {
-            source::note_returns(&self.cfg.state_dir, record);
-        }
+        let records = fold(&self.journal.lines());
         let now = self.now();
         let running = self.running.lock().map(|r| r.clone()).unwrap_or_default();
         let live = self
@@ -3980,7 +3977,11 @@ impl Moves {
         list.sort_by_key(|record| std::cmp::Reverse(record.started_at));
         list.truncate(20);
         list.into_iter()
-            .map(|record| record.json(now, running.contains(&record.id), &live))
+            .map(|record| {
+                let mut record = record.clone();
+                source::note_later(&self.cfg.state_dir, &records, &mut record);
+                record.json(now, running.contains(&record.id), &live)
+            })
             .collect()
     }
 }
@@ -4493,6 +4494,8 @@ pub(crate) struct InstanceRecord {
     pub(crate) dropped: bool,
     /// It came back to this node in a later move, so this one left nothing here.
     pub(crate) came_home: bool,
+    /// The later move that it is in, which has not ended.
+    pub(crate) later: Option<String>,
     pub(crate) keep: Option<String>,
     pub(crate) old_address: Option<String>,
     pub(crate) new_address: Option<String>,

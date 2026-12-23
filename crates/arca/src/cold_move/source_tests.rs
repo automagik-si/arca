@@ -994,6 +994,12 @@ fn a_finish_leaves_a_machine_that_comes_home_alone() {
     assert!(text(&done["kept"]).contains(&why), "{done}");
     let card = pair.card(ActionKind::InstanceMoveFinish, &ask).unwrap_err();
     assert!(card.contains(&why), "{card}");
+    let offer = pair.status(&first)["finish"].clone();
+    assert_eq!(
+        (&offer["available"], &offer["deletes"]),
+        (&json!(false), &json!([]))
+    );
+    assert!(text(&offer).contains(&why), "{offer}");
     assert_eq!(pair.records(0)[0].created, made.created);
     assert!(pair.world.copy(0, &pair.ids[0]).disk);
 
@@ -1009,6 +1015,52 @@ fn a_finish_leaves_a_machine_that_comes_home_alone() {
     assert_eq!(back.finish(&home)["deleted"].as_array().unwrap().len(), 1);
     assert_eq!((pair.records(0).len(), pair.records(1).len()), (1, 0));
     assert!(pair.runs(0, 0) && !pair.world.copy(1, &pair.ids[0]).disk);
+}
+
+#[test]
+fn a_finish_deletes_the_rest_of_a_batch_while_one_machine_goes_home() {
+    let pair = Pair::new(2);
+    let first = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&first)["phase"], "moved");
+    let back = pair.back();
+    pair.world.state().hold = Some("send");
+    let home = back.begin(json!([reference(1)]));
+    wait_for(|| pair.world.state().waits.then_some(()));
+    let ask = json!({"move": first});
+    let (rows, approved) = pair.card(ActionKind::InstanceMoveFinish, &ask).unwrap();
+    let rows = text(&rows);
+    assert!(rows.contains("vm2 on this host") && !rows.contains("vm1 on this host"));
+    let why = format!("vm1 is in move {home}, which has not ended");
+    assert!(rows.contains(&why), "{rows}");
+    let done = pair.call("instance_move_finish", approved).unwrap();
+    assert!(text(&done["deleted"]).contains("vm2"), "{done}");
+    assert_eq!(done["kept"].as_array().unwrap().len(), 1, "{done}");
+    assert_eq!(pair.records(0).len(), 1);
+    pair.world.state().hold = None;
+    assert_eq!(back.wait(&home)["phase"], "moved");
+    assert!(pair.runs(0, 0) && pair.runs(1, 1));
+    let status = pair.status(&first);
+    assert_eq!(
+        (&status["phase"], &status["finish"]["available"]),
+        (&json!("finished"), &json!(false)),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_finish_that_was_approved_before_the_way_home_deletes_nothing_after_it() {
+    let pair = Pair::new(1);
+    let first = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&first)["phase"], "moved");
+    let ask = json!({"move": first});
+    let (_, approved) = pair.card(ActionKind::InstanceMoveFinish, &ask).unwrap();
+    let back = pair.back();
+    let home = back.begin(back.refs());
+    assert_eq!(back.wait(&home)["phase"], "moved");
+    let done = pair.call("instance_move_finish", approved).unwrap();
+    assert_eq!((&done["deleted"], &done["kept"]), (&json!([]), &json!([])));
+    assert!(pair.runs(0, 0) && pair.world.copy(0, &pair.ids[0]).disk);
+    assert_eq!(pair.records(0).len(), 1);
 }
 
 #[test]
@@ -1102,6 +1154,7 @@ fn a_finish_that_was_cut_is_done_by_the_next_one() {
     for (step, lost) in ["finish", "remove", "unrecord"]
         .into_iter()
         .flat_map(|step| [(step, false), (step, true)])
+        .chain([("status", false)])
     {
         let mut pair = Pair::new(1);
         let id = pair.begin(pair.refs());
@@ -1136,4 +1189,47 @@ fn a_finish_that_was_cut_is_done_by_the_next_one() {
     assert_eq!(done["deleted"].as_array().unwrap().len(), 1, "{done}");
     assert_eq!(pair.records(0).len(), 0);
     assert_eq!(pair.world.copy(0, &pair.ids[0]).mark, None);
+}
+
+#[test]
+fn a_machine_comes_home_also_after_a_finish_that_was_cut() {
+    let pair = Pair::new(1);
+    let first = pair.begin(pair.refs());
+    pair.wait(&first);
+    pair.world.state().fail = Some(("remove", 1));
+    pair.finish(&first);
+    // Its disk is gone here and its record is not.
+    let here = pair.world.copy(0, &pair.ids[0]);
+    assert!(!here.disk && here.mark.is_none());
+    assert_eq!(pair.records(0)[0].created, 1);
+    let back = pair.back();
+    let home = back.begin(back.refs());
+    assert_eq!(back.wait(&home)["phase"], "moved");
+    assert!(pair.runs(0, 0) && !pair.runs(1, 0));
+    assert_eq!(pair.records(0).len(), 1);
+    assert_ne!(pair.records(0)[0].created, 1);
+    assert_eq!(pair.status(&first)["finish"]["available"], false);
+}
+
+#[test]
+fn a_machine_that_was_home_again_can_move_away_and_be_finished() {
+    let pair = Pair::new(1);
+    let first = pair.begin(pair.refs());
+    pair.wait(&first);
+    let back = pair.back();
+    let home = back.begin(back.refs());
+    assert_eq!(back.wait(&home)["phase"], "moved");
+    let second = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&second)["phase"], "moved");
+    // The machine came home after the first move, and not after the second one.
+    let offered = |id: &str| pair.status(id)["finish"]["available"].clone();
+    assert_eq!(
+        (offered(&first), offered(&second)),
+        (json!(false), json!(true))
+    );
+    let done = pair.finish(&second);
+    assert_eq!(done["deleted"].as_array().unwrap().len(), 1, "{done}");
+    assert_eq!((pair.records(0).len(), pair.records(1).len()), (0, 1));
+    assert!(pair.runs(1, 0));
+    assert!(!back.status(&home)["finish"]["available"].as_bool().unwrap());
 }

@@ -48,7 +48,8 @@ pub(crate) fn is_ours(plan: &Value) -> bool {
 
 /// The move that still needs what this node has of a machine: it comes, it goes, or it waits for the owner's choice.
 fn moving(state: &Path, id: &str) -> Option<String> {
-    source::leaving(state, id).or_else(|| target::arriving(state, id))
+    let records = crate::instance_move::fold(&crate::instance_move::Journal::at(state).lines());
+    source::leaving(&records, id).or_else(|| target::arriving(&target::batches(state), id))
 }
 
 /// Refuse to remove a machine that an open move uses. Without its record a machine can start on neither node.

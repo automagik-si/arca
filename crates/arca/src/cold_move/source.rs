@@ -1111,7 +1111,11 @@ impl Source {
         grant: &str,
     ) -> Result<Value, CallError> {
         let mut record = record.clone();
-        note_returns(&moves.cfg.state_dir, &mut record);
+        note_later(
+            &moves.cfg.state_dir,
+            &fold(&moves.journal.lines()),
+            &mut record,
+        );
         let record = &record;
         let plan = plan_of(moves, record)?;
         let peer = Peer {
@@ -1411,9 +1415,8 @@ fn held<'a>(record: &'a MoveRecord, args: &Value) -> Result<Vec<&'a InstanceReco
 }
 
 /// The move from this node that a machine is in, or that holds its copy here for the owner's choice.
-pub(super) fn leaving(state: &Path, id: &str) -> Option<String> {
-    fold(&crate::instance_move::Journal::at(state).lines())
-        .into_values()
+pub(super) fn leaving(records: &BTreeMap<String, MoveRecord>, id: &str) -> Option<String> {
+    (records.values())
         .find(|record| {
             let open = |one: &InstanceRecord| {
                 record.ended_at.is_none() || one.result.as_deref() == Some("held")
@@ -1421,15 +1424,25 @@ pub(super) fn leaving(state: &Path, id: &str) -> Option<String> {
             record.link
                 && (record.instances.iter()).any(|one| one.uuid.as_deref() == Some(id) && open(one))
         })
-        .map(|record| record.id)
+        .map(|record| record.id.clone())
 }
 
-/// Mark the machines that came back to this node after this move. What is here of them is not this move's to delete.
-pub(crate) fn note_returns(state: &Path, record: &mut MoveRecord) {
-    let since = record.started_at;
-    for one in record.instances.iter_mut().filter(|_| record.link) {
+/// Note what later moves did with the machines that moved. What came back, or is used by a move that is still open, is
+/// not this move's to delete.
+pub(crate) fn note_later(
+    state: &Path,
+    records: &BTreeMap<String, MoveRecord>,
+    record: &mut MoveRecord,
+) {
+    if !record.link {
+        return;
+    }
+    let (since, arrived) = (record.started_at, target::batches(state));
+    let moved = |one: &&mut InstanceRecord| one.result.as_deref() == Some("moved");
+    for one in record.instances.iter_mut().filter(moved) {
         let id = one.uuid.as_deref().unwrap_or_default();
-        one.came_home = one.result.as_deref() == Some("moved") && target::came(state, id, since);
+        one.came_home = target::came(&arrived, id, since);
+        one.later = leaving(records, id).or_else(|| target::arriving(&arrived, id));
     }
 }
 
@@ -1451,6 +1464,14 @@ pub(crate) fn is_over(record: &MoveRecord) -> bool {
         && !(record.instances.iter()).any(|one| one.result.as_deref() == Some("held"))
 }
 
+fn waiting(waits: &[&InstanceRecord]) -> String {
+    let one = |one: &&InstanceRecord| {
+        let later = one.later.as_deref().unwrap_or_default();
+        format!("{} is in move {later}, which has not ended", one.name)
+    };
+    waits.iter().map(one).collect::<Vec<_>>().join("; ")
+}
+
 fn old_copy(one: &InstanceRecord) -> String {
     format!(
         "the stopped virtual machine {}/{} on this host, with its disk",
@@ -1459,7 +1480,8 @@ fn old_copy(one: &InstanceRecord) -> String {
 }
 
 pub(crate) fn finish_view(record: &MoveRecord) -> (bool, String, Vec<String>) {
-    let deletes: Vec<String> = open_moves(record).map(old_copy).collect();
+    let (waits, free): (Vec<_>, Vec<_>) = open_moves(record).partition(|one| one.later.is_some());
+    let deletes: Vec<String> = free.into_iter().map(old_copy).collect();
     let held: Vec<&str> = (record.instances.iter())
         .filter(|one| one.result.as_deref() == Some("held"))
         .map(|one| one.name.as_str())
@@ -1476,6 +1498,8 @@ pub(crate) fn finish_view(record: &MoveRecord) -> (bool, String, Vec<String>) {
             "the moved machines passed their checks: the owner may finish the move with a card; each source is deleted only once its copy is read back on {}",
             record.target
         )
+    } else if !waits.is_empty() {
+        waiting(&waits)
     } else if record.instances.iter().any(|one| one.came_home) {
         "a machine of it came back in a later move, so nothing of this one is left here to delete"
             .into()
@@ -1655,11 +1679,11 @@ pub(crate) fn proposal(
     }
     let lines = crate::instance_move::Journal::at(&cfg.state_dir).lines();
     let id = args["move"].as_str().unwrap_or_default();
-    let mut record = fold(&lines)
-        .remove(id)
+    let records = fold(&lines);
+    let mut record = (records.get(id).cloned())
         .filter(|record| record.link)
         .ok_or_else(|| refused("NoSuchMove", format!("no move {id} on this node")))?;
-    note_returns(&cfg.state_dir, &mut record);
+    note_later(&cfg.state_dir, &records, &mut record);
     if let Some(keep) = args["keep"].as_str() {
         let target = &record.target;
         let (stays, loses) = if keep == "target" {
@@ -1680,32 +1704,27 @@ pub(crate) fn proposal(
         rows.push(("Lost".into(), loses.into()));
         return Ok(rows);
     }
-    let (available, why, _) = finish_view(&record);
+    let (available, why, deletes) = finish_view(&record);
+    let waits: Vec<_> = open_moves(&record)
+        .filter(|one| one.later.is_some())
+        .collect();
     if !available {
+        let code = if waits.is_empty() {
+            "NotVerified"
+        } else {
+            "InstanceMoving"
+        };
         return Err(refused(
-            "NotVerified",
+            code,
             format!("move {id} cannot be finished: {why}"),
         ));
     }
-    let mut rows = Vec::new();
-    let mut waits = Vec::new();
-    for one in open_moves(&record) {
-        match moving(&cfg.state_dir, one.uuid.as_deref().unwrap_or_default()) {
-            Some(other) => waits.push(format!(
-                "{} is in move {other}, which has not ended",
-                one.name
-            )),
-            None => rows.push(("Delete".to_string(), old_copy(one))),
-        }
-    }
-    if rows.is_empty() {
-        return Err(refused(
-            "InstanceMoving",
-            format!("move {id} cannot be finished yet: {}", waits.join("; ")),
-        ));
-    }
+    let mut rows: Vec<_> = deletes
+        .into_iter()
+        .map(|what| ("Delete".to_string(), what))
+        .collect();
     if !waits.is_empty() {
-        rows.push(("Kept for now".into(), waits.join("; ")));
+        rows.push(("Kept for now".into(), waiting(&waits)));
     }
     rows.push((
         "Moved to".into(),
