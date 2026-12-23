@@ -268,8 +268,13 @@ fn a_guest_goes_back_only_if_nobody_can_have_reached_it() {
         assert_eq!(bench.records().len(), 0);
         assert_eq!(bench.kernel.lock().unwrap().entries().len(), 0);
     }
-    // It answered and fell silent, or it answered and died.
+    // It answered and fell silent, it answered and died, or it may have run for a while before its start failed.
     for guest in [
+        Guest {
+            starts: false,
+            start_ms: 30_000,
+            ..GOOD
+        },
         Guest {
             silent_ms: 20_000,
             ..GOOD

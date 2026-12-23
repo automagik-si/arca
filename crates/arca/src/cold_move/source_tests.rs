@@ -677,3 +677,28 @@ fn a_restart_with_a_silent_guest_never_starts_a_second_copy() {
     assert!(ends["rolled_back"] > 20, "{ends:?}");
     assert!(!ends.contains_key("moved"), "{ends:?}");
 }
+
+#[test]
+fn a_machine_that_was_changed_during_the_copy_is_not_stopped() {
+    let pair = Pair::new(1);
+    // The copy is cut again and again until its settings have changed.
+    pair.world.state().fail = Some(("send", u32::MAX));
+    let id = pair.begin(pair.refs());
+    let mut record = pair.records(0).remove(0);
+    let Some(crate::service::ServiceBackend::Imported { mem_mib, .. }) = &mut record.backend else {
+        panic!("an imported machine")
+    };
+    *mem_mib += 1024;
+    put(
+        &pair.kernels[0],
+        vec![service_wiring::change(&record).unwrap()],
+    );
+    pair.world.state().fail = None;
+    let status = pair.wait(&id);
+    let one = &status["instances"][0];
+    assert_eq!(one["result"], "rolled_back");
+    assert!(text(one).contains("its settings changed"), "{one}");
+    assert!(pair.runs(0, 0) && !pair.world.copy(1, &pair.ids[0]).disk);
+    let calls = pair.world.state().calls.clone();
+    assert!(!calls.iter().any(|call| call.contains("stop")), "{calls:?}");
+}
