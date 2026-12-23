@@ -377,6 +377,15 @@ fn a_change_cannot_loosen_its_own_gate_and_protected_paths_need_a_person() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].receipt.approvals.len(), 1);
     assert_ne!(w.tip(), start);
+    // A link in the place of a protected folder brings what it leads to.
+    w.fresh();
+    std::os::unix::fs::symlink("elsewhere", w.agent().dir.join("rules")).unwrap();
+    w.commit(&[("elsewhere/x", loose)], "Lead somewhere else");
+    let Ok(Outcome::PendingApproval { approval_id }) = w.land("link") else {
+        panic!("a link landed without a person")
+    };
+    let (request, _) = w.lander.request("app", &approval_id).unwrap();
+    assert_eq!(request.protected, ["rules"]);
     // Names that only look alike are not protected.
     w.fresh();
     w.commit(&[("rules.txt", "x"), ("one.txt", "x")], "Look alike");
@@ -594,6 +603,7 @@ fn a_person_sees_a_change_to_what_decides_arcas_own_checks() {
     let policy = Policy::parse(&fs::read(root.join(Policy::PATH)).unwrap()).unwrap();
     for path in [
         ".arca/land.json",
+        ".cargo",
         ".cargo/config.toml",
         ".cargo/config",
         ".config/nextest.toml",

@@ -3,8 +3,8 @@
   "prepare": [
     { "name": "fetch tools", "run": "bash scripts/land-tools.sh" },
     { "name": "fetch crates", "run": "cargo fetch --locked" },
-    { "name": "fetch plugin packages", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-dsh && npm ci --no-audit --no-fund" },
-    { "name": "fetch UI packages", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-ui && npm ci --no-audit --no-fund && npx playwright install chromium" }
+    { "name": "fetch plugin packages", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-dsh && npm ci --ignore-scripts --no-audit --no-fund" },
+    { "name": "fetch UI packages", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-ui && npm ci --ignore-scripts --no-audit --no-fund && npx playwright install chromium" }
   ],
   "checks": [
     { "name": "fmt", "run": "cargo fmt --all --check" },

@@ -126,11 +126,16 @@ impl Policy {
     }
 
     pub fn is_protected(&self, path: &str) -> bool {
-        path.starts_with(".arca/")
+        // A folder also by its bare name: a link in its place brings files that are listed elsewhere.
+        let below = |folder: &str| {
+            path.strip_prefix(folder)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        below(".arca")
             || self
                 .protected
                 .iter()
-                .any(|p| path == p || (p.ends_with('/') && path.starts_with(p.as_str())))
+                .any(|p| path == p || p.strip_suffix('/').is_some_and(below))
     }
 }
 
