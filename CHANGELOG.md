@@ -4,6 +4,12 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **A public route can serve a customer's own domain, wherever its DNS is.** Add the route with
+  `"certificate": "tls-alpn"`, and the customer points one DNS record at the node. The edge then gets and renews the
+  certificate over its own port 443, without Cloudflare. Nothing is asked of the certificate authority until the name really
+  reaches the edge, and the answer says what is missing. Routes you have keep their certificates as they are. It needs an
+  edge, so a node without Incus cannot do it yet. See "A domain whose DNS is not at Cloudflare" in `docs/OPERATING.md`.
+
 ## 0.163.0 (2026-12-23)
 
 - fix(gpu-fabric): bound floor queue and add cold-start boot hint (#644)

@@ -803,6 +803,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         if let Err(error) = groups.spawn_connector_monitor() {
             eprintln!("arca: the group connector monitor did not start: {error}");
         }
+        if let Err(error) = crate::handlers::spawn_certificate_watch(&service_handlers) {
+            eprintln!("arca: the watch over the edge's certificates did not start: {error}");
+        }
     }
     if incus_writer.is_some()
         && cfg.kernel.service_cidr.is_some()

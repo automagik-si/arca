@@ -11,7 +11,7 @@ const TARGET: &str = "10.20.30.63";
 
 fn edge_template() -> Value {
     json!({"name":"edge","kind":"oci","image":"docker.io/library/example","digest":DIGEST,
-        "ports":[443],"env":{},"lan":{"port":443},"edge":true})
+        "ports":[443],"env":{"CLOUDFLARE_API_TOKEN":"synthetic-credential"},"lan":{"port":443},"edge":true})
 }
 
 /// A node with an edge (running) and an instance `app` in the project `other`, which Arca does not manage.
@@ -270,6 +270,7 @@ fn route_add_records_the_route_writes_the_whole_config_reloads_and_opens_the_tar
         workload_id: None,
         group: None,
         peer_upstreams: Vec::new(),
+        certificate: None,
         address: TARGET.parse().unwrap(),
         port: 8317,
         reach: Reach::Private,
@@ -484,6 +485,7 @@ fn the_edge_entrypoint_puts_the_kept_config_back_after_a_rebuild_and_keeps_a_new
         workload_id: None,
         group: None,
         peer_upstreams: Vec::new(),
+        certificate: None,
         address: TARGET.parse().unwrap(),
         port: 8080,
         reach: Reach::Private,

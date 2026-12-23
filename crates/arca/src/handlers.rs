@@ -2109,6 +2109,12 @@ impl ToolHandler for ActionPropose {
             .get("args")
             .cloned()
             .ok_or_else(|| CallError::Invalid("args is required".to_string()))?;
+        if action == ActionKind::RouteAdd
+            && payload["certificate"] == crate::route::TLS_ALPN
+            && self.node.as_ref().is_some_and(|node| node.incus.is_none())
+        {
+            return Err(service_routes::no_edge_without_incus());
+        }
         // Only this node can bind a workload or a runtime switch to an approval card.
         if matches!(
             action,
@@ -7163,6 +7169,7 @@ mod service_reach;
 #[path = "service_routes.rs"]
 mod service_routes;
 pub(crate) use service_routes::recover_standalone_routes;
+pub use service_routes::spawn_certificate_watch;
 #[path = "gpu_service_handlers.rs"]
 pub(crate) mod gpu_service_handlers;
 #[path = "workload_handlers.rs"]
@@ -9304,6 +9311,9 @@ impl ToolHandler for ServiceHandler {
             let listing = self.verb == "route_list";
             if !listing && node_only_looks(&self.cfg) {
                 return Err(only_looks());
+            }
+            if self.cfg.incus.is_none() && args["certificate"] == crate::route::TLS_ALPN {
+                return Err(service_routes::no_edge_without_incus());
             }
             if (self.cfg.incus.is_none() && (scoped || listing))
                 || (node_only_looks(&self.cfg) && scoped)

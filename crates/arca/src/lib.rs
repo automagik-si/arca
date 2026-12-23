@@ -81,6 +81,7 @@ pub mod oci_image;
 pub mod omni;
 pub mod os2_update;
 pub mod os_update;
+mod own_domain;
 pub mod page_gate;
 mod passkey_change;
 pub mod peer_sync;

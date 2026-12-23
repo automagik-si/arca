@@ -83,6 +83,69 @@ impl Reach {
     }
 }
 
+/// The `certificate` of a route whose name the authority checks on the edge's own port 443 (the TLS-ALPN-01 challenge),
+/// for a domain whose DNS is not at Cloudflare.
+pub const TLS_ALPN: &str = "tls-alpn";
+/// The `certificate` every other route has: Cloudflare's DNS challenge or its tunnel, or Tailscale for `.ts.net`.
+pub const CLOUDFLARE: &str = "cloudflare";
+
+/// How often the edge may load a config that asks for a name's certificate before the request counts as failed. Caddy
+/// starts a new order at each load, also of the same config, and Let's Encrypt takes five failed ones an hour for a name.
+const MAX_LOADS: u8 = 4;
+
+/// Where the certificate of a [`TLS_ALPN`] route stands. Caddy asks the authority only in `Requested` and `Issued`. In
+/// the other two it serves the name with a certificate of the edge's own CA, which no browser trusts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+pub enum PortCertificate {
+    /// The name does not reach this edge yet, so nothing is asked.
+    Waiting,
+    /// Asked for since `since` (ms), over `loads` loads of the edge's config.
+    Requested { since: u64, loads: u8 },
+    /// The authority gave it. Caddy renews it by itself.
+    Issued,
+    /// Asked for at `since` (ms) and not given. Only a person's `route_add` starts over.
+    Failed { since: u64 },
+}
+
+impl PortCertificate {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Requested { .. } => "requested",
+            Self::Issued => "issued",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
+    fn asks(self) -> bool {
+        matches!(self, Self::Requested { .. } | Self::Issued)
+    }
+}
+
+/// Whether a `route_add` asks for a [`TLS_ALPN`] certificate. `None` when it does not say.
+pub(crate) fn certificate_arg(args: &Value) -> Result<Option<bool>, String> {
+    let own = match args.get("certificate") {
+        None => return Ok(None),
+        Some(value) if value == CLOUDFLARE => return Ok(Some(false)),
+        Some(value) if value == TLS_ALPN => true,
+        Some(_) => {
+            return Err(format!("certificate: expected {CLOUDFLARE} or {TLS_ALPN}"));
+        }
+    };
+    if args["reach"] != "public" {
+        return Err(format!(
+            "certificate: {TLS_ALPN} requires public reach, since the certificate authority connects to the name"
+        ));
+    }
+    if args["adopt_unmanaged_dns"] == true {
+        return Err(format!(
+            "adopt_unmanaged_dns: does not go with certificate {TLS_ALPN}, whose DNS Arca does not manage"
+        ));
+    }
+    Ok(Some(own))
+}
+
 /// One route, as the edge's record carries it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -105,6 +168,9 @@ pub struct Route {
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_upstreams: Vec<PeerUpstream>,
+    /// Present on a [`TLS_ALPN`] route only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<PortCertificate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -138,6 +204,17 @@ impl Route {
             && self.peer_upstreams.iter().all(|peer| peer.ok())
     }
 
+    /// The certificate the authority checks on port 443. Only a public route has one.
+    pub fn port_certificate(&self) -> Option<PortCertificate> {
+        self.certificate.filter(|_| self.reach == Reach::Public)
+    }
+
+    /// Whether the route is public through Cloudflare's tunnel and DNS where the node has them. A [`TLS_ALPN`] route is
+    /// not: it is always served on the host's port 443, and its DNS is its owner's.
+    pub fn cloudflare_public(&self) -> bool {
+        self.reach == Reach::Public && self.certificate.is_none()
+    }
+
     fn peers(&self) -> BTreeSet<PeerUpstream> {
         self.peer_upstreams
             .iter()
@@ -160,7 +237,7 @@ impl Route {
 
     /// The route as `route_list` and the verbs answer it.
     pub fn view(&self) -> Value {
-        json!({
+        let mut view = json!({
             "hostname": self.hostname,
             "url": format!("https://{}", self.hostname),
             "instance": self.instance,
@@ -168,7 +245,17 @@ impl Route {
             "address": self.address.to_string(),
             "port": self.port,
             "reach": self.reach.as_str(),
-        })
+        });
+        self.show_certificate(&mut view);
+        view
+    }
+
+    /// Adds where a [`TLS_ALPN`] certificate stands to a view of the route.
+    pub(crate) fn show_certificate(&self, view: &mut Value) {
+        if let Some(certificate) = self.port_certificate() {
+            view["certificate"] = json!(TLS_ALPN);
+            view["certificateState"] = json!(certificate.as_str());
+        }
     }
 }
 
@@ -368,6 +455,19 @@ impl EdgeRecord {
             .find(|tunnel| tunnel.group == group)
     }
 
+    /// Whether the edge gets the route's certificate by Cloudflare's DNS challenge. A tunnel's site is plain HTTP.
+    pub(crate) fn by_dns(&self, route: &Route) -> bool {
+        match route.reach {
+            Reach::Private | Reach::Lan => true,
+            Reach::Tailnet => !route.hostname.ends_with(".ts.net"),
+            Reach::Public => {
+                route.certificate.is_none()
+                    && self.group_tunnel(route).is_none()
+                    && !self.cloudflare.as_ref().is_some_and(CloudflareIngress::ok)
+            }
+        }
+    }
+
     /// The configured node, if its name can safely be used as a Caddyfile token.
     pub fn tailnet(&self) -> Option<&TailnetEdge> {
         self.tailnet
@@ -383,6 +483,26 @@ impl EdgeRecord {
         self.routes.retain(|held| held.hostname != route.hostname);
         self.routes.push(route);
         self.routes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+    }
+
+    /// Counts one more load of the edge's config against every certificate still asked for, and ends the requests that
+    /// have had [`MAX_LOADS`]. `issued` says of a name whether its certificate is there by now. Without the count, each
+    /// change of another route would be one more failed order for a name the authority cannot check.
+    pub(crate) fn count_load(&mut self, issued: impl Fn(&str) -> bool) {
+        for route in &mut self.routes {
+            if let Some(PortCertificate::Requested { since, loads }) = route.certificate {
+                route.certificate = Some(if issued(&route.hostname) {
+                    PortCertificate::Issued
+                } else if loads < MAX_LOADS {
+                    PortCertificate::Requested {
+                        since,
+                        loads: loads + 1,
+                    }
+                } else {
+                    PortCertificate::Failed { since }
+                });
+            }
+        }
     }
 
     /// Takes the route of `hostname` out; the route it held, if any.
@@ -538,7 +658,10 @@ pub fn destinations(record: &EdgeRecord) -> Vec<Destination> {
 /// The whole Caddyfile of an edge whose record is `record`: the global options, then one site per route in hostname
 /// order. The same routes always render the same bytes.
 ///
-/// - Certificates come from Tailscale for tailnet routes under `.ts.net` and via Cloudflare DNS challenge otherwise.
+/// - Certificates come from Tailscale for tailnet routes under `.ts.net`, for a [`TLS_ALPN`] route by the challenge on
+///   port 443 once Arca saw the name reach this edge (until then from the edge's own CA), and via Cloudflare DNS
+///   challenge otherwise. With a [`TLS_ALPN`] route in the file each other site names the DNS challenge itself: Caddy
+///   puts the global `acme_dns` on every issuer, also on one that must not have it.
 /// - The edge is reached through an Incus proxy device that sends the PROXY protocol header, so Caddy reads the
 ///   client's own address from it; only the device's loopback connection may send one, and each service `linked` to the
 ///   edge (`service_connect` to it: a connector such as a tailnet node sends one too), by its own address, each once
@@ -548,11 +671,24 @@ pub fn destinations(record: &EdgeRecord) -> Vec<Destination> {
 /// - Public routes use a dedicated HTTP listener restricted to the named connector when a tunnel is configured.
 /// - Every site streams its answers unbuffered (`flush_interval -1`), for server-sent events and LLM completions.
 pub fn caddyfile(record: &EdgeRecord, linked: &[Ipv4Addr]) -> String {
-    render(record, linked, None, &[])
+    render(record, linked, None, &[], true)
 }
 
-pub fn service_caddyfile(record: &EdgeRecord, incoming: &[ServiceGrant], edge: &str) -> String {
-    render(record, &linked(incoming), edge.parse().ok(), incoming)
+/// `dns_token` is false when the edge is known to have no Cloudflare token. Caddy refuses a config that names the DNS
+/// challenge without one, so the file then names it only when a route needs it.
+pub fn service_caddyfile(
+    record: &EdgeRecord,
+    incoming: &[ServiceGrant],
+    edge: &str,
+    dns_token: bool,
+) -> String {
+    render(
+        record,
+        &linked(incoming),
+        edge.parse().ok(),
+        incoming,
+        dns_token,
+    )
 }
 
 fn render(
@@ -560,6 +696,7 @@ fn render(
     linked: &[Ipv4Addr],
     edge: Option<Ipv4Addr>,
     incoming: &[ServiceGrant],
+    dns_token: bool,
 ) -> String {
     let tailnet = record.tailnet();
     let mut routes: Vec<&Route> = record
@@ -567,6 +704,7 @@ fn render(
         .iter()
         .filter(|route| {
             route.ok()
+                && (route.certificate.is_none() || route.reach == Reach::Public)
                 && (route.reach != Reach::Tailnet || tailnet.is_some())
                 && (route.reach != Reach::Public || !record.invalid_group_tunnel(route))
         })
@@ -579,14 +717,23 @@ fn render(
     let needs_health_listener = !routes.is_empty()
         && !routes.iter().any(|route| match route.reach {
             Reach::Private | Reach::Lan => true,
-            Reach::Public => record.group_tunnel(route).is_none() && node_tunnel.is_none(),
+            Reach::Public => {
+                route.certificate.is_some()
+                    || (record.group_tunnel(route).is_none() && node_tunnel.is_none())
+            }
             Reach::Tailnet => false,
         });
+    let own = routes.iter().any(|route| route.certificate.is_some());
     let mut out = String::new();
     out.push_str("# Written by Arca from this node's routes (route_add, route_remove). Each change replaces the whole file.\n");
     out.push_str("{\n");
     out.push_str("\tadmin localhost:2019\n");
-    out.push_str("\tacme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}\n");
+    if own {
+        // The edge's own CA is for the names that wait. Its root stays out of the container's trust store.
+        out.push_str("\tskip_install_trust\n");
+    } else if dns_token || routes.iter().any(|route| record.by_dns(route)) {
+        out.push_str("\tacme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}\n");
+    }
     if tailnet.is_some() {
         out.push_str("\tauto_https disable_redirects\n");
     }
@@ -640,7 +787,7 @@ fn render(
         let tunnel = group
             .map(|group| (group.tunnel_port, group.connector_address(incoming)))
             .or(node_listener);
-        if route.reach == Reach::Public
+        if route.cloudflare_public()
             && let Some((port, connector)) = tunnel
         {
             tunnel_proxy(&mut out, route, port, edge, connector);
@@ -654,6 +801,15 @@ fn render(
             continue;
         }
         writeln!(out, "{} {{", route.hostname).expect("writing to a String");
+        match route.certificate {
+            Some(certificate) if certificate.asks() => out
+                .push_str("\ttls {\n\t\tissuer acme {\n\t\t\tdisable_http_challenge\n\t\t}\n\t}\n"),
+            Some(_) => out.push_str("\ttls internal\n"),
+            None if own && record.by_dns(route) => {
+                out.push_str("\ttls {\n\t\tdns cloudflare {env.CLOUDFLARE_API_TOKEN}\n\t}\n")
+            }
+            None => {}
+        }
         let ranges: &[_] = match route.reach {
             Reach::Private => &PRIVATE_RANGES,
             Reach::Lan => &LAN_RANGES,
@@ -769,6 +925,7 @@ mod tests {
             workload_id: None,
             group: None,
             peer_upstreams: Vec::new(),
+            certificate: None,
             address: Ipv4Addr::new(192, 0, 2, 10),
             port: 8080,
             reach,
@@ -803,7 +960,7 @@ mod tests {
             uuid: String::new(),
             provider_uuid: String::new(),
         };
-        let text = service_caddyfile(&record, std::slice::from_ref(&grant), "192.0.2.20");
+        let text = service_caddyfile(&record, std::slice::from_ref(&grant), "192.0.2.20", true);
         assert!(text.contains(
             "https://:443 {
 	respond 404
@@ -823,6 +980,7 @@ mod tests {
                 ..grant
             }],
             "192.0.2.20",
+            true,
         );
         assert!(missing.contains(
             "http://app.example.com:9080 {
@@ -831,7 +989,7 @@ mod tests {
         ));
         assert!(!missing.contains("reverse_proxy"));
         record.group_tunnels[0].tunnel_port = 443;
-        assert!(!service_caddyfile(&record, &[], "192.0.2.20").contains("app.example.com"));
+        assert!(!service_caddyfile(&record, &[], "192.0.2.20", true).contains("app.example.com"));
     }
 
     #[test]
@@ -869,16 +1027,16 @@ mod tests {
             cloudflare: Some(node),
             ..Default::default()
         };
-        let text = service_caddyfile(&record, &grants, "192.0.2.20");
+        let text = service_caddyfile(&record, &grants, "192.0.2.20", true);
         for (port, address) in [(9080, "192.0.2.15"), (8080, "192.0.2.16")] {
             assert!(text.contains(&format!(
                 "http://app.example.com:{port} {{\n\tbind 192.0.2.20\n\t@not_tunnel not remote_ip {address}/32\n\trespond @not_tunnel 403\n\treverse_proxy"
             )));
         }
-        let unlinked = service_caddyfile(&record, &grants[..1], "192.0.2.20");
+        let unlinked = service_caddyfile(&record, &grants[..1], "192.0.2.20", true);
         assert!(!unlinked.contains("app.example.com:8080"));
         record.group_tunnels[0].owner = false;
-        let replica = service_caddyfile(&record, &grants, "192.0.2.20");
+        let replica = service_caddyfile(&record, &grants, "192.0.2.20", true);
         assert!(!replica.contains("app.example.com:8080"));
     }
 
@@ -1119,7 +1277,7 @@ mod tests {
             provider_uuid: String::new(),
         };
         let grants = [grant("tunnel", "192.0.2.30"), grant("peer", "192.0.2.31")];
-        let text = service_caddyfile(&record, &grants, "192.0.2.20");
+        let text = service_caddyfile(&record, &grants, "192.0.2.20", true);
         assert!(!text.contains(health_site));
         assert!(text.contains("servers :443 {\n\t\tlistener_wrappers {"));
         assert!(text.contains("servers tailscale/edge:443 {\n\t\tprotocols h1 h2\n"));
@@ -1154,10 +1312,11 @@ mod tests {
             service_caddyfile(
                 &record,
                 &[grants[1].clone(), grants[0].clone()],
-                "192.0.2.20"
+                "192.0.2.20",
+                true
             )
         );
-        let blocked = service_caddyfile(&record, &grants[1..], "192.0.2.20");
+        let blocked = service_caddyfile(&record, &grants[1..], "192.0.2.20", true);
         let tunnel = blocked
             .split_once("http://public.example.com:8080 {\n")
             .unwrap()
@@ -1169,19 +1328,19 @@ mod tests {
         assert!(!tunnel.contains("reverse_proxy"));
 
         record.remove("lan.example.com");
-        let tunnel_and_tailnet = service_caddyfile(&record, &grants, "192.0.2.20");
+        let tunnel_and_tailnet = service_caddyfile(&record, &grants, "192.0.2.20", true);
         assert!(tunnel_and_tailnet.contains(health_site));
         assert!(!tunnel_and_tailnet.contains("\npublic.example.com {"));
 
         record.remove("edge.example.ts.net");
         record.remove("tail.example.com");
         record.tailnet = None;
-        let tunnel_only = service_caddyfile(&record, &grants, "192.0.2.20");
+        let tunnel_only = service_caddyfile(&record, &grants, "192.0.2.20", true);
         assert!(tunnel_only.contains(health_site));
         assert!(tunnel_only.contains("\nhttp://public.example.com:8080 {"));
 
         record.put(route("private.example.com", Reach::Private));
-        let tunnel_and_private = service_caddyfile(&record, &grants, "192.0.2.20");
+        let tunnel_and_private = service_caddyfile(&record, &grants, "192.0.2.20", true);
         assert!(!tunnel_and_private.contains(health_site));
         assert!(tunnel_and_private.contains("\nprivate.example.com {"));
     }
@@ -1464,6 +1623,123 @@ mod tests {
         }}});
         assert_eq!(instance_address(&only_bridges), None);
         assert_eq!(instance_address(&json!({})), None);
+    }
+
+    fn own(hostname: &str, certificate: PortCertificate) -> Route {
+        Route {
+            certificate: Some(certificate),
+            ..route(hostname, Reach::Public)
+        }
+    }
+
+    const REQUESTED: PortCertificate = PortCertificate::Requested { since: 1, loads: 1 };
+
+    #[test]
+    fn caddy_asks_for_an_own_domain_only_while_it_is_requested_or_issued() {
+        for (certificate, asks) in [
+            (PortCertificate::Waiting, false),
+            (REQUESTED, true),
+            (PortCertificate::Issued, true),
+            (PortCertificate::Failed { since: 1 }, false),
+        ] {
+            let mut record = EdgeRecord::default();
+            record.put(own("www.example.com", certificate));
+            let text = service_caddyfile(&record, &[], "192.0.2.20", true);
+            assert!(!text.contains("acme_dns"), "{text}");
+            assert!(text.contains("\tskip_install_trust\n"));
+            assert_eq!(
+                text.contains(
+                    "www.example.com {\n\ttls {\n\t\tissuer acme {\n\t\t\tdisable_http_challenge\n\t\t}\n\t}\n"
+                ),
+                asks,
+                "{text}"
+            );
+            assert_eq!(text.contains("www.example.com {\n\ttls internal\n"), !asks);
+        }
+    }
+
+    #[test]
+    fn the_other_sites_keep_the_dns_challenge_beside_an_own_domain() {
+        let mut record = EdgeRecord {
+            tailnet: Some(TailnetEdge {
+                node_name: "edge".into(),
+            }),
+            ..Default::default()
+        };
+        for route in [
+            route("app.example.com", Reach::Private),
+            route("edge.example.ts.net", Reach::Tailnet),
+            route("lan.example.com", Reach::Lan),
+            route("public.example.com", Reach::Public),
+            route("tail.example.com", Reach::Tailnet),
+        ] {
+            record.put(route);
+        }
+        // Without an own domain the file says the challenge once, for all, whether the token is known or not.
+        let before = service_caddyfile(&record, &[], "192.0.2.20", true);
+        assert_eq!(before, service_caddyfile(&record, &[], "192.0.2.20", false));
+        assert_eq!(before.matches("CLOUDFLARE_API_TOKEN").count(), 1);
+        assert!(before.contains("\tacme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}\n"));
+
+        record.put(own("www.example.com", REQUESTED));
+        let text = service_caddyfile(&record, &[], "192.0.2.20", true);
+        for name in ["app", "lan", "public", "tail"] {
+            assert!(
+                text.contains(&format!(
+                    "{name}.example.com {{\n\ttls {{\n\t\tdns cloudflare {{env.CLOUDFLARE_API_TOKEN}}\n\t}}\n"
+                )),
+                "{name}: {text}"
+            );
+        }
+        assert_eq!(text.matches("CLOUDFLARE_API_TOKEN").count(), 4);
+        record.remove("www.example.com");
+        assert_eq!(service_caddyfile(&record, &[], "192.0.2.20", true), before);
+    }
+
+    #[test]
+    fn a_tunnel_does_not_carry_an_own_domain() {
+        let mut record = EdgeRecord {
+            cloudflare: Some(CloudflareIngress {
+                account_id: "a".repeat(32),
+                tunnel_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+                tunnel_service: "node-tunnel".into(),
+                tunnel_port: 8080,
+                node_tag: "node".into(),
+            }),
+            ..Default::default()
+        };
+        record.put(route("app.example.com", Reach::Public));
+        record.put(own("www.example.com", REQUESTED));
+        let text = service_caddyfile(&record, &[], "192.0.2.20", true);
+        assert!(text.contains("http://app.example.com:8080 {"));
+        assert!(text.contains("\nwww.example.com {\n"));
+        assert!(!text.contains("www.example.com:8080"));
+        // The tunnel's site needs no certificate, so nothing here needs the token.
+        assert!(!text.contains("CLOUDFLARE_API_TOKEN"));
+    }
+
+    #[test]
+    fn an_edge_known_to_have_no_token_gets_a_file_that_names_none() {
+        let mut record = EdgeRecord::default();
+        assert!(!service_caddyfile(&record, &[], "192.0.2.20", false).contains("acme_dns"));
+        assert!(service_caddyfile(&record, &[], "192.0.2.20", true).contains("acme_dns"));
+        record.put(route("app.example.com", Reach::Private));
+        assert!(service_caddyfile(&record, &[], "192.0.2.20", false).contains("acme_dns"));
+    }
+
+    #[test]
+    fn a_record_without_an_own_domain_is_written_as_it_always_was() {
+        let route = serde_json::to_value(route("app.example.com", Reach::Public)).unwrap();
+        assert!(route.get("certificate").is_none());
+        let route = serde_json::to_value(own("www.example.com", REQUESTED)).unwrap();
+        assert_eq!(
+            route["certificate"],
+            json!({"state":"requested","since":1,"loads":1})
+        );
+        assert_eq!(
+            serde_json::from_value::<Route>(route).unwrap().certificate,
+            Some(REQUESTED)
+        );
     }
 }
 
