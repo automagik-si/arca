@@ -1093,30 +1093,56 @@ impl Source {
         one: &InstanceRecord,
         why: String,
     ) -> Failed {
-        if !vm.running {
-            return Failed::Back(format!("{why}. It is stopped here, as it was"));
-        }
         let mut wait = 2;
         loop {
-            let tried = lock_patiently(&*self.host, &vm.record).and_then(|lock| {
+            let tried = self.not_removed(moves, vm).and_then(|()| {
+                if !vm.running {
+                    return Ok(());
+                }
+                let lock = lock_patiently(&*self.host, &vm.record)?;
                 if self.host.disk(vm.id())?.guest == GuestState::Running {
                     return Ok(());
                 }
                 self.host.start(&vm.record, lock)
             });
             match tried {
+                Ok(()) if !vm.running => {
+                    return Failed::Back(format!("{why}. It is stopped here, as it was"));
+                }
                 Ok(()) => return Failed::Back(format!("{why}. It runs here again")),
                 Err(error) => show(
                     moves,
                     id,
                     one,
                     "rolling_back",
-                    &format!("{why}. It does not start here yet: {error}"),
+                    &format!("{why}. It is not ready here yet: {error}"),
                 ),
             }
             self.host.sleep(Duration::from_secs(wait));
             wait = (wait * 2).min(60);
         }
+    }
+
+    /// While the disk was fenced, a release that does not know moves may have been asked to remove the machine. It writes that
+    /// into the record before its helper refuses, and nothing takes it back. Such a machine would never start by itself or
+    /// move again. This release refuses a removal during a move, so the word can only be from there.
+    fn not_removed(&self, moves: &Moves, vm: &Moved) -> Result<(), String> {
+        let writes = lock(&moves.kernel).map_err(said)?.write_gate();
+        let _write = writes.lock().map_err(|_| "the node is busy".to_string())?;
+        let mut kernel = lock(&moves.kernel).map_err(said)?;
+        let Some(mut record) = record_of(kernel.entries(), vm).filter(|record| record.removing)
+        else {
+            return Ok(());
+        };
+        (record.removing, record.start) = (false, vm.record.start);
+        let change = service_wiring::change(&record).map_err(said)?;
+        let outcomes = kernel
+            .propose(vec![change], self.host.now())
+            .map_err(|_| "its record could not be saved".to_string())?;
+        if service_wiring::failed_for(&outcomes, &[&record.entry_id()]) {
+            return Err("its record could not be saved".into());
+        }
+        Ok(())
     }
 
     /// Delete the old copy of a machine that runs on the target. A cut in between leaves the record for the next finish.
@@ -1136,11 +1162,8 @@ impl Source {
         let writes = lock(&moves.kernel).map_err(said)?.write_gate();
         let _write = writes.lock().map_err(|_| "the node is busy".to_string())?;
         let entries = lock(&moves.kernel).map_err(said)?.entries().to_vec();
-        let old = |record: &ServiceConfig| {
-            (&record.id, record.created) == (&vm.record.id, vm.record.created)
-        };
-        match (service_entries(&entries).into_iter()).find(|(_, record)| old(record)) {
-            Some((_, record)) => self.host.remove(&record),
+        match record_of(&entries, vm) {
+            Some(record) => self.host.remove(&record),
             None => Ok(()),
         }
     }
@@ -1256,6 +1279,13 @@ impl Source {
             "phase": crate::instance_move::finish_phase(!kept.is_empty()), "message": message,
         }))
     }
+}
+
+/// The record that the machine had here when it moved, and not one that a later move made for it.
+fn record_of(entries: &[Entry], vm: &Moved) -> Option<ServiceConfig> {
+    (service_entries(entries).into_iter())
+        .map(|(_, record)| record)
+        .find(|record| (&record.id, record.created) == (&vm.record.id, vm.record.created))
 }
 
 /// Whether the target of this move still has to forget the machine, which is this node's as before.

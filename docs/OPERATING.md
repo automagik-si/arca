@@ -4429,7 +4429,7 @@ when its source is lost for good: the choice is made on the source, and the targ
 An older release cannot go on with a move. On the source it keeps every machine stopped that was handed over, also if you start it
 by hand, and it does not remove its disk: it says `invalid workspace disk ownership marker`. So no machine runs twice, but one
 that waited for the target's answer stays stopped on the source until this release is back there. Install it again, and the move
-goes on.
+goes on. A removal that the older release refused is forgotten when the machine comes back to the source.
 
 ## Snapshot storage and snapshots
 
