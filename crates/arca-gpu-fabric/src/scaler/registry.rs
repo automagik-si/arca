@@ -415,9 +415,9 @@ impl Fabric {
             .into_iter()
             .chain(burst)
             .filter(|(slot, tier)| s.allows_static(profile, slot, *tier))
-            .filter_map(|(slot, _)| slot.model.as_ref())
-            .chain(registered)
-            .cloned()
+            .flat_map(|(slot, _)| slot.declared_models())
+            .chain(registered.map(String::as_str))
+            .map(str::to_owned)
             .collect()
     }
 
@@ -431,7 +431,7 @@ impl Fabric {
             "custody": posture.claimed_custody,
             "country": posture.country,
             "tripped_until_utc": s.tripped_until(&BackendId::Static(posture.tier)).map(|t| t.to_rfc3339()),
-            "models": self.cfg.tier0.model.as_slice(),
+            "models": self.cfg.tier0.declared_models(),
             "healthy": s.floor_available(),
             "lease_expires_utc": null,
             "active_streams": s.floor_streams,
@@ -453,7 +453,7 @@ impl Fabric {
                 "custody": posture.claimed_custody,
                 "country": posture.country,
                 "tripped_until_utc": s.tripped_until(&BackendId::Static(posture.tier)).map(|t| t.to_rfc3339()),
-                "models": slot.model.as_slice(),
+                "models": slot.declared_models(),
                 "healthy": s.burst_available(idx),
                 "lease_expires_utc": expires,
                 "active_streams": r.active_streams,
