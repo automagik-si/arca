@@ -15,6 +15,9 @@ pub mod action_proposal;
 pub mod adoptions;
 pub mod app_formula;
 pub mod approval_requests;
+#[cfg(test)]
+#[path = "../tests/core/before.rs"]
+mod before;
 pub mod cgroup_tree;
 pub mod cloudflare_api;
 #[cfg(feature = "provider-reads")]
@@ -76,6 +79,7 @@ pub mod move_preflight;
 pub mod nats_ha;
 pub mod oci_image;
 pub mod omni;
+pub mod os2_update;
 pub mod os_update;
 pub mod page_gate;
 mod passkey_change;

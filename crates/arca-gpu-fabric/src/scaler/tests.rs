@@ -18,6 +18,7 @@ use tokio::{net::TcpListener, sync::watch};
 mod presoak;
 mod profiles;
 mod registry;
+mod verda_spot;
 
 struct Scratch(PathBuf);
 impl Scratch {

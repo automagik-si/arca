@@ -276,7 +276,7 @@ impl Kernel {
         }
         let converged = reconciler.converged();
         let retained_entries = retained.entries().map_err(retained_failure)?;
-        store.save_applied(converged, retained_entries)?;
+        store.save_applied_at_start(converged, retained_entries)?;
         let applied_seq = AppliedSeq::default();
         applied_seq.publish(store.applied().map(|applied| applied.seq));
         // Recovery runs off the listener thread. An identical add can arrive first.
@@ -1416,6 +1416,13 @@ impl Kernel {
     ) -> Result<arca_approval::Spent, ApprovalRefusal> {
         self.verifier
             .preview(action, target, args, approval, now_ms)
+    }
+
+    /// Whether a passkey proof answers from one of the owner's other pages (`approval.pages`).
+    pub fn approval_from_page(&self, statement: &str, proof: &[u8]) -> bool {
+        self.verifier
+            .verifier()
+            .from_page(statement.as_bytes(), proof)
     }
 
     /// Why every passkey approval is refused, when the owner's passkeys file could not be trusted or read.

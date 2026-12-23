@@ -369,6 +369,20 @@ impl DesiredStore {
         self.persist(&next)
     }
 
+    /// As [`Self::save_applied`], but the file stays as it is when nothing changed, in the form of the version that wrote it.
+    /// That one may start again when this version is on trial.
+    pub(crate) fn save_applied_at_start(
+        &mut self,
+        converged: Vec<Entry>,
+        retained: Retained,
+    ) -> Result<(), KernelError> {
+        if self.converged == converged && self.retained == retained {
+            // The process before may have ended between the rename and this step.
+            return self.sync_directory();
+        }
+        self.save_applied(converged, retained)
+    }
+
     /// Persists the converged set and the retained set the reconciler now holds, keeping the current document. Nothing changes
     /// in memory unless the state is written.
     pub fn save_applied(
@@ -584,5 +598,45 @@ fn io_error(path: &Path, error: &io::Error) -> KernelError {
     KernelError::Io {
         path: path.display().to_string(),
         why: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_writes_a_changed_retained_set_and_always_syncs_the_directory() {
+        let dir = std::env::temp_dir().join(format!("arca-start-saves-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = DesiredStore::open(&dir, NodeKey::generate()).unwrap();
+        store.save_applied(Vec::new(), Retained::new()).unwrap();
+        let file = || fs::metadata(dir.join(STATE_FILE)).unwrap().ino();
+        let written = file();
+
+        store
+            .save_applied_at_start(Vec::new(), Retained::new())
+            .unwrap();
+        assert_eq!(file(), written);
+        // The process before may have ended before its rename was durable.
+        AFTER_RENAME_FAULTS.set(1);
+        assert!(
+            store
+                .save_applied_at_start(Vec::new(), Retained::new())
+                .is_err()
+        );
+        assert_eq!(AFTER_RENAME_FAULTS.replace(0), 0);
+
+        let entry = EntryId("service-gone".into());
+        let retained = Retained::from([(
+            entry.clone(),
+            (PluginId("toy.scratch".into()), Digest::of(b"plan")),
+        )]);
+        store.save_applied_at_start(Vec::new(), retained).unwrap();
+        let state = read_state(&dir.join(STATE_FILE)).unwrap();
+        assert_eq!(state.retained.len(), 1);
+        assert_eq!(state.retained[0].entry, entry);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -27,7 +27,15 @@ use raw::RawRing;
 /// The store's file name in the state directory.
 pub const DB_FILE: &str = "arca.db";
 /// The schema version, kept in `PRAGMA user_version`. Migrations only go forward.
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 1 + MIGRATIONS.len() as i32;
+
+/// What makes schema version 2 of version 1, then 3 of 2, and so on. A step that shipped never changes.
+///
+/// A version that was migrated can no longer be opened by the Arca before it, and on Arca OS 2 that Arca starts again when
+/// this one fails its trial. So `serve` opens the file there without the steps ([`Store::open_held`]) and runs them in the
+/// open store once the trial is over ([`Store::run_held_steps`]). Everything here works on every earlier schema until then,
+/// and each step is one transaction that the running program does not notice. See "On Arca OS 2" in `docs/OPERATING.md`.
+const MIGRATIONS: &[&str] = &[];
 /// The `schema` of every alert event the store gives out.
 pub const ALERT_SCHEMA: &str = "arca.alert.v1";
 
@@ -68,6 +76,8 @@ pub struct Opened {
     /// when the file was corrupt. `None` when the file opened as it was.
     pub reset: Option<String>,
     pub pragmas: Pragmas,
+    /// Whether migrations were held back, as [`Store::open_held`] does.
+    pub held: bool,
 }
 
 /// The pragmas a connection reads back, named as SQLite names them.
@@ -281,11 +291,27 @@ impl Store {
     /// its quick check, is renamed aside with its `-wal` and `-shm` and replaced by a new file whose first `seq` is at least
     /// `now_ms`. A file of a newer schema, or a connection with the wrong pragmas, is refused and never renamed.
     pub fn open(state_dir: &Path, now_ms: u64) -> Result<Opened, StoreError> {
+        Self::open_with(state_dir, now_ms, false)
+    }
+
+    /// [`Self::open`] without a migration: the file keeps the schema it has, and a new file gets version 1. This is how an
+    /// Arca starts while its OS version is on trial, so that the version before it can still open the file.
+    pub fn open_held(state_dir: &Path, now_ms: u64) -> Result<Opened, StoreError> {
+        Self::open_with(state_dir, now_ms, true)
+    }
+
+    /// Runs the steps that [`Self::open_held`] held back, in this open store. A step that fails or is cut off leaves the
+    /// schema before it, which the program works with as well.
+    pub fn run_held_steps(&mut self) -> Result<(), StoreError> {
+        migrate(&mut self.conn, 0, MIGRATIONS)
+    }
+
+    fn open_with(state_dir: &Path, now_ms: u64, held: bool) -> Result<Opened, StoreError> {
         let path = state_dir.join(DB_FILE);
         if is_corrupt(&path) {
-            return reset_corrupt(state_dir, path, now_ms);
+            return reset_corrupt(state_dir, path, now_ms, held);
         }
-        match open_writer(&path, now_ms) {
+        match open_writer(&path, now_ms, held) {
             Ok((conn, pragmas)) => {
                 let mut raw = RawRing::default();
                 raw.load(&conn)?;
@@ -299,9 +325,10 @@ impl Store {
                     },
                     reset: None,
                     pragmas,
+                    held,
                 })
             }
-            Err(Failure::Corrupt) => reset_corrupt(state_dir, path, now_ms),
+            Err(Failure::Corrupt) => reset_corrupt(state_dir, path, now_ms, held),
             Err(Failure::Other(error)) => Err(error),
         }
     }
@@ -516,7 +543,7 @@ impl Store {
 /// Opens the writer's connection to `path` with its pragmas, checks it and migrates it. A file that is not a database, or
 /// fails its quick check, is `Failure::Corrupt`. A new schema seeds the `alert_events` sequence so its first `seq` is at
 /// least `floor`.
-fn open_writer(path: &Path, floor: u64) -> Result<(Connection, Pragmas), Failure> {
+fn open_writer(path: &Path, floor: u64, held: bool) -> Result<(Connection, Pragmas), Failure> {
     let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "auto_vacuum", 2)?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
@@ -530,7 +557,8 @@ fn open_writer(path: &Path, floor: u64) -> Result<(Connection, Pragmas), Failure
     if check != "ok" {
         return Err(Failure::Corrupt);
     }
-    migrate(&mut conn, floor).map_err(Failure::Other)?;
+    let steps = if held { &[] } else { MIGRATIONS };
+    migrate(&mut conn, floor, steps).map_err(Failure::Other)?;
     Ok((conn, pragmas))
 }
 
@@ -549,7 +577,12 @@ fn is_corrupt(path: &Path) -> bool {
 
 /// Renames the files of a corrupt store aside with one `.corrupt-<ms>` suffix, then creates a new file. Its first `seq` is the
 /// larger of the old highest `seq` plus one and `now_ms`, so a reader's cursor never sees a `seq` go backwards.
-fn reset_corrupt(state_dir: &Path, path: PathBuf, now_ms: u64) -> Result<Opened, StoreError> {
+fn reset_corrupt(
+    state_dir: &Path,
+    path: PathBuf,
+    now_ms: u64,
+    held: bool,
+) -> Result<Opened, StoreError> {
     let old_max = old_max_seq(&path);
     let suffix = format!(".corrupt-{now_ms}");
     for name in [
@@ -564,7 +597,7 @@ fn reset_corrupt(state_dir: &Path, path: PathBuf, now_ms: u64) -> Result<Opened,
         }
     }
     let start = (old_max + 1).max(now_ms);
-    let (conn, pragmas) = open_writer(&path, start).map_err(|failure| match failure {
+    let (conn, pragmas) = open_writer(&path, start, held).map_err(|failure| match failure {
         Failure::Other(error) => error,
         Failure::Corrupt => StoreError::Sqlite("a new store failed its quick check".to_string()),
     })?;
@@ -578,6 +611,7 @@ fn reset_corrupt(state_dir: &Path, path: PathBuf, now_ms: u64) -> Result<Opened,
         },
         reset: Some(suffix),
         pragmas,
+        held,
     })
 }
 
@@ -606,29 +640,39 @@ fn old_max_seq(path: &Path) -> u64 {
 }
 
 /// Creates schema version 1 on a new file, and seeds its `alert_events` sequence to `floor` in the same transaction, so a new
-/// file never starts below `floor`. A file of a newer version is refused.
-fn migrate(conn: &mut Connection, floor: u64) -> Result<(), StoreError> {
-    let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    match version {
-        0 => {
-            let tx = conn.transaction()?;
-            tx.execute_batch(SCHEMA)?;
-            if floor > 0 {
-                // The sequence's last value is the one before the first `seq`.
-                tx.execute(
-                    "INSERT INTO sqlite_sequence (name, seq) VALUES ('alert_events', ?1)",
-                    params![int(floor - 1)?],
-                )?;
-            }
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
-            Ok(())
-        }
-        SCHEMA_VERSION => Ok(()),
-        newer => Err(StoreError::Refused(format!(
-            "the schema version is {newer}, newer than {SCHEMA_VERSION}"
-        ))),
+/// file never starts below `floor`. Then runs the `steps` the file has not had, each in its own transaction. A file of a
+/// version that this Arca does not know is refused.
+fn migrate(conn: &mut Connection, floor: u64, steps: &[&str]) -> Result<(), StoreError> {
+    let mut version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > SCHEMA_VERSION.max(1 + steps.len() as i32) {
+        return Err(StoreError::Refused(format!(
+            "the schema version is {version}, newer than {SCHEMA_VERSION}"
+        )));
     }
+    if version == 0 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA)?;
+        if floor > 0 {
+            // The sequence's last value is the one before the first `seq`.
+            tx.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('alert_events', ?1)",
+                params![int(floor - 1)?],
+            )?;
+        }
+        version = 1;
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
+    }
+    for (from, step) in (1..).zip(steps) {
+        if version == from {
+            let tx = conn.transaction()?;
+            tx.execute_batch(step)?;
+            version = from + 1;
+            tx.pragma_update(None, "user_version", version)?;
+            tx.commit()?;
+        }
+    }
+    Ok(())
 }
 
 /// The id of the series named `name` with the stored `labels` text, which is created on its first rollup.
@@ -723,4 +767,84 @@ fn count(limit: usize) -> i64 {
 fn uint(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(column)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(conn: &Connection) -> i32 {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn each_migration_runs_once_and_in_order_and_a_failed_one_changes_nothing() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, 0, &[]).unwrap();
+        assert_eq!(version(&conn), 1);
+        let steps = [
+            "ALTER TABLE series ADD COLUMN unit TEXT",
+            "UPDATE series SET unit = 'b'; CREATE TABLE extra (id INTEGER)",
+        ];
+        migrate(&mut conn, 0, &steps[..1]).unwrap();
+        assert_eq!(version(&conn), 2);
+        migrate(&mut conn, 0, &steps).unwrap();
+        migrate(&mut conn, 0, &steps).unwrap();
+        assert_eq!(version(&conn), 3);
+        let broken = [
+            steps[0],
+            steps[1],
+            "CREATE TABLE late (id INTEGER); nonsense",
+        ];
+        assert!(migrate(&mut conn, 0, &broken).is_err());
+        assert_eq!(version(&conn), 3);
+        let late: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'late'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(late, 0);
+    }
+
+    /// The steps run in the open store of a program that goes on: no reader and no writer has to open the file again.
+    #[test]
+    fn the_steps_run_under_an_open_reader_and_writer() {
+        let dir = std::env::temp_dir().join(format!("arca-store-steps-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut store = Store::open_held(&dir, 0).unwrap().store;
+        let reader = Store::open_read_only(&dir).unwrap();
+        let commit = |store: &mut Store, at| {
+            let event = AlertEvent {
+                seq: None,
+                alert_id: None,
+                rule: "rule".into(),
+                severity: "warning".into(),
+                state: EventState::Firing,
+                labels: BTreeMap::new(),
+                value: None,
+                threshold: None,
+                started_at: at,
+                resolved_at: None,
+                reason: None,
+                at,
+            };
+            store.commit_tick(at, &[], &[event]).unwrap();
+            store.rollup(at).unwrap();
+            assert_eq!(reader.events_after(0, 10).unwrap(), store.firing().unwrap());
+            store.firing().unwrap().len()
+        };
+        assert_eq!(commit(&mut store, 60_000), 1);
+        migrate(
+            &mut store.conn,
+            0,
+            &["ALTER TABLE alert_events ADD COLUMN note TEXT; ALTER TABLE points ADD COLUMN note TEXT"],
+        )
+        .unwrap();
+        assert_eq!(version(&store.conn), 2);
+        assert_eq!(commit(&mut store, 120_000), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

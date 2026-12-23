@@ -23,8 +23,9 @@ pub const UPDATE_PATH: &str = "/os/1.0/system/update";
 /// The OS document, whose `environment.os_version` is the version when the update document's health has none.
 pub const OS_PATH: &str = "/os/1.0";
 
-/// The error kinds incus-osd's update check reports in `state.last_error_kind`. Any other text is not passed on.
-const ERROR_KINDS: [&str; 5] = ["network", "parse", "signature", "trust", "other"];
+/// The error kinds an OS update reports in `state.last_error_kind`. Only Arca OS 2 says `space`. Any other text is not
+/// passed on.
+const ERROR_KINDS: [&str; 6] = ["network", "parse", "signature", "trust", "space", "other"];
 
 /// Closed privacy-safe categories for `state.health.bake.last_failure`. Raw failure text (which may include host IPs or
 /// project/instance names) is never kept or returned.
@@ -119,6 +120,9 @@ pub struct OsUpdate {
     pub available_version: Option<String>,
     /// `state.update_available`: whether the last check found a newer OS version not yet applied.
     pub update_available: Option<bool>,
+    /// `state.release_old`: whether the newest release this node knows was made more than 90 days ago, so that updates may
+    /// have stopped reaching it. `null` where the OS does not say.
+    pub release_old: Option<bool>,
     /// Whether `state.health.needs_owner` is non-empty (automatic recovery stopped and owner action is needed).
     /// The raw reason text is never passed through, as it may embed host IPs or instance names.
     pub needs_owner: Option<bool>,
@@ -179,6 +183,7 @@ impl OsUpdate {
             trust: None,
             available_version: None,
             update_available: None,
+            release_old: None,
             needs_owner: None,
             failed_versions: None,
             bake: None,
@@ -321,6 +326,9 @@ pub fn update_state(
         update_available: update
             .pointer("/state/update_available")
             .and_then(Value::as_bool),
+        release_old: update
+            .pointer("/state/release_old")
+            .and_then(Value::as_bool),
         needs_owner: needs_owner_at(update),
         failed_versions: failed_versions_at(update, "/state/health/failed_versions"),
         bake: bake_at(update, "/state/health/bake"),
@@ -383,9 +391,15 @@ pub(crate) fn classify_health_reason(raw: &str) -> Option<String> {
         return None;
     }
     match trimmed {
-        "waiting for the bake time" | "boot marked bad" | "update installed" => {
-            Some(trimmed.to_string())
-        }
+        "waiting for the bake time"
+        | "boot marked bad"
+        | "update installed"
+        // What the update step of Arca OS 2 says of a version that did not pass its trial.
+        | "it did not start"
+        | "the network gateway does not answer"
+        | "the default network route is gone"
+        | "the perimeter closed a port that was open"
+        | "no paired machine has connected over Arca Link" => Some(trimmed.to_string()),
         _ => classify_bake_failure(trimmed),
     }
 }

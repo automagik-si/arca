@@ -485,7 +485,9 @@ async fn static_burst_model_still_wakes_while_a_registered_slot_serves() {
     drop((held, queued));
     assert_eq!(f.status()["generation"], 0);
 
-    assert_eq!(chat(&url, "large").await.1, "floor");
+    // The floor does not declare this model, so the caller waits for the rental.
+    let refused = chat(&url, "large").await;
+    assert_eq!(refused, (StatusCode::SERVICE_UNAVAILABLE, String::new()));
     assert_eq!(f.status()["generation"], 1);
     register(&f, &slot("gpu-a", &gpu.url, &["large"]));
     sweep(&f).await;
@@ -510,7 +512,9 @@ async fn static_burst_model_still_wakes_while_a_registered_slot_serves() {
         sweep(&f).await;
     }
     assert_eq!(listed(&f, &url).await, ["floor"]);
-    assert_eq!(chat(&url, "large").await.1, "floor");
+    // The floor declares another model, so it must not answer for this one.
+    let refused = chat(&url, "large").await;
+    assert_eq!(refused, (StatusCode::SERVICE_UNAVAILABLE, String::new()));
     assert_eq!(telemetry(&f, "rental")["evicted"], true);
     assert_eq!(
         events(&f.status(), "slot_canary_evicted")[0]["slot_id"],

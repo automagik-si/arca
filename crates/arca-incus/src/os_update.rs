@@ -49,10 +49,58 @@ impl NextBootVersion {
     }
 }
 
+/// One signed release, as the owner reads and approves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedRelease {
+    pub version: String,
+    /// SHA-256 of the signed release metadata, in hex. The metadata names every file with its own digest.
+    pub digest: String,
+}
+
+/// Why the OS cannot tell its state or has no release for a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trouble {
+    /// A fixed sentence for everybody who may propose.
+    pub words: String,
+    /// What the OS itself says, for the owner alone.
+    pub detail: Option<String>,
+}
+
+impl Trouble {
+    pub fn told(self, owner: bool) -> String {
+        match self.detail {
+            Some(detail) if owner => detail,
+            _ => self.words,
+        }
+    }
+}
+
+impl From<String> for Trouble {
+    fn from(words: String) -> Self {
+        Self {
+            words,
+            detail: None,
+        }
+    }
+}
+
+/// A step the owner approves for one [`NamedRelease`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseStep {
+    Stage,
+    Retry,
+    Reboot,
+}
+
 /// Client for reading live incus-osd update state and invoking its closed OTA mutation endpoints.
 pub trait IncusOsUpdate: Send + Sync {
     /// Live `GET /os/1.0/system/update`.
     fn get_update(&self) -> Result<Value, IncusError>;
+
+    /// Why the OS cannot tell its state.
+    fn trouble(&self) -> Option<Trouble> {
+        None
+    }
 
     /// Live `GET /os/1.0`.
     fn get_os(&self) -> Result<Value, IncusError>;
@@ -65,6 +113,28 @@ pub trait IncusOsUpdate: Send + Sync {
 
     /// `POST /os/1.0/system/:reboot` with `{"next_boot_version": "newest" | "oldest" | "current"}`.
     fn reboot(&self, next_boot_version: NextBootVersion) -> Result<(), IncusError>;
+
+    /// The release a step would run with now, or a sentence that says why there is none. `version` names the failed version
+    /// of a retry. `None` on incus-osd, which picks the release itself.
+    fn release(
+        &self,
+        _step: ReleaseStep,
+        _version: Option<&str>,
+    ) -> Option<Result<NamedRelease, Trouble>> {
+        None
+    }
+
+    /// Runs a step with exactly this release or not at all.
+    fn apply(&self, _step: ReleaseStep, _release: &NamedRelease) -> Result<(), IncusError> {
+        Err(IncusError::Refused("the OS picks the release".into()))
+    }
+
+    /// Takes releases from another place from now on. Refused where the OS's own configuration names it.
+    fn follow(&self, _source: Option<&str>, _channel: Option<&str>) -> Result<(), IncusError> {
+        Err(IncusError::Refused(
+            "the OS configures its own source".into(),
+        ))
+    }
 }
 
 /// Unix-socket implementation of [`IncusOsUpdate`], reusing [`crate::read::exchange`].

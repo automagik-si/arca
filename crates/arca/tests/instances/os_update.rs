@@ -21,7 +21,7 @@ use arca::handlers::{
 use arca::kernel::Kernel;
 use arca_api::{Scope, conforms, verb};
 use arca_incus::os_update::{SYSTEM_REBOOT_PATH, UPDATE_CHECK_PATH, UPDATE_RETRY_PATH};
-use arca_incus::{FakeIncus, FakeState, OsUpdateCall};
+use arca_incus::{FakeIncus, FakeState, IncusOsUpdate, OsUpdateCall};
 use arca_kernel::canon::Digest;
 use arca_kernel::identity::NodeKey;
 use arca_mcp::{CallError, Caller, ToolHandler};
@@ -31,11 +31,11 @@ use arca_reconcile::PluginSet;
 use common::{HOST, NAMESPACE, Scratch, SkKey, approve_statement, verifier_with_passkeys};
 use serde_json::{Value, json};
 
-const NOW: u64 = 1_793_527_200_000;
+pub(crate) const NOW: u64 = 1_793_527_200_000;
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct Rig {
-    dir: PathBuf,
+pub(crate) struct Rig {
+    pub(crate) dir: PathBuf,
     _scratch: Scratch,
     fake: FakeIncus,
     kernel: Arc<Mutex<Kernel>>,
@@ -55,6 +55,14 @@ impl Rig {
     }
 
     fn with_projects(projects: Vec<&str>) -> Rig {
+        Self::build(projects, |_, _, _| None)
+    }
+
+    /// A node whose OS brings its own update step. `os2` gets the state directory, the clock and the published cell.
+    pub(crate) fn build(
+        projects: Vec<&str>,
+        os2: impl FnOnce(&std::path::Path, Clock, OsUpdatePublished) -> Option<Arc<dyn IncusOsUpdate>>,
+    ) -> Rig {
         let dir = std::env::temp_dir().join(format!(
             "arca-osupdate-rig-{}-{}",
             std::process::id(),
@@ -115,11 +123,18 @@ impl Rig {
             published: published.clone(),
         };
         let now_ms = Arc::new(AtomicU64::new(NOW));
+        let clock_ms = Arc::clone(&now_ms);
+        let os2 = os2(
+            &dir,
+            Arc::new(move || clock_ms.load(Ordering::SeqCst)),
+            published.clone(),
+        );
         let (handlers, executor) = Self::build_handlers(
             Arc::clone(&kernel),
             Arc::clone(&now_ms),
             cfg,
             published.clone(),
+            os2,
         );
         Rig {
             dir,
@@ -158,6 +173,7 @@ impl Rig {
         now_ms: Arc<AtomicU64>,
         cfg: Arc<NodeConfig>,
         published: OsUpdatePublished,
+        os2: Option<Arc<dyn IncusOsUpdate>>,
     ) -> (HashMap<&'static str, Arc<dyn ToolHandler>>, ActionExecutor) {
         let clock: Clock = Arc::new(move || now_ms.load(Ordering::SeqCst));
         let handlers: HashMap<&'static str, Arc<dyn ToolHandler>> = plan_handlers_with_os_update(
@@ -171,6 +187,7 @@ impl Rig {
             Some(cfg),
             Arc::new(arca::image_version::VersionLookup::ghcr()),
             Some(published),
+            os2,
         )
         .into_iter()
         .collect();
@@ -191,16 +208,17 @@ impl Rig {
             Arc::clone(&self.now_ms),
             cfg,
             self.published.clone(),
+            None,
         );
         self.handlers = handlers;
         self.executor = executor;
     }
 
-    fn now(&self) -> u64 {
+    pub(crate) fn now(&self) -> u64 {
         self.now_ms.load(Ordering::SeqCst)
     }
 
-    fn set_now(&self, ts: u64) {
+    pub(crate) fn set_now(&self, ts: u64) {
         self.now_ms.store(ts, Ordering::SeqCst);
     }
 
@@ -222,9 +240,13 @@ impl Rig {
         result
     }
 
-    fn propose(&self, args: Value) -> Result<Value, CallError> {
+    pub(crate) fn propose(&self, args: Value) -> Result<Value, CallError> {
+        self.propose_as(Scope::Viewer, args)
+    }
+
+    pub(crate) fn propose_as(&self, scope: Scope, args: Value) -> Result<Value, CallError> {
         self.call_as(
-            Scope::Viewer,
+            scope,
             "action_propose",
             json!({ "action": "os_update_apply", "args": args }),
         )
@@ -246,7 +268,7 @@ impl Rig {
     }
 
     /// Approves with a real passkey assertion (WebAuthn ES256).
-    fn approve_passkey(&self, proposal: &Value) -> Result<Value, CallError> {
+    pub(crate) fn approve_passkey(&self, proposal: &Value) -> Result<Value, CallError> {
         let (id, statement) = self.statement_for(proposal);
         let proof = self
             .passkey
@@ -269,7 +291,7 @@ impl Rig {
             .map(|answer| answer["result"].clone())
     }
 
-    fn read_cached_os_update(&self) -> Value {
+    pub(crate) fn read_cached_os_update(&self) -> Value {
         let out = self
             .os_update_handler
             .call(
@@ -294,7 +316,7 @@ impl Drop for Rig {
     }
 }
 
-fn refusal_code(result: Result<Value, CallError>) -> String {
+pub(crate) fn refusal_code(result: Result<Value, CallError>) -> String {
     match result {
         Err(CallError::Refused { code, .. }) => code,
         other => panic!("expected a refusal, got {other:?}"),

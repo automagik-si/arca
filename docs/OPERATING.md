@@ -190,6 +190,7 @@ refused without the value being echoed back.
 | `canvasOrigin` | no | Accepted for compatibility with existing node configuration. It must be an HTTP literal loopback address with a port and no path. |
 | `approval.trustOwnerKeysFrom` | no | Absolute paths of other kernels' owner passkeys files on this machine, which this kernel also trusts, read-only, for action approvals only (never to change its own passkeys). See "Approving on another kernel of this machine". |
 | `approval.origins` | with `trustOwnerKeysFrom` | The page origins (`approvalOrigin` form) a passkey from those files may answer from. A line for any other origin is not trusted. |
+| `approval.pages` | no | The owner's other pages (`https://` origins), such as their Void: this kernel's own passkeys also approve actions from them. Needs an `https://` `approvalOrigin` with no port. See "Approving from another page of yours". |
 | `approval.linkedHosts` | no | `[{ "name": "<host>", "socket": "<path>", "tokenFile": "<path>", "incusSocket": "<path>" }]`: the kernels on this machine whose proposals this kernel's approval page lists and relays approvals to. The optional `incusSocket` is that host's Incus socket on this machine (local, or forwarded to a path here); `instance_move_preflight` reads the host through it, with GETs only, and an approved `instance_move` writes through it (the copy it receives, its start, and its removal on a rollback). The optional `ceph` (`{ "cluster": "<name>", "client": "<name>", "readClient": "<name>" }`) names that host's Ceph cluster as this machine reaches it; a stopped virtual machine on Ceph then moves there by `rbd` from this machine (see [Stopped virtual machines](#moving-containers-and-stopped-virtual-machines-to-a-linked-host-instance_move)). |
 
 Omit `incus` from `node.json`, or set it to `null`, to run an Incus-free Firecracker node.
@@ -221,7 +222,8 @@ The config is refused, with exit 2, when:
 - `kernel.projects` is not empty and `kernel.droiddProjects` is empty;
 - `kernel.scratch` is `true` and a kernel project does not start with `arcak-scratch-`.
 - `approval.trustOwnerKeysFrom` names a relative path, or names a file while `approval.origins` is empty; an
-  `approval.origins` entry is not an `approvalOrigin`; or a linked host's name is not a host name or is listed twice, or its
+  `approval.origins` or `approval.pages` entry is not an `https://` origin; `approval.pages` is set and
+  `approvalOrigin` is not `https://` with no port; or a linked host's name is not a host name or is listed twice, or its
   `socket` or `tokenFile` is a relative path.
 - an adopted instance is not a plain name (`^[a-z][a-z0-9-]{0,56}$`), its `to` does not start with `arcak-adopt-` or is
   not in `kernel.projects`, an instance or a `to` is listed twice, an attach network is not a plain name, or
@@ -1001,7 +1003,8 @@ before anything is created. A listing that cannot be read decides nothing, and t
 #### Templates on a node without a shell
 
 Arca OS 2 has nobody to run `arca templates install`. So when a node that makes changes starts and has no templates
-directory, Arca makes one, with the shipped templates the node can run and their scripts. A template says what it needs:
+directory, Arca makes one, with the shipped templates the node can run and their scripts. An OS version on trial does
+this as soon as it is confirmed. A template says what it needs:
 
 | In the template | The node needs |
 |-----------------|----------------|
@@ -3051,7 +3054,7 @@ them would change nothing a user sees. They move to `2026-07-28` before `2025-11
   with this kernel's own verifier, nonce store and sign counts, and when it holds runs the action once, exactly as the
   approval page does, answering `{plan, id, action, result}`. It is a doctor verb that writes. Another kernel's approval
   page on the same machine relays a linked host's approvals here; see "Approving on another kernel of this machine". It is
-  served only by a kernel whose `approval` key names at least one `trustOwnerKeysFrom` file or sets `peerKeys`; any other
+  served only by a kernel whose `approval` key names at least one `trustOwnerKeysFrom` file or page, or sets `peerKeys`; any other
   kernel neither lists it nor answers it (`not_found`).
 - `peer_keys_sync` takes `{lines, statement?, approval?, from?}`: the page host's whole owner passkey list, and, for a
   changed list, the statement this kernel issued with the owner's passkey proof over it (its JSON) in `approval`. `from`
@@ -3529,7 +3532,7 @@ and has its own contract.
 | `lastUpdatedVersion`, `lastUpdatedAt` | The version a completed `… has been updated to version V` status named, kept only when it is a plain version token, and the check time read with it. |
 | `needsReboot`, `pendingVersion`, `previousVersion`, `goodVersion` | `state.needs_reboot` and plain version tokens from `state.health.*`. |
 | `lastResult`, `lastReason` | `state.health.last_result` and `state.health.last_reason`, classified into closed privacy-safe tokens or fixed phrases so raw diagnostics (host IPs or instance names) never reach viewers. |
-| `lastErrorKind` | `state.last_error_kind` as the OS classified it: `network`, `parse`, `signature`, `trust` or `other`; `null` when absent or empty. The kernel never classifies an error. |
+| `lastErrorKind` | `state.last_error_kind` as the OS classified it: `network`, `parse`, `signature`, `trust`, `space` or `other`; `null` when absent or empty. `space` means that a disk of the node has no room for the update; only Arca OS 2 reports it. The kernel never classifies an error. |
 | `trust` | `embeddedCaFingerprint`, `presentedCaFingerprint` (SHA-256, hex pairs joined by colons), `failures` and `escalated` from `state.embedded_ca_fingerprint`, `state.presented_ca_fingerprint`, `state.trust_failures` and `state.trust_escalated`; `null` when the OS reports none of them. |
 
 Every field is present, and `null` when unknown. The raw `state.last_error` text is never read, the status text is not
@@ -3537,6 +3540,120 @@ kept beyond the version token, and `lastResult` and `lastReason` are classified 
 than echoed verbatim; the verb remains marked `untrusted` because its inputs originate from the OS update document.
 The canvas's Fleet view reads this verb on every configured host. The update server's newest version for a channel is not
 in the update document, so the view compares a node with the newest version reported on the fleet's own nodes.
+
+### On Arca OS 2
+
+Arca OS 2 has no incus-osd. `serve` there builds the same document from the image's own update step,
+`sudo -n /usr/lib/arca-os2/os-update`, and the owner uses the same verbs: `os_update` to read, and `os_update_apply` with
+`stage`, `reboot`, `rollback`, `retry` or `follow`, each approved with the owner's passkey, here or from a linked host
+(`node`).
+
+- **Where updates come from.** Two minutes after start, and every six hours, `serve` reads the signed release list of its
+  image and channel: `update.json` and `update.json.sig` of the release `arca-os2-<encryption>-<secure boot>-stable` in the
+  source, which is the release downloads of Arca OS on GitHub by default. A look reads only those two files. A source with
+  nothing published is a completed check with no version, not an error.
+- **Which releases count.** One signed by a key that the running image holds, made for this kind of image, and signed for the
+  channel this node follows. An image holds two keys: one signs releases, and one stays offline for the day the first is
+  lost or stolen. A release older than one that already ran healthy here is refused; only the owner's rollback goes back.
+- **The approval names one release.** The card shows the version and the SHA-256 of its signed `update.json`, which holds the
+  digest of every file. Exactly that release is fetched and installed, or none: when the source has another one by then,
+  the step fails with `trust` and is proposed again. When the node knows no newer release yet, the proposal is refused, a
+  look starts, and the step can be proposed a minute later.
+- **Approving `stage`** downloads the release into `<stateDir>/os-update` (about 500 MB, continued after a cut, never
+  below 512 MiB of free space), checks the signature and every digest, and hands the files to the update step as one
+  stream. The update step runs as root and trusts none of that: it checks the signature, the approved digest, the image
+  kind, the channel, the version, every size and every digest again on its own copy, reads back what it wrote, and writes
+  only the slot that is not running. It refuses a release that the TPM of this machine would not open the data volumes
+  for. Data partitions are not touched. Nothing restarts, and the staged version does not start before the restart is
+  approved, not even after a power cut.
+- **Approving `reboot`** starts the staged version. **Every microVM, VM and container stops at each restart**, and a
+  version that fails means up to four restarts, which can take an hour. The version has three tries. It is confirmed only
+  when Arca answers and the machine is as reachable as it was right before the restart: the gateway answers, the default
+  route is there, the ports that were open in the perimeter are open, and one of the paired machines has connected over
+  Arca Link. What did not work before is not asked for, except that Arca has to answer in any case. The check waits three
+  minutes and asks no outside host. A network fault during the trial can therefore cause a fallback that was not needed;
+  keep the linked machines on.
+- **After the trial** `lastResult` is `good`, or the version before runs again and `lastResult` is `rolled_back`, with the
+  reason in `lastReason` and the version in `failedVersions`. That version is offered again only as `retry`, with a card of
+  its own.
+- **Approving `rollback`** starts the previous version, while its slot still holds it. There is no other way to an older
+  version.
+- **Old releases.** `releaseOld` is `true` when the newest release this node knows was made more than 90 days ago: updates
+  may no longer reach it. Nothing expires, and such a release can still be installed.
+- `automatic` is always `false`, and the OS never restarts by itself to update.
+
+After a change of the key that signs releases, the newest release can be signed with a key that an older image does not
+know. Arca then looks at `<source>/<kind of image>-<channel>-bridge/` for a release that is signed with a key the image knows
+and brings the new one, and offers that first. Without one, `lastErrorKind` is `signature`: see "Update keys" in
+`os2/README.md` of the arca-os repository for the way back.
+
+A mirror or another channel is approved like an update: `os_update_apply` with the step `follow` and a `source`, a `channel`
+or both. The choice is kept in `<stateDir>/os-update-source.json` and replaces the `osUpdate` key of the node config, which
+only the first start of a machine can set. Signatures are checked in the same way.
+
+```json
+{ "osUpdate": { "source": "https://mirror.example/arca-os", "channel": "testing", "checkEverySeconds": 21600 } }
+```
+
+A look that finds `update.json` without its `update.json.sig` reports `network`: the source holds only half of the release,
+and no bridge is looked for.
+
+When the OS cannot tell its state, or takes no version now, a proposal is refused with a fixed sentence and its kind. The
+OS's own sentence, which says what to do, is shown for a proposal with the node's admin token and for an approved step.
+
+#### Stored data stays readable for the version before
+
+A version on trial can fail, and then the version before starts again and reads the same state directory. A file that it
+refuses keeps `serve` from starting, and then nobody can reach or update the machine. That version can be any older release,
+because a machine may skip some. So for everybody who changes stored data in this repository:
+
+1. **On trial, nothing new is written.** A version on trial leaves each file in the form it found, or in the form of 0.151.0,
+   which is older than every version that can update itself. Not even a new optional field is allowed.
+2. **Every release reads every older form,** and works with it. A machine can come from any of them.
+3. **A new form takes two releases.** The first can read it and does not write it. A later one writes it, and only after its
+   own confirmation. The note of the later release names the first one.
+
+After that, the owner's `rollback` works back to the first of the two releases. A machine that skipped it can hold an older
+one in its other slot. That one does not start with the new form, so its trial fails, and the machine returns to the running
+version by itself after up to four restarts. Nothing is lost and nobody has to go there, but there is no way back to that
+older version.
+
+**What waits for the confirmation** is done by the running `serve`, not by a later start. It asks the update step every ten
+seconds whether the trial is over, and then does the work once; the shipped templates are tried again until they are written.
+An OS that cannot tell counts as on trial. When the process ends before the work is done, the next start does it. `Trial` in
+`crates/arca/src/os2_update.rs` is the place for new work of this kind. It must be able to run again after it was cut off.
+
+**The first migration of `arca.db`.** A new schema is a new step in `MIGRATIONS` of `crates/arca-store`; the first schema and
+the steps that shipped never change. On Arca OS 2 `serve` always opens the file without the steps and runs them in the open
+store, on the first tick after the confirmation. Arca does not restart for it, so no microVM, copy or download notices. For
+the step this means:
+
+- It is SQL alone, in one transaction, and short: no sample is taken while it runs. A power cut leaves the old schema.
+- The program works before and after it without opening the file again, so it never keeps in memory which schema it found.
+- When it fails, the program goes on with the old schema, the log says so, and the next start tries again. A failed step never
+  stops a start.
+- The release that comes first by rule 3 accepts the new schema number in `migrate`, without the step.
+
+`crates/arca-store/tests/store.rs` fails when a start on trial changes a file of the first schema, cannot work with it, or
+makes a new file with another one. Rule 3 is for the reviewer.
+
+**The files that the version before is strict with:**
+
+| File in the state directory | It does not start with |
+|---|---|
+| `desired.json`, `journal.jsonl` | a key, a value or a kind of line that it does not know |
+| `route-intents.json` | a file that does not parse, or a new key inside a route |
+| `approval-nonces.jsonl`, `passkey-counts.jsonl` | a line that is not exactly what it writes itself |
+| `runner-firecracker-helpers.json` | anything but a list of commands |
+| `mcp-oauth.json` | a file that does not parse. It ignores a new key and loses it with its next write |
+
+`crates/arca/tests/core/before.rs` is a copy of how 0.151.0 reads them, and `tests/fixtures/state-0.151.0` holds such files.
+The tests that use them fail when this program writes another form. Never change the copy or the files: a form that rule 3
+allows gets a reader and files of its own release beside them. The `config` of an entry may gain fields: a version that does
+not know them refuses that entry alone, and starts. A start that changes nothing does not write `desired.json`.
+
+Images whose `/usr/lib/arca-os2/os-update` is missing cannot update themselves, and `os_update` says nothing is known. They
+need one step at the machine first: see "Updates and rehearsal" in `os2/README.md` of the arca-os repository.
 
 ## Keeping Arca up to date: the kernel update
 
@@ -3676,8 +3793,8 @@ removes only staged releases (`arca-<version>`) that are neither the current one
 Arca OS runs the node as the system unit `arca.service`, from `/usr/local/bin/arca` in the OS image, which is read-only;
 its other file systems may not run programs (`noexec`). The kernel update finds that program, sees that it is on a
 read-only file system, and leaves it alone: the look says `os-managed` (no alert, nothing downloaded, nothing staged).
-The Arca program on Arca OS comes with the OS image, so it is brought up to date by the OS update (incus-osd's channel,
-read by `os_update`): a new image carries the newer `arca`, and the node runs it from its next boot. The kernel update
+The Arca program on Arca OS comes with the OS image, so it is brought up to date by the OS update (read by
+`os_update`): a new image carries the newer `arca`, and the node runs it from its next boot. The kernel update
 and the OS update therefore never touch the same program. A node on Arca OS that runs a program of its own outside the
 image (a link from a writable path, say) still has that program updated by the kernel update.
 
@@ -5117,6 +5234,28 @@ In the canvas, the Doctor proposes on the page host and on any machine the page 
 is recorded. Every card shows the host its statement names, and a linked machine's card approves and declines through the
 page host with that machine's name.
 
+#### Approving from another page of yours
+
+A passkey belongs to one host, so a browser does not let another page use it. `approval.pages` names the pages that may, such
+as your Void:
+
+```json
+"approval": { "pages": ["https://void.localhost:7743"] }
+```
+
+- The node answers `GET /.well-known/webauthn` on `approvalOrigin` with `{"origins": [...]}`, those pages. The browser reads it
+  before it asks for your passkey (WebAuthn's related origins). It
+  reads it at the host's own address on port 443 only, so `approvalOrigin` has no port here, and a reverse proxy in front of
+  the node must pass that path. Anyone who reaches the page can read the list. With no pages the answer is 404.
+- The page asks for the passkey with the node's own host as the rp id, and its server hands the approval to `action_approve`
+  (`approval_submit` for a delete plan) with a token of its own: scope `doctor`, `--tools
+  plan_list,action_approve,plan_decline,approval_submit`. The node's page still refuses every POST from another origin.
+- It is for waiting action proposals and delete plans. The node's own page alone takes the rest: adding or removing a passkey,
+  keeping another machine's passkeys, letting an app in, a GitHub connection, an Arca OS update, an owner approval request, a
+  sign-in link, and signing in.
+- It adds no passkey: a passkey trusted from another kernel does not answer from these pages.
+- Name only pages you run. Such a page words what you are asked to sign.
+
 #### Approving on another machine
 
 A kernel on another machine (here `gamma`) is approved from the same canvas. The page host (`alpha`) reaches gamma's MCP
@@ -5982,7 +6121,7 @@ fields are optional.
 | `last_check` | RFC 3339 timestamp or positive integer in epoch milliseconds |
 | `last_result` | Check result string, such as `success` or `failed` |
 | `last_reason` | String describing the check result |
-| `last_error_kind` | One of `network`, `parse`, `signature`, `trust` or `other` |
+| `last_error_kind` | One of `network`, `parse`, `signature`, `trust`, `space` or `other` |
 | `trust` | Object with optional `embedded_ca_fingerprint` and `presented_ca_fingerprint` strings in colon-separated hex, a nonnegative integer `failures` and a boolean `escalated` |
 | `good_version` | Last confirmed image version, used when the running image is not marked good |
 
@@ -9416,10 +9555,12 @@ On a node without Incus, a service can use the node's NVIDIA cards from a contai
 installs `crun`. The root helper, `arca-fc-helper gpu`, reads the driver's CDI spec, builds the container's OCI
 configuration, and runs it with `crun` in a systemd unit of its own.
 
-**No real card has run this yet.** The tests use a synthetic CDI spec, device files and stub programs. Arca's own verbs
-and the helper have also run in a disposable Debian 13 virtual machine with a real `crun`, systemd and NVIDIA's own hook
-program, but with a made-up driver. Until the [proof on a machine with cards](#proof-on-a-machine-with-cards) is done,
-treat it as unproven.
+**A real card has run this once, but not on Arca OS 2 and not in full.** In December 2026 the released Arca 0.151.0 ran
+`gpu-look` and a small `llama.cpp` server on one consumer card with driver 620.70.06. Arca was in an unprivileged
+container, where the kernel mounts no image file. So the image and the volume were folders there, and nothing enforced
+the unit's device rule. The driver, the CDI spec and its hooks, `crun`, the user namespace, the system call filter and
+CUDA were real. The mounts and the rest of the helper have run in a disposable Debian 13 virtual machine, with a made-up
+driver. Until the [proof on a machine with cards](#proof-on-a-machine-with-cards) is done, treat the whole as unproven.
 
 **It is off until root and the node's config both turn it on.** See [Root's setting](#roots-setting).
 
@@ -9433,7 +9574,8 @@ What it is, and what it is not:
   owner's own services. A tenant is always refused, and every `service_create` needs the owner's approval, the same
   class as `gpu_attach`. The card has an `NVIDIA cards` row that says so.
 - **Cold start only.** A stop or a restart loads the model again. There is no snapshot and no move to another node.
-- **Whole cards.** Two services never share a card. A card another program computes on is not taken.
+- **Whole cards.** Two services never share a card. A card another program computes on is not taken. `nvidia-smi` names
+  only the programs of the machine or container it runs in, so an Arca inside a container does not see those outside.
 - `service_update`, `service_reconfigure`, routes and links are refused for these services for now. To change one,
   remove it and create it again. **Removing it deletes its data volume.**
 - **An image may unpack to a third of what the disk of Arca's state has free** after 10 GiB are kept back, and never to
@@ -9464,6 +9606,11 @@ What it is, and what it is not:
 | root's setting `"gpuServices": true` | `/etc/arca/firecracker.json` |
 | `gpuServices` in the node's config, below | such as `/etc/arca/node.json` |
 
+**It needs a machine, or a virtual machine with the card passed through.** In an unprivileged container the kernel gives
+no loop device and mounts no EROFS or ext4 file, so no service starts. The driver also lists every card of the host
+there. If the container was given only some, each start is refused with `the CDI spec does not list the cards the driver
+has now`, and writing the spec again does not help.
+
 The version of `crun` matters, and Debian 13 ships 1.21, which the node refuses:
 
 - Before 1.31 an image can keep a root file system it may write to
@@ -9489,14 +9636,64 @@ format from the file's extension: `nvidia-ctk cdi generate --output=/run/cdi/nvi
     "subnet": "10.219.0.0/28",
     "uidRange": 22,
     "dns": ["1.1.1.1"],
-    "helper": ["sudo", "-n", "arca-fc-helper"]
-  }
+    "helper": ["sudo", "-n", "/usr/local/sbin/arca-fc-helper"]
+  },
+  "kernel": { "projects": [], "droiddProjects": [] }
 }
 ```
+
+A node without Incus still has to name `kernel`, with the empty lists above: Arca does not start without it.
 
 The name, the subnet (a `/28`, so four services) and the UID range belong to this pool alone. A service reaches public
 IPv4 addresses for DNS and HTTPS only. The host reaches the service at its own address, which `service_status` shows,
 and nothing else does.
+
+### On a Linux machine with a shell
+
+[RUNNERS.md](RUNNERS.md) describes the root helper, and says how to install and update it if your release has
+`arca-fc-helper` among its files. If it has none, build it in a checkout of Arca at the tag of the Arca that runs, such
+as v0.151.0, and install it as root:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --locked --target x86_64-unknown-linux-musl -p arca-fc-helper
+install -m 0755 target/x86_64-unknown-linux-musl/release/arca-fc-helper /usr/local/sbin/
+```
+
+Then, as root, for an Arca that runs as the user `arca`:
+
+```sh
+install -d -m 0755 /etc/arca /srv/arca /srv/arca/jails /srv/arca/store /srv/arca/images
+cat > /etc/sudoers.d/arca-fc-helper <<'END'
+Defaults!/usr/local/sbin/arca-fc-helper secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+arca ALL=(root) NOPASSWD: /usr/local/sbin/arca-fc-helper
+END
+chmod 0440 /etc/sudoers.d/arca-fc-helper
+visudo -c   # every file must be "parsed OK"
+nvidia-ctk cdi generate --output=/run/cdi/nvidia.json   # again after every boot and every change of the driver
+```
+
+The `secure_path` line fixes where the helper finds the programs it runs as root. Keep it, also where the system sets one
+already. If another file has a rule for the helper, put both lines there instead. The node's config names the helper with
+its folder, as above, so that `sudo` does not have to look for it.
+
+`/etc/arca/firecracker.json`, with the number of the group `arca` as `gid`. The two programs need not be installed on a
+machine that runs only GPU services. Nothing else may use the 4,194,561 user IDs from `uidBase` on:
+
+```json
+{
+  "firecracker": "/usr/bin/firecracker",
+  "jailer": "/usr/bin/jailer",
+  "jails": "/srv/arca/jails",
+  "store": "/srv/arca/store",
+  "images": "/srv/arca/images",
+  "uidBase": 200000,
+  "gid": 986,
+  "gpuServices": true
+}
+```
+
+The node's config has no `incus`. It has `gpuServices` and `kernel` as [above](#what-the-node-needs).
 
 ### Root's setting
 
@@ -9563,12 +9760,18 @@ memory limit. A key a GPU service cannot honour is refused, not ignored.
 `service_create`, `service_status`, `service_logs`, `service_secret_set`, `service_remove`, `service_list`,
 `instance_start`, `instance_stop` and `instance_restart` work as for other services. A start waits three minutes for the
 health check. A program that still loads after that is left running and its state is `starting`. A program that ends is
-stopped, and the refusal carries its last lines without its secrets. A stop asks the program to end and kills it after
-30 seconds.
+stopped, and the refusal has its exit code or signal. What it wrote is in `service_logs`, without its secrets. A stop asks
+the program to end and kills it after 30 seconds.
 
 A start is refused, with every reason, when the node has no card, no CDI spec, no hook or no usable `crun`, or when the
 cards are taken. While root's setting is off, that is the only reason it gives. If `nvidia-smi` cannot say who uses the
 cards, the start is refused too. A refusal before the create leaves the owner's approval usable.
+
+**When a start or a removal fails, `service_status` says why in `stoppedBecause`**, and so does Arca's log. The fetch of
+a large image takes longer than many clients wait for an answer. The reason of a start is kept until the next good
+start, a stop, or a restart of Arca. A removal that did not finish is told until it is done, also after a restart of
+Arca and while the program still runs. The node goes on trying to stop the program, but it does not finish the removal by
+itself: approve `service_remove` once more.
 
 The registry is asked once for each pinned digest. The node keeps the image until the last service that holds it is
 removed, so a stop, a start or a restart works with the registry down. The helper copies the image only if its size and

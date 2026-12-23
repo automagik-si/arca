@@ -16,11 +16,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::watch;
 
 // Receipts are far smaller. Never buffer an unbounded line from a damaged file.
 const MAX_LINE: u64 = 64 * 1024;
 // A write that takes longer than this has stalled.
 const STALL_LIMIT: Duration = Duration::from_secs(10);
+// How long a create waits for its own record.
+const SYNC_LIMIT: Duration = Duration::from_secs(5);
 
 // Retain the valid JSONL prefix. The newline commits a record, so only a tail without
 // one is a torn write. Corruption in a committed record needs an operator.
@@ -69,6 +72,8 @@ pub(crate) struct Journal {
     counters: Arc<Counters>,
     finished: Receiver<()>,
     opened: Instant,
+    queued: AtomicU64,
+    synced: watch::Receiver<u64>,
 }
 
 fn millis(since: Instant) -> u64 {
@@ -116,6 +121,7 @@ pub(crate) struct HydratedState {
     pub recent: Recent,
     pub totals: Totals,
     pub meters: Vec<Meter>,
+    pub generation: u64,
     pub now: Time,
 }
 
@@ -128,6 +134,7 @@ impl HydratedState {
                 .chain(cfg.fallback.iter())
                 .map(|_| Meter::default())
                 .collect(),
+            generation: 0,
             now: chrono::Utc::now().with_nanosecond(0).unwrap_or_default(),
         }
     }
@@ -143,6 +150,9 @@ impl HydratedState {
                 meter.restore(&v, self.now)?;
             }
         }
+        // A later create must not reuse the marker of an earlier machine.
+        let generation = v["generation"].as_u64().unwrap_or_default();
+        self.generation = self.generation.max(generation);
         self.recent.push(v);
         Ok(())
     }
@@ -179,6 +189,9 @@ impl Journal {
         if failed {
             journal.counters.degraded.store(true, Relaxed);
             state = HydratedState::empty(cfg);
+        }
+        for meter in &mut state.meters {
+            meter.lease_pending_create();
         }
         if !state.meters.iter().any(|meter| meter.lease.is_some()) {
             state.totals.run = Default::default();
@@ -219,6 +232,7 @@ impl Journal {
     ) -> Self {
         let (sender, receiver) = sync_channel::<Value>(64);
         let (done, finished) = channel();
+        let (progress, synced) = watch::channel(0_u64);
         let counters = Arc::new(Counters::default());
         let worker = counters.clone();
         let opened = Instant::now();
@@ -231,6 +245,7 @@ impl Journal {
                         eprintln!("GPU fabric receipt journal degraded: {reason}");
                         worker.degraded.store(true, Relaxed);
                         worker.errors.fetch_add(1, Relaxed);
+                        drop(progress);
                         // Count records queued during startup as dropped too.
                         for _ in receiver {
                             worker.dropped.fetch_add(1, Relaxed);
@@ -256,6 +271,7 @@ impl Journal {
                             worker.stalled.store(false, Relaxed);
                             worker.writing_since.store(0, Relaxed);
                             end += line.len() as u64;
+                            progress.send_modify(|n| *n += 1);
                             break;
                         }
                         worker.errors.fetch_add(1, Relaxed);
@@ -281,10 +297,13 @@ impl Journal {
             counters,
             finished,
             opened,
+            queued: AtomicU64::new(0),
+            synced,
         }
     }
 
-    pub fn enqueue(&self, receipt: Value) {
+    /// Queue a receipt. Returns its place in the queue, or None when it was dropped.
+    pub fn enqueue(&self, receipt: Value) -> Option<u64> {
         if self
             .sender
             .as_ref()
@@ -295,6 +314,18 @@ impl Journal {
             self.counters.dropped.fetch_add(1, Relaxed);
             self.counters.lost.store(true, Relaxed);
             self.counters.stalled.store(true, Relaxed);
+            return None;
+        }
+        Some(self.queued.fetch_add(1, Relaxed) + 1)
+    }
+
+    /// Wait until the receipt at this place is on disk.
+    pub fn synced(&self, place: Option<u64>) -> impl Future<Output = bool> + use<> {
+        let mut synced = self.synced.clone();
+        async move {
+            let Some(place) = place else { return false };
+            let written = synced.wait_for(|n| *n >= place);
+            matches!(tokio::time::timeout(SYNC_LIMIT, written).await, Ok(Ok(_)))
         }
     }
 

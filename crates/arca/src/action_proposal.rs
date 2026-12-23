@@ -290,7 +290,7 @@ impl ActionKind {
                 "Nothing is made until you create the App on GitHub. Once it is, disconnect it on Arca's GitHub page, and delete the App in the organisation's settings on GitHub."
             }
             Self::OsUpdateApply => {
-                "Depending on the step and this node's update policy, incus-osd may reboot immediately or during its configured restart window; if a new OS fails its health bake, incus-osd rolls back automatically."
+                "Depending on the step and this node's update policy, the OS may reboot immediately or during its configured restart window; if a new OS fails its health bake, the OS rolls back automatically."
             }
         }
     }

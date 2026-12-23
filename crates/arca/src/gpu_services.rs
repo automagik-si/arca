@@ -120,6 +120,9 @@ fn live(unit: &Status) -> bool {
 fn failure(unit: &Status) -> String {
     match (unit.result.as_deref(), unit.exit) {
         (Some("oom-kill"), _) => "it ran out of its memory limit".into(),
+        (Some("signal" | "core-dump"), Some(signal)) => {
+            format!("signal {signal} ended its program")
+        }
         (_, Some(exit)) => format!("its program ended with {exit}"),
         _ if unit.restarts > 0 => {
             format!(
@@ -131,11 +134,29 @@ fn failure(unit: &Status) -> String {
     }
 }
 
+/// The most characters of a reason that a status shows.
+const WHY_MAX: usize = 4096;
+
+/// What the owner reads of a start that failed.
+pub(crate) fn not_started(why: &str) -> String {
+    format!("it did not start: {why}")
+}
+
+/// What the owner reads of a removal that did not finish. The approval is spent, so nothing goes on by itself.
+fn removal_failed(why: Option<&str>) -> String {
+    // Whatever the reason's length, what to do about it is not cut away.
+    let why = why.map(|why| why.chars().take(WHY_MAX - 200).collect::<String>());
+    let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
+    format!("its removal did not finish{why}: approve service_remove again")
+}
+
 /// What a service is doing, in the words its status shows.
 pub(crate) struct Seen {
     pub state: &'static str,
     pub note: Option<String>,
     pub cards: Vec<Card>,
+    /// Why it does not run or is still there, when a start or a removal of it failed.
+    pub why: Option<String>,
 }
 
 /// A start that did not fail.
@@ -329,6 +350,8 @@ struct Change {
     /// What a start is busy with, for the status.
     doing: &'static str,
     cancel: Cancel,
+    /// The node's own look, which finishes no removal.
+    settling: bool,
 }
 
 pub(crate) struct GpuServices {
@@ -342,6 +365,8 @@ pub(crate) struct GpuServices {
     changing: Mutex<BTreeMap<String, Change>>,
     /// Told when a change is over.
     changed: Condvar,
+    /// Why a service does not run, or is still there, since its last start or removal failed.
+    failed: Mutex<BTreeMap<String, String>>,
     /// Held by the one image that is being fetched: each may take a third of what the disk can spare.
     fetching: Mutex<()>,
     /// Whether something may not be as recorded, so that it has to be looked at again.
@@ -408,6 +433,7 @@ impl GpuServices {
             edges,
             changing: Mutex::default(),
             changed: Condvar::new(),
+            failed: Mutex::default(),
             fetching: Mutex::default(),
             // What runs is as this start of Arca finds it.
             unsettled: AtomicBool::new(true),
@@ -491,6 +517,51 @@ impl GpuServices {
         let mut changing = self.changing.lock().expect("GPU service turns");
         if let Some(now) = changing.get_mut(&config.entry_id()) {
             now.doing = what;
+        }
+    }
+
+    /// Keeps why a start failed, for the status and Arca's log: whoever asked may have stopped waiting long before it
+    /// ended.
+    pub(crate) fn start_failed(&self, config: &ServiceConfig, why: &str) {
+        let why = not_started(why);
+        eprintln!("arca: GPU service {}: {why}", config.name);
+        self.keep_why(config, &why);
+    }
+
+    /// The same for a removal.
+    pub(crate) fn removal_failed(&self, config: &ServiceConfig, why: &str) {
+        let why = removal_failed(Some(why));
+        eprintln!("arca: GPU service {}: {why}", config.name);
+        self.keep_why(config, &why);
+    }
+
+    fn keep_why(&self, config: &ServiceConfig, why: &str) {
+        let why = why.chars().take(WHY_MAX).collect();
+        let mut failed = self.failed.lock().expect("GPU service failures");
+        failed.insert(config.entry_id(), why);
+    }
+
+    /// Forgets what an earlier start or removal left.
+    pub(crate) fn forget_why(&self, config: &ServiceConfig) {
+        let mut failed = self.failed.lock().expect("GPU service failures");
+        failed.remove(&config.entry_id());
+    }
+
+    /// Why a service is as it is, when nobody changes it now. A failed start is told of one that does not run (`rests`).
+    /// A removal that did not finish is told whatever the program does, also while the node tries to stop it.
+    fn why(&self, config: &ServiceConfig, rests: bool) -> Option<String> {
+        let changing = self.changing.lock().expect("GPU service turns");
+        let change = changing.get(&config.entry_id());
+        if change.is_some_and(|change| !(config.removing && change.settling)) {
+            return None;
+        }
+        drop(changing);
+        let failed = self.failed.lock().expect("GPU service failures");
+        let kept = failed.get(&config.entry_id()).cloned();
+        if config.removing {
+            kept.or_else(|| Some(removal_failed(None)))
+        } else {
+            kept.filter(|_| rests)
         }
     }
 
@@ -884,7 +955,7 @@ impl GpuServices {
     }
 
     /// Starts a service that is ready and stopped, whose turn the caller holds, and waits until it answers. A service
-    /// whose program ends is stopped again and its last lines are in the refusal.
+    /// whose program ends is stopped again.
     pub(crate) fn launch(&self, config: &ServiceConfig, ready: &Ready) -> Result<Started, String> {
         self.go_on(config)?;
         self.busy_with(config, "its program is being started");
@@ -933,12 +1004,8 @@ impl GpuServices {
             self.go_on(config)?;
             let unit = self.status(config)?;
             if unit.state != UnitState::Running || unit.restarts > 0 {
-                let lines = self.logs(config, 20).unwrap_or_default();
-                return Err(format!(
-                    "{}. Its last lines: {}",
-                    failure(&unit),
-                    self.redacted(config, &lines)
-                ));
+                // Not what the program wrote: the reason also reaches who may not read its log.
+                return Err(format!("{}: see service_logs", failure(&unit)));
             }
             if self.answers(config) {
                 return Ok(Started::Healthy);
@@ -1007,6 +1074,7 @@ impl GpuServices {
                     state: "unknown",
                     note: Some(why),
                     cards: Vec::new(),
+                    why: self.why(config, false),
                 };
             }
         };
@@ -1038,8 +1106,14 @@ impl GpuServices {
             UnitState::Stopped => ("stopped", None),
         };
         // A unit that ended keeps the record of its last cards and holds none.
-        let cards = if live(&unit) { unit.cards } else { Vec::new() };
-        Seen { state, note, cards }
+        let live = live(&unit);
+        let cards = if live { unit.cards } else { Vec::new() };
+        Seen {
+            state,
+            note,
+            cards,
+            why: self.why(config, !live),
+        }
     }
 
     fn volume(&self, config: &ServiceConfig) -> Result<String, String> {
@@ -1134,18 +1208,45 @@ impl GpuServices {
             let Ok(_turn) = self.turn(record) else {
                 continue;
             };
+            if let Some(change) = self
+                .changing
+                .lock()
+                .expect("GPU service turns")
+                .get_mut(&record.entry_id())
+            {
+                change.settling = true;
+            }
             // As it is now that nobody else can change it.
             let now = self.records().ok_or(gone)?;
             let Some(record) = now.iter().find(|now| now.id == record.id) else {
                 continue;
             };
-            let settled =
-                self.runs(record)
-                    .and_then(|runs| match (runs, record.start && !record.removing) {
-                        (true, wished) if !wished || ending => self.stop(record),
-                        (false, true) if !off => self.start(record).map(drop),
-                        _ => Ok(()),
-                    });
+            let settled = self.status(record).and_then(|unit| {
+                // The retry itself writes the log.
+                match (live(&unit), record.start && !record.removing) {
+                    (true, wished) if !wished || ending => self.stop(record).inspect_err(|why| {
+                        if record.removing {
+                            self.keep_why(record, &removal_failed(Some(why)));
+                        }
+                    }),
+                    (false, true) if !off => match self.start(record) {
+                        Ok(_) => {
+                            self.forget_why(record);
+                            Ok(())
+                        }
+                        Err(why) => {
+                            self.keep_why(record, &not_started(&why));
+                            Err(why)
+                        }
+                    },
+                    (true, true) if unit.state == UnitState::Running => {
+                        // It came up after all, so whatever ends it later is not what failed then.
+                        self.forget_why(record);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            });
             if let Err(why) = settled {
                 unsettled.push((record.name.clone(), why));
             }
