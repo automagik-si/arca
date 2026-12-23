@@ -201,6 +201,8 @@ pub(crate) struct Slot {
 pub(crate) struct Policy {
     pub reconcile_interval_s: u64,
     pub boot_grace_s: u64,
+    /// The usual boot time, for the wait that callers are told. It ends no wake.
+    pub boot_hint_s: Option<u64>,
     pub zombie_grace_s: u64,
     pub scheduling_timeout_s: u64,
     pub create_reconcile_s: u32,
@@ -208,6 +210,8 @@ pub(crate) struct Policy {
     pub drain_grace_s: u64,
     pub soft_sleep_idle_s: Option<u64>,
     pub tier0_slots: usize,
+    /// How long a request may wait for a floor slot. Without it, the floor has no limit.
+    pub tier0_queue_timeout_s: Option<u64>,
     pub wake_concurrency: Option<usize>,
     pub wake_queue_ms: u64,
     pub tier0_max_context: usize,
@@ -230,6 +234,7 @@ impl Default for Policy {
         Self {
             reconcile_interval_s: 60,
             boot_grace_s: 300,
+            boot_hint_s: None,
             zombie_grace_s: 300,
             scheduling_timeout_s: 45,
             create_reconcile_s: 60,
@@ -237,6 +242,7 @@ impl Default for Policy {
             drain_grace_s: 30,
             soft_sleep_idle_s: None,
             tier0_slots: 2,
+            tier0_queue_timeout_s: None,
             wake_concurrency: None,
             wake_queue_ms: 100,
             tier0_max_context: 8192,
@@ -832,6 +838,10 @@ impl Config {
             || p.idle_stop_s == 0
             || p.tier0_slots == 0
             || p.tier0_slots > tokio::sync::Semaphore::MAX_PERMITS
+            || p.tier0_queue_timeout_s
+                .is_some_and(|s| !(1..=3600).contains(&s))
+            || p.boot_hint_s
+                .is_some_and(|s| !(1..=p.boot_grace_s).contains(&s))
             || p.wake_concurrency == Some(0)
             || !(1..=3600).contains(&p.canary_interval_s)
             || p.soft_sleep_idle_s.is_some_and(|s| s >= p.idle_stop_s)
@@ -880,6 +890,29 @@ mod tests {
         };
         assert_eq!(check(0), Err("tier0MaxContext must be at least 1"));
         assert_eq!(check(1), Ok(()));
+    }
+
+    #[test]
+    fn the_floor_queue_and_the_boot_hint_are_bounded() {
+        let check = |policy: serde_json::Value| {
+            let cfg = serde_json::json!({"listen":"127.0.0.1:0","receiptsPath":"journal",
+                "tier0":{"provider":"owned","endpoint":"http://127.0.0.1:8080"},
+                "tier1":{"provider":"mock","instanceId":"mock-1",
+                    "endpoint":"http://127.0.0.1:8081"},
+                "policy":policy});
+            let cfg: Config = serde_json::from_value(cfg).unwrap();
+            cfg.validate_service()
+        };
+        let invalid = Err("invalid GPU fabric policy");
+        for (seconds, expected) in [(0, invalid), (1, Ok(())), (3600, Ok(())), (3601, invalid)] {
+            let policy = serde_json::json!({"tier0QueueTimeoutS":seconds});
+            assert_eq!(check(policy), expected, "{seconds}");
+        }
+        for (seconds, expected) in [(0, invalid), (1, Ok(())), (900, Ok(())), (901, invalid)] {
+            let policy = serde_json::json!({"bootGraceS":900,"bootHintS":seconds});
+            assert_eq!(check(policy), expected, "{seconds}");
+        }
+        assert_eq!(check(serde_json::json!({"bootGraceS":0})), Ok(()));
     }
 
     #[test]

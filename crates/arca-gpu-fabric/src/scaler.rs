@@ -316,8 +316,8 @@ impl Rental {
         true
     }
     /// Seconds until a wake in progress should be ready, or None without one. A wake
-    /// past its boot time promises nothing.
-    fn ready_in(&self, boot_grace: Duration) -> Option<u64> {
+    /// past its boot time promises nothing. One past the hint only is just slow.
+    fn ready_in(&self, boot_grace: Duration, boot_hint: Duration) -> Option<u64> {
         let demanded = match self.phase {
             _ if self.retired => return None,
             Phase::Waking | Phase::RecoveringSleep { .. } => self.demand?,
@@ -326,9 +326,16 @@ impl Rental {
             Phase::Stopping(reason) if !reason.retires(self.kind) => self.wake_pending?,
             _ => return None,
         };
-        let left = boot_grace.saturating_sub(demanded.elapsed());
-        let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
-        (seconds > 0).then_some(seconds)
+        let elapsed = demanded.elapsed();
+        let left = |limit: Duration| {
+            let left = limit.saturating_sub(elapsed);
+            left.as_secs() + u64::from(left.subsec_nanos() > 0)
+        };
+        match (left(boot_grace), left(boot_hint)) {
+            (0, _) => None,
+            (grace, 0) => Some(grace.min(60)),
+            (_, hint) => Some(hint),
+        }
     }
     fn wake(&mut self, demanded: Instant) {
         self.wake_from_sleep = self.phase == Phase::SoftSleeping;
@@ -357,6 +364,8 @@ struct State {
     selected: usize,
     generation: u64,
     boot_grace: Duration,
+    // Only for the wait that callers are told.
+    boot_hint: Duration,
     floor_streams: usize,
     // Streams of the legacy listener on the floor, for any model.
     legacy_floor_streams: usize,
@@ -507,6 +516,8 @@ pub(crate) struct Lease {
     pub burst_eligible: bool,
     // Seconds until a waking rental can serve this request, when the floor cannot.
     pub starting: Option<u64>,
+    // Whether the floor had no slot in time. Such a request is no activity on a rental.
+    pub rejected: bool,
     // The floor model that answers instead of the requested one.
     pub rewrite_model: Option<String>,
     profile_listener: bool,
@@ -549,7 +560,7 @@ impl Drop for Lease {
             }
             self.warms
         };
-        if let Some(idx) = warmed {
+        if let Some(idx) = warmed.filter(|_| !self.rejected) {
             s.rentals[idx].activity = Instant::now();
         }
     }
@@ -601,6 +612,10 @@ impl Fabric {
         let (journal, hydrated) = Journal::open_and_hydrate(&cfg);
         let budget = Budget::new(&cfg.policy, hydrated.totals, hydrated.now)?;
         let boot_grace = Duration::from_secs(cfg.policy.boot_grace_s);
+        let boot_hint = cfg
+            .policy
+            .boot_hint_s
+            .map_or(boot_grace, Duration::from_secs);
         let mut rentals = burst
             .clone()
             .zip(hydrated.meters)
@@ -635,6 +650,7 @@ impl Fabric {
                 selected: 0,
                 generation: 0,
                 boot_grace,
+                boot_hint,
                 floor_streams: 0,
                 legacy_floor_streams: 0,
                 burst_streams: 0,
@@ -812,6 +828,7 @@ impl Fabric {
             dynamic,
             burst_eligible: eligible.is_some(),
             starting: None,
+            rejected: false,
             rewrite_model: None,
             profile_listener: true,
             warms: None,
@@ -891,7 +908,7 @@ impl Fabric {
                         None => self.serves(idx, model),
                     }
             })
-            .filter_map(|idx| s.rentals[idx].ready_in(s.boot_grace))
+            .filter_map(|idx| s.rentals[idx].ready_in(s.boot_grace, s.boot_hint))
             .min()
     }
 
@@ -966,6 +983,7 @@ impl Fabric {
             dynamic,
             burst_eligible,
             starting: None,
+            rejected: false,
             rewrite_model: None,
             profile_listener: false,
             warms: None,

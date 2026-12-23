@@ -555,6 +555,45 @@ async fn an_image_never_reaches_a_text_only_floor() {
 }
 
 #[tokio::test]
+async fn a_boot_hint_shortens_the_promise_but_never_the_boot() {
+    let policy = json!({"dailyBudgetUsd":50,"bootGraceS":900,"bootHintS":240});
+    let b = bench(policy, json!({})).await;
+    // The machine boots, but never lists its models.
+    b.burst.list(&[]);
+    let (path, image) = images().swap_remove(0);
+    send(&b.f, &b.gateways[0], SPEECH, &speech()).await;
+    let demanded = b.f.lock().rentals[0].demand.unwrap();
+    let at = async |seconds| {
+        let due = demanded + Duration::from_secs(seconds);
+        tokio::time::pause();
+        tokio::time::advance(due.saturating_duration_since(Instant::now())).await;
+        tokio::time::resume();
+    };
+    for (seconds, after, minutes) in [(0, 240, 4), (120, 120, 2), (300, 60, 1), (875, 25, 1)] {
+        at(seconds).await;
+        for gateway in &b.gateways {
+            for (path, body) in [(SPEECH, &speech()), (path, &image)] {
+                let reply = send(&b.f, gateway, path, body).await;
+                assert_starting(&reply, minutes);
+                assert_eq!(reply.1, Some(after), "{seconds}");
+            }
+        }
+        step(&b.f, true).await;
+        assert_eq!(state(&b.f), "waking", "{seconds}");
+        let api = b.api.lock().unwrap();
+        assert_eq!((api.posts.len(), api.puts.len()), (1, 0), "{seconds}");
+    }
+    at(900).await;
+    assert_eq!(b.f.starting(None, Some(VOICE), &HashSet::new()), None);
+    for gateway in &b.gateways {
+        assert_refused(&send(&b.f, gateway, SPEECH, &speech()).await);
+    }
+    step(&b.f, false).await;
+    assert_ne!(state(&b.f), "waking");
+    assert!(b.floor.take().is_empty());
+}
+
+#[tokio::test]
 async fn the_arguments_of_a_tool_call_are_no_image() {
     for (path, body) in tool_calls() {
         let ask = |model: &str| {

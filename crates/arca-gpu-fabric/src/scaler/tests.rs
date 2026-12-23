@@ -15,6 +15,7 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::watch};
 
+mod floor_queue;
 mod presoak;
 mod profiles;
 mod registry;
