@@ -10,10 +10,14 @@ use reqwest::{
     Client, Method, Request, Response, StatusCode,
     header::{AUTHORIZATION, CONTENT_RANGE, HeaderValue},
 };
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
+    fmt,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -124,8 +128,8 @@ pub(crate) struct Fleet {
     pub strangers: u64,
     /// One of the strangers may come from the create without an answer.
     pub claimed: bool,
-    /// The earlier machine on record is active again.
-    pub former: bool,
+    /// The earlier machines on record that are active.
+    pub formers: Vec<String>,
     /// The latest generation in any marker of this slot.
     pub generation: u64,
 }
@@ -142,6 +146,19 @@ pub(crate) enum StartOutcome {
     Acknowledged,
     // The provider may have accepted the request before its response was lost.
     Ambiguous,
+}
+
+/// What a create at Verda led to. An error instead means that no request was sent.
+#[derive(Debug, PartialEq)]
+pub(crate) enum CreateOutcome {
+    /// Verda named the machine by this exact ID.
+    Created(String),
+    /// Verda created nothing.
+    Refused,
+    /// Verda refused an OAuth2 token that has been renewed since. It created nothing.
+    Expired,
+    /// Verda may have created a machine, without a usable answer.
+    Unresolved,
 }
 
 fn start_outcome(response: &reqwest::Result<Response>) -> Result<StartOutcome> {
@@ -179,12 +196,46 @@ fn create_marker(slot: &Slot, generation: u64) -> Result<String> {
     }
 }
 
+/// The ID in a JSON reply to a create: a string, or an object with exactly one `id`.
+struct NamedId(String);
+
+impl<'de> Deserialize<'de> for NamedId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Reply;
+        impl<'de> Visitor<'de> for Reply {
+            type Value = NamedId;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a machine ID, or an object with one `id`")
+            }
+            fn visit_str<E: de::Error>(self, id: &str) -> std::result::Result<NamedId, E> {
+                Ok(NamedId(id.to_owned()))
+            }
+            // A `Value` would keep the last of several IDs, which may be another machine.
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<NamedId, A::Error> {
+                let mut id = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "id" {
+                        map.next_value::<IgnoredAny>()?;
+                    } else if id.replace(map.next_value()?).is_some() {
+                        return Err(de::Error::duplicate_field("id"));
+                    }
+                }
+                id.map(NamedId)
+                    .ok_or_else(|| de::Error::missing_field("id"))
+            }
+        }
+        deserializer.deserialize_any(Reply)
+    }
+}
+
 // The reply is the new ID, either bare or as JSON.
 fn created_id(body: &str) -> Option<String> {
-    let bare = || Value::from(body.trim());
-    let reply = serde_json::from_str::<Value>(body).unwrap_or_else(|_| bare());
-    let id = reply.as_str().or_else(|| reply["id"].as_str())?;
-    instance_id_valid(Kind::Verda, id).then(|| id.to_owned())
+    let named = serde_json::from_str(body).map(|NamedId(id)| id);
+    let id = named.unwrap_or_else(|_| body.trim().to_owned());
+    instance_id_valid(Kind::Verda, &id).then_some(id)
 }
 
 pub(crate) const RATE_LIMITED: &str = "provider inspection rate limited";
@@ -238,6 +289,8 @@ pub(crate) struct Provider {
     target_budget: Mutex<InspectionBudget>,
     // Held during a renewal, so that concurrent calls share it.
     session: Mutex<Option<Session>>,
+    // Whether Verda answered the latest create with 401.
+    unauthorized: AtomicBool,
 }
 
 impl Provider {
@@ -249,6 +302,7 @@ impl Provider {
             destroyed: AtomicBool::new(false),
             active: AtomicBool::new(slot.mock_running || slot.provider == Kind::Owned),
             session: Mutex::default(),
+            unauthorized: AtomicBool::new(false),
         }
     }
 
@@ -546,11 +600,15 @@ impl Provider {
                         fleet.ended = r.ended();
                         machine = Some(r).filter(|r| !r.ended());
                     } else if !r.ended() {
-                        let former = created.former.as_ref() == Some(&r.id);
+                        let former = created.formers.iter().any(|f| f.id == r.id);
+                        let quarantined = created.quarantined.as_ref() == Some(&r.id);
                         let claims = create.is_some_and(|c| c.id.is_none() && r.claims(slot, c));
-                        fleet.former |= former;
+                        if former {
+                            fleet.formers.push(r.id.clone());
+                        }
                         fleet.claimed |= claims;
-                        fleet.strangers += u64::from(former || claims || r.names(slot));
+                        let counts = former || quarantined || claims || r.names(slot);
+                        fleet.strangers += u64::from(counts);
                     }
                 }
                 fleet.generation = records
@@ -649,14 +707,23 @@ impl Provider {
         Ok(StartOutcome::Acknowledged)
     }
 
-    /// Ask Verda for one spot machine. Returns the exact ID from the answer. None means
-    /// that Verda may have created a machine without a usable answer.
+    /// Ask Verda for one spot machine. Once the request is sent, only its answer decides:
+    ///
+    /// | Answer | Outcome |
+    /// |---|---|
+    /// | 200, 201 or 202 that names exactly one valid ID without a credential | `Created` |
+    /// | 401 to an OAuth2 token, unless the create before it got a 401 too | `Expired` |
+    /// | any other 401, and 400, 403, 422, 429 | `Refused` |
+    /// | every other status or body, and no answer at all | `Unresolved` |
+    ///
+    /// The last row includes 408, 409, 499, every other 4xx, 203 to 207, every 3xx and every
+    /// 5xx. None of them proves that Verda created nothing.
     pub async fn create(
         &self,
         slot: &Slot,
         generation: u64,
         admit: Admit<'_>,
-    ) -> Result<Option<String>> {
+    ) -> Result<CreateOutcome> {
         let d = deployment(slot)?;
         let (image, volume) = d.disk()?;
         let mut body = json!({
@@ -671,15 +738,31 @@ impl Provider {
         }
         let sent = self.submit_start(slot, Method::POST, "/instances", body, admit);
         let (response, access) = sent.await?;
-        start_outcome(&response)?;
-        // Verda documents 202 for a create, with the ID of the machine.
-        let answers = [StatusCode::OK, StatusCode::CREATED, StatusCode::ACCEPTED];
-        let body = match response {
-            Ok(r) if answers.contains(&r.status()) => r.text().await.unwrap_or_default(),
-            _ => return Ok(None),
+        let Ok(response) = response else {
+            return Ok(CreateOutcome::Unresolved);
         };
-        // The journal must hold the ID, but never a credential.
-        Ok(created_id(&body).filter(|id| !access.appears_in(id)))
+        let status = response.status();
+        let unauthorized = status == StatusCode::UNAUTHORIZED;
+        let repeated = self.unauthorized.swap(unauthorized, Ordering::AcqRel);
+        Ok(match status {
+            // Verda documents 202 for a create, with the ID of the machine.
+            StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED => {
+                let body = response.text().await.unwrap_or_default();
+                // The journal must hold the ID, but never a credential.
+                created_id(&body)
+                    .filter(|id| !access.appears_in(id))
+                    .map_or(CreateOutcome::Unresolved, CreateOutcome::Created)
+            }
+            StatusCode::UNAUTHORIZED if access.client.is_some() && !repeated => {
+                CreateOutcome::Expired
+            }
+            StatusCode::UNAUTHORIZED
+            | StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::TOO_MANY_REQUESTS => CreateOutcome::Refused,
+            _ => CreateOutcome::Unresolved,
+        })
     }
 
     pub async fn prepare_destroy(&self, slot: &Slot, id: &str) -> Result<Option<Authorized>> {
@@ -744,6 +827,7 @@ mod tests {
             format!("{id}\n"),
             format!("\"{id}\""),
             format!(r#"{{"id":"{id}","status":"ordered"}}"#),
+            format!(r#"{{"location":{{"id":"zone"}},"id":"{id}"}}"#),
         ] {
             assert_eq!(created_id(&body).as_deref(), Some(id), "{body}");
         }
@@ -759,5 +843,15 @@ mod tests {
             assert_eq!(created_id(body), None, "{body}");
         }
         assert_eq!(created_id(&format!("{id} {id}")), None);
+        assert_eq!(created_id(&format!(r#"["{id}"]"#)), None);
+        // Two IDs name no machine, not even when they agree or one is escaped.
+        let other = "12345678-0000-4000-8000-000000000002";
+        for (first, second) in [(id, other), (other, id), (id, id)] {
+            for key in ["id", r"\u0069d"] {
+                let body = format!(r#"{{"id":"{first}","{key}":"{second}"}}"#);
+                assert_eq!(created_id(&body), None, "{body}");
+            }
+        }
+        assert_eq!(created_id(&format!(r#"{{"id":"{id}","id":null}}"#)), None);
     }
 }

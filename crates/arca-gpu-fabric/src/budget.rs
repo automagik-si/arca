@@ -5,6 +5,7 @@ use crate::{
 };
 use chrono::{DateTime, Datelike, Utc};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 pub(crate) type Time = DateTime<Utc>;
 
@@ -88,12 +89,48 @@ impl Create {
     }
 }
 
+/// How many earlier machines a slot remembers.
+pub(crate) const FORMERS: usize = 4;
+
+/// An earlier machine that Verda named in its answer to a create of this slot. It left the
+/// list without proof that it ended, so it may return.
+#[derive(Clone)]
+pub(crate) struct Former {
+    pub id: String,
+    /// Since when it is certainly missing: several readings in a row did not list it.
+    pub unseen: Option<Time>,
+    /// The readings without it so far, and when they began.
+    pub absent: Option<(Instant, u32)>,
+    pub delete_sent: Option<Instant>,
+    /// Whether Verda acknowledged that deletion.
+    pub delete_acked: bool,
+}
+
+impl Former {
+    fn new(id: String, unseen: Option<Time>) -> Self {
+        Self {
+            id,
+            unseen,
+            absent: None,
+            delete_sent: None,
+            delete_acked: false,
+        }
+    }
+    fn restore(v: &Value, now: Time) -> Result<Self> {
+        let id = machine_id(&v["id"]).ok_or("invalid earlier Verda machine in journal")?;
+        Ok(Self::new(id, timestamp(v, "unseen_since_utc", now)?))
+    }
+}
+
 /// The machines that a Verda slot created. It deletes only their exact IDs.
 #[derive(Clone, Default)]
 pub(crate) struct Created {
     pub create: Option<Create>,
-    /// An earlier machine that left the list without proof that it ended. It may return.
-    pub former: Option<String>,
+    /// Earlier machines, the oldest first.
+    pub formers: Vec<Former>,
+    /// An earlier machine from a journal that does not prove that the slot created it. It
+    /// counts as spend while Verda lists it. The gateway neither uses nor deletes it.
+    pub quarantined: Option<String>,
 }
 
 impl Created {
@@ -104,17 +141,65 @@ impl Created {
     fn restore(v: &Value, now: Time) -> Result<Self> {
         let pending = Create::restore(&v["pending_create"], v, now)?;
         let machine = Create::restore(&v["machine"], v, now)?;
+        let formers = match &v["former_machines"] {
+            Value::Null => vec![],
+            list => {
+                let list = list.as_array().ok_or("invalid journal record")?;
+                let formers = list.iter().map(|f| Former::restore(f, now));
+                formers.collect::<Result<_>>()?
+            }
+        };
+        // Earlier drafts wrote `former_machine`, and could fill it from a description.
+        let quarantined = ["quarantined_machine", "former_machine"]
+            .iter()
+            .find_map(|field| machine_id(&v[field]));
         Ok(Self {
             create: machine.or(pending),
-            former: machine_id(&v["former_machine"]),
+            formers,
+            quarantined,
         })
+    }
+    /// Since when the current or this earlier machine is certainly missing.
+    pub fn unseen(&mut self, former: Option<usize>) -> Option<&mut Option<Time>> {
+        match former {
+            Some(n) => self.formers.get_mut(n).map(|f| &mut f.unseen),
+            None => self.create.as_mut().map(|c| &mut c.unseen),
+        }
+    }
+    pub fn former(&mut self, id: &str) -> Option<&mut Former> {
+        self.formers.iter_mut().find(|f| f.id == id)
+    }
+    /// Remember a machine that may return.
+    pub fn remember(&mut self, id: String, unseen: Option<Time>) {
+        self.formers.retain(|f| f.id != id);
+        self.formers.push(Former::new(id, unseen));
+    }
+    /// Keep a place for the next machine. Only a machine that is certainly missing gives
+    /// up its own. See `crowded`.
+    pub fn make_room(&mut self) {
+        while self.formers.len() >= FORMERS
+            && let Some(oldest) = self.formers.iter().position(|f| f.unseen.is_some())
+        {
+            self.formers.remove(oldest);
+        }
+    }
+    /// Whether the slot runs no machine and could not remember the next one.
+    pub fn crowded(&self) -> bool {
+        let open = self.formers.iter().filter(|f| f.unseen.is_none()).count();
+        self.create.as_ref().is_none_or(|c| c.unseen.is_some())
+            && open + usize::from(self.create.is_some()) >= FORMERS
     }
     pub fn describe(&self, receipt: &mut Value) {
         let confirmed = self.id().is_some();
         let create = self.create.as_ref().map(Create::describe);
         receipt["pending_create"] = json!(create.as_ref().filter(|_| !confirmed));
         receipt["machine"] = json!(create.as_ref().filter(|_| confirmed));
-        receipt["former_machine"] = json!(self.former);
+        let formers = self
+            .formers
+            .iter()
+            .map(|f| json!({"id":f.id,"unseen_since_utc":f.unseen.map(|t| t.to_rfc3339())}));
+        receipt["former_machines"] = formers.collect();
+        receipt["quarantined_machine"] = json!(self.quarantined);
     }
 }
 
@@ -133,6 +218,15 @@ pub(crate) struct Meter {
     /// The generation of the latest Verda create, or of a later one that Verda lists.
     pub creates: u64,
     pub created: Created,
+}
+
+// Whole micros for this time, with the rest carried over.
+fn prorate(rate: u64, seconds: i64, carry: &mut u64) -> u64 {
+    let seconds = u64::try_from(seconds).unwrap_or_default();
+    // u64 * u64 + u64 always fits u128.
+    let numerator = u128::from(rate) * u128::from(seconds) + u128::from(*carry);
+    *carry = (numerator % 3600) as u64;
+    u64::try_from(numerator / 3600).unwrap_or(u64::MAX)
 }
 
 impl Meter {
@@ -179,25 +273,28 @@ impl Meter {
             return Charge::default();
         }
         self.through = Some(until);
-        let prorate = |rate: u64, carry: &mut u64| {
-            // u64 * positive i64 + u64 always fits u128.
-            let numerator = u128::from(rate) * seconds as u128 + u128::from(*carry);
-            *carry = (numerator % 3600) as u64;
-            u64::try_from(numerator / 3600).unwrap_or(u64::MAX)
-        };
         Charge {
             compute: if self.lease.is_some() {
                 let rate = compute.saturating_mul(self.machines.max(1));
-                prorate(rate, &mut self.compute_remainder)
+                prorate(rate, seconds, &mut self.compute_remainder)
             } else {
                 0
             },
             storage: if self.stopped.is_some() {
-                prorate(storage, &mut self.storage_remainder)
+                prorate(storage, seconds, &mut self.storage_remainder)
             } else {
                 0
             },
             transfer: 0,
+        }
+    }
+
+    /// The charge for one machine over a time in which the lease did not count it.
+    pub fn backfill(&mut self, from: Time, until: Time, compute: u64) -> Charge {
+        let seconds = (until - from).num_seconds();
+        Charge {
+            compute: prorate(compute, seconds, &mut self.compute_remainder),
+            ..Charge::default()
         }
     }
 }

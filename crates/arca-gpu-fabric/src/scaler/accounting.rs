@@ -2,6 +2,13 @@ use super::*;
 use crate::budget::{Charge, Time};
 use chrono::{Datelike, TimeDelta};
 
+// When the current week and the current day began.
+fn boundaries(now: Time) -> [Time; 2] {
+    let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
+    let monday = midnight - TimeDelta::days(now.weekday().num_days_from_monday().into());
+    [monday, midnight]
+}
+
 impl State {
     fn record(
         &mut self,
@@ -127,8 +134,7 @@ impl State {
     pub(super) fn account(&mut self) {
         let now = self.clock();
         self.budget.advance(now);
-        let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
-        let monday = midnight - TimeDelta::days(now.weekday().num_days_from_monday().into());
+        let [monday, midnight] = boundaries(now);
         // Only the current day, week and run need separate subtotals. This
         // bounds replay work even after a long outage.
         for until in [monday, midnight, now] {
@@ -167,6 +173,35 @@ impl State {
             }
         }
         self.resync();
+    }
+
+    /// Charge a machine that was missing and came back for the time without it. The lease may
+    /// have charged other machines during that time, so this leaves their accounting alone.
+    pub(super) fn backfill(&mut self, idx: usize, former: Option<usize>) {
+        let now = self.budget.now;
+        // Itemize earlier spend while the record still shows the machine as missing.
+        self.flush(now);
+        let second = TimeDelta::seconds(1);
+        let ends = boundaries(now).map(|end| (end, end - second));
+        for (until, at) in ends.into_iter().chain([(now, now)]) {
+            let r = &mut self.rentals[idx];
+            let Some(unseen) = r.meter.created.unseen(former) else {
+                return;
+            };
+            let Some(since) = *unseen else { return };
+            if since >= until && until < now {
+                continue;
+            }
+            // Every receipt holds a charge together with the time that is still to charge,
+            // so a restart in between neither repeats nor loses any of it.
+            *unseen = (until < now).then_some(until);
+            let charge = r.meter.backfill(since, until, r.compute);
+            r.pending.add(charge);
+            self.budget.add(at, charge);
+            if until < now {
+                self.flush(at);
+            }
+        }
     }
 
     pub(super) fn observe(&mut self, idx: usize, status: ProviderStatus) {

@@ -164,6 +164,13 @@ pub(crate) fn check(cfg: &Config, file: &mut File) -> Result<()> {
 
 impl Journal {
     pub fn open_and_hydrate(cfg: &Config) -> (Self, HydratedState) {
+        Self::open_with(cfg, File::sync_data)
+    }
+
+    pub(super) fn open_with(
+        cfg: &Config,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> (Self, HydratedState) {
         let mut state = HydratedState::empty(cfg);
         let opened = (|| {
             let mut file = private_file(&cfg.receipts_path, FileUse::JournalAppend)?
@@ -173,10 +180,11 @@ impl Journal {
                 .map_err(|_| "journal already in use")?;
             let end = state.scan(cfg, &mut file)?;
             if file.metadata().map_err(|_| "cannot inspect journal")?.len() != end {
-                file.set_len(end)
-                    .and_then(|()| file.sync_data())
-                    .map_err(|_| "cannot repair journal")?;
+                file.set_len(end).map_err(|_| "cannot repair journal")?;
             }
+            // The last run may have stopped between a write and its sync. Nothing in the
+            // journal authorizes an action before it is certainly on disk.
+            sync(&file).map_err(|_| "cannot sync journal")?;
             Ok((file, end))
         })();
         let failed = opened.is_err();
@@ -252,7 +260,7 @@ impl Journal {
                 for line in receiver {
                     loop {
                         worker.writing_since.store(millis(opened), Relaxed);
-                        // Restore the last synced boundary before retrying a partial write or failed sync.
+                        // The cleanup after a failed write can fail too, so repeat it here.
                         let result = (|| {
                             if file.metadata()?.len() != end {
                                 file.set_len(end)?;
@@ -267,6 +275,8 @@ impl Journal {
                             progress.send_modify(|n| *n += 1);
                             break;
                         }
+                        // A restart would trust a complete line, so leave none that never synced.
+                        let _ = file.set_len(end);
                         worker.errors.fetch_add(1, Relaxed);
                         worker.degraded.store(true, Relaxed);
                         worker.writing_since.store(0, Relaxed);

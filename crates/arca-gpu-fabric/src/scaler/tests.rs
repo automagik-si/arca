@@ -1749,8 +1749,12 @@ async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility
         drop(f.admit(true));
         step(&f, false).await;
         if reject_first {
-            step(&f, false).await;
+            // The same demand tries again, but only a minute after the refusal.
+            for _ in 0..50 {
+                step(&f, false).await;
+            }
             assert_eq!(submitted.lock().unwrap().len(), 1);
+            elapsed(10).await;
         }
         for _ in 0..6 {
             step(&f, false).await;

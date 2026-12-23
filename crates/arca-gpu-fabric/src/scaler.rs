@@ -10,7 +10,8 @@ use crate::{
     config::{Kind, Slot, micros as usd_to_micros},
     journal::{Journal, Recent},
     provider::{
-        InspectOutcome, Inspection, NOT_SPOT, Provider, ProviderStatus, RATE_LIMITED, StartOutcome,
+        CreateOutcome, InspectOutcome, Inspection, NOT_SPOT, Provider, ProviderStatus,
+        RATE_LIMITED, StartOutcome,
     },
 };
 use arca_provider::compute_profile::{BackendTier, ComputeProfile, evaluate_placement};
@@ -35,6 +36,8 @@ use registry::{Registry, Route};
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 // Repeat a deletion that shows no effect after this time.
 const STOP_RESEND: Duration = Duration::from_secs(10);
+// How long a slot sends no create after Verda refused one, whatever demand it gets.
+const REFUSAL_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -140,9 +143,8 @@ struct Rental {
     stop_sent: Option<Instant>,
     // Whether the provider acknowledged the deletion.
     stop_acked: bool,
-    // The same for an earlier Verda machine that came back.
-    former_sent: Option<Instant>,
-    former_acked: bool,
+    // When Verda last refused a create.
+    refused: Option<Instant>,
     active_streams: usize,
     // Legacy streams on the floor that this rental could have served.
     floor_streams: usize,
@@ -193,8 +195,7 @@ impl Rental {
             wake_from_sleep: false,
             stop_sent: None,
             stop_acked: false,
-            former_sent: None,
-            former_acked: false,
+            refused: None,
             active_streams: 0,
             floor_streams: 0,
             activity: Instant::now(),
@@ -1336,9 +1337,7 @@ impl Fabric {
             let act = slot.provider != Kind::Verda || s.settle(idx, &info, window);
             (changed, act)
         };
-        if info.fleet.former {
-            self.delete_former(idx).await;
-        }
+        self.delete_formers(idx, &info.fleet.formers).await;
         if !act {
             return Ok(true);
         }
@@ -1468,11 +1467,14 @@ impl Fabric {
                     return;
                 }
             }
-            if self.lock().rentals[idx]
-                .wake_retry
-                .is_some_and(|at| Instant::now() < at)
             {
-                return;
+                let s = self.lock();
+                let r = &s.rentals[idx];
+                if r.wake_retry.is_some_and(|at| Instant::now() < at)
+                    || r.refused.is_some_and(|at| at.elapsed() < REFUSAL_DELAY)
+                {
+                    return;
+                }
             }
             {
                 let mut s = self.lock();
@@ -1765,7 +1767,7 @@ impl Fabric {
         r.stop_sent = None;
         r.stop_acked = false;
         let (pending, spills) = (std::mem::take(&mut r.wake_pending), r.spills);
-        let demanded = pending.or(r.demand.take());
+        let original = r.demand.take();
         let event = match reason {
             Stop::BudgetExhausted => "budget_exhausted_destroyed",
             Stop::LeaseExpired => "lease_expired_destroyed",
@@ -1783,13 +1785,16 @@ impl Fabric {
             r.billable = true;
             r.phase = Phase::Unready;
         }
-        if reason == Stop::Unschedulable && idx == 0 && self.cfg.fallback.is_some() {
+        let moves = reason == Stop::Unschedulable && idx == 0 && self.cfg.fallback.is_some();
+        if moves {
             s.selected = 1;
-            // One demand never creates two Verda machines, not even in two slots.
-            let both = [slot, self.slot(1)].map(|s| s.provider == Kind::Verda);
-            if spills && both != [true; 2] {
-                s.resume_demand(1, false, demanded);
-            }
+        }
+        if moves && spills && !s.barred(1) {
+            // One demand never creates two Verda machines, not even in two slots. Demand
+            // that arrived during the stop has created none yet.
+            let both = [slot, self.slot(1)].map(|s| s.provider == Kind::Verda) == [true; 2];
+            let demanded = if both { pending } else { pending.or(original) };
+            s.resume_demand(1, false, demanded);
         } else {
             s.resume_demand(idx, spills, pending);
         }
