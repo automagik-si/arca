@@ -167,7 +167,7 @@ pub(super) fn speech() -> Value {
     json!({"model":VOICE,"input":"hello","voice":"one"})
 }
 
-fn images() -> Vec<(&'static str, Value)> {
+pub(super) fn images() -> Vec<(&'static str, Value)> {
     let chat = |part: Value| {
         let content = json!([{"type":"text","text":"what is this"}, part]);
         (
@@ -703,13 +703,15 @@ fn long_prompts() -> Vec<(&'static str, Value)> {
     ]
 }
 
-fn assert_too_long(reply: &Reply) {
+pub(super) fn assert_too_long(reply: &Reply, limit: usize) {
     assert_eq!((reply.0, reply.1), (StatusCode::BAD_REQUEST, None));
     let error = &serde_json::from_str::<Value>(&reply.2).unwrap()["error"];
     assert_eq!(error["code"], "context_length_exceeded");
     assert_eq!(error["type"], "invalid_request_error");
+    // Clients compact the chat only when they find these exact words.
     let message = error["message"].as_str().unwrap();
-    assert!(message.contains("chat too long"));
+    assert!(message.contains("maximum context length"), "{message}");
+    assert!(message.contains(&format!(" {limit} tokens")), "{message}");
 }
 
 #[tokio::test]
@@ -740,7 +742,7 @@ async fn a_prompt_beyond_the_context_of_the_floor_needs_the_rental() {
                 b.f.lock().budget.totals.daily.spent = u64::MAX;
                 b.f.lock().breakers.clear();
                 for gateway in gateways {
-                    assert_too_long(&send_plain(&b.f, gateway, path, &body).await);
+                    assert_too_long(&send_plain(&b.f, gateway, path, &body).await, LIMIT);
                 }
                 assert_eq!(posts(&b.api), 1);
                 assert!(b.floor.take().is_empty(), "{path}");
@@ -752,7 +754,7 @@ async fn a_prompt_beyond_the_context_of_the_floor_needs_the_rental() {
         for (path, mut body) in long_prompts() {
             body["model"] = json!(LARGE);
             for gateway in &b.gateways {
-                assert_too_long(&send_plain(&b.f, gateway, path, &body).await);
+                assert_too_long(&send_plain(&b.f, gateway, path, &body).await, LIMIT);
             }
         }
         assert!(b.floor.take().is_empty());
@@ -771,7 +773,7 @@ async fn a_prompt_beyond_the_context_of_the_floor_needs_the_rental() {
     for (path, mut body) in long_prompts() {
         body["model"] = json!(SMALL);
         for gateway in &b.gateways {
-            assert_too_long(&send_plain(&b.f, gateway, path, &body).await);
+            assert_too_long(&send_plain(&b.f, gateway, path, &body).await, LIMIT);
         }
     }
     step(&b.f, true).await;

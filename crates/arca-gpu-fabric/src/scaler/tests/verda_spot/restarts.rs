@@ -1,6 +1,7 @@
 //! A no-disk machine survives the gateway, and never gets a twin.
 use super::floor_fallback::{
-    LARGE, SMALL, Upstream, VOICE, bench, burst_slot, floor_slot, open, send, speech, text,
+    LARGE, SMALL, Upstream, VOICE, assert_too_long, bench, burst_slot, floor_slot, images, open,
+    send, speech, text,
 };
 use super::*;
 
@@ -117,6 +118,13 @@ async fn a_create_without_an_answer_leaves_text_to_the_floor_across_a_restart() 
         assert_eq!(reply, (StatusCode::OK, None, "floor".into()));
         let reply = send(&f, &gateway, SPEECH, &speech()).await;
         assert_eq!((reply.0, reply.1), (StatusCode::SERVICE_UNAVAILABLE, None));
+        for (path, body) in images() {
+            let reply = send(&f, &gateway, path, &body).await;
+            assert_eq!((reply.0, reply.1), (StatusCode::SERVICE_UNAVAILABLE, None));
+        }
+        let long = json!({"model":LARGE,"prompt":"a".repeat(8192 * 4 + 1)});
+        let reply = send(&f, &gateway, "/v1/completions", &long).await;
+        assert_too_long(&reply, 8192);
         elapsed(20).await;
         step(&f, true).await;
     }

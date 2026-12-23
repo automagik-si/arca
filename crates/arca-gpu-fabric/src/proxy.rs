@@ -409,9 +409,15 @@ async fn gateway(
         return status.into_response();
     }
     if too_long {
-        // Waiting does not help, but a shorter chat does. Clients compact on this code.
+        // Waiting does not help, but a shorter chat does. Some clients compact on the code,
+        // and others only on the lowercase words "maximum context length".
+        let message = format!(
+            "This chat exceeds the maximum context length of {} tokens; \
+             shorten or compact the conversation",
+            policy.tier0_max_context
+        );
         let error = json!({"type":"invalid_request_error","code":"context_length_exceeded",
-            "message":"chat too long for the local model, and the burst GPU is unavailable"});
+            "message":message});
         return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
     }
     refuse(

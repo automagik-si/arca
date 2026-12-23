@@ -106,7 +106,7 @@ The slot is ready only when `/v1/models` lists every declared model. It has one 
 - `textOnly` tells the gateway that the floor cannot see images, so it never sends the floor one. If only the floor answers for the model, the gateway replies `415 Unsupported Media Type` with `{"error":"this model cannot read images"}` and wakes nothing. With `textOnly` set to `false` (the default), the floor gets the image.
 - The gateway finds images in `messages`, `input` and `prompt`, as `image_url`, `input_image` or `image` parts. It does not look for audio or video parts.
 - The floor never gets a prompt over `policy.tier0MaxContext` tokens (default 8192), so set it to the context of the floor's model. The gateway estimates one token per four bytes of text in `messages`, `input`, `prompt`, `system`, `instructions` and `tools`. Images and the requested answer length, such as `max_tokens`, do not count.
-- If a prompt is too long for the floor and no burst slot is ready or can wake for it, the gateway replies `400 Bad Request`. The error has the code `context_length_exceeded` and a message that starts with `chat too long`, so that clients can shorten the chat.
+- If a prompt is too long for the floor and no burst slot is ready or can wake for it, the gateway replies `400 Bad Request`. The error has the code `context_length_exceeded`. Its message contains `maximum context length` and the value of `tier0MaxContext`, so that clients can compact the chat.
 - Audio requests never fall back.
 - Each target must be a model that `tier0` declares.
 - `GET /v1/models` lists `large-chat` only while `tier1` is ready.
