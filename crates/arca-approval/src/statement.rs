@@ -220,6 +220,71 @@ impl ArcaAction {
         )
     }
 
+    /// Whether the owner may approve this from another page of theirs (`approval.pages`), such as their Void. What changes who
+    /// owns or enters this node, which App it acts as or where its system comes from is approved on the node's own page
+    /// alone. No wildcard: a new action is decided here before it compiles.
+    pub fn approved_from_pages(self) -> bool {
+        match self {
+            Self::PasskeyAdd
+            | Self::PasskeyRemove
+            | Self::PeerKeysSet
+            | Self::Enroll
+            | Self::McpAuthorize
+            | Self::ReachSignIn
+            | Self::GithubLink
+            | Self::OsUpdateApply => false,
+            Self::Delete
+            | Self::Publish
+            | Self::Spend
+            | Self::ProviderProvision
+            | Self::ProviderScale
+            | Self::ProviderRelease
+            | Self::AbsorbSwitch
+            | Self::AbsorbRetire
+            | Self::ServiceCreate
+            | Self::ServiceRemove
+            | Self::GroupCreate
+            | Self::GroupRemove
+            | Self::ServiceUpdate
+            | Self::ServiceReconfigure
+            | Self::ServiceImport
+            | Self::ServiceRebind
+            | Self::ServiceRelease
+            | Self::ServicePublish
+            | Self::ServiceUnpublish
+            | Self::ServiceConnect
+            | Self::ServiceDisconnect
+            | Self::PostgresCreate
+            | Self::PostgresDelete
+            | Self::GpuAttach
+            | Self::GpuDetach
+            | Self::StorageAdd
+            | Self::SnapshotCreate
+            | Self::SnapshotDelete
+            | Self::InstanceStart
+            | Self::InstanceStop
+            | Self::InstanceRestart
+            | Self::TenantCreate
+            | Self::TenantCapsSet
+            | Self::PoolSet
+            | Self::TenantRemove
+            | Self::TenantImageImport
+            | Self::DeployRemove
+            | Self::FunctionCreate
+            | Self::FunctionRemove
+            | Self::HostNetworkRestore
+            | Self::InstanceMove
+            | Self::InstanceMoveFinish
+            | Self::ReachConnect
+            | Self::ReachDisconnect
+            | Self::RouteAdd
+            | Self::RouteRemove
+            | Self::IngressSetup
+            | Self::InstanceImport
+            | Self::InstanceImportUndo => true,
+        }
+    }
+
     /// The action's name as a statement writes it. For an action proposal it is the gated verb's own name.
     pub fn as_str(self) -> &'static str {
         match self {
