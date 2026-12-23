@@ -65,16 +65,31 @@ impl Pair {
             world.change(0, id, |copy| (copy.disk, copy.up_since) = (true, up));
         }
         put(&kernels[0], changes);
-        let key = arca_link::State::new(&world.dirs[1]).unwrap();
-        let key = key.secret().unwrap().public().to_string();
+        Self::between(&world, &kernels, 0, ids)
+    }
+
+    /// Both nodes again, with the moves in the other direction.
+    fn back(&self) -> Self {
+        Self::between(&self.world, &self.kernels, self.line.to, self.ids.clone())
+    }
+
+    fn between(
+        world: &Arc<World>,
+        kernels: &[Arc<Mutex<Kernel>>; 2],
+        from: usize,
+        ids: Vec<String>,
+    ) -> Self {
+        let (world, kernels, to) = (world.clone(), kernels.clone(), 1 - from);
         let line = Arc::new(Line {
             world: world.clone(),
-            kernel: kernels[1].clone(),
-            target: Mutex::new(target_on(&world, &kernels[1])),
-            key,
+            from,
+            to,
+            own: link_key(&world, from),
+            target: Mutex::new(target_on(&world, to)),
+            key: link_key(&world, to),
             down: false.into(),
         });
-        let moves = moves(&world, &kernels[0], &line);
+        let moves = moves(&world, &kernels[from], &line);
         Self {
             world,
             kernels,
@@ -89,7 +104,7 @@ impl Pair {
     }
 
     fn plan_of(&self, instances: Value) -> Value {
-        let args = json!({"instances": instances, "target": NODES[1]});
+        let args = json!({"instances": instances, "target": NODES[self.line.to]});
         self.call("instance_move_plan", args).unwrap()
     }
 
@@ -104,19 +119,25 @@ impl Pair {
     /// Propose through `action_propose` and approve the card as the owner does. Answers its rows and the call's
     /// arguments with the grant.
     fn card(&self, action: ActionKind, args: &Value) -> Result<(Value, Value), String> {
-        let now = self.world.now();
-        let fact = crate::instance_move::check_proposal(&config(&self.world, 0), action, args, now)
+        let (now, side) = (self.world.now(), self.line.from);
+        let cfg = config(&self.world, side);
+        let fact = crate::instance_move::check_proposal(&cfg, action, args, now)
             .map_err(|why| format!("{why:?}"))?;
         let rows = serde_json::from_str::<Value>(&fact).unwrap()["rows"].clone();
-        let clock = self.world.clone();
+        Ok((rows, self.approved(side, action, args)?))
+    }
+
+    /// The arguments of an action that one node proposed and the owner approved.
+    fn approved(&self, side: usize, action: ActionKind, args: &Value) -> Result<Value, String> {
+        let (now, clock) = (self.world.now(), self.world.clone());
         let door = crate::handlers::ActionPropose {
-            kernel: self.kernels[0].clone(),
+            kernel: self.kernels[side].clone(),
             clock: Arc::new(move || clock.now()),
             postgres_image: None,
             rate: Arc::default(),
             gpu: None,
             storage: None,
-            node: Some(config(&self.world, 0)),
+            node: Some(config(&self.world, side)),
             lifecycle: None,
             versions: Arc::new(crate::image_version::VersionLookup::ghcr()),
             os_update: None,
@@ -126,18 +147,47 @@ impl Pair {
         let shown = door
             .call(asked, &doctor())
             .map_err(|why| format!("{why:?}"))?;
-        let mut kernel = self.kernels[0].lock().unwrap();
+        let mut kernel = self.kernels[side].lock().unwrap();
         let proposal = (kernel.action_proposals().iter())
             .find(|proposal| shown["id"] == proposal.id)
             .unwrap()
             .clone();
-        let approval = approve(&self.world, action, &proposal.id, &proposal.args);
+        let approval = approve(&self.world, side, action, &proposal.id, &proposal.args);
         let approved = kernel
             .approve_action(&proposal.id, &approval, now)
             .map_err(|why| format!("{why:?}"))?;
         let mut args = proposal.args.clone();
         args["approval"] = json!(approved.grant);
-        Ok((rows, args))
+        Ok(args)
+    }
+
+    /// Finish a move as the owner does.
+    fn finish(&self, id: &str) -> Value {
+        let (_, args) = self
+            .card(ActionKind::InstanceMoveFinish, &json!({"move": id}))
+            .unwrap();
+        self.call("instance_move_finish", args).unwrap()
+    }
+
+    /// Ask one node to remove the machine, or its tenant, and answer why it did not.
+    fn removal(&self, side: usize, verb: &str) -> String {
+        let (kernel, cfg) = (self.kernels[side].clone(), config(&self.world, side));
+        let clock = self.world.clone();
+        let clock: Clock = Arc::new(move || clock.now());
+        let (handlers, args) = if verb == "tenant_remove" {
+            let args = json!({"id": SHARED});
+            let args = self
+                .approved(side, ActionKind::TenantRemove, &args)
+                .unwrap();
+            (tenants::tenant_handlers(kernel, clock, cfg), args)
+        } else {
+            let made = crate::handlers::service_handlers(kernel, clock, cfg);
+            let args = json!({"name": "vm1", "tenant": SHARED, "approval": "none"});
+            (made.into_iter().collect(), args)
+        };
+        let (_, handler) = handlers.iter().find(|(name, _)| *name == verb).unwrap();
+        let why = handler.call(args, &doctor()).unwrap_err();
+        format!("{why:?}")
     }
 
     /// Plan, approve and start. Answers the move's ID.
@@ -145,7 +195,7 @@ impl Pair {
         let answer = self.plan_of(instances);
         assert_eq!(answer["go"], true, "{answer}");
         let plan = &answer["plan"];
-        let args = json!({"plan": plan["digest"], "target": NODES[1],
+        let args = json!({"plan": plan["digest"], "target": NODES[self.line.to],
             "instances": Moves::refs_of(plan)});
         let (_, args) = self.card(ActionKind::InstanceMove, &args).unwrap();
         let started = self.call("instance_move", args).unwrap();
@@ -164,7 +214,7 @@ impl Pair {
     }
 
     fn restart(&mut self) {
-        self.moves = moves(&self.world, &self.kernels[0], &self.line);
+        self.moves = moves(&self.world, &self.kernels[self.line.from], &self.line);
         self.moves.link.get().unwrap().recover(&self.moves);
     }
 
@@ -174,7 +224,7 @@ impl Pair {
 
     fn guest_there(&self, n: usize, guest: Guest) {
         self.world
-            .change(1, &self.ids[n], |copy| copy.guest = Some(guest));
+            .change(self.line.to, &self.ids[n], |copy| copy.guest = Some(guest));
     }
 
     fn records(&self, side: usize) -> Vec<ServiceConfig> {
@@ -193,14 +243,14 @@ fn reference(n: u32) -> Value {
 fn moves(world: &Arc<World>, kernel: &Arc<Mutex<Kernel>>, line: &Arc<Line>) -> Arc<Moves> {
     let clock = world.clone();
     let moves = Moves::new(
-        config(world, 0),
+        config(world, line.from),
         kernel.clone(),
         Arc::new(move || clock.now()),
     );
     let source = source::Source {
         host: Arc::new(Side {
             world: world.clone(),
-            side: 0,
+            side: line.from,
         }),
         wire: line.clone(),
     };
@@ -334,6 +384,30 @@ fn one_plan_answer_has_every_reason_of_every_machine() {
         first.contains("linked to db") && first.contains("disk is not known"),
         "{first}"
     );
+}
+
+#[test]
+fn a_guest_that_answers_only_while_it_starts_is_held_as_the_card_said() {
+    let pair = Pair::new(1);
+    // The kernel answers on the new address until the guest sets the old one.
+    let fixed = Guest {
+        answers: Answers {
+            arp: true,
+            ssh: false,
+        },
+        silent_ms: 6_000,
+        ..GOOD
+    };
+    pair.guest_there(0, fixed);
+    let answer = pair.plan_of(pair.refs());
+    let rows = text(&json!(source::card_rows(&answer["plan"]).unwrap()));
+    assert!(
+        rows.contains("stays stopped on both nodes until you choose"),
+        "{rows}"
+    );
+    let id = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&id)["instances"][0]["result"], "held");
+    assert!(!pair.runs(0, 0) && !pair.runs(1, 0));
 }
 
 #[test]
@@ -524,7 +598,7 @@ fn one_machine_leaves_a_shared_tenant_and_comes_home() {
     assert!(pair.runs(0, 0) && pair.runs(0, 2));
     assert_eq!(pair.world.calls(0, "stop"), 1);
     // The way back leads to the tenant that it left.
-    let left = target::origin(&pair.world.dirs[1], &pair.ids[1], PEER);
+    let left = target::origin(&pair.world.dirs[1], &pair.ids[1], &pair.line.own);
     assert_eq!(left.as_deref(), Some(SHARED));
 }
 
@@ -554,7 +628,7 @@ fn a_machine_goes_home_to_the_tenant_that_it_left() {
     plan["vms"][0]["tenant"]["id"] = json!(LEFT);
     plan["vms"][0]["into"] = json!({"id": SHARED, "label": "Shared", "expect": "new"});
     let digest = plan["digest"].as_str().unwrap().to_string();
-    let batch = json!({"digest": digest, "peer": pair.line.key, "openedAt": 5, "plan": plan,
+    let batch = json!({"digest": digest, "peer": pair.line.key, "openedAt": 5, "plan": plan, "made": true,
         "machines": {&pair.ids[0]: {"saw": null, "running": true, "tried": true, "answered": true,
             "choice": null, "end": "runs", "reason": null, "checks": null, "replaced": null,
             "dropped": false}}});
@@ -778,6 +852,11 @@ fn a_stopped_machine_that_does_not_come_up_there_stays_stopped_here() {
     assert_eq!(pair.world.calls(0, "start"), 0);
     let here = pair.world.copy(0, &pair.ids[0]);
     assert!(here.disk && here.mark.is_none() && here.up_since.is_none());
+    // Nothing of it changed, and still the owner can move it again with a new card.
+    pair.guest_there(0, GOOD);
+    let again = pair.begin(pair.refs());
+    assert_ne!(again, id);
+    assert_eq!(pair.wait(&again)["phase"], "moved");
 }
 
 #[test]
@@ -858,4 +937,203 @@ fn a_record_that_is_busy_for_a_moment_does_not_end_the_move() {
         assert_eq!(pair.wait(&id)["phase"], "moved", "{before} of {calls:?}");
         assert_eq!(pair.world.state().fail, Some(("status", 0)));
     }
+}
+
+/// The record that a node has of the only machine, taken away as nothing in Arca does it.
+fn lose_record(pair: &Pair, side: usize) {
+    let gone = EntryId(pair.records(side).remove(0).entry_id());
+    put(&pair.kernels[side], vec![EntryChange::Remove(gone)]);
+}
+
+#[test]
+fn a_node_does_not_remove_a_machine_that_a_move_uses() {
+    let refused = |pair: &Pair, id: &str| {
+        for side in [0, 1] {
+            for verb in ["service_remove", "tenant_remove"] {
+                let why = pair.removal(side, verb);
+                assert!(
+                    why.contains(&format!("vm1 is in move {id}")),
+                    "{side} {verb}: {why}"
+                );
+                assert_eq!(pair.records(side).len(), 1);
+            }
+        }
+    };
+    // While it is copied, and while its two copies wait for the owner.
+    let pair = Pair::new(1);
+    pair.world.state().hold = Some("send");
+    let id = pair.begin(pair.refs());
+    wait_for(|| pair.world.state().waits.then_some(()));
+    refused(&pair, &id);
+    pair.world.state().hold = None;
+    assert_eq!(pair.wait(&id)["phase"], "moved");
+    let (held, held_id) = held_pair();
+    refused(&held, &held_id);
+    // A machine that moved is nobody's but the owner's again, on both nodes.
+    for side in [0, 1] {
+        let why = pair.removal(side, "service_remove");
+        assert!(!why.contains("is in move"), "{why}");
+    }
+}
+
+#[test]
+fn a_finish_leaves_a_machine_that_comes_home_alone() {
+    let pair = Pair::new(1);
+    let first = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&first)["phase"], "moved");
+    // The owner approved the finish, and then the machine goes home.
+    let ask = json!({"move": first});
+    let (_, approved) = pair.card(ActionKind::InstanceMoveFinish, &ask).unwrap();
+    let back = pair.back();
+    pair.world.state().hold = Some("send");
+    let home = back.begin(back.refs());
+    let made = wait_for(|| pair.records(0).pop().filter(|record| record.created != 1));
+    let done = pair.call("instance_move_finish", approved).unwrap();
+    assert_eq!(done["deleted"], json!([]), "{done}");
+    let why = format!("is in move {home}, which has not ended");
+    assert!(text(&done["kept"]).contains(&why), "{done}");
+    let card = pair.card(ActionKind::InstanceMoveFinish, &ask).unwrap_err();
+    assert!(card.contains(&why), "{card}");
+    assert_eq!(pair.records(0)[0].created, made.created);
+    assert!(pair.world.copy(0, &pair.ids[0]).disk);
+
+    pair.world.state().hold = None;
+    assert_eq!(back.wait(&home)["phase"], "moved");
+    assert!(pair.runs(0, 0) && !pair.runs(1, 0));
+    // Nothing of the first move is left here, so nothing of it is offered any more.
+    let status = pair.status(&first);
+    assert_eq!(status["finish"]["available"], false, "{status}");
+    assert!(text(&status["finish"]).contains("came back"), "{status}");
+    assert!(pair.card(ActionKind::InstanceMoveFinish, &ask).is_err());
+    // The way home is finished like every other move.
+    assert_eq!(back.finish(&home)["deleted"].as_array().unwrap().len(), 1);
+    assert_eq!((pair.records(0).len(), pair.records(1).len()), (1, 0));
+    assert!(pair.runs(0, 0) && !pair.world.copy(1, &pair.ids[0]).disk);
+}
+
+#[test]
+fn a_finish_removes_only_the_record_of_its_own_move() {
+    let pair = Pair::new(1);
+    let mut vm = machine(1, SHARED, "10.0.0.18", 2, 20, caps(8, 32, 64, 300));
+    vm.record = pair.records(0).remove(0);
+    let mut later = vm.record.clone();
+    later.created += 1;
+    put(
+        &pair.kernels[0],
+        vec![service_wiring::change(&later).unwrap()],
+    );
+    let source = pair.moves.link.get().unwrap();
+    source.forget(&pair.moves, &vm).unwrap();
+    assert_eq!(pair.records(0).len(), 1);
+    assert_eq!(pair.world.calls(0, "remove"), 0);
+}
+
+#[test]
+fn a_target_without_the_record_never_gets_the_guest_stopped() {
+    // Lost during the copy, and just before the stop.
+    for (lost, step) in [("record", "send"), ("admission", "answers")] {
+        let pair = Pair::new(1);
+        pair.world.state().hold = Some(step);
+        let id = pair.begin(pair.refs());
+        wait_for(|| pair.world.state().waits.then_some(()));
+        if lost == "record" {
+            lose_record(&pair, 1);
+        } else {
+            pair.world
+                .change(1, &pair.ids[0], |copy| copy.admitted = false);
+        }
+        pair.world.state().hold = None;
+        let status = pair.wait(&id);
+        assert_eq!(status["phase"], "rolled_back", "{lost}: {status}");
+        assert!(
+            text(&status).contains("no longer has the record"),
+            "{status}"
+        );
+        assert!(pair.runs(0, 0));
+        assert_eq!(pair.world.calls(0, "stop"), 0, "{lost}");
+    }
+}
+
+/// A machine that moved, and whose way home failed: its new copy did not come up there.
+fn failed_way_home() -> (Pair, String, Pair) {
+    let pair = Pair::new(1);
+    let first = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&first)["phase"], "moved");
+    let back = pair.back();
+    back.guest_there(
+        0,
+        Guest {
+            starts: false,
+            ..GOOD
+        },
+    );
+    let home = back.begin(back.refs());
+    assert_eq!(back.wait(&home)["phase"], "rolled_back");
+    assert!(pair.runs(1, 0) && !pair.runs(0, 0));
+    back.guest_there(0, GOOD);
+    (pair, first, back)
+}
+
+#[test]
+fn after_a_failed_way_home_a_machine_can_go_home_again() {
+    let (pair, first, back) = failed_way_home();
+    // Its old disk made room for the copy that did not come up, so nothing here needs a record either.
+    assert_eq!(pair.records(0).len(), 0);
+    let home = back.begin(back.refs());
+    assert_eq!(back.wait(&home)["phase"], "moved");
+    assert!(pair.runs(0, 0) && !pair.runs(1, 0));
+    assert_eq!(pair.records(0).len(), 1);
+    assert_eq!(pair.status(&first)["finish"]["available"], false);
+}
+
+#[test]
+fn after_a_failed_way_home_the_first_move_can_be_finished() {
+    let (pair, first, _) = failed_way_home();
+    let done = pair.finish(&first);
+    assert_eq!(done["deleted"].as_array().unwrap().len(), 1, "{done}");
+    assert_eq!(done["kept"], json!([]));
+    assert!(text(&pair.status(&first)["finish"]).contains("the move was finished"));
+    assert!(pair.runs(1, 0));
+}
+
+#[test]
+fn a_finish_that_was_cut_is_done_by_the_next_one() {
+    // The steps of a finish, each cut before it acts, and after.
+    for (step, lost) in ["finish", "remove", "unrecord"]
+        .into_iter()
+        .flat_map(|step| [(step, false), (step, true)])
+    {
+        let mut pair = Pair::new(1);
+        let id = pair.begin(pair.refs());
+        pair.wait(&id);
+        if lost {
+            let name = if step == "finish" { "finish " } else { step };
+            pair.world.state().lost = Some(name);
+        } else {
+            pair.world.state().fail = Some((step, 1));
+        }
+        let done = pair.finish(&id);
+        assert_eq!(done["deleted"], json!([]), "{step}: {done}");
+        pair.restart();
+        let status = pair.status(&id);
+        assert_eq!(status["finish"]["available"], true, "{step}: {status}");
+        let done = pair.finish(&id);
+        assert_eq!(
+            done["deleted"].as_array().unwrap().len(),
+            1,
+            "{step} {lost}: {done}"
+        );
+        assert_eq!((pair.records(0).len(), pair.records(1).len()), (0, 1));
+        assert!(!pair.world.copy(0, &pair.ids[0]).disk && pair.runs(1, 0));
+        assert_eq!(pair.status(&id)["finish"]["available"], false);
+    }
+    // The helper itself was cut after it had deleted the disk: its mark is still there.
+    let pair = Pair::new(1);
+    let id = pair.begin(pair.refs());
+    pair.wait(&id);
+    pair.world.change(0, &pair.ids[0], |copy| copy.disk = false);
+    let done = pair.finish(&id);
+    assert_eq!(done["deleted"].as_array().unwrap().len(), 1, "{done}");
+    assert_eq!(pair.records(0).len(), 0);
+    assert_eq!(pair.world.copy(0, &pair.ids[0]).mark, None);
 }

@@ -60,6 +60,8 @@ struct Saved {
     /// The `created` of the records that this batch made.
     opened_at: u64,
     plan: Value,
+    /// Its tenants and records were made. From then on they are the owner's to change.
+    made: bool,
     machines: BTreeMap<String, Machine>,
 }
 
@@ -70,6 +72,17 @@ impl Saved {
 
     fn fit(&self) -> Result<Fit, CallError> {
         parse(&self.plan["fit"], "the plan's target does not read")
+    }
+
+    /// Whether this machine may still come here and nothing was tried yet.
+    fn awaits(&self, id: &str) -> bool {
+        (self.machines.get(id)).is_some_and(|one| !one.dropped && !one.tried && one.end.is_none())
+    }
+
+    /// Whether the move of this machine is open on this side.
+    fn waits_for(&self, id: &str) -> bool {
+        (self.machines.get(id))
+            .is_some_and(|one| !one.dropped && matches!(one.end, None | Some(End::Held)))
     }
 }
 
@@ -170,6 +183,15 @@ impl Target {
             Some("stopping") => {
                 let (digest, id) = self.named(peer, request)?;
                 let saw = parse(&request["answers"], "the guest's answers do not read")?;
+                let saved = self.load(&digest)?;
+                // The source stops the guest on this answer, so all that the machine needs here must still be here.
+                if saved.awaits(&id)
+                    && (self.made_record(&saved, &id)?.is_none()
+                        || !(disk_patiently(&*self.host, &id).map_err(workspace::refused)?)
+                            .admitted)
+                {
+                    return Err(workspace::refused(LOST));
+                }
                 let mut late = false;
                 self.change(&digest, &id, |machine| {
                     late = machine.tried || machine.dropped || machine.end.is_some();
@@ -282,26 +304,28 @@ impl Target {
         if ids.is_empty() || ids.len() > MAX_MACHINES {
             return Err(workspace::refused("a move takes 1 to 50 machines"));
         }
+        let others: Vec<Saved> = batches(&self.cfg.state_dir)
+            .into_iter()
+            .filter(|other| Some(&*other.digest) != own)
+            .collect();
         let (mut gone, mut busy) = (BTreeSet::new(), Vec::new());
         let mut free_disk = u64::MAX;
         for id in ids {
             let disk = self.host.disk(id).map_err(workspace::refused)?;
             free_disk = free_disk.min(disk.free_bytes);
-            match (disk.arrival, disk.mark, disk.bytes) {
-                (Some(_), ..) => busy.push((id, "an earlier move of it to the target is not over")),
-                (None, Some(Mark::Retired), _) => {
+            let open = disk.arrival.is_some() || others.iter().any(|other| other.waits_for(id));
+            match (disk.mark, disk.bytes) {
+                _ if open => busy.push((id, "an earlier move of it to the target is not over")),
+                // It moved away. Its old disk may be gone, when a finish or a way home ended early.
+                (Some(Mark::Retired), _) | (None, None) => {
                     gone.insert(id.to_string());
                 }
-                (None, None, None) => {}
                 _ => busy.push((id, "the target already has a disk of this machine")),
             }
         }
         // What other batches may still take.
         let mut free_memory = self.host.free_memory().map_err(workspace::refused)?;
-        for other in batches(&self.cfg.state_dir)
-            .iter()
-            .filter(|other| Some(&*other.digest) != own)
-        {
+        for other in &others {
             for one in other.moved()? {
                 let open = other.machines.get(one.id());
                 if open.is_some_and(|machine| machine.end.is_none() && !machine.dropped) {
@@ -364,6 +388,7 @@ impl Target {
             peer: peer.into(),
             opened_at: self.host.now(),
             plan: plan.clone(),
+            made: false,
             machines: BTreeMap::new(),
         };
         let batch = Batch {
@@ -412,6 +437,36 @@ impl Target {
 
     /// Make the tenants and the stopped records in one step, then let the helper take each disk.
     fn make(&self, saved: &Saved) -> Result<(), CallError> {
+        if !saved.made {
+            self.propose(self.wanted(saved)?)?;
+            let _files = self.files.lock().map_err(|_| internal())?;
+            let mut saved = self.load(&saved.digest)?;
+            saved.made = true;
+            self.save(&saved)?;
+        }
+        for one in saved.moved()? {
+            let id = one.id();
+            // One whose record is gone since then does not come. The source hears it before it stops the guest.
+            let Some(record) = self.made_record(saved, id)?.filter(|_| saved.awaits(id)) else {
+                continue;
+            };
+            let lock = lock_patiently(&*self.host, &record).map_err(workspace::refused)?;
+            let disk = self.host.disk(id).map_err(workspace::refused)?;
+            if disk.arrival.is_some() {
+                continue;
+            }
+            // Only a trial starts it, also after a restart of this node.
+            self.host
+                .intend(&record, &lock, false)
+                .map_err(workspace::refused)?;
+            let command = self.prepare(saved, &one)?;
+            self.host.run(command).map_err(workspace::refused)?;
+        }
+        Ok(())
+    }
+
+    /// The tenants and records that the batch needs and that are not here yet.
+    fn wanted(&self, saved: &Saved) -> Result<Vec<EntryChange>, CallError> {
         let fit = saved.fit()?;
         let entries = lock(&self.kernel)?.entries().to_vec();
         let (cidr, gateway) = tenants::network(&self.cfg)?;
@@ -459,15 +514,10 @@ impl Target {
         let blocks: BTreeMap<&str, &str> = (fit.tenants.iter())
             .map(|step| (step.id.as_str(), step.block.as_str()))
             .collect();
-        let mut arriving = Vec::new();
         for one in saved.moved()? {
             let mut record = one.record.clone();
             let id = record.id.clone().unwrap_or_default();
-            if saved
-                .machines
-                .get(&id)
-                .is_none_or(|m| m.dropped || m.tried || m.end.is_some())
-            {
+            if !saved.awaits(&id) {
                 continue;
             }
             record.ipv4 = fit.addresses.get(&id).cloned().ok_or_else(internal)?;
@@ -494,29 +544,8 @@ impl Target {
                     changes.push(EntryChange::Remove(EntryId(old)));
                 }
             }
-            arriving.push((one, record));
         }
-        self.propose(changes)?;
-        for (one, record) in arriving {
-            let id = record.id.clone().unwrap_or_default();
-            let lock = lock_patiently(&*self.host, &record).map_err(workspace::refused)?;
-            if self
-                .host
-                .disk(&id)
-                .map_err(workspace::refused)?
-                .arrival
-                .is_some()
-            {
-                continue;
-            }
-            // Only a trial starts it, also after a restart of this node.
-            self.host
-                .intend(&record, &lock, false)
-                .map_err(workspace::refused)?;
-            let command = self.prepare(saved, &one)?;
-            self.host.run(command).map_err(workspace::refused)?;
-        }
-        Ok(())
+        Ok(changes)
     }
 
     fn prepare(&self, saved: &Saved, one: &Moved) -> Result<WorkspaceCommand, CallError> {
@@ -563,6 +592,20 @@ impl Target {
             .map(|(_, record)| record)
             .find(|record| record.id.as_deref() == Some(id))
             .ok_or_else(|| "the target has no record of this machine".into())
+    }
+
+    /// The record that this batch made for the machine, while it is there.
+    fn made_record(&self, saved: &Saved, id: &str) -> Result<Option<ServiceConfig>, CallError> {
+        let moved = saved.moved()?;
+        let one = (moved.iter())
+            .find(|one| one.id() == id)
+            .ok_or_else(internal)?;
+        let entry = crate::service::entry_id(Some(one.goal()), &one.record.name);
+        let kernel = lock(&self.kernel)?;
+        Ok(service_entries(kernel.entries())
+            .into_iter()
+            .find(|(held, _)| ours(held, &entry, saved))
+            .map(|(_, record)| record))
     }
 
     /// How the machine stands, and go on with its trial if nothing does.
@@ -638,7 +681,15 @@ impl Target {
         let kept = machine.choice.as_ref().map(|choice| choice.keep);
         let disk = host.disk(id)?;
         match (disk.arrival, kept) {
-            (Some(Arrival::Trying), _) => {}
+            (Some(Arrival::Trying), _) => {
+                let lost = self.made_record(&saved, id).map_err(said)?.is_none();
+                if lost && !machine.tried {
+                    // Nothing here ever started it, and without its record nothing can.
+                    change(&|machine| machine.reason = Some(LOST.into()))?;
+                    decide("never-served")?;
+                    return end(End::GivenBack, LOST);
+                }
+            }
             (Some(Arrival::Held), None) => return end(End::Held, HELD),
             (Some(Arrival::Held), Some(Keep::Target)) => decide("keep-target")?,
             (Some(Arrival::Held), Some(Keep::Source)) => {
@@ -881,13 +932,15 @@ impl Target {
             let command = WorkspaceCommand::ColdDiscard(id.clone());
             self.host.run(command).map_err(workspace::refused)?;
         }
+        let old_disk = self.host.disk(&id).map_err(workspace::refused)?.bytes;
         let entries = lock(&self.kernel)?.entries().to_vec();
         let entry = crate::service::entry_id(Some(one.goal()), &one.record.name);
         let mut changes = Vec::new();
         if entries.iter().any(|held| ours(held, &entry, &saved)) {
+            // Once a trial began here, the old copy that the old record was for is gone.
             let old = match &machine.replaced {
-                Some(old) => Some((old_entry(old)?, old)),
-                None => None,
+                Some(old) if old_disk.is_some() => Some((old_entry(old)?, old)),
+                _ => None,
             };
             if old.as_ref().is_none_or(|(old, _)| *old != entry) {
                 changes.push(EntryChange::Remove(EntryId(entry.clone())));
@@ -916,11 +969,27 @@ impl Target {
     }
 }
 
+const LOST: &str = "the target no longer has the record that it made for this machine, or no longer expects its disk, so the machine cannot start there";
 const HELD: &str = "the machine did not pass its check on the target, where it may already have done work. It is stopped on both nodes and both disks are kept until you choose one";
 
 fn old_entry(record: &Value) -> Result<String, CallError> {
     let record: ServiceConfig = parse(record, "the machine's old record does not read")?;
     Ok(record.entry_id())
+}
+
+/// The open move that brings a machine here, or whose copy here waits for the owner's choice.
+pub(super) fn arriving(state: &Path, id: &str) -> Option<String> {
+    (batches(state).iter())
+        .find(|saved| saved.waits_for(id))
+        .map(|saved| crate::instance_move::Moves::move_id(&saved.digest))
+}
+
+/// Whether a machine came to this node and stayed after `since`.
+pub(super) fn came(state: &Path, id: &str, since: u64) -> bool {
+    batches(state).iter().any(|saved| {
+        saved.opened_at > since
+            && (saved.machines.get(id)).is_some_and(|one| one.end == Some(End::Runs))
+    })
 }
 
 /// The tenant that a machine left on the node `peer` when it came here, if it is in another one here.

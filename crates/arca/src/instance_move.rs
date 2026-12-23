@@ -3962,7 +3962,10 @@ impl Moves {
 
     /// The status of one move, or of the recent ones.
     pub fn status(&self, id: Option<&str>) -> Vec<Value> {
-        let records = fold(&self.journal.lines());
+        let mut records = fold(&self.journal.lines());
+        for record in records.values_mut() {
+            source::note_returns(&self.cfg.state_dir, record);
+        }
         let now = self.now();
         let running = self.running.lock().map(|r| r.clone()).unwrap_or_default();
         let live = self
@@ -4488,6 +4491,8 @@ pub(crate) struct InstanceRecord {
     pub(crate) stop: Option<String>,
     pub(crate) handed: bool,
     pub(crate) dropped: bool,
+    /// It came back to this node in a later move, so this one left nothing here.
+    pub(crate) came_home: bool,
     pub(crate) keep: Option<String>,
     pub(crate) old_address: Option<String>,
     pub(crate) new_address: Option<String>,

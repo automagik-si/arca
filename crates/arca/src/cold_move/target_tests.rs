@@ -20,7 +20,7 @@ impl Bench {
     fn new(count: u32) -> Self {
         let world = World::new();
         let kernel = kernel(&world, 1);
-        let target = target_on(&world, &kernel);
+        let target = target_on(&world, 1);
         let own = arca_link::State::new(&world.dirs[1]).unwrap();
         let own = own.secret().unwrap().public().to_string();
         let limits = caps(8, 32, 64, 300);
@@ -57,13 +57,29 @@ impl Bench {
         }
     }
 
+    /// Ask again, now that the target changed.
+    fn plan_again(&mut self) {
+        let ask = json!({"op": "fit", "vms": self.plan["vms"], "lower": false,
+            "passkeys": [owner().fingerprint()]});
+        self.plan["fit"] = self.target.answer(PEER, &ask).unwrap();
+        assert_eq!(self.refusals(), Vec::<String>::new());
+        self.plan["digest"] = json!(crate::instance_move::plan_digest(&self.plan));
+        self.args["plan"] = self.plan["digest"].clone();
+    }
+
     fn refusals(&self) -> Vec<String> {
         let fit: Fit = serde_json::from_value(self.plan["fit"].clone()).unwrap();
         fit.refusals.into_values().flatten().collect()
     }
 
     fn open_request(&self) -> Value {
-        let approval = approve(&self.world, ActionKind::InstanceMove, "card-1", &self.args);
+        let approval = approve(
+            &self.world,
+            0,
+            ActionKind::InstanceMove,
+            "card-1",
+            &self.args,
+        );
         json!({"op": "open", "plan": self.plan, "args": self.args, "proposal": "card-1",
             "approval": approval})
     }
@@ -109,7 +125,7 @@ impl Bench {
 
     fn restart(&mut self) {
         self.world.state().crash = None;
-        self.target = target_on(&self.world, &self.kernel);
+        self.target = target_on(&self.world, 1);
         self.target.resume();
     }
 
@@ -496,6 +512,7 @@ fn the_owner_chooses_which_copy_of_a_held_machine_stays() {
         args["keep"] = json!(keep);
         let approval = approve(
             &bench.world,
+            0,
             ActionKind::InstanceMoveFinish,
             "card-2",
             &args,
@@ -542,13 +559,8 @@ fn a_machine_that_comes_home_takes_its_old_record_and_leaves_it_if_it_goes_back(
         (copy.disk, copy.mark) = (true, Some(Mark::Retired));
     });
     // Plan it again, now that the target has the old record.
-    let ask = json!({"op": "fit", "vms": bench.plan["vms"], "lower": false,
-        "passkeys": [owner().fingerprint()]});
     let mut bench = bench;
-    bench.plan["fit"] = bench.target.answer(PEER, &ask).unwrap();
-    assert_eq!(bench.refusals(), Vec::<String>::new());
-    bench.plan["digest"] = json!(crate::instance_move::plan_digest(&bench.plan));
-    bench.args["plan"] = bench.plan["digest"].clone();
+    bench.plan_again();
 
     bench.target.answer(PEER, &bench.open_request()).unwrap();
     assert_eq!(bench.records()[0].created, bench.world.now());
@@ -573,4 +585,133 @@ fn a_batch_counts_what_another_open_batch_will_still_take() {
         fit.refusals.contains_key("")
     };
     assert_eq!((more(60), more(61)), (false, true));
+}
+
+#[test]
+fn a_repeated_open_brings_back_nothing_that_the_owner_changed() {
+    // The answer of the first one was lost, and the source asks again later.
+    let bench = Bench::new(1);
+    let request = bench.open_request();
+    bench.target.answer(PEER, &request).unwrap();
+    bench.ask("drop", json!({})).unwrap();
+    assert_eq!(bench.kernel.lock().unwrap().entries().len(), 0);
+    bench.target.answer(PEER, &request).unwrap();
+    assert_eq!(bench.kernel.lock().unwrap().entries().len(), 0);
+    assert!(!bench.here().admitted);
+
+    // Limits that the move raised, and that the owner has put back since.
+    let mut bench = Bench::new(1);
+    let limits_now = |bench: &Bench, set: Option<Value>| {
+        let id = arca_kernel::ownership::tenant_entry(TENANT);
+        let mut kernel = bench.kernel.lock().unwrap();
+        let mut held = (kernel.entries().iter())
+            .find(|held| held.id.0 == id)
+            .unwrap()
+            .clone();
+        if let Some(caps) = set {
+            held.config["caps"] = caps;
+            let change = crate::desired_store::EntryChange::Put(held.clone());
+            kernel.propose(vec![change], 6).unwrap();
+        }
+        held.config["caps"].clone()
+    };
+    let (cidr, _) = tenants::network(&config(&bench.world, 1)).unwrap();
+    let small = json!(limits(caps(1, 1, 1, 10)));
+    let project = arca_kernel::ownership::tenant_project(TENANT, false);
+    let tenant = json!({"id": TENANT, "project": project, "bridge": "", "cidr": cidr,
+        "block": "10.0.0.16/29", "pool": "", "caps": small, "created": 1});
+    let entry = arca_kernel::ownership::tenant_entry(TENANT);
+    let change =
+        crate::desired_store::EntryChange::Put(service_entry(&entry, "arca.tenant", tenant));
+    bench
+        .kernel
+        .lock()
+        .unwrap()
+        .propose(vec![change], 6)
+        .unwrap();
+    bench.plan_again();
+    let request = bench.open_request();
+    bench.target.answer(PEER, &request).unwrap();
+    assert_ne!(limits_now(&bench, None), small);
+    limits_now(&bench, Some(small.clone()));
+    bench.target.answer(PEER, &request).unwrap();
+    assert_eq!(limits_now(&bench, None), small);
+}
+
+#[test]
+fn a_repeated_open_makes_ready_what_the_first_one_did_not() {
+    let bench = Bench::new(2);
+    bench.world.state().fail = Some(("prepare", 2));
+    let request = bench.open_request();
+    assert!(bench.target.answer(PEER, &request).is_err());
+    let ready = |n: usize| bench.world.copy(1, &bench.ids[n]).admitted;
+    assert!(!ready(0) && !ready(1));
+    // While it is open, no other batch gets the machine, even if the helper knows nothing of it yet.
+    let ask = json!({"op": "fit", "vms": bench.plan["vms"], "lower": false,
+        "passkeys": [owner().fingerprint()]});
+    let fit = bench.target.answer(PEER, &ask).unwrap();
+    assert!(
+        fit["refusals"][&bench.ids[0]]
+            .to_string()
+            .contains("not over"),
+        "{fit}"
+    );
+    bench.world.state().fail = None;
+    bench.target.answer(PEER, &request).unwrap();
+    assert!(ready(0) && ready(1));
+}
+
+#[test]
+fn a_machine_that_never_started_here_goes_back_when_its_record_is_lost() {
+    let lose = |bench: &Bench| {
+        let gone = EntryId(bench.records()[0].entry_id());
+        let change = crate::desired_store::EntryChange::Remove(gone);
+        bench
+            .kernel
+            .lock()
+            .unwrap()
+            .propose(vec![change], 7)
+            .unwrap();
+        assert_eq!(bench.records().len(), 0);
+    };
+    let bench = Bench::new(1);
+    bench.arrive(GOOD.answers, true);
+    lose(&bench);
+    let told = wait_for(|| {
+        let told = bench.ask("trial", json!({})).ok()?;
+        (told["state"] == "given-back").then_some(told)
+    });
+    assert!(
+        told["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no longer has the record"),
+        "{told}"
+    );
+    assert_eq!((bench.here().boots, bench.here().outcome), (0, Some(false)));
+    bench.ask("drop", json!({})).unwrap();
+    let here = bench.here();
+    assert!(!here.disk && !here.staged && !here.admitted);
+    assert_eq!(bench.kernel.lock().unwrap().entries().len(), 0);
+
+    // One that did start here may have done work, so its source does not get it back by itself.
+    let bench = Bench::new(1);
+    let answers = Answers::default();
+    bench.world.change(1, &bench.ids[0], |copy| {
+        copy.guest = Some(Guest { answers, ..GOOD });
+    });
+    bench.world.state().fail = Some(("stop", u32::MAX));
+    bench.arrive(GOOD.answers, true);
+    let reason = |word: &str| {
+        wait_for(|| {
+            let told = bench.ask("trial", json!({})).unwrap();
+            assert_eq!(told["state"], "trying");
+            told["reason"].as_str()?.contains(word).then_some(())
+        });
+    };
+    reason("stop failed");
+    lose(&bench);
+    bench.world.state().fail = None;
+    reason("no record");
+    assert_eq!((bench.here().boots, bench.here().outcome), (1, None));
 }

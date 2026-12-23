@@ -46,6 +46,8 @@ pub struct Status {
     pub mark: Option<Mark>,
     /// The fence of a machine that is arriving here. It is gone as soon as the trial has an outcome.
     pub arrival: Option<Arrival>,
+    /// This host still takes the machine from the plan that its Arca admitted.
+    pub admitted: bool,
     pub bytes: Option<u64>,
     pub used_bytes: Option<u64>,
     pub staged_bytes: Option<u64>,

@@ -4344,6 +4344,9 @@ Link, and trust one owner passkey in common: the target checks your approval of 
 the used size of each disk plus 1 GiB, and the memory of every machine. Installing a release on the source stops
 its guests, at present without asking them to shut down first. Plan that stop as well.
 
+A plan needs no approval on the target. A paired node that asks for one learns the target's free capacity, and for each tenant
+that it names the limits and the names of its services. So pair only nodes that have the same owner.
+
 **1. The plan.** `instance_move_plan` takes 1 to 50 `{project, name}` references, the paired `target`, and `rounds`. It asks
 the target what it would do with the whole batch, and changes nothing. When the answer is no, it lists every reason of every
 machine at once (`blocked`), the reasons that belong to the batch (`reasons`), and the tenants that would fit without the
@@ -4367,8 +4370,11 @@ there already; the card says who is in it. The machine keeps its ID and disk. It
 old tenant, and access rights are given per tenant, so give them again.
 
 **Addresses.** The card shows the old and the new address of each machine. A guest that takes its address from Arca at boot
-gets the new one. A guest that has its old address fixed inside stays silent on the target, because the target's network drops
-every packet from another address. That is a failed check, and the guest runs on the source again.
+gets the new one. A guest that has its old address fixed inside fails the check, because the target's network drops every packet
+from another address. Expect such a machine to end `held`, stopped on both nodes until you choose: its kernel starts with the new
+address and answers on it until the guest's own setup replaces it. The guest runs on the source again by
+itself only if it set the old address before the target's first question. So let a guest take its address from Arca before you
+move it, or be there to choose.
 
 **2. The move.** After the card (`action_propose` with `instance_move`; it takes the owner's passkey), machines go one after the
 other:
@@ -4377,9 +4383,13 @@ other:
    `instance_move_status` shows the bytes, the rate and the time left. A cut copy goes on by itself. After 30 minutes
    without progress the machine's move ends, and the guest never stopped.
 2. The guest is asked to shut down. After 35 seconds its power is cut. The status says which it was (`stop`).
-3. A last round sends what changed since. Then the source signs the machine over and can no longer boot its copy.
+3. A last round sends what changed since. To find it, both nodes read all that is in use on the disk once more while the guest
+   is stopped. So the downtime grows with the size of the disk, also when little changed. The time of the round before is a good
+   guess. Then the source signs the machine over and can no longer boot its copy.
 4. The target boots it. It must stay up for a minute and answer on its address as it did on the source, on the network and on
    the SSH port, within 3 minutes. Arca does not look inside the guest.
+
+While a move uses a machine, both nodes refuse `service_remove` and `tenant_remove` for it (`InstanceMoving`, with the move's ID).
 
 A machine that was stopped is started on the target for the check and stopped again. The card names other services from the
 same image, because a twin that wakes up may do their work a second time.
@@ -4393,7 +4403,8 @@ machines. If a machine fails after its stop, the ones after it are not started.
 
 **4. Finishing.** The source keeps each moved machine, stopped and fenced, until you approve `instance_move_finish` with
 `{move}`. It deletes a source only while the target says that it has the running copy's disk. The image that the machine was
-imported from stays.
+imported from stays. A finish that was cut can be repeated. A machine that is on its way back here is kept until that move has
+ended (`kept` says so), and once it is back, nothing of the first move is left to finish.
 
 **Going back** is the same move in the other direction. It also works before you finish; then only the blocks that changed go
 over. A machine that got a tenant of its own returns to the one that it left. If that one is gone, the plan says so, and you name
@@ -4401,7 +4412,8 @@ another.
 
 **After a restart** of either node the move goes on where it was. A move whose target did not have the approval yet ends
 instead, with nothing stopped; plan it again. If the target is away after the handover, the machine waits stopped until the
-target is back, because only the target knows whether it ran.
+target is back, because only the target knows whether it ran. Arca has no command yet for a target that never comes back: the
+source's disk is whole, but it stays fenced. Do not delete it.
 
 ## Snapshot storage and snapshots
 
