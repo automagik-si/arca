@@ -1,6 +1,7 @@
 //! Two hosts in one process for the tests: their disks, fences and guests follow the rules of the root helper, and every
 //! step fails the test at once if two copies run or the only copy is deleted.
 use super::*;
+use crate::desired_store::EntryChange;
 use arca_approval::passkey::{FileSignCounts, PASSKEY_COUNTS_FILE, parse_passkeys};
 use arca_approval::{
     ARCA_NAMESPACE, ApprovalVerifier, FileNonces, OwnerKeys, PasskeyVerifier, SshSigVerifier,
@@ -60,6 +61,9 @@ pub(super) struct State {
     pub crash: Option<(u64, bool)>,
     /// This many of the calls whose name starts so fail.
     pub fail: Option<(&'static str, u32)>,
+    /// Every call whose name starts so waits for the test, and the model's time with it.
+    pub hold: Option<&'static str>,
+    pub waits: bool,
     /// After this many looks at the first host's records the next three looks fail.
     pub busy_after: Option<u32>,
     /// While a machine runs on the second host: after this many calls with this name the next one takes so many
@@ -165,6 +169,7 @@ pub(super) struct World {
     clock: Arc<Clock>,
     pub state: Mutex<State>,
     pub dirs: [PathBuf; 2],
+    kernels: [std::sync::OnceLock<Arc<Mutex<Kernel>>>; 2],
 }
 
 pub(super) struct Crash;
@@ -184,6 +189,7 @@ impl World {
             clock,
             state: Mutex::default(),
             dirs,
+            kernels: Default::default(),
         })
     }
 
@@ -223,8 +229,15 @@ impl World {
         act: impl FnOnce(&mut State, u64) -> Result<T, String>,
     ) -> Result<T, String> {
         self.clock.counts();
-        let now = self.now();
+        let held = |state: &State| state.hold.is_some_and(|what| name.starts_with(what));
         let mut state = self.state();
+        while held(&state) {
+            state.waits = true;
+            drop(state);
+            thread::sleep(Duration::from_millis(1));
+            state = self.state();
+        }
+        let now = self.now();
         for copy in state.copies.values_mut() {
             let dies = copy.guest.unwrap_or(GOOD).dies_ms;
             if copy.up_since.is_some_and(|since| now - since >= dies) {
@@ -352,7 +365,7 @@ impl Host for Side {
                     ("discard", _, None) => (one.admitted, one.staged) = (false, false),
                     ("begin", _, Some(Arrival::Trying)) => {
                         one.disk |= std::mem::take(&mut one.staged);
-                        one.mark = None;
+                        (one.mark, one.admitted) = (None, false);
                     }
                     ("decide", "runs", Some(Arrival::Trying)) => {
                         need(!stopped, "the guest does not run")?;
@@ -361,7 +374,9 @@ impl Host for Side {
                     ("decide", "never-served", Some(Arrival::Trying))
                     | ("decide", "keep-source", Some(Arrival::Held)) => {
                         need(stopped, "the guest runs")?;
-                        (one.arrival, one.outcome, one.disk) = (None, Some(false), false);
+                        (one.arrival, one.outcome) = (None, Some(false));
+                        // A copy that no trial began with leaves an older disk as it was.
+                        one.disk &= one.staged;
                     }
                     ("decide", "undecided", Some(Arrival::Trying)) => {
                         need(stopped, "the guest runs")?;
@@ -373,7 +388,7 @@ impl Host for Side {
                     ("kill", ..) => one.up_since = None,
                     ("finish", ..) => {
                         need(one.mark == Some(Mark::Retired), "it was not moved")?;
-                        one.disk = false;
+                        (one.disk, one.mark) = (false, None);
                     }
                     _ => return Err(format!("{name} {word} is refused: {:?}", one.arrival)),
                 }
@@ -392,6 +407,7 @@ impl Host for Side {
                 },
                 mark: one.mark,
                 arrival: one.arrival,
+                admitted: one.admitted,
                 bytes: one.disk.then_some(20 << 30),
                 used_bytes: one.disk.then_some(USED),
                 staged_bytes: one.staged.then_some(USED),
@@ -460,18 +476,33 @@ impl Host for Side {
 
     fn remove(&self, record: &ServiceConfig) -> Result<(), String> {
         let id = record.id.as_deref().unwrap();
-        self.run(WorkspaceCommand::HotFinish(id.into()))?;
         self.world.step(self.side, "remove", id, |state, _| {
-            copy(state, self.side, id).mark = None;
+            let one = copy(state, self.side, id);
+            need(one.arrival.is_none(), "a move to here is not settled")?;
+            need(
+                matches!(one.mark, None | Some(Mark::Retired)),
+                "a move from here is not settled",
+            )?;
+            (one.disk, one.mark, one.up_since) = (false, None, None);
             Ok(())
+        })?;
+        self.world.step(self.side, "unrecord", id, |_, now| {
+            let gone = EntryChange::Remove(EntryId(record.entry_id()));
+            let mut kernel = self.world.kernels[self.side].get().unwrap().lock().unwrap();
+            kernel
+                .propose(vec![gone], now)
+                .map(|_| ())
+                .map_err(|_| "not removed".into())
         })
     }
 }
 
-/// The way from the first host to the second, whose daemon starts again when it ends.
+/// The way from one host to the other, whose daemon starts again when it ends.
 pub(super) struct Line {
     pub world: Arc<World>,
-    pub kernel: Arc<Mutex<Kernel>>,
+    pub from: usize,
+    pub to: usize,
+    pub own: String,
     pub target: Mutex<Arc<target::Target>>,
     pub key: String,
     pub down: std::sync::atomic::AtomicBool,
@@ -479,12 +510,19 @@ pub(super) struct Line {
 
 pub(super) const PEER: &str = "source-link-key";
 
-pub(super) fn target_on(world: &Arc<World>, kernel: &Arc<Mutex<Kernel>>) -> Arc<target::Target> {
+pub(super) fn target_on(world: &Arc<World>, side: usize) -> Arc<target::Target> {
     let host = Side {
         world: world.clone(),
-        side: 1,
+        side,
     };
-    target::Target::new(config(world, 1), kernel.clone(), Arc::new(host))
+    let kernel = world.kernels[side].get().unwrap().clone();
+    target::Target::new(config(world, side), kernel, Arc::new(host))
+}
+
+/// The Link identity of one host.
+pub(super) fn link_key(world: &World, side: usize) -> String {
+    let link = arca_link::State::new(&world.dirs[side]).unwrap();
+    link.secret().unwrap().public().to_string()
 }
 
 impl Line {
@@ -495,11 +533,11 @@ impl Line {
 
 impl source::Wire for Line {
     fn own_key(&self) -> Result<String, String> {
-        Ok(PEER.into())
+        Ok(self.own.clone())
     }
 
     fn peer(&self, name: &str) -> Result<source::Peer, String> {
-        need(name == NODES[1], "no such node is paired")?;
+        need(name == NODES[self.to], "no such node is paired")?;
         Ok(source::Peer {
             name: name.into(),
             key: self.key.clone(),
@@ -510,13 +548,13 @@ impl source::Wire for Line {
         self.up().map_err(link::AskError::Unreachable)?;
         let target = self.target.lock().unwrap().clone();
         let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            target.answer(PEER, request)
+            target.answer(&self.own, request)
         }));
         match answer {
             Ok(answer) => answer.map_err(|why| link::AskError::Refused(said(why))),
             Err(end) => {
                 assert!(end.is::<Crash>(), "the target panicked");
-                let target = target_on(&self.world, &self.kernel);
+                let target = target_on(&self.world, self.to);
                 *self.target.lock().unwrap() = target.clone();
                 target.resume();
                 Err(link::AskError::Unreachable("it went away".into()))
@@ -538,24 +576,25 @@ impl source::Wire for Line {
             sent: USED / 2,
         };
         // A source that is fenced sends nothing.
-        if self.world.copy(0, id).mark.is_none() {
+        if self.world.copy(self.from, id).mark.is_none() {
             self.world.clock.pass(10_000);
             watch(half);
         }
         let name = if last { "send last" } else { "send" };
-        self.world.step(0, name, id, |state, _| {
-            let here = copy(state, 0, id);
+        let (from, to) = (self.from, self.to);
+        self.world.step(from, name, id, |state, _| {
+            let here = copy(state, from, id);
             need(here.disk && here.mark.is_none(), "this copy is fenced")?;
             need(!last || here.up_since.is_none(), "the guest runs")?;
-            let there = copy(state, 1, id);
+            let there = copy(state, to, id);
             need(
                 there.admitted && there.arrival.is_none(),
                 "not approved there",
             )?;
             there.staged = true;
             if last {
-                (there.admitted, there.arrival) = (false, Some(Arrival::Trying));
-                copy(state, 0, id).mark = Some(Mark::Activated);
+                there.arrival = Some(Arrival::Trying);
+                copy(state, from, id).mark = Some(Mark::Activated);
             }
             Ok(())
         })?;
@@ -570,19 +609,20 @@ impl source::Wire for Line {
 
     fn settle(&self, _: &source::Peer, id: &str) -> Result<Settled, String> {
         let up = self.up();
-        self.world.step(0, "settle", id, |state, _| {
-            let mark = copy(state, 0, id).mark;
+        let (from, to) = (self.from, self.to);
+        self.world.step(from, "settle", id, |state, _| {
+            let mark = copy(state, from, id).mark;
             let moved = match mark {
                 None => return Err("this workspace has no move to settle".into()),
                 Some(Mark::Retired) => true,
                 Some(_) => {
                     up?;
-                    let there = copy(state, 1, id);
+                    let there = copy(state, to, id);
                     let moved = there
                         .outcome
                         .take()
                         .ok_or_else(|| format!("no answer yet: {:?}", there.arrival))?;
-                    copy(state, 0, id).mark = moved.then_some(Mark::Retired);
+                    copy(state, from, id).mark = moved.then_some(Mark::Retired);
                     moved
                 }
             };
@@ -632,15 +672,23 @@ pub(super) fn kernel(world: &World, side: usize) -> Arc<Mutex<Kernel>> {
         |_| Ok(Box::new(NoIncusProvider)),
         world.now(),
     );
-    Arc::new(Mutex::new(kernel.unwrap()))
+    let kernel = Arc::new(Mutex::new(kernel.unwrap()));
+    assert!(world.kernels[side].set(kernel.clone()).is_ok());
+    kernel
 }
 
-/// The owner's approval on the first node of `proposal`, whose arguments are `args`.
-pub(super) fn approve(world: &World, action: ActionKind, proposal: &str, args: &Value) -> String {
+/// The owner's approval on one node of `proposal`, whose arguments are `args`.
+pub(super) fn approve(
+    world: &World,
+    side: usize,
+    action: ActionKind,
+    proposal: &str,
+    args: &Value,
+) -> String {
     let digest = crate::action_proposal::action_args_digest(action.as_str(), args).unwrap();
     let nonce = format!("{:032x}", getrandom::u64().unwrap());
     let statement = action_statement(
-        NODES[0],
+        NODES[side],
         proposal,
         action.as_str(),
         &digest,

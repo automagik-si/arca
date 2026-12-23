@@ -46,6 +46,25 @@ pub(crate) fn is_ours(plan: &Value) -> bool {
     plan["mode"] == MODE
 }
 
+/// The move that still needs what this node has of a machine: it comes, it goes, or it waits for the owner's choice.
+fn moving(state: &Path, id: &str) -> Option<String> {
+    source::leaving(state, id).or_else(|| target::arriving(state, id))
+}
+
+/// Refuse to remove a machine that an open move uses. Without its record a machine can start on neither node.
+pub(crate) fn refuse_moving(state: &Path, record: &ServiceConfig) -> Result<(), CallError> {
+    match record.id.as_deref().and_then(|id| moving(state, id)) {
+        Some(id) => Err(crate::instance_move::refused(
+            "InstanceMoving",
+            format!(
+                "{} is in move {id}, which has not ended; see instance_move_status",
+                record.name
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// What a guest answers on its address.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Answers {
@@ -75,7 +94,7 @@ pub(crate) trait Host: Send + Sync {
     fn start(&self, record: &ServiceConfig, lock: File) -> Result<(), String>;
     fn stop(&self, record: &ServiceConfig, lock: &File) -> Result<StopOutcome, String>;
     fn intend(&self, record: &ServiceConfig, lock: &File, running: bool) -> Result<(), String>;
-    /// Delete the machine that moved away: its old disk, then its record.
+    /// Delete the record of a machine whose disk is gone, and what else is kept of it. The caller holds the write gate.
     fn remove(&self, record: &ServiceConfig) -> Result<(), String>;
 }
 
@@ -206,13 +225,6 @@ impl Host for Node {
     }
 
     fn remove(&self, record: &ServiceConfig) -> Result<(), String> {
-        let writes = lock(&self.kernel).map_err(said)?.write_gate();
-        let _write = writes.lock().map_err(|_| "the node is busy".to_string())?;
-        let id = record.id.clone().unwrap_or_default();
-        let held = lock_patiently(self, record)?;
-        // This refuses any copy that is not fenced as moved away.
-        self.run(WorkspaceCommand::HotFinish(id))?;
-        drop(held);
         workspace_services::remove(&self.cfg, &self.kernel, record, now_ms()).map_err(said)
     }
 }

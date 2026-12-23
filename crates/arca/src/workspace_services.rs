@@ -333,6 +333,7 @@ impl ServiceHandler {
             }
             "service_secret_set" => self.call_wiring(args, caller, &[entry], now, false)?,
             "service_remove" => {
+                cold_move::refuse_moving(&self.cfg.state_dir, &cfg)?;
                 workload_handlers::gate(&mut *lock(&self.kernel)?, self.verb, args)?;
                 remove(&self.cfg, &self.kernel, &cfg, now)?;
                 json!({ "removed": true })

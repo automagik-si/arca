@@ -2323,6 +2323,11 @@ impl TenantHandler {
     ) -> Result<Value, CallError> {
         let scope = scope_of(&self.cfg, id_arg(args)?, entries)?;
         check_no_groups(entries, &scope.id)?;
+        for (_, config) in service_entries(entries) {
+            if workspace_services::matches(&config, Some(&scope)) {
+                cold_move::refuse_moving(&self.cfg.state_dir, &config)?;
+            }
+        }
         for config in tenant_apps(entries, &scope) {
             workload_handlers::remove_tenant_app(&self.kernel, &config, self.verb, now)?;
         }

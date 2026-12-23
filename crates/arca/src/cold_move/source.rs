@@ -219,6 +219,13 @@ impl Source {
                 "vms": vms, "fit": fit, "instances": instances, "twins": twins(&entries, &vms),
             });
             let now = moves.now();
+            // A plan runs once, and a move that failed may leave everything as it was. So the next one names that move.
+            while let Some(ran) = {
+                let digest = plan_digest(&plan);
+                records.values().find(|record| record.plan == digest)
+            } {
+                plan["after"] = json!(ran.id);
+            }
             plan["digest"] = json!(plan_digest(&plan));
             plan["createdAt"] = json!(now);
             plan["expiresAt"] = json!(now + crate::instance_move::PLAN_TTL_MS);
@@ -1069,6 +1076,32 @@ impl Source {
         }
     }
 
+    /// Delete the old copy of a machine that runs on the target. A cut in between leaves the record for the next finish.
+    fn delete(&self, moves: &Moves, vm: &Moved) -> Result<(), String> {
+        if !self.is_retired(vm) {
+            return Err("this node does not know it as moved away".into());
+        }
+        let lock = lock_patiently(&*self.host, &vm.record)?;
+        // The helper refuses any copy that is not fenced as moved away.
+        self.host.run(WorkspaceCommand::HotFinish(vm.id().into()))?;
+        drop(lock);
+        self.forget(moves, vm)
+    }
+
+    /// Remove the record that the machine had here when it moved. One that a later move made for it stays.
+    pub(super) fn forget(&self, moves: &Moves, vm: &Moved) -> Result<(), String> {
+        let writes = lock(&moves.kernel).map_err(said)?.write_gate();
+        let _write = writes.lock().map_err(|_| "the node is busy".to_string())?;
+        let entries = lock(&moves.kernel).map_err(said)?.entries().to_vec();
+        let old = |record: &ServiceConfig| {
+            (&record.id, record.created) == (&vm.record.id, vm.record.created)
+        };
+        match (service_entries(&entries).into_iter()).find(|(_, record)| old(record)) {
+            Some((_, record)) => self.host.remove(&record),
+            None => Ok(()),
+        }
+    }
+
     /// The owner's card for a finish: delete the sources of what moved, or choose the copy of what is held.
     pub(crate) fn finish(
         self: &Arc<Self>,
@@ -1077,6 +1110,9 @@ impl Source {
         args: Value,
         grant: &str,
     ) -> Result<Value, CallError> {
+        let mut record = record.clone();
+        note_returns(&moves.cfg.state_dir, &mut record);
+        let record = &record;
         let plan = plan_of(moves, record)?;
         let peer = Peer {
             name: record.target.clone(),
@@ -1137,19 +1173,24 @@ impl Source {
             let Some(vm) = vms.iter().find(|vm| one.uuid.as_deref() == Some(vm.id())) else {
                 continue;
             };
-            let done = match state(vm.id()) {
-                Ok(state) if state == "runs" => {
-                    if self.is_retired(vm) {
-                        self.host.remove(&vm.record)
-                    } else {
-                        Err("this node does not know it as moved away".into())
-                    }
+            let done = match (
+                super::moving(&moves.cfg.state_dir, vm.id()),
+                self.host.disk(vm.id()),
+            ) {
+                (Some(other), _) => Err(format!("it is in move {other}, which has not ended")),
+                (None, Err(why)) => Err(format!("what is left of it here is not known: {why}")),
+                // An earlier finish was cut, or a way home that failed here used up the old disk.
+                (None, Ok(disk)) if (disk.mark, disk.arrival, disk.bytes) == (None, None, None) => {
+                    self.forget(moves, vm)
                 }
-                Ok(_) => Err(format!("its copy was not read back on {}", record.target)),
-                Err(why) => Err(format!(
-                    "its copy was not read back on {}: {why}",
-                    record.target
-                )),
+                (None, Ok(_)) => match state(vm.id()) {
+                    Ok(state) if state == "runs" => self.delete(moves, vm),
+                    Ok(_) => Err(format!("its copy was not read back on {}", record.target)),
+                    Err(why) => Err(format!(
+                        "its copy was not read back on {}: {why}",
+                        record.target
+                    )),
+                },
             };
             match done {
                 Ok(()) => deleted.push(label),
@@ -1369,6 +1410,29 @@ fn held<'a>(record: &'a MoveRecord, args: &Value) -> Result<Vec<&'a InstanceReco
     Ok(chosen)
 }
 
+/// The move from this node that a machine is in, or that holds its copy here for the owner's choice.
+pub(super) fn leaving(state: &Path, id: &str) -> Option<String> {
+    fold(&crate::instance_move::Journal::at(state).lines())
+        .into_values()
+        .find(|record| {
+            let open = |one: &InstanceRecord| {
+                record.ended_at.is_none() || one.result.as_deref() == Some("held")
+            };
+            record.link
+                && (record.instances.iter()).any(|one| one.uuid.as_deref() == Some(id) && open(one))
+        })
+        .map(|record| record.id)
+}
+
+/// Mark the machines that came back to this node after this move. What is here of them is not this move's to delete.
+pub(crate) fn note_returns(state: &Path, record: &mut MoveRecord) {
+    let since = record.started_at;
+    for one in record.instances.iter_mut().filter(|_| record.link) {
+        let id = one.uuid.as_deref().unwrap_or_default();
+        one.came_home = one.result.as_deref() == Some("moved") && target::came(state, id, since);
+    }
+}
+
 /// The machines that moved and whose old copy is still here.
 fn open_moves(record: &MoveRecord) -> impl Iterator<Item = &InstanceRecord> {
     let done = |one: &InstanceRecord| {
@@ -1378,7 +1442,7 @@ fn open_moves(record: &MoveRecord) -> impl Iterator<Item = &InstanceRecord> {
             .is_some_and(|list| list.iter().any(|deleted| *deleted == *label))
     };
     (record.instances.iter())
-        .filter(move |one| one.result.as_deref() == Some("moved") && !done(one))
+        .filter(move |one| one.result.as_deref() == Some("moved") && !one.came_home && !done(one))
 }
 
 /// Whether nothing of a finished move waits for the owner any more.
@@ -1387,15 +1451,15 @@ pub(crate) fn is_over(record: &MoveRecord) -> bool {
         && !(record.instances.iter()).any(|one| one.result.as_deref() == Some("held"))
 }
 
+fn old_copy(one: &InstanceRecord) -> String {
+    format!(
+        "the stopped virtual machine {}/{} on this host, with its disk",
+        one.project, one.name
+    )
+}
+
 pub(crate) fn finish_view(record: &MoveRecord) -> (bool, String, Vec<String>) {
-    let deletes: Vec<String> = open_moves(record)
-        .map(|one| {
-            format!(
-                "the stopped virtual machine {}/{} on this host, with its disk",
-                one.project, one.name
-            )
-        })
-        .collect();
+    let deletes: Vec<String> = open_moves(record).map(old_copy).collect();
     let held: Vec<&str> = (record.instances.iter())
         .filter(|one| one.result.as_deref() == Some("held"))
         .map(|one| one.name.as_str())
@@ -1412,6 +1476,9 @@ pub(crate) fn finish_view(record: &MoveRecord) -> (bool, String, Vec<String>) {
             "the moved machines passed their checks: the owner may finish the move with a card; each source is deleted only once its copy is read back on {}",
             record.target
         )
+    } else if record.instances.iter().any(|one| one.came_home) {
+        "a machine of it came back in a later move, so nothing of this one is left here to delete"
+            .into()
     } else if record.finished.is_some() {
         "the move was finished".into()
     } else {
@@ -1533,7 +1600,7 @@ pub(crate) fn card_rows(plan: &Value) -> Result<Vec<(String, String)>, CallError
     if vms.iter().any(|vm| vm.running) {
         rows.push((
             "Stop".into(),
-            "each running guest is asked to shut down; after 35 s without an end its power is cut"
+            "each running guest is asked to shut down; after 35 s without an end its power is cut. Then both nodes read its whole disk once more for the last round, so the bigger the disk, the longer it is away"
                 .into(),
         ));
     }
@@ -1588,10 +1655,11 @@ pub(crate) fn proposal(
     }
     let lines = crate::instance_move::Journal::at(&cfg.state_dir).lines();
     let id = args["move"].as_str().unwrap_or_default();
-    let record = fold(&lines)
+    let mut record = fold(&lines)
         .remove(id)
         .filter(|record| record.link)
         .ok_or_else(|| refused("NoSuchMove", format!("no move {id} on this node")))?;
+    note_returns(&cfg.state_dir, &mut record);
     if let Some(keep) = args["keep"].as_str() {
         let target = &record.target;
         let (stays, loses) = if keep == "target" {
@@ -1612,17 +1680,33 @@ pub(crate) fn proposal(
         rows.push(("Lost".into(), loses.into()));
         return Ok(rows);
     }
-    let (available, why, deletes) = finish_view(&record);
+    let (available, why, _) = finish_view(&record);
     if !available {
         return Err(refused(
             "NotVerified",
             format!("move {id} cannot be finished: {why}"),
         ));
     }
-    let mut rows: Vec<_> = deletes
-        .into_iter()
-        .map(|what| ("Delete".to_string(), what))
-        .collect();
+    let mut rows = Vec::new();
+    let mut waits = Vec::new();
+    for one in open_moves(&record) {
+        match moving(&cfg.state_dir, one.uuid.as_deref().unwrap_or_default()) {
+            Some(other) => waits.push(format!(
+                "{} is in move {other}, which has not ended",
+                one.name
+            )),
+            None => rows.push(("Delete".to_string(), old_copy(one))),
+        }
+    }
+    if rows.is_empty() {
+        return Err(refused(
+            "InstanceMoving",
+            format!("move {id} cannot be finished yet: {}", waits.join("; ")),
+        ));
+    }
+    if !waits.is_empty() {
+        rows.push(("Kept for now".into(), waits.join("; ")));
+    }
     rows.push((
         "Moved to".into(),
         format!("{}, where each machine passed its checks. A source is deleted only when its copy is read back there. The image it was imported from stays", record.target),

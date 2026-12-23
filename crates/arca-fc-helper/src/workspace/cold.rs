@@ -330,6 +330,7 @@ pub(super) fn status(settings: &Settings, cgroups: &Path, id: &str) -> Result<St
         mark: mark.as_ref().map(Mark::from),
         // A fence without its entry was cut before the machine could be handed over.
         arrival: held.map(|entry| entry.as_ref().map_or(Arrival::Admitted, Arrival::from)),
+        admitted: !absent(&owner.marker.with_extension("cold"))?,
         bytes: disk.map(|(bytes, _)| bytes),
         used_bytes: disk.map(|(_, used)| used),
         staged_bytes: stage.map(|(_, used)| used),

@@ -106,7 +106,9 @@ fn a_move_waits_for_the_short_step_of_a_machine_that_shares_its_lock() {
 #[test]
 fn only_a_guest_on_trial_gets_its_disk_and_may_boot() {
     let (source, target) = (Fixture::new(), Fixture::new());
+    assert!(!status(&target).admitted);
     prepare_cold(&target).unwrap();
+    assert!(status(&target).admitted);
     assert!(
         cold::begin(&target.0, ID)
             .unwrap_err()
@@ -125,6 +127,7 @@ fn only_a_guest_on_trial_gets_its_disk_and_may_boot() {
             "copy"
         );
     }
+    assert!(!status(&target).admitted);
     assert!(bootable(&target) && prepare_cold(&target).is_err());
     assert!(
         source
@@ -324,11 +327,20 @@ fn a_move_never_touches_the_image_or_a_neighbour_that_was_made_from_it() {
     finish(&source.0, &source.0.store, ID, &devices).unwrap();
     assert!(absent(&disk_path(&source.0, ID)).unwrap());
     assert!(before == facts());
+    let left = status(&source);
+    assert_eq!((left.mark, left.arrival, left.bytes), (None, None, None));
+    // A crash after the disk was deleted leaves the mark, and the next finish clears it.
+    let retired = SourceMark::Retired(tuple);
+    source.mark().cas(None, Some(retired)).unwrap();
+    finish(&source.0, &source.0.store, ID, &devices).unwrap();
+    assert_eq!(status(&source).mark, None);
 
     // It may come back, and an attempt that is dropped or given back leaves them alone as well.
     prepare_cold(&source).unwrap();
     fs::write(cold::stage_path(&source.0, ID), "part").unwrap();
+    assert!(status(&source).admitted);
     cold::discard(&source.0, ID).unwrap();
+    assert!(!status(&source).admitted);
     assert!(absent(&cold::stage_path(&source.0, ID)).unwrap());
     assert!(before == facts());
 }
