@@ -12,7 +12,8 @@
 use super::*;
 use crate::service::ServiceConfig;
 use crate::workspace;
-use arca_fc_migrate::{cold::Round, handover::Settled, transport::MigrateFrame};
+use arca_fc_migrate::cold::{Arrival, GuestState, Mark, Round, Status};
+use arca_fc_migrate::{handover::Settled, transport::MigrateFrame};
 use arca_kernel::desired::Entry;
 use arca_microvm::stop::StopOutcome;
 use serde::Serialize;
@@ -60,20 +61,6 @@ pub(crate) enum Keep {
     Target,
 }
 
-/// The helper's `cold-status`: what this host's records and disks say about a machine.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Disk {
-    pub guest: String,
-    /// The fence of a machine that is leaving this host, or left it.
-    pub mark: Option<String>,
-    /// The fence of a machine that is arriving here.
-    pub arrival: Option<String>,
-    pub bytes: Option<u64>,
-    pub used_bytes: Option<u64>,
-    pub free_bytes: u64,
-}
-
 /// What the move does to this host's machines. The tests put a model of two hosts in its place.
 pub(crate) trait Host: Send + Sync {
     fn now(&self) -> u64;
@@ -81,7 +68,7 @@ pub(crate) trait Host: Send + Sync {
     fn free_memory(&self) -> Result<u64, String>;
     /// Run a helper command that only succeeds or fails.
     fn run(&self, command: WorkspaceCommand) -> Result<(), String>;
-    fn disk(&self, id: &str) -> Result<Disk, String>;
+    fn disk(&self, id: &str) -> Result<Status, String>;
     fn answers(&self, id: &str, address: &str) -> Result<Answers, String>;
     /// Take the machine's lock without waiting.
     fn lock(&self, record: &ServiceConfig) -> Result<File, String>;
@@ -178,7 +165,7 @@ impl Host for Node {
         self.helper(command).map(|_| ())
     }
 
-    fn disk(&self, id: &str) -> Result<Disk, String> {
+    fn disk(&self, id: &str) -> Result<Status, String> {
         self.read(WorkspaceCommand::ColdStatus(id.into()))
     }
 

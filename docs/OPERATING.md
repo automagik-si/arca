@@ -10588,6 +10588,12 @@ local file. The guest keeps its memory, its processes, its address and its open
 files. It pauses twice: once for the first memory copy and once for the switch.
 Both hosts need this release's `arca` and `arca-fc-helper`, and a paired Link.
 
+This is an experiment and off by default. `kernel.workspaceMicrovm.liveMove: true`
+on both hosts turns on `prepare` and `send`. It also changes how guests boot
+(memory tracking and the clock source), so a guest can move only if it started
+after that. To move an imported virtual machine, use `instance_move`, which does
+not need this setting.
+
 1. On the target, approve this one arrival, with the network the guest has:
    `arca fc-migrate prepare <source-peer> <workspace-id> --network <json>`.
    Add `--rootfs <image>` for a workspace that runs on a shared root image.

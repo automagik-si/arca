@@ -12,8 +12,8 @@ use crate::{
     hot_snapshot::{next_data, zero},
     transport::{Chunk, MAX_CHUNK_BYTES, MigrateFrame, MigrationStream, TransportError},
     v2_core::{
-        AttemptTuple, Clock, Digest32, KeyId, MigrationId, ProofAuthority, SourceStore,
-        TargetLedger, VmControl, VmError, VmState, WorkspaceId,
+        AttemptTuple, Clock, Digest32, KeyId, LedgerEntry, MigrationId, ProofAuthority, SourceMark,
+        SourceStore, TargetLedger, VmControl, VmError, VmState, WorkspaceId,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,93 @@ type Hash = [u8; 32];
 
 static ZERO_BLOCK: LazyLock<Hash> =
     LazyLock::new(|| Sha256::digest(vec![0; MAX_CHUNK_BYTES]).into());
+
+/// What one host's records and disks say about a machine. The root helper answers `cold-status` with it, and that
+/// host's Arca decides by it, so both use this one type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub guest: GuestState,
+    /// The fence of a machine that is leaving this host, or left it.
+    pub mark: Option<Mark>,
+    /// The fence of a machine that is arriving here. It is gone as soon as the trial has an outcome.
+    pub arrival: Option<Arrival>,
+    pub bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub staged_bytes: Option<u64>,
+    pub free_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestState {
+    Running,
+    Paused,
+    Stopped,
+    /// Nothing proves that it runs or that it is dead.
+    Unknown,
+}
+
+impl From<Result<VmState, VmError>> for GuestState {
+    fn from(state: Result<VmState, VmError>) -> Self {
+        match state {
+            Ok(VmState::Running) => Self::Running,
+            Ok(VmState::Paused) => Self::Paused,
+            Ok(VmState::Stopped) => Self::Stopped,
+            Err(_) => Self::Unknown,
+        }
+    }
+}
+
+/// The name of a [`SourceMark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mark {
+    Activated,
+    RollbackVerified,
+    Quarantined,
+    Retired,
+}
+
+impl From<&SourceMark> for Mark {
+    fn from(mark: &SourceMark) -> Self {
+        match mark {
+            SourceMark::Activated(_) => Self::Activated,
+            SourceMark::RollbackVerified(_) => Self::RollbackVerified,
+            SourceMark::Quarantined { .. } => Self::Quarantined,
+            SourceMark::Retired(_) => Self::Retired,
+        }
+    }
+}
+
+/// The name of a [`LedgerEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Arrival {
+    Admitted,
+    Committed,
+    Resumed,
+    Aborted,
+    RollbackAcknowledged,
+    Uncertain,
+    Trying,
+    Held,
+}
+
+impl From<&LedgerEntry> for Arrival {
+    fn from(entry: &LedgerEntry) -> Self {
+        match entry {
+            LedgerEntry::Admitted(_) => Self::Admitted,
+            LedgerEntry::Committed(_) => Self::Committed,
+            LedgerEntry::Resumed(_) => Self::Resumed,
+            LedgerEntry::Aborted(_) => Self::Aborted,
+            LedgerEntry::RollbackAcknowledged(_) => Self::RollbackAcknowledged,
+            LedgerEntry::Uncertain(_) => Self::Uncertain,
+            LedgerEntry::Trying(_) => Self::Trying,
+            LedgerEntry::Held(_) => Self::Held,
+        }
+    }
+}
 
 /// What the target compares with its own admission before it takes a block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 //! A cold move on this helper's durable records and files.
 use super::super::super::cold;
 use super::*;
+use arca_fc_migrate::cold::{Arrival, GuestState, Mark, Status};
 
 const PLAN: &str = "0505050505050505050505050505050505050505050505050505050505050505";
 
@@ -12,7 +13,8 @@ fn prepare_cold(fixture: &Fixture) -> Result<String, String> {
     cold::prepare(&fixture.0, &fixture.0.store, ID, &peer(), PLAN, 4)
 }
 
-fn status(fixture: &Fixture) -> serde_json::Value {
+/// The answer as the machine's Arca reads it. Its own tests run on a model that takes the same steps as these tests.
+fn status(fixture: &Fixture) -> Status {
     let text = cold::status(&fixture.0, &fixture.0.store, ID).unwrap();
     serde_json::from_str(&text).unwrap()
 }
@@ -88,6 +90,20 @@ fn cold_commands_round_trip() {
 }
 
 #[test]
+fn a_move_waits_for_the_short_step_of_a_machine_that_shares_its_lock() {
+    let fixture = Fixture::new();
+    assert_eq!(ID[4..6], NEIGHBOUR[4..6]);
+    let other = DiskOwnership::lock(&fixture.0, NEIGHBOUR).unwrap();
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| status(&fixture));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!asked.is_finished());
+        drop(other);
+        assert_eq!(asked.join().unwrap().arrival, None);
+    });
+}
+
+#[test]
 fn only_a_guest_on_trial_gets_its_disk_and_may_boot() {
     let (source, target) = (Fixture::new(), Fixture::new());
     prepare_cold(&target).unwrap();
@@ -97,7 +113,9 @@ fn only_a_guest_on_trial_gets_its_disk_and_may_boot() {
             .contains("no machine is on trial")
     );
     let tuple = trying(&source, &target);
-    assert_eq!(status(&source)["mark"], "activated");
+    assert_eq!(status(&source).mark, Some(Mark::Activated));
+    assert_eq!(status(&target).arrival, Some(Arrival::Trying));
+    assert!(status(&target).bytes.is_none() && status(&target).staged_bytes.is_some());
     assert!(!bootable(&source));
     // A crash may come between any two steps, so the step can run again.
     for _ in 0..2 {
@@ -123,9 +141,13 @@ fn only_a_guest_on_trial_gets_its_disk_and_may_boot() {
         ledger.get(&tuple.migration_id),
         Ok(Some(LedgerEntry::Resumed(tuple)))
     );
+    // The fence is gone with the outcome, also while the source does not know it yet.
+    assert_eq!(status(&target).arrival, None);
+    assert_eq!(status(&source).mark, Some(Mark::Activated));
     assert!(source.settle(&target).unwrap().moved);
-    assert_eq!(status(&source)["mark"], "retired");
-    assert_eq!(status(&target)["arrival"], serde_json::Value::Null);
+    assert_eq!(status(&source).mark, Some(Mark::Retired));
+    assert_eq!(status(&source).guest, GuestState::Stopped);
+    assert_eq!(status(&target).arrival, None);
     assert!(bootable(&target) && !bootable(&source));
 }
 
@@ -142,11 +164,13 @@ fn a_guest_that_never_served_leaves_the_target_and_may_start_on_the_source() {
     server.join().unwrap();
     dead(&target);
     end(&target, "never-served").unwrap();
-    assert!(absent(&disk_path(&target.0, ID)).unwrap());
+    let there = status(&target);
+    assert_eq!((there.arrival, there.bytes), (None, None));
     assert!(!bootable(&source));
     let settled = source.settle(&target).unwrap();
     assert!(!settled.moved && settled.source_state == SourceState::Stopped);
     assert!(bootable(&source) && disk_path(&source.0, ID).is_file());
+    assert_eq!(status(&source).mark, None);
 }
 
 #[test]
@@ -158,7 +182,7 @@ fn a_guest_that_may_have_worked_starts_nowhere_until_the_owner_chose() {
         jail(&target);
         dead(&target);
         end(&target, "undecided").unwrap();
-        assert_eq!(status(&target)["arrival"], "held");
+        assert_eq!(status(&target).arrival, Some(Arrival::Held));
         for word in ["runs", "never-served", "undecided"] {
             assert!(end(&target, word).is_err());
         }
@@ -177,6 +201,8 @@ fn a_guest_that_may_have_worked_starts_nowhere_until_the_owner_chose() {
         assert!(disk_path(&source.0, ID).is_file() && disk_path(&target.0, ID).is_file());
 
         end(&target, keep).unwrap();
+        let again = (keep == "keep-target").then_some(Arrival::Trying);
+        assert_eq!(status(&target).arrival, again);
         // Without the fence there is no disk here either.
         assert_eq!(
             bootable(&target) && disk_path(&target.0, ID).is_file(),
@@ -223,7 +249,13 @@ fn a_machine_may_come_back_to_the_host_that_gave_it_away() {
     let (keys, _) = home.records();
     fs::write(cold::stage_path(&home.0, ID), "part").unwrap();
     admit(&mut ledger, &keys, &SystemClock, tuple).unwrap();
+    let here = status(&home);
+    assert_eq!(
+        (here.mark, here.arrival),
+        (Some(Mark::Retired), Some(Arrival::Admitted))
+    );
     prepare_cold(&home).unwrap();
+    assert_eq!(status(&home).arrival, None);
     assert_eq!(fs::read_to_string(disk_path(&home.0, ID)).unwrap(), "old");
 
     let tuple = AttemptTuple {
@@ -244,7 +276,7 @@ fn a_machine_may_come_back_to_the_host_that_gave_it_away() {
     fs::write(cold::stage_path(&home.0, ID), "new").unwrap();
     cold::begin(&home.0, ID).unwrap();
     assert_eq!(fs::read_to_string(disk_path(&home.0, ID)).unwrap(), "new");
-    assert_eq!(status(&home)["mark"], serde_json::Value::Null);
+    assert_eq!(status(&home).mark, None);
     assert!(bootable(&home));
 }
 

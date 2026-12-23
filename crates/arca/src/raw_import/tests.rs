@@ -345,6 +345,7 @@ async fn fc_migrate_cli_relays_a_verified_refusal_through_paired_link() {
         let mut config = exporter_config(source.dir(), source_helper);
         config.as_object_mut().unwrap().remove("incus");
         config["kernel"]["projects"] = json!([]);
+        config["kernel"]["workspaceMicrovm"]["liveMove"] = json!(true);
         fs::write(&cfg_path, config.to_string()).unwrap();
         let outcome = tokio::task::spawn_blocking(move || {
             crate::run(&[
@@ -392,6 +393,16 @@ fn fc_migrate_finish_and_status_are_local_and_the_attested_resume_is_gone() {
         &["resolve", ID, "--resume-source"],
     ] {
         assert!(matches!(run(words), Err(Failure::Usage(_))), "{words:?}");
+    }
+    // Without its setting the live move is not offered, and the helper is not asked.
+    for words in [
+        &["send", PEER, ID][..],
+        &["prepare", PEER, ID, "--network", "{}"],
+    ] {
+        assert!(
+            matches!(run(words), Err(Failure::Refused(why)) if why.contains("liveMove")),
+            "{words:?}"
+        );
     }
     // A move is settled with one paired host, never on a person's word.
     assert!(matches!(
@@ -444,6 +455,7 @@ async fn fc_migrate_settles_what_needs_no_answer_while_the_other_host_is_down() 
         let mut config = exporter_config(source.dir(), helper);
         config.as_object_mut().unwrap().remove("incus");
         config["kernel"]["projects"] = json!([]);
+        config["kernel"]["workspaceMicrovm"]["liveMove"] = json!(true);
         let path = scratch.0.join("source.json");
         fs::write(&path, config.to_string()).unwrap();
         let run = |verb: &str| {

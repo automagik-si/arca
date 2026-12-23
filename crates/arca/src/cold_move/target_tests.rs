@@ -89,9 +89,9 @@ impl Bench {
         self.ask("stopping", json!({"answers": saw, "running": running}))
             .unwrap();
         self.world
-            .change(0, &self.ids[0], |copy| copy.mark = Some("Activated"));
+            .change(0, &self.ids[0], |copy| copy.mark = Some(Mark::Activated));
         self.world.change(1, &self.ids[0], |copy| {
-            (copy.staged, copy.arrival) = (true, Some("Trying"));
+            (copy.staged, copy.arrival) = (true, Some(Arrival::Trying));
         });
     }
 
@@ -187,7 +187,7 @@ fn a_guest_that_answers_as_before_runs_here() {
         here.up_since
             .is_some_and(|since| bench.world.now() - since >= 60_000)
     );
-    assert_eq!((here.arrival, here.boots), (Some("Resumed"), 1));
+    assert_eq!((here.outcome, here.boots), (Some(true), 1));
     // It is here now, and no request takes it away.
     assert!(
         bench
@@ -291,6 +291,22 @@ fn a_guest_goes_back_only_if_nobody_can_have_reached_it() {
         assert!(bench.world.copy(0, &bench.ids[0]).disk);
         assert!(bench.ask("drop", json!({})).is_err());
     }
+}
+
+#[test]
+fn a_step_that_failed_before_the_start_is_no_trial() {
+    let bench = Bench::new(1);
+    let never_starts = Guest {
+        starts: false,
+        ..GOOD
+    };
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(never_starts));
+    bench.arrive(GOOD.answers, true);
+    bench.world.state().fail = Some(("begin", 2));
+    assert_eq!(bench.trial().0, "given-back");
+    assert_eq!(bench.world.calls(1, "begin"), 3);
 }
 
 #[test]
@@ -461,7 +477,7 @@ fn a_machine_that_comes_home_takes_its_old_record_and_leaves_it_if_it_goes_back(
         &[&entry, &old.entry_id()]
     ));
     bench.world.change(1, &bench.ids[0], |copy| {
-        (copy.disk, copy.mark) = (true, Some("Retired"));
+        (copy.disk, copy.mark) = (true, Some(Mark::Retired));
     });
     // Plan it again, now that the target has the old record.
     let ask = json!({"op": "fit", "vms": bench.plan["vms"], "lower": false,

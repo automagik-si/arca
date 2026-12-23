@@ -166,6 +166,12 @@ pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
         _ => Does::Acts,
     };
     let (_, cfg) = crate::load_node_config_to(&flags, does)?;
+    let live = (cfg.kernel.workspace_microvm.as_ref()).is_some_and(|spaces| spaces.live_move);
+    if ["prepare", "send"].contains(&action) && !live {
+        return Err(Failure::Refused(
+            "moving a running guest is an experiment that is off on this host: kernel.workspaceMicrovm.liveMove turns it on, and guests started after that can move. instance_move moves an imported virtual machine without it".into(),
+        ));
+    }
     let helper = helper(&cfg)?;
     if action == "status" {
         // Without the lifecycle lock, so that it also answers during a move.
