@@ -512,9 +512,8 @@ async fn static_burst_model_still_wakes_while_a_registered_slot_serves() {
         sweep(&f).await;
     }
     assert_eq!(listed(&f, &url).await, ["floor"]);
-    // The floor declares another model, so it must not answer for this one.
-    let refused = chat(&url, "large").await;
-    assert_eq!(refused, (StatusCode::SERVICE_UNAVAILABLE, String::new()));
+    // Nothing is starting, and the floor does not declare this model.
+    assert_eq!(chat(&url, "large").await, refused);
     assert_eq!(telemetry(&f, "rental")["evicted"], true);
     assert_eq!(
         events(&f.status(), "slot_canary_evicted")[0]["slot_id"],

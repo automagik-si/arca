@@ -494,7 +494,7 @@ impl Fabric {
     async fn delete(&self, idx: usize, id: &str) -> bool {
         let (slot, provider) = (self.slot(idx), &self.providers[idx]);
         match provider.prepare_stop(slot, id).await {
-            Ok(request) => provider.submit_stop(slot, request).await,
+            Ok(request) => provider.submit_stop(request).await,
             Err(_) => false,
         }
     }

@@ -166,6 +166,8 @@ const USAGE: &str = concat!("usage: arca <command>
   link remove [--] <name> [--config <file>]
   gpu-fabric check --config <file> [--mode mock]
   gpu-fabric serve --config <file> [--mode mock]
+  gpu-fabric watchdog --config <file> [--once]
+  gpu-fabric watchdog-check --config <file>
   fabric check [--config <file>] [--json] [--render]
   fabric status [--config <file>] [--json]
   witness serve [--state-dir <dir>] [--name <name>] [--port <udp>] [--local-only] [--config <file>]

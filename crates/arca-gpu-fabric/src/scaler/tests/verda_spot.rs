@@ -4,6 +4,10 @@ use arca_provider::compute_profile::ComputeProfileId;
 use axum::{Extension, extract::State as Shared, http::HeaderMap, response::IntoResponse};
 use std::collections::BTreeMap;
 
+mod floor_fallback;
+mod restarts;
+mod watchdog;
+
 const FIRST: &str = "00000000-0000-4000-8000-000000000001";
 /// A machine that the slot never created.
 const FOREIGN: &str = "00000000-0000-4000-8000-000000000008";
