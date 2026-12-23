@@ -9560,7 +9560,9 @@ finish before closing them. The app then has 10 seconds of its own to stop:
 the guest sends SIGTERM to its entrypoint alone, and SIGKILL to what is left
 after that. It stops at once a start that Arca is making by itself. When Arca
 ends, it stops every app in the same way, one that is still starting too, but
-closes the streams at once: allow 25 seconds in the unit's `TimeoutStopSec`.
+closes the streams at once: allow 25 seconds in the unit's `TimeoutStopSec`,
+and 90 on a node that also has workspaces or imported VMs (see "When the host
+stops or restarts").
 An Arca that crashes or is killed leaves its guests, and its next start ends
 them at once.
 
