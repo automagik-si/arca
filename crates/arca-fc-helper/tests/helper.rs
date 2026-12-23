@@ -1048,7 +1048,11 @@ fn an_imported_vm_boots_its_own_disk_with_a_shipped_kernel() {
     // With a proper one only the next step fails: a test's user cannot give the disk to the jail's.
     fs::set_permissions(&kernel, fs::Permissions::from_mode(0o444)).unwrap();
     let next = why(lab.helper_with(&boot, b""));
-    assert!(next.contains("Operation not permitted"), "{next}");
+    // The second answer is that of a user namespace without the jail's user, such as a sandbox.
+    assert!(
+        next.contains("Operation not permitted") || next.contains("Invalid argument"),
+        "{next}"
+    );
     assert!(!next.contains("vmlinux"), "{next}");
 }
 
@@ -1120,13 +1124,16 @@ fn a_link_in_the_image_folder_counts_as_the_file_it_leads_to() {
         }
     }
     // Anyone may add a link to /tmp, though only its owner may replace it.
-    let shared = PathBuf::from(format!("/tmp/afh-link-{}", std::process::id()));
-    let _ = fs::remove_file(&shared);
-    symlink(kept.join("vmlinux"), &shared).unwrap();
-    let answer = to(&shared);
-    fs::remove_file(&shared).unwrap();
-    let why = String::from_utf8_lossy(&answer.stderr);
-    assert!(says_to_move(&why, Path::new("/tmp")), "{why}");
+    // A sandbox's own /tmp may be private.
+    if fs::metadata("/tmp").unwrap().mode() & 0o1002 == 0o1002 {
+        let shared = PathBuf::from(format!("/tmp/afh-link-{}", std::process::id()));
+        let _ = fs::remove_file(&shared);
+        symlink(kept.join("vmlinux"), &shared).unwrap();
+        let answer = to(&shared);
+        fs::remove_file(&shared).unwrap();
+        let why = String::from_utf8_lossy(&answer.stderr);
+        assert!(says_to_move(&why, Path::new("/tmp")), "{why}");
+    }
     to(Path::new("vmlinux"));
     assert!(!key("vmlinux").status.success(), "a link to itself ends");
 }
@@ -1567,14 +1574,26 @@ fn the_jails_folder_itself_is_never_a_shared_sticky_one_nor_open_below() {
     let lab = Lab::user();
     let mut settings: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&lab.settings).expect("settings")).expect("json");
-    settings["jails"] = serde_json::json!("/tmp");
+    // As /tmp is; a sandbox's own /tmp may be private.
+    let shared = lab.dir.join("shared");
+    fs::create_dir(&shared).expect("the shared folder");
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).expect("mode");
+    settings["jails"] = serde_json::json!(shared);
     fs::write(&lab.settings, settings.to_string()).expect("settings");
     let output = lab.helper(&["list", "acme"]);
     assert_eq!(
         output.status.code(),
         Some(2),
-        "a sticky /tmp is no jails folder"
+        "a sticky folder is no jails folder"
     );
+    // The real one is root's, which is enough on the way to a folder, but not for the folder itself.
+    let tmp = fs::metadata("/tmp").expect("/tmp");
+    if tmp.uid() == 0 && tmp.mode() & 0o1002 == 0o1002 {
+        settings["jails"] = serde_json::json!("/tmp");
+        fs::write(&lab.settings, settings.to_string()).expect("settings");
+        let output = lab.helper(&["list", "acme"]);
+        assert_eq!(output.status.code(), Some(2), "/tmp is no jails folder");
+    }
     settings["jails"] = serde_json::json!(lab.dir.join("jails"));
     fs::write(&lab.settings, settings.to_string()).expect("settings");
     assert!(lab.helper(&["list", "acme"]).status.success());

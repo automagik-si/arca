@@ -1,5 +1,6 @@
 //! What the Lander promises, on real repositories with the real git and the real sandbox.
 
+use arca_git::config::Policy;
 use arca_git::git::Git;
 use arca_git::land::{LEDGER, Lander, Update};
 use arca_git::wire::{ConflictKind, Metadata, Outcome, SCHEMA, parse_request};
@@ -376,6 +377,15 @@ fn a_change_cannot_loosen_its_own_gate_and_protected_paths_need_a_person() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].receipt.approvals.len(), 1);
     assert_ne!(w.tip(), start);
+    // A link in the place of a protected folder brings what it leads to.
+    w.fresh();
+    std::os::unix::fs::symlink("elsewhere", w.agent().dir.join("rules")).unwrap();
+    w.commit(&[("elsewhere/x", loose)], "Lead somewhere else");
+    let Ok(Outcome::PendingApproval { approval_id }) = w.land("link") else {
+        panic!("a link landed without a person")
+    };
+    let (request, _) = w.lander.request("app", &approval_id).unwrap();
+    assert_eq!(request.protected, ["rules"]);
     // Names that only look alike are not protected.
     w.fresh();
     w.commit(&[("rules.txt", "x"), ("one.txt", "x")], "Look alike");
@@ -488,6 +498,14 @@ fn a_check_is_shut_in() {
         ("run", "! ls /run/user".to_owned()),
         ("usr", "! touch /usr/x".to_owned()),
         (
+            "private tmp",
+            "test \"$(stat -c %a /tmp)\" = 700".to_owned(),
+        ),
+        (
+            "cgroups",
+            "! ls -A /sys/fs/cgroup | grep -vx cgroup.controllers".to_owned(),
+        ),
+        (
             "gitdir",
             "! touch .git/x && ! git config core.fsmonitor evil".to_owned(),
         ),
@@ -536,6 +554,76 @@ fn a_check_is_shut_in() {
         );
     }
     landed(outcome);
+}
+
+#[test]
+fn the_checks_see_the_repositorys_tags_and_not_the_changes() {
+    let run = "test \"$(git tag)\" = v1 && test \"$(git show v1:a)\" = one";
+    let policy = serde_json::json!({ "checks": [{ "name": "tags", "run": run }] }).to_string();
+    let Some(w) = world("tags", &policy) else {
+        return;
+    };
+    let agent = w.agent();
+    agent.run(&["tag", "v1"]).unwrap();
+    let url = agent.dir.to_str().unwrap();
+    w.lander.init("copy", url, "dev").unwrap();
+    let copy = Git::new(w.lander.repo_dir("copy"));
+    assert_eq!(copy.line(&["tag"]).unwrap(), "v1", "an import has the tags");
+
+    w.main()
+        .run(&["fetch", "--quiet", url, "refs/tags/v1:refs/tags/v1"])
+        .unwrap();
+    w.commit(&[("a", "two\n")], "Change a");
+    agent.run(&["tag", "v2"]).unwrap();
+    landed(w.land("c1"));
+}
+
+#[test]
+fn a_pass_does_not_count_once_the_tags_changed() {
+    let policy = serde_json::json!({
+        "checks": [{ "name": "tags", "run": "test -z \"$(git tag)\"" }],
+        "protected": ["one"],
+    });
+    let Some(w) = world("tags-later", &policy.to_string()) else {
+        return;
+    };
+    w.commit(&[("one", "x\n")], "Change what a person must see");
+    let Ok(Outcome::PendingApproval { approval_id }) = w.land("c1") else {
+        panic!("landed without a person")
+    };
+    w.main().run(&["tag", "v1", "dev"]).unwrap();
+    w.lander.approve("app", &approval_id).unwrap();
+    assert_eq!(failed(w.land("c1")), [("tags".to_owned(), false)]);
+}
+
+/// Each of these decides what the checks of Arca itself run or how, and nothing else.
+#[test]
+fn a_person_sees_a_change_to_what_decides_arcas_own_checks() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let policy = Policy::parse(&fs::read(root.join(Policy::PATH)).unwrap()).unwrap();
+    for path in [
+        ".arca/land.json",
+        ".cargo",
+        ".cargo/config.toml",
+        ".cargo/config",
+        ".config/nextest.toml",
+        ".rustfmt.toml",
+        "rustfmt.toml",
+        ".clippy.toml",
+        "clippy.toml",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "scripts/ci-setup.sh",
+        "scripts/land-tools.sh",
+        "scripts/brand-sync.mjs",
+        "packages/arca-ui/scripts/build.mjs",
+    ] {
+        assert!(policy.is_protected(path), "{path}");
+    }
+    // `npm test` and `npm run` do what the change's own package.json says.
+    for check in &policy.checks {
+        assert!(!check.run.contains("npm "), "{}", check.name);
+    }
 }
 
 #[test]
