@@ -192,13 +192,14 @@ impl Gate<'_> {
             ]);
         }
         cmd.args(["--proc", "/proc", "--dev", "/dev"]);
-        for path in &self.config.expose {
-            cmd.arg("--ro-bind").arg(path).arg(path);
-        }
         cmd.arg("--bind").arg(&tree).arg("/src");
         cmd.arg("--ro-bind").arg(tree.join(".git")).arg("/src/.git");
         cmd.arg("--bind").arg(self.work.join("cache")).arg("/cache");
         cmd.arg("--bind").arg(self.work.join("tmp")).arg("/tmp");
+        // After the box's own `/tmp`, which would hide an exposed folder under it.
+        for path in &self.config.expose {
+            cmd.arg("--ro-bind").arg(path).arg(path);
+        }
         for (key, value) in [
             ("PATH", self.config.path.as_str()),
             ("HOME", "/cache"),

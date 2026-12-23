@@ -166,6 +166,14 @@ const USAGE: &str = concat!("usage: arca <command>
   witness pair [--state-dir <dir>] [--minutes <n>] [--config <file>]
   witness status [--state-dir <dir>] [--config <file>]
   witness verify --lease-file <path> --witness-id <id>
+  git init <repo> --from <path or URL> [--branch <name>] [--follow] [--root <dir>]
+  git token <repo> --out <file> [--root <dir>]
+  git serve [--listen <loopback address>] [--root <dir>]
+  git update <repo> [--root <dir>]
+  git waiting <repo> [--root <dir>]
+  git approve <repo> <id> [--root <dir>]
+  git refuse <repo> <id> [--root <dir>]
+  git verify <repo> [--json] [--root <dir>]
   probe consumer add --name <n> --image <fingerprint> [--config <file>]
   probe consumer remove --name <n> [--config <file>]
   serve [--config <file>]
@@ -662,6 +670,7 @@ const COMMANDS: &[&str] = &[
     "gpu-fabric",
     "fabric",
     "witness",
+    "git",
     "probe",
     "serve",
     "init",
@@ -694,7 +703,8 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
     // for it: the process becomes that program before it does anything else.
     let long_running = matches!(command, "serve" | "shim")
         || (matches!(command, "link" | "witness")
-            && rest.first().is_some_and(|action| action == "serve"));
+            && rest.first().is_some_and(|action| action == "serve"))
+        || (command == "git" && arca_git::cli::serves(rest));
     if long_running {
         self_update::hand_over();
     }
@@ -729,6 +739,12 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
         "gpu-fabric" => cmd_gpu_fabric::command(rest),
         "fabric" => cmd_fabric::fabric(rest),
         "witness" => cmd_witness::witness(rest),
+        "git" => arca_git::cli::run("arca git", rest.to_vec())
+            .map(|()| None)
+            .map_err(|e| match e.downcast::<arca_git::cli::Usage>() {
+                Ok(usage) => Failure::Usage(usage.to_string()),
+                Err(e) => Failure::Runtime(e.to_string()),
+            }),
         "probe" => cmd_probe::probe(rest),
         "adopt" => cmd_adopt::adopt(rest),
         "service" => service_import::command(rest),

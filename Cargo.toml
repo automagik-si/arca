@@ -20,6 +20,7 @@ arca-approval = { path = "crates/arca-approval" }
 arca-cx = { path = "crates/arca-cx" }
 arca-fc-agent = { path = "crates/arca-fc-agent" }
 arca-fc-helper = { path = "crates/arca-fc-helper" }
+arca-git = { path = "crates/arca-git" }
 arca-gpu-fabric = { path = "crates/arca-gpu-fabric" }
 arca-hostnet = { path = "crates/arca-hostnet" }
 arca-import = { path = "crates/arca-import" }
