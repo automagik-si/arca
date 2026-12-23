@@ -29,12 +29,27 @@ pub enum StopOutcome {
     Killed,
 }
 
+/// Ctrl+Alt+Del on the guest's keyboard. A lost answer can still mean that Firecracker received the request.
+fn press_keys(root: &Path) {
+    let _ = api::call_waiting(
+        &root.join(API_SOCKET),
+        "PUT",
+        "/actions",
+        Some(&json!({"action_type": "SendCtrlAltDel"})),
+        FIRECRACKER_ACTION_TIMEOUT,
+    );
+}
+
 impl Workspace<'_> {
     pub fn stop_imported(&self) -> Result<StopOutcome, LaunchError> {
         let live = self.inspect()?;
         let outcome = if live.running {
             self.stop_through_firecracker(&live.root, || {
-                for _ in 0..IMPORTED_WAITS {
+                for round in 0..IMPORTED_WAITS {
+                    if round > 0 {
+                        // A guest that was still booting has missed them.
+                        press_keys(&live.root);
+                    }
                     let wait = WorkspaceCommand::WaitImported(self.id.into());
                     let answer = self.helper.run(&Command::Workspace(wait))?;
                     if answer
@@ -97,14 +112,7 @@ impl Workspace<'_> {
         root: &Path,
         wait: impl Fn() -> Result<bool, LaunchError>,
     ) -> Result<StopOutcome, LaunchError> {
-        // A lost API response can still mean Firecracker received the request.
-        let _ = api::call_waiting(
-            &root.join(API_SOCKET),
-            "PUT",
-            "/actions",
-            Some(&json!({"action_type": "SendCtrlAltDel"})),
-            FIRECRACKER_ACTION_TIMEOUT,
-        );
+        press_keys(root);
         if wait()? {
             return Ok(StopOutcome::Firecracker);
         }
@@ -268,38 +276,41 @@ mod tests {
                 });
             }
             let helper = &helper;
-            scope.spawn(move || {
-                let Some(mut stream) = accept(api) else {
-                    return;
-                };
-                let mut line = String::new();
-                if stream.read_line(&mut line).unwrap() == 0 {
-                    return;
-                }
-                assert_eq!(line, "PUT /actions HTTP/1.1\r\n");
-                let mut length = 0;
-                loop {
-                    line.clear();
-                    stream.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
+            let presses = expected_calls.iter().filter(|call| **call == "graceful");
+            for api in presses.map(|_| api.try_clone().unwrap()) {
+                scope.spawn(move || {
+                    let Some(mut stream) = accept(api) else {
+                        return;
+                    };
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).unwrap() == 0 {
+                        return;
                     }
-                    if let Some(value) = line.strip_prefix("Content-Length: ") {
-                        length = value.trim().parse().unwrap();
+                    assert_eq!(line, "PUT /actions HTTP/1.1\r\n");
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        stream.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(value) = line.strip_prefix("Content-Length: ") {
+                            length = value.trim().parse().unwrap();
+                        }
                     }
-                }
-                let mut body = vec![0; length];
-                stream.read_exact(&mut body).unwrap();
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&body).unwrap(),
-                    json!({"action_type": "SendCtrlAltDel"})
-                );
-                helper.state.lock().unwrap().1.push("graceful");
-                stream
-                    .get_mut()
-                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                    .unwrap();
-            });
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({"action_type": "SendCtrlAltDel"})
+                    );
+                    helper.state.lock().unwrap().1.push("graceful");
+                    stream
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                });
+            }
             let started = Instant::now();
             let result = if matches!(guest_reply, GuestReply::Trickles) {
                 workspace.stop_with_guest_timeout(TRICKLE_DEADLINE)
@@ -392,13 +403,15 @@ mod tests {
             GuestReply::NoAgent,
             WaitResult::ExitsAtTheSecondWait,
             Ok(StopOutcome::Firecracker),
-            &["graceful", "wait", "wait", "clean"],
+            &["graceful", "wait", "graceful", "wait", "clean"],
         );
         assert_fallback(
             GuestReply::NoAgent,
             WaitResult::ExitsAfterKill,
             Ok(StopOutcome::Killed),
-            &["graceful", "wait", "wait", "kill", "wait", "clean"],
+            &[
+                "graceful", "wait", "graceful", "wait", "kill", "wait", "clean",
+            ],
         );
     }
 
