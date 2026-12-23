@@ -2,15 +2,14 @@ mod accounting;
 mod breaker;
 mod canary;
 mod registry;
+mod verda;
 
 use crate::{
     Config, Result,
-    budget::{Budget, Charge, Machine, Meter, PendingCreate, Time},
+    budget::{Budget, Charge, Created, Meter, Time},
     config::{Kind, Slot, micros as usd_to_micros},
     journal::{Journal, Recent},
-    provider::{
-        InspectError, InspectOutcome, Inspection, NOT_SPOT, Provider, ProviderStatus, StartOutcome,
-    },
+    provider::{InspectOutcome, Inspection, NOT_SPOT, Provider, ProviderStatus, StartOutcome},
 };
 use arca_provider::compute_profile::{BackendTier, ComputeProfile, evaluate_placement};
 use reqwest::{Client, StatusCode};
@@ -55,7 +54,8 @@ impl Stop {
     }
     /// Whether the slot cannot be woken again after this stop.
     fn retires(self, provider: Kind) -> bool {
-        self == Self::Unschedulable || (self.destroy() && provider == Kind::Vast)
+        (self == Self::Unschedulable && provider != Kind::Verda)
+            || (self.destroy() && provider == Kind::Vast)
     }
 }
 
@@ -64,14 +64,7 @@ enum Phase {
     Stopped,
     Unready,
     Waking,
-    RecoveringSleep {
-        asleep_observed: bool,
-    },
-    CreatePending {
-        // The generation in the submitted create marker. Demand for another rental
-        // may advance the shared counter before this create becomes visible.
-        generation: u64,
-    },
+    RecoveringSleep { asleep_observed: bool },
     Ready,
     Draining(Instant),
     Terminating(Stop, Instant),
@@ -85,7 +78,7 @@ impl Phase {
         match self {
             Self::Stopped => "stopped",
             Self::Unready => "unready",
-            Self::Waking | Self::RecoveringSleep { .. } | Self::CreatePending { .. } => "waking",
+            Self::Waking | Self::RecoveringSleep { .. } => "waking",
             Self::Ready => "ready",
             Self::Draining(_) | Self::Terminating(..) => "draining",
             Self::Sleeping => "draining",
@@ -113,10 +106,16 @@ struct Rental {
     // Counted in the totals but not yet itemized in a receipt.
     pending: Charge,
     canary: Canary,
-    // Consecutive reads without the machine, and when they began.
-    stopped_reads: Option<(Instant, u32)>,
-    // The generation of a create that never showed a machine. It may still end one.
-    unlisted: Option<u64>,
+    // Reads without the rental, or without the machine on record of a Verda slot.
+    absent: verda::Absence,
+    // Active Verda machines that carry the name of this slot, but are not on record as its
+    // own, and reads that found fewer of them.
+    strangers: u64,
+    fewer: verda::Absence,
+    // Whether the last read of a Verda slot found exactly its own spot machine.
+    trusted: bool,
+    // Whether that read failed.
+    unread: bool,
     // Whether the last receipt still describes the start as unconfirmed.
     recorded_unconfirmed: bool,
     reported: Option<Stop>,
@@ -126,16 +125,22 @@ struct Rental {
     rate: f64,
     receipt_id: String,
     watchdog_due: bool,
+    // The clock of the machine, for its readiness.
     boot: Instant,
+    // When the demand behind this wake arrived. It limits the promise to callers and the
+    // time in which a Verda slot may create. Nothing about the machine renews it.
+    demand: Option<Instant>,
     failed_since: Option<Instant>,
     failures: u64,
     scheduling_since: Option<Instant>,
     started: bool,
     wake_from_sleep: bool,
     stop_sent: Option<Instant>,
-    stop_target: Option<String>,
-    // Whether the provider acknowledged the deletion of every machine of this slot.
+    // Whether the provider acknowledged the deletion.
     stop_acked: bool,
+    // The same for an earlier Verda machine that came back.
+    former_sent: Option<Instant>,
+    former_acked: bool,
     active_streams: usize,
     // Legacy streams on the floor that this rental could have served.
     floor_streams: usize,
@@ -155,18 +160,7 @@ struct Rental {
 
 impl Rental {
     fn new(slot: &Slot, meter: Meter, now: Time, boot_grace: Duration) -> Result<Self> {
-        // A create on record may still show a machine. Its demand keeps its old deadline.
-        let (mut phase, mut boot) = (Phase::Unready, Instant::now());
-        if let Some(create) = &meter.create
-            && let Ok(age) = (now - create.demanded).to_std()
-            && let Some(demanded) = boot.checked_sub(age).filter(|_| age < boot_grace)
-        {
-            boot = demanded;
-            phase = Phase::CreatePending {
-                generation: create.generation,
-            };
-        }
-        Ok(Self {
+        let mut rental = Self {
             kind: slot.provider,
             slot_id: slot.instance_id.clone(),
             paid: slot.paid(),
@@ -176,24 +170,29 @@ impl Rental {
             meter,
             pending: Charge::default(),
             canary: Canary::default(),
-            stopped_reads: None,
-            unlisted: None,
+            absent: None,
+            strangers: 0,
+            fewer: None,
+            trusted: slot.provider != Kind::Verda,
+            unread: false,
             reported: None,
             blocked_at: None,
-            phase,
+            phase: Phase::Unready,
             billable: true,
             rate: slot.dph_usd,
             receipt_id: slot.instance_id.clone(),
             watchdog_due: false,
-            boot,
+            boot: Instant::now(),
+            demand: None,
             failed_since: None,
             failures: 0,
             scheduling_since: None,
             started: false,
             wake_from_sleep: false,
             stop_sent: None,
-            stop_target: None,
             stop_acked: false,
+            former_sent: None,
+            former_acked: false,
             active_streams: 0,
             floor_streams: 0,
             activity: Instant::now(),
@@ -205,7 +204,11 @@ impl Rental {
             retired: false,
             dry_reported: false,
             alert: None,
-        })
+        };
+        if rental.kind == Kind::Verda {
+            rental.restore_verda(now, boot_grace);
+        }
+        Ok(rental)
     }
     // Adopt an in-progress provider wake after restart without issuing another start.
     fn adopt_scheduling(&mut self) {
@@ -224,12 +227,12 @@ impl Rental {
         let halted = matches!(self.phase, Phase::Stopping(reason) if !reason.destroy());
         match status {
             ProviderStatus::Stopped | ProviderStatus::Exited if !halted => {
-                if !self.reads_agree(window) {
+                if !verda::absent(&mut self.absent, window) {
                     return true;
                 }
             }
             ProviderStatus::Unknown => {
-                self.stopped_reads = None;
+                self.absent = None;
                 return false;
             }
             _ => {}
@@ -237,15 +240,9 @@ impl Rental {
         self.unconfirmed(false);
         false
     }
-    // Count one more read without the machine. One such read can lag a start.
-    fn reads_agree(&mut self, window: Duration) -> bool {
-        let (since, reads) = self.stopped_reads.get_or_insert((Instant::now(), 0));
-        *reads = reads.saturating_add(1);
-        *reads >= 3 && since.elapsed() >= window
-    }
     fn unconfirmed(&mut self, start: bool) {
         self.meter.unconfirmed_start = start;
-        self.stopped_reads = None;
+        self.absent = None;
     }
     fn reset_failures(&mut self) {
         self.failed_since = None;
@@ -267,10 +264,20 @@ impl Rental {
             update(&mut self.storage, slot.storage_dph_usd, storage);
         }
     }
+    /// The estimated hourly rate of every machine that this slot charges.
+    fn hourly(&self) -> f64 {
+        self.rate * self.meter.machines.max(1) as f64
+    }
     fn record_identity(&mut self, info: &Inspection) {
         if self.receipt_id != "burst-slot" {
             self.receipt_id.clone_from(&info.receipt_id);
         }
+    }
+    fn became_ready(&mut self) {
+        self.phase = Phase::Ready;
+        self.demand = None;
+        self.wake_retry = None;
+        self.wake_failures = 0;
     }
     fn drain(&mut self) {
         self.before_drain = self.phase;
@@ -283,17 +290,20 @@ impl Rental {
         self.wake_retry =
             Some(Instant::now() + Duration::from_secs(1 << self.wake_failures.min(6)));
     }
+    fn demand_expired(&self, boot_grace: Duration) -> bool {
+        self.demand.is_none_or(|at| at.elapsed() >= boot_grace)
+    }
     // End a wake at the deadline of its demand, whether or not it can be inspected. What
     // it may have started stays metered and tracked. Only new demand wakes it again.
     fn expire_wake(&mut self, boot_grace: Duration) -> bool {
-        let creating = matches!(self.phase, Phase::CreatePending { .. });
-        if !(creating || self.phase == Phase::Waking) || self.boot.elapsed() < boot_grace {
+        let since = self.demand.unwrap_or(self.boot);
+        if self.phase != Phase::Waking || since.elapsed() < boot_grace {
             return false;
         }
         self.wake_retry = None;
         self.wake_failures = 0;
-        let tracked = self.meter.lease.is_some() || self.meter.create.is_some();
-        self.billable = self.started || creating || tracked;
+        self.demand = None;
+        self.billable = self.started || self.meter.lease.is_some();
         if self.billable {
             self.phase = Phase::Unready;
             self.watchdog_due = true;
@@ -307,9 +317,7 @@ impl Rental {
     fn ready_in(&self, boot_grace: Duration) -> Option<u64> {
         let demanded = match self.phase {
             _ if self.retired => return None,
-            Phase::Waking | Phase::CreatePending { .. } | Phase::RecoveringSleep { .. } => {
-                self.boot
-            }
+            Phase::Waking | Phase::RecoveringSleep { .. } => self.demand?,
             // The next boot starts only after this stop or sleep settles.
             Phase::Sleeping | Phase::SoftSleeping => self.wake_pending?,
             Phase::Stopping(reason) if !reason.retires(self.kind) => self.wake_pending?,
@@ -323,10 +331,14 @@ impl Rental {
         self.wake_from_sleep = self.phase == Phase::SoftSleeping;
         self.phase = Phase::Waking;
         self.boot = demanded;
+        self.demand = Some(demanded);
         self.scheduling_since = None;
         self.started = false;
-        self.wake_retry = None;
-        self.wake_failures = 0;
+        // A Verda slot keeps its delay after a create that brought up no machine.
+        if self.kind != Kind::Verda {
+            self.wake_retry = None;
+            self.wake_failures = 0;
+        }
         self.wake_pending = None;
         // Readiness verifies the new boot before any request reaches it.
         self.canary.restart();
@@ -371,7 +383,7 @@ impl State {
     }
     fn burst_available(&self, idx: usize) -> bool {
         let r = &self.rentals[idx];
-        r.phase == Phase::Ready && !r.canary.evicted() && !self.blocked(idx)
+        r.phase == Phase::Ready && r.trusted && !r.canary.evicted() && !self.blocked(idx)
     }
     fn rental_idle(&self, idx: usize) -> Duration {
         let r = &self.rentals[idx];
@@ -406,11 +418,14 @@ impl State {
             return;
         }
         let r = &mut self.rentals[idx];
+        if r.barred() {
+            return;
+        }
         let expired = |at: Instant| at.elapsed() >= boot_grace;
         let new_boot = r.wake_pending.is_none_or(expired)
             && match r.phase {
                 Phase::Stopped => true,
-                Phase::Stopping(reason) => reason != Stop::Unschedulable,
+                Phase::Stopping(reason) => !reason.retires(r.kind),
                 _ => false,
             };
         r.spills = spills || (r.spills && !new_boot);
@@ -424,20 +439,25 @@ impl State {
                 r.wake(demanded);
             }
             Phase::SoftSleeping => r.wake(demanded),
-            // More demand does not extend a wait that is still within its boot time.
+            // More demand does not extend a wait that is still within its boot time. A
+            // stop that cannot be confirmed now promises nothing new.
+            Phase::Stopping(_) if r.unread => return,
             Phase::Stopping(_) | Phase::Sleeping => {
                 if r.wake_pending.is_none_or(expired) {
                     r.wake_pending = Some(demanded);
                 }
             }
             // Demand cannot save a machine that the slot must not use.
-            Phase::Draining(_) if r.alert == Some(NOT_SPOT) => return,
+            Phase::Draining(_) if !r.trusted => return,
             Phase::Draining(_) if r.wake_from_sleep => {
                 r.phase = Phase::SoftSleeping;
                 r.wake(demanded);
             }
             Phase::Draining(_) => r.phase = r.before_drain,
-            Phase::Waking | Phase::CreatePending { .. } | Phase::RecoveringSleep { .. } => {}
+            // An adopted wake has no demand of its own yet.
+            Phase::Waking | Phase::RecoveringSleep { .. } => {
+                r.demand.get_or_insert(demanded);
+            }
             _ => return,
         }
         r.activity = Instant::now();
@@ -446,67 +466,6 @@ impl State {
     fn resume_demand(&mut self, idx: usize, spills: bool, demanded: Option<Instant>) {
         if let Some(at) = demanded.filter(|at| at.elapsed() < self.boot_grace) {
             self.demand_since(idx, spills, at);
-        }
-    }
-
-    /// Match one reading of a Verda slot to its create and machine on record. False
-    /// means that the machine is missing, but nothing proves yet that it is gone.
-    fn settle(&mut self, idx: usize, slot: &Slot, info: &Inspection, window: Duration) -> bool {
-        let r = &mut self.rentals[idx];
-        let Some(deployment) = slot.deployment.as_ref().filter(|_| r.kind == Kind::Verda) else {
-            return true;
-        };
-        if info.status != ProviderStatus::Deleted {
-            r.stopped_reads = None;
-            // Receipts must never repeat an ID that holds a secret.
-            let machine = (info.receipt_id == info.id).then(|| Machine {
-                id: info.id.clone(),
-                disk_mode: deployment.disk_mode(),
-            });
-            if r.meter.create.take().is_some() || r.meter.machine != machine {
-                r.meter.machine = machine;
-                self.event(idx, "machine_confirmed", None);
-            }
-            return true;
-        }
-        if r.meter.lease.is_some() || r.meter.create.is_some() {
-            let known = r.meter.machine.as_ref().map(|m| &m.id);
-            let proven = info.create_ended
-                || [known, r.stop_target.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|id| info.ended.contains(id));
-            let deleted = r.stop_acked && r.meter.create.is_none();
-            if !proven && !deleted {
-                if !r.reads_agree(window) {
-                    return false;
-                }
-                if let Some(create) = &r.meter.create {
-                    r.unlisted = Some(create.generation);
-                }
-            }
-        }
-        r.stopped_reads = None;
-        let create = r.meter.create.take();
-        let machine = r.meter.machine.take();
-        // Otherwise the receipt that closes the lease records this too.
-        if (create.is_some() || machine.is_some()) && r.meter.lease.is_none() {
-            self.event(idx, "create_settled", None);
-        }
-        true
-    }
-
-    /// Handle a reading that failed. Several machines of one slot are still metered.
-    fn unreadable(&mut self, idx: usize, slot: &Slot, err: &InspectError) {
-        self.rentals[idx].alert = Some(err.message);
-        if slot.provider != Kind::Verda {
-            return;
-        }
-        // Only consecutive empty readings prove an absence.
-        self.rentals[idx].stopped_reads = None;
-        if !err.owned.is_empty() {
-            self.account();
-            self.observe(idx, ProviderStatus::Unknown);
         }
     }
 }
@@ -644,13 +603,11 @@ impl Fabric {
             .is_some_and(|f| f.model.is_none() || f.model == cfg.tier1.model);
         let mut scopes = HashMap::new();
         let mut providers = Vec::new();
-        for (slot, rental) in burst.zip(&rentals) {
+        for slot in burst {
             let scope = scopes
                 .entry((slot.provider, slot.api_base()?))
                 .or_insert_with(Arc::default);
-            let provider = Provider::new(control.clone(), slot, Arc::clone(scope));
-            provider.resume(slot, &rental.meter);
-            providers.push(provider);
+            providers.push(Provider::new(control.clone(), slot, Arc::clone(scope)));
         }
         Ok(Arc::new(Self {
             cfg,
@@ -664,7 +621,7 @@ impl Fabric {
             state: Mutex::new(State {
                 rentals,
                 selected: 0,
-                generation: hydrated.generation,
+                generation: 0,
                 boot_grace,
                 floor_streams: 0,
                 legacy_floor_streams: 0,
@@ -715,7 +672,7 @@ impl Fabric {
             .rentals
             .iter()
             .filter(|r| r.billable)
-            .fold(0.0_f64, |total, r| total + r.rate);
+            .fold(0.0_f64, |total, r| total + r.hourly());
         let rate = if rate == 0.0 { 0.0 } else { rate };
         let slot = self.slot(s.selected);
         let p = &self.cfg.policy;
@@ -1127,20 +1084,20 @@ impl Fabric {
         self.lock().floor_healthy = healthy;
         for (idx, provider) in self.providers.iter().enumerate() {
             let slot = self.slot(idx);
-            let create = self.create_generation(idx);
-            let info = match provider.inspect_owned(slot, None, create).await {
+            let created = self.created(idx);
+            let info = match provider.inspect(slot, &created).await {
                 Ok(InspectOutcome::Observed(info)) => info,
                 Ok(InspectOutcome::Deferred) => continue,
                 Err(err) => {
-                    self.lock().unreadable(idx, slot, &err);
+                    self.lock().unreadable(idx, err.message);
                     continue;
                 }
             };
             let mut s = self.lock();
             s.rentals[idx].update_vast_rates(slot, &info);
             s.account();
-            // Machines on record can be missing from one reading after a restart.
-            if !s.settle(idx, slot, &info, self.reconcile_window()) {
+            // A Verda slot uses only a machine on record.
+            if slot.provider == Kind::Verda && !s.settle(idx, &info, self.reconcile_window()) {
                 continue;
             }
             let unsettled = s.rentals[idx].start_unsettled(info.status, self.reconcile_window());
@@ -1150,24 +1107,20 @@ impl Fabric {
             s.record_confirmation(idx);
             let off = info.off(slot.provider);
             let r = &mut s.rentals[idx];
-            r.alert = info.alert;
             r.billable = unsettled || !off;
             r.rate = info.rate;
             r.receipt_id.clone_from(&info.receipt_id);
             if off {
                 r.phase = Phase::Stopped;
-            } else if !info.activates(slot) {
-                r.alert = Some(NOT_SPOT);
-                r.phase = Phase::Unready;
             } else if info.status == ProviderStatus::Scheduling {
                 r.adopt_scheduling();
             }
         }
     }
 
-    fn create_generation(&self, idx: usize) -> Option<u64> {
-        let s = self.lock();
-        s.rentals[idx].meter.create.as_ref().map(|c| c.generation)
+    /// What this Verda slot created, for the next inspection.
+    fn created(&self, idx: usize) -> Created {
+        self.lock().rentals[idx].meter.created.clone()
     }
 
     pub async fn run(&self) -> Result<()> {
@@ -1247,7 +1200,7 @@ impl Fabric {
     async fn tick(&self, idx: usize, watchdog: bool) -> Result<bool> {
         let slot = self.slot(idx);
         let boot_grace = Duration::from_secs(self.cfg.policy.boot_grace_s);
-        let (phase, generation, activity, idle_stop_due, target, watchdog, create) = {
+        let (phase, generation, activity, idle_stop_due, watchdog) = {
             let mut s = self.lock();
             let p = &self.cfg.policy;
             s.account();
@@ -1263,6 +1216,14 @@ impl Fabric {
             match r.phase {
                 Phase::RecoveringSleep { .. } if r.boot.elapsed() >= self.recovery_horizon() => {
                     r.phase = Phase::Stopping(Stop::SleepRecovery);
+                }
+                // Nothing may use this machine, but its own idle time still ends it.
+                Phase::Unready | Phase::Draining(_)
+                    if !r.trusted
+                        && r.meter.created.id().is_some()
+                        && idle >= Duration::from_secs(p.idle_stop_s) =>
+                {
+                    r.phase = Phase::Stopping(Stop::Idle);
                 }
                 Phase::Ready | Phase::SoftSleeping
                     if idle >= Duration::from_secs(p.idle_stop_s) =>
@@ -1283,15 +1244,9 @@ impl Fabric {
                 && matches!(r.phase, Phase::Draining(at) if at.elapsed() >= Duration::from_secs(p.drain_grace_s))
                 && idle >= Duration::from_secs(p.idle_stop_s);
             r.watchdog_due |= watchdog;
-            let target = r.stop_target.clone();
             // Follow a create or a missing machine closely until its fate is known.
-            let create = r.meter.create.as_ref().map(|c| c.generation);
-            let unsettled =
-                r.kind == Kind::Verda && (create.is_some() || r.stopped_reads.is_some());
-            let inspect = r.watchdog_due || unsettled;
-            (
-                r.phase, generation, r.activity, due, target, inspect, create,
-            )
+            let inspect = r.watchdog_due || (r.kind == Kind::Verda && r.unsettled());
+            (r.phase, generation, r.activity, due, inspect)
         };
         if matches!(phase, Phase::Terminating(..)) {
             return Ok(false);
@@ -1311,6 +1266,7 @@ impl Fabric {
                 None => {
                     r.phase = Phase::SoftSleeping;
                     r.wake(Instant::now());
+                    r.demand = pending;
                     r.phase = Phase::RecoveringSleep {
                         asleep_observed: false,
                     };
@@ -1327,22 +1283,25 @@ impl Fabric {
             && !idle_stop_due
             && !matches!(
                 phase,
-                Phase::Waking
-                    | Phase::RecoveringSleep { .. }
-                    | Phase::CreatePending { .. }
-                    | Phase::Stopping(_)
+                Phase::Waking | Phase::RecoveringSleep { .. } | Phase::Stopping(_)
             )
         {
             return Ok(false);
         }
         let provider = &self.providers[idx];
-        let result = provider
-            .inspect_owned(slot, target.as_deref(), create)
-            .await;
-        let info = match result {
+        let created = self.created(idx);
+        let info = match provider.inspect(slot, &created).await {
             Ok(InspectOutcome::Deferred) => {
                 // A long back-off must not extend a wake past its boot time.
-                self.lock().rentals[idx].expire_wake(boot_grace);
+                let unread = {
+                    let r = &mut self.lock().rentals[idx];
+                    r.expire_wake(boot_grace);
+                    r.unread
+                };
+                // It must not postpone a due deletion either.
+                if unread {
+                    self.delete_unread(idx).await;
+                }
                 return Ok(false);
             }
             Ok(InspectOutcome::Observed(info)) => {
@@ -1352,38 +1311,39 @@ impl Fabric {
             Err(err) => {
                 {
                     let mut s = self.lock();
-                    s.unreadable(idx, slot, &err);
-                    let idle = s.rental_idle(idx);
                     let r = &mut s.rentals[idx];
                     r.watchdog_due = false;
-                    let expired = r.expire_wake(boot_grace);
-                    // A stopped spot slot without a lease rents nothing, so a failed read
-                    // cannot make it billable. Assume the worst for any other slot.
-                    let empty = slot.spot() && r.phase == Phase::Stopped && r.meter.lease.is_none();
-                    if !expired && !empty {
+                    r.reset_failures();
+                    if r.kind != Kind::Verda && !r.expire_wake(boot_grace) {
                         r.billable = true;
                     }
-                    r.reset_failures();
-                    if r.phase != phase || err.owned.is_empty() {
-                        return Ok(true);
-                    }
-                    if idle_stop_due
-                        && r.activity == activity
-                        && idle >= Duration::from_secs(self.cfg.policy.idle_stop_s)
-                    {
-                        r.phase = Phase::Stopping(Stop::Idle);
-                    }
+                    s.unreadable(idx, err.message);
                 }
-                self.stop_all(idx, err.owned).await;
+                if slot.provider == Kind::Verda {
+                    self.delete_unread(idx).await;
+                }
                 return Ok(true);
             }
         };
+        let (changed, act) = {
+            let mut s = self.lock();
+            let changed = s.rentals[idx].phase != phase;
+            let window = self.reconcile_window();
+            let act = slot.provider != Kind::Verda || s.settle(idx, &info, window);
+            (changed, act)
+        };
+        if info.fleet.former {
+            self.delete_former(idx).await;
+        }
+        if !act {
+            return Ok(true);
+        }
         {
             let mut s = self.lock();
             if s.generation != generation {
                 return Ok(true);
             }
-            if s.rentals[idx].phase != phase {
+            if changed || s.rentals[idx].phase != phase {
                 if s.rentals[idx].phase == Phase::Ready && info.status == ProviderStatus::Scheduling
                 {
                     s.rentals[idx].adopt_scheduling();
@@ -1392,18 +1352,9 @@ impl Fabric {
             }
             s.rentals[idx].update_vast_rates(slot, &info);
             s.account();
-            if !s.settle(idx, slot, &info, self.reconcile_window()) {
-                let r = &mut s.rentals[idx];
-                r.billable = true;
-                r.expire_wake(boot_grace);
-                return Ok(true);
-            }
-            s.rentals[idx].alert = info.alert;
             // A stopped/absent read can lag an acknowledged or ambiguous start.
             let unsettled = s.rentals[idx].start_unsettled(info.status, self.reconcile_window());
-            let pending = unsettled
-                || matches!(phase, Phase::CreatePending { .. })
-                || (phase == Phase::Waking && s.rentals[idx].started);
+            let pending = unsettled || (phase == Phase::Waking && s.rentals[idx].started);
             if !pending
                 || !matches!(
                     info.status,
@@ -1414,18 +1365,6 @@ impl Fabric {
             }
             s.record_confirmation(idx);
             let r = &mut s.rentals[idx];
-            let started = matches!(phase, Phase::CreatePending { .. })
-                || (phase == Phase::Waking && r.started);
-            if slot.provider == Kind::Verda && started && info.status == ProviderStatus::Deleted {
-                // Verda placed no machine, or evicted it during the boot.
-                r.billable = false;
-                r.phase = Phase::Waking;
-                r.wake_from_sleep = false;
-                r.wake_refused();
-                r.reset_failures();
-                s.observe(idx, ProviderStatus::Deleted);
-                return Ok(true);
-            }
             if phase == Phase::Stopping(Stop::StoppedDisk)
                 && !matches!(
                     info.status,
@@ -1443,19 +1382,7 @@ impl Fabric {
                     r.boot = Instant::now();
                 }
                 r.billable = true;
-                if !info.activates(slot) {
-                    // Meter the machine and stop it when idle, but never start or use it.
-                    r.alert = Some(NOT_SPOT);
-                    if !matches!(
-                        phase,
-                        Phase::Stopped | Phase::Unready | Phase::Draining(_) | Phase::Stopping(_)
-                    ) {
-                        r.phase = Phase::Unready;
-                        r.started = false;
-                        r.wake_from_sleep = false;
-                        return Ok(true);
-                    }
-                } else if info.status == ProviderStatus::Scheduling
+                if info.status == ProviderStatus::Scheduling
                     && matches!(phase, Phase::Stopped | Phase::Unready | Phase::Ready)
                 {
                     r.adopt_scheduling();
@@ -1464,10 +1391,7 @@ impl Fabric {
             } else if !idle_stop_due
                 && !matches!(
                     phase,
-                    Phase::Waking
-                        | Phase::RecoveringSleep { .. }
-                        | Phase::CreatePending { .. }
-                        | Phase::Stopping(_)
+                    Phase::Waking | Phase::RecoveringSleep { .. } | Phase::Stopping(_)
                 )
             {
                 r.billable = unsettled;
@@ -1504,7 +1428,7 @@ impl Fabric {
                                 asleep_observed: true,
                             };
                         }
-                        self.waking(idx, &info, generation).await;
+                        self.waking(idx, &info).await;
                     }
                 };
                 if remaining.is_zero() || tokio::time::timeout(remaining, recover).await.is_err() {
@@ -1515,18 +1439,14 @@ impl Fabric {
                     }
                 }
             }
-            Phase::CreatePending { .. } => {
-                self.lock().rentals[idx].phase = Phase::Waking;
-                self.waking(idx, &info, generation).await;
-            }
-            Phase::Waking => self.waking(idx, &info, generation).await,
+            Phase::Waking => self.waking(idx, &info).await,
             Phase::SoftSleeping | Phase::Draining(_) => {}
             _ => self.watchdog(idx, phase, generation, &info).await?,
         }
         Ok(true)
     }
 
-    async fn waking(&self, idx: usize, info: &Inspection, generation: u64) {
+    async fn waking(&self, idx: usize, info: &Inspection) {
         let slot = self.slot(idx);
         let (phase, started, from_sleep, boot, boot_grace) = {
             let s = self.lock();
@@ -1562,33 +1482,24 @@ impl Fabric {
             }
             let ok = if from_sleep {
                 self.sleep_action(slot, false).await == Some(true)
+            } else if slot.provider == Kind::Verda && info.status == ProviderStatus::Deleted {
+                return self.create(idx, info).await;
+            } else if slot.provider == Kind::Verda {
+                true
             } else if matches!(
                 info.status,
                 ProviderStatus::Stopped | ProviderStatus::Deleted | ProviderStatus::Exited
             ) {
                 self.lock().rentals[idx].billable = true;
-                // A token renewal can outlast the demand, the budget or this wake.
+                // A token renewal can outlast the budget or this wake.
                 let admit = || {
                     let mut s = self.lock();
                     s.account();
                     let r = &s.rentals[idx];
-                    let late = slot.provider == Kind::Verda && r.boot.elapsed() >= boot_grace;
-                    r.phase == phase && r.boot == boot && !late && !s.blocked(idx)
+                    r.phase == phase && r.boot == boot && !s.blocked(idx)
                 };
-                let creates =
-                    slot.provider == Kind::Verda && info.status == ProviderStatus::Deleted;
-                let outcome = if creates && !self.record_create(idx, slot, generation).await {
-                    Err("cannot record the create")
-                } else {
-                    let provider = &self.providers[idx];
-                    provider.start(slot, info, generation, &admit).await
-                };
+                let outcome = self.providers[idx].start(slot, &admit).await;
                 let mut s = self.lock();
-                if creates && outcome.is_err() {
-                    // Verda did not accept it, so nothing is outstanding.
-                    s.rentals[idx].meter.create = None;
-                    s.event(idx, "create_refused", None);
-                }
                 if let Ok(outcome) = &outcome {
                     let ambiguous = matches!(outcome, StartOutcome::Ambiguous);
                     s.rentals[idx].unconfirmed(ambiguous && slot.provider == Kind::Vast);
@@ -1598,15 +1509,7 @@ impl Fabric {
                 match outcome {
                     Ok(StartOutcome::Acknowledged) => true,
                     // Repeating a start is safe, so retry it while the lease runs.
-                    Ok(StartOutcome::Ambiguous) if slot.provider == Kind::Vast => false,
-                    Ok(StartOutcome::Ambiguous) => {
-                        let r = &mut s.rentals[idx];
-                        if r.phase == phase {
-                            r.phase = Phase::CreatePending { generation };
-                        }
-                        return;
-                    }
-                    Err(_) => false,
+                    Ok(StartOutcome::Ambiguous) | Err(_) => false,
                 }
             } else {
                 info.status != ProviderStatus::Unknown
@@ -1669,7 +1572,7 @@ impl Fabric {
                 if phase == Phase::Waking {
                     r.activity = Instant::now();
                 }
-                r.phase = Phase::Ready;
+                r.became_ready();
                 r.wake_from_sleep = false;
             }
             Readiness::Unready => {
@@ -1677,61 +1580,6 @@ impl Fabric {
                     r.phase = Phase::Unready;
                 }
             }
-        }
-    }
-
-    // Put a create on record before Verda can receive it.
-    async fn record_create(&self, idx: usize, slot: &Slot, generation: u64) -> bool {
-        let synced = {
-            let mut s = self.lock();
-            let Some(deployment) = &slot.deployment else {
-                return false;
-            };
-            let started = s.budget.now;
-            let r = &mut s.rentals[idx];
-            let unlisted = r.unlisted == Some(generation);
-            let age = chrono::TimeDelta::from_std(r.boot.elapsed()).unwrap_or_default();
-            r.meter.create = Some(PendingCreate {
-                generation,
-                started,
-                demanded: started - age,
-                disk: deployment.disk_mode(),
-                before: self.providers[idx].begin_create(slot, generation, unlisted),
-            });
-            let place = s.event(idx, "create_requested", None);
-            s.journal.synced(place)
-        };
-        synced.await
-    }
-
-    // Delete every machine of a slot that has several, once a stop has claimed it.
-    async fn stop_all(&self, idx: usize, machines: Vec<String>) {
-        let slot = self.slot(idx);
-        let phase = {
-            let mut s = self.lock();
-            let r = &mut s.rentals[idx];
-            let Phase::Stopping(reason) = r.phase else {
-                return;
-            };
-            let recent = |at: Instant| at.elapsed() < STOP_RESEND;
-            if r.stop_sent.is_some_and(recent) || (!reason.destroy() && r.active_streams > 0) {
-                return;
-            }
-            r.stop_sent = Some(Instant::now());
-            r.stop_acked = false;
-            r.phase
-        };
-        let provider = &self.providers[idx];
-        let mut acknowledged = true;
-        for id in &machines {
-            acknowledged &= match provider.prepare_stop(slot, id).await {
-                Ok(request) => provider.submit_stop(slot, request).await,
-                Err(_) => false,
-            };
-        }
-        let r = &mut self.lock().rentals[idx];
-        if r.phase == phase {
-            r.stop_acked = acknowledged;
         }
     }
 
@@ -1744,8 +1592,7 @@ impl Fabric {
     ) -> Result<()> {
         let slot = self.slot(idx);
         let healthy = info.status == ProviderStatus::Running && self.health(slot).await;
-        let usable = healthy && info.activates(slot);
-        let readiness = if usable && matches!(phase, Phase::Stopped | Phase::Unready) {
+        let readiness = if healthy && matches!(phase, Phase::Stopped | Phase::Unready) {
             self.readiness(slot).await
         } else {
             Readiness::Unready
@@ -1763,7 +1610,7 @@ impl Fabric {
                 r.phase = Phase::SoftSleeping;
                 r.wake_from_sleep = true;
             } else if readiness == Readiness::Ready {
-                r.phase = Phase::Ready;
+                r.became_ready();
             } else if matches!(phase, Phase::Unready | Phase::Stopped) {
                 r.phase = Phase::Unready;
                 if !pinned
@@ -1783,7 +1630,7 @@ impl Fabric {
                 if slot.provider == Kind::Verda
                     && !slot.pinned
                     && !self.cfg.policy.dry_run
-                    && info.status == ProviderStatus::Stopped
+                    && info.status != ProviderStatus::Running
                     && idle >= Duration::from_secs(self.cfg.policy.idle_stop_s)
                     && r.boot.elapsed() >= Duration::from_secs(self.cfg.policy.boot_grace_s)
                 {
@@ -1870,15 +1717,13 @@ impl Fabric {
             }
             let r = &mut s.rentals[idx];
             if !off {
+                // The exact ID of a Verda machine is on record, whatever its state.
                 if (info.status == ProviderStatus::Unknown
+                    && slot.provider != Kind::Verda
                     && !matches!(reason, Stop::LeaseExpired | Stop::BudgetExhausted))
                     || r.stop_sent.is_some_and(|at| at.elapsed() < STOP_RESEND)
                 {
                     return Ok(());
-                }
-                if r.stop_target.as_ref() != Some(&info.id) {
-                    r.stop_acked = false;
-                    r.stop_target = Some(info.id.clone());
                 }
                 r.stop_sent = Some(Instant::now());
             }
@@ -1904,7 +1749,7 @@ impl Fabric {
         r.stop_sent = None;
         r.stop_acked = false;
         let (pending, spills) = (std::mem::take(&mut r.wake_pending), r.spills);
-        let demanded = pending.unwrap_or(r.boot);
+        let demanded = pending.or(r.demand.take());
         let event = match reason {
             Stop::BudgetExhausted => "budget_exhausted_destroyed",
             Stop::LeaseExpired => "lease_expired_destroyed",
@@ -1916,19 +1761,18 @@ impl Fabric {
         };
         r.retired = reason.retires(slot.provider);
         s.event(idx, event, Some(saved));
-        s.rentals[idx].stop_target = None;
         s.rentals[idx].reset_failures();
-        if info.replacement_present {
+        if s.rentals[idx].strangers > 0 {
             let r = &mut s.rentals[idx];
             r.billable = true;
             r.phase = Phase::Unready;
-            r.watchdog_due = true;
-            r.boot = Instant::now();
         }
         if reason == Stop::Unschedulable && idx == 0 && self.cfg.fallback.is_some() {
             s.selected = 1;
-            if spills {
-                s.resume_demand(1, false, Some(demanded));
+            // One demand never creates two Verda machines, not even in two slots.
+            let both = [slot, self.slot(1)].map(|s| s.provider == Kind::Verda);
+            if spills && both != [true; 2] {
+                s.resume_demand(1, false, demanded);
             }
         } else {
             s.resume_demand(idx, spills, pending);

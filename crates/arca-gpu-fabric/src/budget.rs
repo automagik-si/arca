@@ -1,8 +1,5 @@
 //! Integer USD micros. Keep sub-micro remainders across ticks and restarts.
-use crate::{
-    Result,
-    config::{DiskMode, Policy},
-};
+use crate::{Result, config::Policy, provider::HIDDEN_ID};
 use chrono::{DateTime, Datelike, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,51 +18,93 @@ fn timestamp(v: &Value, field: &str, now: Time) -> Result<Option<Time>> {
     }
 }
 
-/// A create without a confirmed outcome. It is on record before Verda receives it, so
-/// that no restart can rent a second machine for it.
-pub(crate) struct PendingCreate {
+/// The one create that a Verda slot has on record, and the exact machine that it made. It
+/// is on record before Verda receives it, so that nothing can rent a second machine for it.
+#[derive(Clone)]
+pub(crate) struct Create {
+    /// Never zero, and never used twice. The description of the machine repeats it.
     pub generation: u64,
     pub started: Time,
     /// The demand behind it.
     pub demanded: Time,
-    pub disk: DiskMode,
-    /// Machines with the same marker that existed before it.
+    /// Machines of this slot that Verda already listed before it.
     pub before: Vec<String>,
+    /// The machine that it made. The gateway deletes no other. None while unconfirmed.
+    pub id: Option<String>,
+    /// The ID holds a credential, so no receipt may repeat it.
+    pub hidden: bool,
+    /// Several machines claimed this create, so its description proves nothing any more.
+    pub contested: bool,
+    /// Since when Verda no longer lists the machine, without any proof that it ended.
+    pub unseen: Option<Time>,
 }
 
-impl PendingCreate {
+impl Create {
     fn restore(v: &Value, now: Time) -> Result<Option<Self>> {
         if v.is_null() {
             return Ok(None);
         }
-        let invalid = "invalid pending create in journal";
+        let invalid = "invalid Verda create in journal";
+        // Deleting a machine that kept its disk would lose that disk.
+        if v["disk_mode"] == "keep" {
+            return Err(invalid);
+        }
         let started = timestamp(v, "started_utc", now)?.ok_or(invalid)?;
+        let generation = v["generation"].as_u64().filter(|g| *g > 0);
         Ok(Some(Self {
-            generation: v["generation"].as_u64().ok_or(invalid)?,
+            generation: generation.ok_or(invalid)?,
             started,
             demanded: timestamp(v, "demanded_utc", now)?.unwrap_or(started),
-            disk: DiskMode::deserialize(&v["disk_mode"]).map_err(|_| invalid)?,
             before: Vec::deserialize(&v["before"]).map_err(|_| invalid)?,
+            id: Option::deserialize(&v["id"]).map_err(|_| invalid)?,
+            hidden: false,
+            contested: v["contested"] == true,
+            unseen: timestamp(v, "unseen_since_utc", now)?,
         }))
     }
 
-    pub fn describe(&self) -> Value {
+    fn describe(&self) -> Value {
+        let id = self.id.as_deref();
         json!({"generation":self.generation,"started_utc":self.started.to_rfc3339(),
-            "demanded_utc":self.demanded.to_rfc3339(),"disk_mode":self.disk,
-            "before":self.before})
+            "demanded_utc":self.demanded.to_rfc3339(),"before":self.before,
+            "id":id.map(|id| if self.hidden { HIDDEN_ID } else { id }),
+            "contested":self.contested,
+            "unseen_since_utc":self.unseen.map(|t| t.to_rfc3339())})
     }
 }
 
-/// The machine that a Verda slot holds, and the disk mode that it was rented in.
-#[derive(Deserialize, PartialEq, Eq)]
-pub(crate) struct Machine {
-    pub id: String,
-    pub disk_mode: DiskMode,
+/// The machines that a Verda slot created. It deletes only their exact IDs.
+#[derive(Clone, Default)]
+pub(crate) struct Created {
+    pub create: Option<Create>,
+    /// An earlier machine that left the list without proof that it ended. It may return.
+    pub former: Option<String>,
 }
 
-impl Machine {
-    pub fn describe(&self) -> Value {
-        json!({"id":self.id,"disk_mode":self.disk_mode})
+impl Created {
+    /// The exact ID of the machine on record.
+    pub fn id(&self) -> Option<&str> {
+        self.create.as_ref()?.id.as_deref()
+    }
+    /// A create without an answer that never showed its machine. It blocks every other.
+    pub fn unresolved(&self) -> bool {
+        let lost = |c: &Create| c.id.is_none() && c.unseen.is_some();
+        self.create.as_ref().is_some_and(lost)
+    }
+    fn restore(v: &Value, now: Time) -> Result<Self> {
+        let pending = Create::restore(&v["pending_create"], now)?;
+        let machine = Create::restore(&v["machine"], now)?;
+        Ok(Self {
+            create: machine.or(pending),
+            former: v["former_machine"].as_str().map(str::to_owned),
+        })
+    }
+    pub fn describe(&self, receipt: &mut Value) {
+        let confirmed = self.id().is_some();
+        let create = self.create.as_ref().map(Create::describe);
+        receipt["pending_create"] = json!(create.as_ref().filter(|_| !confirmed));
+        receipt["machine"] = json!(create.as_ref().filter(|_| confirmed));
+        receipt["former_machine"] = json!(self.former);
     }
 }
 
@@ -79,8 +118,11 @@ pub(crate) struct Meter {
     // The provider may have accepted a start that opened this lease without
     // acknowledging it. Persisted so that a restart keeps distrusting stopped reads.
     pub unconfirmed_start: bool,
-    pub create: Option<PendingCreate>,
-    pub machine: Option<Machine>,
+    /// Paid machines behind this lease. Zero counts as one.
+    pub machines: u64,
+    /// The generation of the latest Verda create, or of a later one that Verda lists.
+    pub creates: u64,
+    pub created: Created,
 }
 
 impl Meter {
@@ -96,16 +138,21 @@ impl Meter {
             self.compute_remainder = v["compute_remainder"].as_u64().unwrap_or_default();
             self.storage_remainder = v["storage_remainder"].as_u64().unwrap_or_default();
             self.unconfirmed_start = v["unconfirmed_start"] == true;
-            self.create = PendingCreate::restore(&v["pending_create"], now)?;
-            self.machine = Option::deserialize(&v["machine"])
-                .map_err(|_| "invalid machine record in journal")?;
+            self.machines = v["machines"].as_u64().unwrap_or_default();
+            self.created = Created::restore(v, now)?;
         }
+        // A later create must not reuse the marker of an earlier machine.
+        let latest = self.created.create.as_ref().map(|c| c.generation);
+        let recorded = ["generation", "creates"].map(|field| v[field].as_u64());
+        let seen = recorded.into_iter().chain([latest]).flatten();
+        self.creates = seen.fold(self.creates, u64::max);
         Ok(())
     }
 
     // The service may have stopped between sending a create and opening its lease.
     pub fn lease_pending_create(&mut self) {
-        if let Some(create) = &self.create
+        if let Some(create) = &self.created.create
+            && create.unseen.is_none()
             && self.lease.is_none()
         {
             self.lease = Some(create.started);
@@ -130,7 +177,8 @@ impl Meter {
         };
         Charge {
             compute: if self.lease.is_some() {
-                prorate(compute, &mut self.compute_remainder)
+                let rate = compute.saturating_mul(self.machines.max(1));
+                prorate(rate, &mut self.compute_remainder)
             } else {
                 0
             },

@@ -121,7 +121,6 @@ pub(crate) struct HydratedState {
     pub recent: Recent,
     pub totals: Totals,
     pub meters: Vec<Meter>,
-    pub generation: u64,
     pub now: Time,
 }
 
@@ -134,7 +133,6 @@ impl HydratedState {
                 .chain(cfg.fallback.iter())
                 .map(|_| Meter::default())
                 .collect(),
-            generation: 0,
             now: chrono::Utc::now().with_nanosecond(0).unwrap_or_default(),
         }
     }
@@ -150,9 +148,6 @@ impl HydratedState {
                 meter.restore(&v, self.now)?;
             }
         }
-        // A later create must not reuse the marker of an earlier machine.
-        let generation = v["generation"].as_u64().unwrap_or_default();
-        self.generation = self.generation.max(generation);
         self.recent.push(v);
         Ok(())
     }
