@@ -1,0 +1,136 @@
+"""The cases: what is done to a guest, and how it must end. proof.py walks through them.
+
+A guest starts on node A. `End` says what `instance_move_status` must answer and
+which node's copy counts after it; the checks that follow never ask Arca.
+"""
+import typing
+
+
+class End(typing.NamedTuple):
+    result: str
+    owner: str | None  # None: held, so both copies stay and neither runs.
+    lost: tuple = ()  # The nodes whose records are given up: a trial that was taken back.
+    stop: str | None = None  # How the guest was stopped on the source, where the case is about that.
+
+
+class Move(typing.NamedTuple):
+    source: str
+    target: str
+    end: End
+    into: str | None = None  # The label of a new tenant for this one machine.
+    lower: bool = False
+    same_disk: bool = False  # Compare the two whole disks before the target boots its copy.
+
+
+class Refuse(typing.NamedTuple):
+    """The plan must say no, with these words, and change nothing."""
+    source: str
+    target: str
+    words: str
+
+
+class Keep(typing.NamedTuple):
+    """The owner chooses the copy of a held machine."""
+    copy: str
+    end: End
+
+
+class Finish(typing.NamedTuple):
+    """The owner's second card: the source's copy goes."""
+
+
+class Case(typing.NamedTuple):
+    name: str
+    guest: str
+    steps: tuple = ()
+    running: bool = True
+    mate: bool = False  # A second machine in the same tenant, which must not notice anything.
+    memory: str | None = None  # The tenant's limit, where the case is about limits.
+
+
+THERE = End("moved", "b")
+HOME = End("moved", "a")
+BACK = End("rolled_back", "a", lost=("b",))
+HELD = End("held", None)
+# Node B can promise 64 GiB to its tenants.
+LIMITS = {"b": {"memory": "64GiB"}}
+
+# Side by side in one pair.
+QUIET = [
+    Case("there-and-back", "plain", (Move("a", "b", THERE), Move("b", "a", HOME))),
+    Case("stopped", "plain", (Move("a", "b", End("moved", "b", stop="was_stopped")),), running=False),
+    Case("killed-guest", "stubborn", (Move("a", "b", End("moved", "b", stop="power_cut")),)),
+    Case("fixed-address", "fixed", (Move("a", "b", BACK),)),
+    Case("silent", "silent", (Move("a", "b", THERE),)),
+    Case("holes", "holes", (Move("a", "b", THERE, same_disk=True),)),
+    Case("held/keep-source", "deaf", (Move("a", "b", HELD), Keep("source", BACK))),
+    Case("held/keep-target", "deaf", (Move("a", "b", HELD), Keep("target", THERE))),
+    Case("held/dies-on-target", "dies", (Move("a", "b", HELD),)),
+    Case("one-of-two", "plain", (Move("a", "b", THERE),), mate=True),
+    Case("one-into-a-new-tenant", "plain", (Move("a", "b", THERE, into="One of its own"), Move("b", "a", HOME)), mate=True),
+    Case("limits/too-small", "plain", (Refuse("a", "b", "memory"),), memory="100GiB"),
+    Case("limits/lowered", "plain", (Move("a", "b", THERE, lower=True),), memory="90GiB"),
+    Case("finished", "plain", (Move("a", "b", THERE), Finish())),
+]
+
+
+class Point(typing.NamedTuple):
+    """Where a move is held: at a helper command of one node, before or after it ran, or in the middle of its output."""
+    name: str
+    node: str
+    command: str
+    when: str
+    says: str
+    turn: int = 1  # Moves of a later turn start once the earlier ones are held or have arrived. They would be in their way.
+
+
+POINTS = [
+    Point("taken", "b", "cold-prepare", "after", "B took the machine, A does not know it yet", 3),
+    Point("copying", "a", "cold-send-running", "middle", "in the first round", 2),
+    Point("copied", "a", "guest-answers", "before", "the rounds are done, nothing was stopped"),
+    Point("stopping", "a", "wait", "before", "the guest was asked to stop"),
+    Point("stopped", "a", "cold-send-last", "before", "before the last round"),
+    Point("last", "a", "cold-send-last", "middle", "in the last round", 2),
+    Point("handed", "a", "cold-send-last", "after", "B has the signed handover, A does not know it yet", 2),
+    Point("trying", "b", "cold-begin", "before", "before the trial"),
+    Point("started", "b", "guest-answers", "before", "the guest runs on B and was not asked anything"),
+    Point("judged", "b", "cold-decide", "before", "B saw the guest run"),
+    Point("decided", "b", "cold-decide", "after", "B keeps the guest, A does not know it yet"),
+    Point("settled", "a", "hot-settle", "after", "A gave its copy up"),
+    Point("finishing", "a", "hot-finish", "after", "the owner finished the move, and A's disk is gone"),
+]
+# The same for a guest that will not pass its check: after a cut trial it is held, never given back.
+FIXED = Point("started-fixed", "b", "guest-answers", "before", "the guest runs on B on another address than it has inside")
+
+# What is cut, once every move of the round is held at its own point.
+CUTS = {
+    "daemon-a": "arca is killed on A", "daemon-b": "arca is killed on B",
+    "link-a": "the Link process is killed on A", "link-b": "the Link process is killed on B",
+    "node-a": "A loses its power", "node-b": "B loses its power",
+    "cable": "nothing passes between A and B for 20 s",
+    "helper": "the held helper is killed; receiver/ kills the one on the other side",
+}
+# The points at which A takes the machine back after a cut. After every other one, the move goes on and ends on B.
+TAKEN_BACK = {
+    # A does not keep the owner's approval, so it cannot ask B again. Once it began to stop the guest, it starts it again.
+    "daemon-a": {"taken", "stopping", "stopped", "last"},
+    "node-a": {"taken", "stopping", "stopped", "last"},
+    "helper": {"taken", "copied", "stopping"},
+}
+
+
+def points_of(cut):
+    """The points of one round, each with the side whose helper dies there."""
+    found = [(f"cut/{cut}/{point.name}", point) for point in POINTS]
+    if cut in ("daemon-b", "node-b"):
+        found.append((f"cut/{cut}/{FIXED.name}", FIXED))
+    if cut == "helper":
+        found += [(f"cut/receiver/{point.name}", point) for point in POINTS if point.when == "middle"]
+    return found
+
+
+def end_of(cut, point):
+    if point is FIXED:
+        return HELD
+    # Before the handover B ran nothing, so a machine that A takes back loses nothing.
+    return End("rolled_back", "a") if point.name in TAKEN_BACK.get(cut, ()) else THERE

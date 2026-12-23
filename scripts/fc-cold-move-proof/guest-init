@@ -1,0 +1,45 @@
+#!/bin/sh
+# The guest of an imported disk. It writes a numbered record, makes it durable
+# and only then prints it, so a printed number is a confirmed write. Each record
+# names the boot that wrote it. /etc/kind says how the guest behaves:
+#   plain     takes the address that Arca gives at boot, answers ARP and port 22
+#   fixed     keeps the first address it ever had
+#   silent    never answers on the network
+#   deaf      answers ARP and port 22 on its first address, only ARP on another
+#   dies      powers off some seconds after it answered on another address
+#   stubborn  does not react when it is asked to shut down
+export PATH=/bin
+busybox mount -t proc proc /proc; busybox mount -t sysfs sys /sys; busybox mount -t devtmpfs dev /dev 2>/dev/null
+busybox mkdir -p /run; busybox mount -t tmpfs run /run
+kind=$(busybox cat /etc/kind)
+here=$(busybox sed 's/.* ip=\([0-9.]*\):.*/\1/' /proc/cmdline)
+[ -s /first ] || { echo "$here" > /first; busybox sync; }
+first=$(busybox cat /first); address=$here
+[ "$kind" = fixed ] && address=$first
+[ "$here" = "$first" ] && home=1 || home=0
+
+busybox ifconfig eth0 "$address" netmask 255.255.255.255 up
+busybox route add -host 169.254.1.1 dev eth0; busybox route add default gw 169.254.1.1
+case $kind:$home in
+  silent:*) busybox ifconfig eth0 down ;;
+  deaf:0) ;;
+  *) (while :; do busybox nc -l -p 22 < /dev/null > /dev/null 2>&1; done) & ;;
+esac
+[ "$kind:$home" = dies:0 ] && (busybox sleep 15; busybox reboot -f) &
+
+# Ctrl-Alt-Del is how Firecracker asks a guest to shut down. It comes as an interrupt.
+echo 0 > /proc/sys/kernel/ctrl-alt-del
+if [ "$kind" = stubborn ]; then trap '' INT; else trap 'busybox sync; busybox reboot -f' INT; fi
+
+boot=$(busybox cut -c1-8 /proc/sys/kernel/random/boot_id)
+echo "BOOT $boot $here $address" > /dev/ttyS0
+# A power loss can cut the last line, which was never printed.
+busybox touch /records
+n=$(busybox grep -cxE '[0-9]+ [0-9a-f]{8}' /records)
+busybox head -n "$n" /records > /records.new; busybox sync /records.new; busybox mv /records.new /records; busybox sync
+while :; do
+  n=$((n + 1))
+  echo "$n $boot" >> /records && busybox sync /records || { echo "WRITE FAILED $n" > /dev/ttyS0; busybox sleep 1; continue; }
+  echo "REC $n $boot" > /dev/ttyS0
+  busybox usleep 100000
+done
