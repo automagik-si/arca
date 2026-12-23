@@ -1484,7 +1484,7 @@ pub(crate) fn card_rows(plan: &Value) -> Result<Vec<(String, String)>, CallError
     {
         rows.push((
             "New addresses".into(),
-            format!("a guest that takes its address from Arca when it starts gets the new one. One that has the old address fixed inside will not answer on {target}: that is a failed check, and it runs here again"),
+            format!("a guest that takes its address from Arca when it starts gets the new one. One that has the old address fixed inside fails the check on {target}. Its kernel starts with the new one and may answer for a moment: then it stays stopped on both nodes until you choose a copy. If it never answered, it runs here again"),
         ));
     }
     for step in &fit.tenants {

@@ -4367,8 +4367,11 @@ there already; the card says who is in it. The machine keeps its ID and disk. It
 old tenant, and access rights are given per tenant, so give them again.
 
 **Addresses.** The card shows the old and the new address of each machine. A guest that takes its address from Arca at boot
-gets the new one. A guest that has its old address fixed inside stays silent on the target, because the target's network drops
-every packet from another address. That is a failed check, and the guest runs on the source again.
+gets the new one. A guest that has its old address fixed inside fails the check, because the target's network drops every packet
+from another address. Expect such a machine to end `held`, stopped on both nodes until you choose: its kernel starts with the new
+address and answers on it until the guest's own setup replaces it. The guest runs on the source again by
+itself only if it set the old address before the target's first question. So let a guest take its address from Arca before you
+move it, or be there to choose.
 
 **2. The move.** After the card (`action_propose` with `instance_move`; it takes the owner's passkey), machines go one after the
 other:

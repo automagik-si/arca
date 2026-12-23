@@ -337,6 +337,30 @@ fn one_plan_answer_has_every_reason_of_every_machine() {
 }
 
 #[test]
+fn a_guest_that_answers_only_while_it_starts_is_held_as_the_card_said() {
+    let pair = Pair::new(1);
+    // The kernel answers on the new address until the guest sets the old one.
+    let fixed = Guest {
+        answers: Answers {
+            arp: true,
+            ssh: false,
+        },
+        silent_ms: 6_000,
+        ..GOOD
+    };
+    pair.guest_there(0, fixed);
+    let answer = pair.plan_of(pair.refs());
+    let rows = text(&json!(source::card_rows(&answer["plan"]).unwrap()));
+    assert!(
+        rows.contains("stays stopped on both nodes until you choose"),
+        "{rows}"
+    );
+    let id = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&id)["instances"][0]["result"], "held");
+    assert!(!pair.runs(0, 0) && !pair.runs(1, 0));
+}
+
+#[test]
 fn a_silent_guest_runs_here_again_and_the_rest_stays_as_it_was() {
     let pair = Pair::new(2);
     let silent = Guest {
