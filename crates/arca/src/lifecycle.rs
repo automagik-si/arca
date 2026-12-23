@@ -23,13 +23,15 @@
 //! durable refuses the call before any change. The start sent after a failed restart has its own `separate_start` line,
 //! written before it is sent, and the `end` line's outcome is then `started_after_restart`, `running_after_restart` (the
 //! start was not needed in the end) or the restart's failure. A restart still running when Arca stops waiting has a
-//! `restart_unfinished` line. Startup uses the journal to recover Firecracker workspaces.
+//! `restart_unfinished` line. Startup uses the journal to recover Firecracker workspaces. An action on one that was cut
+//! short when Arca itself ended has no `end` line, so that startup does it again.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -46,6 +48,8 @@ use crate::action_proposal::ActionKind;
 use crate::gpu::RetainedEntries;
 use crate::handlers::Clock;
 use crate::kernel::Kernel;
+
+mod host_stop;
 
 /// The instance action journal's file name in the state directory.
 pub const INSTANCE_ACTIONS_FILE: &str = "instance-actions.jsonl";
@@ -84,6 +88,10 @@ pub struct InstanceLifecycle {
     after_start: Option<AfterStart>,
     after_stop: Option<AfterStop>,
     workspace: Option<(Arc<crate::config::NodeConfig>, Arc<Mutex<Kernel>>)>,
+    /// The kernel's own mark that the host stops, read here without the kernel's lock.
+    host_stops: Arc<AtomicBool>,
+    /// One writer of the journal at a time: a stop of the host writes to it while another action holds the gate.
+    writing: Mutex<()>,
 }
 
 impl std::fmt::Debug for InstanceLifecycle {
@@ -133,6 +141,8 @@ impl InstanceLifecycle {
             after_start: None,
             after_stop: None,
             workspace: None,
+            host_stops: Arc::default(),
+            writing: Mutex::default(),
         }
     }
 
@@ -146,6 +156,8 @@ impl InstanceLifecycle {
             after_start: None,
             after_stop: None,
             workspace: None,
+            host_stops: Arc::default(),
+            writing: Mutex::default(),
         }
     }
 
@@ -181,6 +193,12 @@ impl InstanceLifecycle {
         cfg: Arc<crate::config::NodeConfig>,
         kernel: Arc<Mutex<Kernel>>,
     ) -> Self {
+        self.host_stops = Arc::clone(
+            &kernel
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .host_stops,
+        );
         self.workspace = Some((cfg, kernel));
         self
     }
@@ -357,6 +375,11 @@ impl InstanceLifecycle {
                         }
                         (done.outcome, Some(done.state.status), None)
                     }
+                    Err(error) if self.interrupted(&error) => {
+                        // Only Arca's own repeat ends here: what the owner asked for stays open.
+                        pending.retain(|id| id.starts_with(RECOVERY_ACTION_PREFIX));
+                        ("interrupted", None, Some(error))
+                    }
                     Err(error) => ("recovery_failed", None, Some(error)),
                 }
             }
@@ -371,6 +394,14 @@ impl InstanceLifecycle {
         drop(lifecycle);
         drop(write);
         error.map_or(Ok(()), Err)
+    }
+
+    /// Whether an action failed only because Arca was ending, with the whole host or alone.
+    fn interrupted(&self, error: &CallError) -> bool {
+        self.host_stops.load(Ordering::SeqCst)
+            || error.refusal().is_some_and(|(_, why)| {
+                arca_runners::firecracker::helper::ended_with_the_service(why)
+            })
     }
 
     /// Use the latest unfinished power request after this workspace's last settled action.
@@ -575,14 +606,25 @@ impl InstanceLifecycle {
             record.name,
             state.status.to_ascii_lowercase()
         );
+        // An imported VM has no agent of Arca's, so the request through Firecracker is the way it is asked.
+        let imported = crate::workspace::imported(record);
         match shutdown {
-            Some(StopOutcome::Firecracker) => {
+            Some(StopOutcome::Firecracker) if !imported => {
                 message.push_str(" after using the Firecracker shutdown fallback");
+            }
+            Some(StopOutcome::Guest | StopOutcome::Firecracker) => {
+                message.push_str(" after a clean shutdown");
             }
             Some(StopOutcome::Killed) => {
                 message.push_str(" after a forced shutdown (Firecracker received SIGKILL)");
+                if imported {
+                    message.push_str(&format!(
+                        ": the guest did not shut down within {} seconds. A guest kernel without a keyboard driver never sees the request; the next start uses the node's current kernel",
+                        arca_microvm::stop::IMPORTED_STOP_SECONDS
+                    ));
+                }
             }
-            _ => {}
+            Some(StopOutcome::AlreadyStopped) | None => {}
         }
         if let Some(note) = note {
             message.push_str("; ");
@@ -867,7 +909,12 @@ impl InstanceLifecycle {
                 "status": stopped.was,
             }),
         };
-        if self.append(&end).is_err() {
+        // Without an end the next start of Arca does it again.
+        let interrupted = workspace.is_some()
+            && outcome
+                .as_ref()
+                .is_err_and(|stopped| self.interrupted(&stopped.refusal));
+        if !interrupted && self.append(&end).is_err() {
             eprintln!("arca: the end of instance action {id} was not journalled");
         }
         // The gate is not held while a guest is waited for: another instance's action need not wait for it.
@@ -1263,6 +1310,7 @@ impl InstanceLifecycle {
 
     /// Appends one line and syncs it. A journal that is not a private regular file is refused, never replaced.
     fn append(&self, row: &Value) -> std::io::Result<()> {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         match fs::symlink_metadata(&self.journal) {
             Ok(meta) if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 => {
                 return Err(std::io::Error::other(
@@ -1583,7 +1631,7 @@ mod tests {
     use std::io::Read as _;
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    fn workspace_fixture(
+    pub(super) fn workspace_fixture(
         dir: &Path,
         helper: &str,
     ) -> (FakeIncus, NodeConfig, Kernel, ServiceConfig) {
@@ -2199,6 +2247,81 @@ mod tests {
         }
     }
 
+    /// Another guest's helper, just being started, has a copy of the lock until it runs.
+    #[test]
+    fn a_lock_that_was_let_go_is_free_while_a_new_helper_still_has_a_copy() {
+        let dir = std::env::temp_dir().join(format!("arca-ws-lock-{}", std::process::id()));
+        let (incus, node, _, record) = workspace_fixture(&dir, "exit 1");
+        let lock = crate::workspace::start_lock(&node, &record).unwrap();
+        let copy = lock.try_clone().unwrap();
+        drop(lock);
+        let helper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(copy);
+        });
+        let next = crate::workspace::start_lock(&node, &record);
+        helper.join().unwrap();
+        // One that an action really holds is refused.
+        let held = crate::workspace::start_lock(&node, &record).is_err();
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(next.is_ok() && held);
+    }
+
+    /// Checking the images can take a while, and the host may stop meanwhile.
+    #[test]
+    fn no_workspace_boots_once_the_host_stops() {
+        let dir = std::env::temp_dir().join(format!("arca-ws-hoststop-{}", std::process::id()));
+        let helper = r#"case "$2 $3" in
+            'workspace inspect') printf '%s' '{"root":"/jail/root","running":false}';;
+            'workspace rootfs-exists') printf true;;
+            'workspace clean') ;;
+            'workspace boot') touch "$1/booted"; exit 1;;
+            *) exit 1;;
+        esac"#;
+        let (incus, node, kernel, record) = workspace_fixture(&dir, helper);
+        kernel.host_stops.store(true, Ordering::SeqCst);
+        let lock = crate::workspace::start_lock(&node, &record).unwrap();
+        let answer = crate::workspace::start(&node, &Mutex::new(kernel), &record, lock);
+        let booted = dir.join("booted").exists();
+        // The owner wanted it to run, and the next start of Arca reads that.
+        let wanted = crate::workspace::intended_running(&node, &record).unwrap();
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
+
+        assert!(!booted && wanted);
+        let Err(error) = answer else {
+            panic!("the start was not refused");
+        };
+        let refusal = error.refusal().unwrap().1;
+        assert!(refusal.contains("the host stops"), "{refusal}");
+    }
+
+    /// The host's stop writes while another action holds the gate. Two that rotated the file would lose its older half.
+    #[test]
+    fn two_writers_do_not_rotate_the_journal_twice() {
+        let dir = std::env::temp_dir().join(format!("arca-ws-rotate-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let lifecycle = InstanceLifecycle::without_incus(&dir);
+        for _ in 0..50 {
+            lifecycle.append(&json!({})).unwrap();
+            let journal = OpenOptions::new().write(true).open(&lifecycle.journal);
+            journal.unwrap().set_len(MAX_JOURNAL_BYTES + 1).unwrap();
+            let together = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        together.wait();
+                        lifecycle.append(&json!({})).unwrap();
+                    });
+                }
+            });
+            let older = fs::metadata(lifecycle.rotated_journal()).unwrap().len();
+            assert!(older > MAX_JOURNAL_BYTES, "{older}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn startup_recovery_leaves_a_ready_guest_running() {
         assert_startup_recovery("settled-ready", None, Some(0), "", None);
@@ -2504,6 +2627,8 @@ mod tests {
         let set_marker = |record: &ServiceConfig, running| {
             let lock = crate::workspace::start_lock(&node, record).unwrap();
             crate::workspace::set_intended_running(&node, record, &lock, running).unwrap();
+            // Closing it is not enough: a helper that another test is just starting has a copy until it runs.
+            lock.unlock().unwrap();
         };
         if matches!(tag, "post-crash-marker" | "post-crash-no-incus") {
             set_marker(&record, true);
@@ -2806,7 +2931,15 @@ mod tests {
         }
     }
 
-    fn answer_firecracker(request: &str, mut stream: BufReader<UnixStream>) {
+    pub(super) fn answer_firecracker(request: &str, mut stream: BufReader<UnixStream>) {
+        firecracker_body(request, &mut stream);
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 204 OK\r\n\r\n")
+            .unwrap();
+    }
+
+    pub(super) fn firecracker_body(request: &str, stream: &mut BufReader<UnixStream>) -> Value {
         assert!(request.starts_with("PUT "));
         let mut length = 0;
         loop {
@@ -2819,11 +2952,9 @@ mod tests {
                 break;
             }
         }
-        stream.read_exact(&mut vec![0; length]).unwrap();
-        stream
-            .get_mut()
-            .write_all(b"HTTP/1.1 204 OK\r\n\r\n")
-            .unwrap();
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
     }
 
     #[test]

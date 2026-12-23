@@ -375,8 +375,8 @@ release and installs `firecracker` and `jailer` only when the archive matches th
 helper runs whatever binaries its settings name, so a host is set up with this script. The guest kernel and root disk are
 made by scripts in [`images/firecracker/`](../images/firecracker/): `kernel.sh` builds kernel.org's longterm 6.18
 (Firecracker supports 6.18 guests to 2028) from Firecracker's own guest config with Docker's needs merged on top
-(overlayfs, cgroup v2, netfilter and NAT, bridge, veth, vsock, VMGenID) and checks each one held, the same bytes from
-the same inputs; `rootfs.sh` turns the runner image's root partition into one ext4 file, starting from the
+(overlayfs, cgroup v2, netfilter and NAT, bridge, veth, vsock, VMGenID), and the keyboard drivers without which a guest does
+not see the Ctrl+Alt+Del that asks it to shut down. It checks each one held, the same bytes from the same inputs; `rootfs.sh` turns the runner image's root partition into one ext4 file, starting from the
 `ubuntu-latest` toolset with the pre-baked CI packages, Chromium runtime libraries, and pinned `cargo-nextest` added,
 no partition table, firmware, boot loader or kernel, and cloud-init, netplan's DHCP and apt's timers off. A small
 static agent, `arca-fc-agent` (crates/arca-fc-agent), runs inside the guest alongside those pre-baked tools.
@@ -551,8 +551,8 @@ writable copy. Inside a guest using systemd-networkd, configure eth0 with
 `KeepConfiguration=static` and a default route with `Gateway=169.254.1.1` and
 `GatewayOnLink=yes` to retain the kernel-assigned /32 address and reach the host
 gateway. `service_logs` reads the latest 256 KiB of serial output for the current
-boot. Stopping a VM preserves its root disk and console. Removing the service
-deletes both.
+boot. Stopping a VM asks its guest to shut down first and preserves its root disk and console: see
+"Stopping a Firecracker workspace" in [OPERATING.md](OPERATING.md). Removing the service deletes both.
 
 On nodes without Incus, `node_metrics` asks each distinct configured Firecracker helper for its store. Root helpers,
 including those launched through `sudo -n`, always use `/etc/arca/firecracker.json`. Unprivileged helpers honor

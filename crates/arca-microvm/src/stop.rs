@@ -15,6 +15,11 @@ use crate::Workspace;
 // server before flushing and unmounting its disk. Allow time for the disk as well.
 const GUEST_STOP_TIMEOUT: Duration = Duration::from_secs(75);
 const FIRECRACKER_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often Arca asks the helper to wait for an imported VM before it kills it. One wait is 35 seconds, which is short
+/// for a guest whose services take a while to stop. Older helpers know only this wait.
+const IMPORTED_WAITS: u32 = 2;
+/// How long an imported VM has to shut down.
+pub const IMPORTED_STOP_SECONDS: u32 = 35 * IMPORTED_WAITS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopOutcome {
@@ -24,20 +29,38 @@ pub enum StopOutcome {
     Killed,
 }
 
+/// Ctrl+Alt+Del on the guest's keyboard. A lost answer can still mean that Firecracker received the request.
+fn press_keys(root: &Path) {
+    let _ = api::call_waiting(
+        &root.join(API_SOCKET),
+        "PUT",
+        "/actions",
+        Some(&json!({"action_type": "SendCtrlAltDel"})),
+        FIRECRACKER_ACTION_TIMEOUT,
+    );
+}
+
 impl Workspace<'_> {
     pub fn stop_imported(&self) -> Result<StopOutcome, LaunchError> {
         let live = self.inspect()?;
         let outcome = if live.running {
             self.stop_through_firecracker(&live.root, || {
-                let answer =
-                    self.helper
-                        .run(&Command::Workspace(WorkspaceCommand::WaitImported(
-                            self.id.into(),
-                        )))?;
-                answer
-                    .trim()
-                    .parse()
-                    .map_err(|_| LaunchError("invalid imported VM wait response".into()))
+                for round in 0..IMPORTED_WAITS {
+                    if round > 0 {
+                        // A guest that was still booting has missed them.
+                        press_keys(&live.root);
+                    }
+                    let wait = WorkspaceCommand::WaitImported(self.id.into());
+                    let answer = self.helper.run(&Command::Workspace(wait))?;
+                    if answer
+                        .trim()
+                        .parse()
+                        .map_err(|_| LaunchError("invalid imported VM wait response".into()))?
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             })?
         } else {
             StopOutcome::AlreadyStopped
@@ -89,29 +112,28 @@ impl Workspace<'_> {
         root: &Path,
         wait: impl Fn() -> Result<bool, LaunchError>,
     ) -> Result<StopOutcome, LaunchError> {
-        // A lost API response can still mean Firecracker received the request.
-        let _ = api::call_waiting(
-            &root.join(API_SOCKET),
-            "PUT",
-            "/actions",
-            Some(&json!({"action_type": "SendCtrlAltDel"})),
-            FIRECRACKER_ACTION_TIMEOUT,
-        );
+        press_keys(root);
         if wait()? {
             return Ok(StopOutcome::Firecracker);
         }
+        if self.kill()? {
+            // Clean rechecks the live cgroup under the jail lock, including after a timeout.
+            wait()?;
+            Ok(StopOutcome::Killed)
+        } else {
+            Ok(StopOutcome::Firecracker)
+        }
+    }
+
+    /// Ends the VM at once, which is a power cut for its guest. False when it had exited already.
+    pub fn kill(&self) -> Result<bool, LaunchError> {
         let answer = self
             .helper
             .run(&Command::Workspace(WorkspaceCommand::Kill(self.id.into())))?;
-        match answer.trim() {
-            "true" => {
-                // Clean rechecks the live cgroup under the jail lock, including after a timeout.
-                wait()?;
-                Ok(StopOutcome::Killed)
-            }
-            "false" => Ok(StopOutcome::Firecracker),
-            _ => Err(LaunchError("invalid workspace kill response".into())),
-        }
+        answer
+            .trim()
+            .parse()
+            .map_err(|_| LaunchError("invalid workspace kill response".into()))
     }
 }
 
@@ -132,6 +154,7 @@ mod tests {
 
     enum WaitResult {
         Exited,
+        ExitsAtTheSecondWait,
         ExitsAfterKill,
         TimedOut,
         Failed,
@@ -149,8 +172,20 @@ mod tests {
             let (running, calls) = &mut *state;
             let args = command.args();
             assert_eq!(args.first().unwrap(), "workspace");
-            assert_eq!(args.last().unwrap(), "test-id");
+            assert_eq!(args[2], "test-id");
             match args[1].as_str() {
+                "wait" => {
+                    assert_eq!(args[3], "35");
+                    calls.push("wait");
+                    let waits = calls.iter().filter(|call| **call == "wait").count();
+                    *running = match self.wait_result {
+                        WaitResult::Exited => false,
+                        WaitResult::ExitsAtTheSecondWait => waits < 2,
+                        WaitResult::ExitsAfterKill => !calls.contains(&"kill"),
+                        WaitResult::TimedOut | WaitResult::Failed => true,
+                    };
+                    Ok((!*running).to_string())
+                }
                 "inspect" => Ok(json!({"root": self.root, "running": *running}).to_string()),
                 "kill" => {
                     calls.push("kill");
@@ -179,7 +214,12 @@ mod tests {
                     *running = false;
                     Ok(true)
                 }
-                (WaitResult::TimedOut | WaitResult::ExitsAfterKill, _) => Ok(false),
+                (
+                    WaitResult::TimedOut
+                    | WaitResult::ExitsAfterKill
+                    | WaitResult::ExitsAtTheSecondWait,
+                    _,
+                ) => Ok(false),
                 (WaitResult::Failed, _) => Err(LaunchError("could not read cgroup.procs".into())),
             }
         }
@@ -190,6 +230,8 @@ mod tests {
         Unreachable,
         Refuses,
         Trickles,
+        /// An imported VM.
+        NoAgent,
     }
 
     fn assert_fallback(
@@ -202,7 +244,7 @@ mod tests {
         let api_path = root.join(API_SOCKET);
         let guest_path = root.join(VSOCK_SOCKET);
         let api = UnixListener::bind(&api_path).unwrap();
-        let guest = (!matches!(guest_reply, GuestReply::Unreachable))
+        let guest = (!matches!(guest_reply, GuestReply::Unreachable | GuestReply::NoAgent))
             .then(|| UnixListener::bind(&guest_path).unwrap());
         let helper = StopHelper {
             root: root.clone(),
@@ -234,41 +276,46 @@ mod tests {
                 });
             }
             let helper = &helper;
-            scope.spawn(move || {
-                let Some(mut stream) = accept(api) else {
-                    return;
-                };
-                let mut line = String::new();
-                if stream.read_line(&mut line).unwrap() == 0 {
-                    return;
-                }
-                assert_eq!(line, "PUT /actions HTTP/1.1\r\n");
-                let mut length = 0;
-                loop {
-                    line.clear();
-                    stream.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
+            let presses = expected_calls.iter().filter(|call| **call == "graceful");
+            for api in presses.map(|_| api.try_clone().unwrap()) {
+                scope.spawn(move || {
+                    let Some(mut stream) = accept(api) else {
+                        return;
+                    };
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).unwrap() == 0 {
+                        return;
                     }
-                    if let Some(value) = line.strip_prefix("Content-Length: ") {
-                        length = value.trim().parse().unwrap();
+                    assert_eq!(line, "PUT /actions HTTP/1.1\r\n");
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        stream.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(value) = line.strip_prefix("Content-Length: ") {
+                            length = value.trim().parse().unwrap();
+                        }
                     }
-                }
-                let mut body = vec![0; length];
-                stream.read_exact(&mut body).unwrap();
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&body).unwrap(),
-                    json!({"action_type": "SendCtrlAltDel"})
-                );
-                helper.state.lock().unwrap().1.push("graceful");
-                stream
-                    .get_mut()
-                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                    .unwrap();
-            });
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({"action_type": "SendCtrlAltDel"})
+                    );
+                    helper.state.lock().unwrap().1.push("graceful");
+                    stream
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                });
+            }
             let started = Instant::now();
             let result = if matches!(guest_reply, GuestReply::Trickles) {
                 workspace.stop_with_guest_timeout(TRICKLE_DEADLINE)
+            } else if matches!(guest_reply, GuestReply::NoAgent) {
+                workspace.stop_imported()
             } else {
                 workspace.stop()
             };
@@ -348,6 +395,34 @@ mod tests {
             Ok(StopOutcome::Firecracker),
             &["graceful", "wait", "clean"],
         );
+    }
+
+    #[test]
+    fn an_imported_vm_that_needs_longer_than_one_wait_is_not_killed() {
+        assert_fallback(
+            GuestReply::NoAgent,
+            WaitResult::ExitsAtTheSecondWait,
+            Ok(StopOutcome::Firecracker),
+            &["graceful", "wait", "graceful", "wait", "clean"],
+        );
+        assert_fallback(
+            GuestReply::NoAgent,
+            WaitResult::ExitsAfterKill,
+            Ok(StopOutcome::Killed),
+            &[
+                "graceful", "wait", "graceful", "wait", "kill", "wait", "clean",
+            ],
+        );
+    }
+
+    /// Ctrl+Alt+Del comes to the guest through an emulated AT keyboard. The script that builds the kernel stops when an
+    /// option of this file does not hold.
+    #[test]
+    fn the_guest_kernel_has_the_keyboard_that_ctrl_alt_del_is_pressed_on() {
+        let options = include_str!("../../../images/firecracker/docker.config");
+        for option in ["CONFIG_SERIO_I8042=y", "CONFIG_KEYBOARD_ATKBD=y"] {
+            assert!(options.lines().any(|line| line == option), "{option}");
+        }
     }
 
     #[test]

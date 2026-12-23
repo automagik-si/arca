@@ -148,24 +148,37 @@ pub fn agent_reply(
     timeout: Duration,
 ) -> Result<(Response, Option<Vec<u8>>), LaunchError> {
     let until = Instant::now() + timeout;
+    let stream = agent_connect(vsock).map_err(agent_io)?;
+    agent_exchange(AgentStream { stream, until }, request)
+}
+
+/// Whether the guest says that it is ready. `None` when nothing listens on `vsock`, which Firecracker does for as long
+/// as the VM lives.
+pub fn agent_ready(vsock: &Path, request: &Request, timeout: Duration) -> Option<bool> {
+    let until = Instant::now() + timeout;
+    let stream = match agent_connect(vsock) {
+        Ok(stream) => stream,
+        Err(error) => {
+            let gone = [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused];
+            return (!gone.contains(&error.kind())).then_some(false);
+        }
+    };
+    let answer = agent_exchange(AgentStream { stream, until }, request);
+    Some(answer.is_ok_and(|(answer, _)| answer.ok && answer.ready == Some(true)))
+}
+
+fn agent_connect(vsock: &Path) -> io::Result<UnixStream> {
     // A full Unix listen queue must fail immediately instead of blocking in connect.
     let fd = net::socket_with(
         AddressFamily::UNIX,
         SocketType::STREAM,
         SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
         None,
-    )
-    .map_err(io::Error::from)
-    .map_err(agent_io)?;
-    let addr = SocketAddrUnix::new(vsock)
-        .map_err(io::Error::from)
-        .map_err(agent_io)?;
-    net::connect(&fd, &addr)
-        .map_err(io::Error::from)
-        .map_err(agent_io)?;
+    )?;
+    net::connect(&fd, &SocketAddrUnix::new(vsock)?)?;
     let stream = UnixStream::from(fd);
-    stream.set_nonblocking(false).map_err(agent_io)?;
-    agent_exchange(AgentStream { stream, until }, request)
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 fn agent_io(error: io::Error) -> LaunchError {

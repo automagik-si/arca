@@ -16,8 +16,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{SpawnRequest, lock};
 
-const CX_BOOT: &str =
-    "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule root=/dev/vda ro ip=off quiet arca.role=cx";
+const CX_BOOT: &str = "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule i8042.noaux i8042.nomux i8042.dumbkbd root=/dev/vda ro ip=off quiet arca.role=cx";
 const READY_WAIT: Duration = Duration::from_secs(10);
 const DAEMON_PORT: u16 = 7700;
 
@@ -414,4 +413,22 @@ fn alex_healthy(addr: SocketAddr) -> bool {
         Ok(matches!(&status, b"HTTP/1.1 200 " | b"HTTP/1.0 200 "))
     }
     check(addr).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without them the guest kernel looks 0.4 seconds long for a mouse that Firecracker does not have.
+    #[test]
+    fn a_cx_guest_boots_with_the_keyboard_options_of_the_other_guests() {
+        let mut options = arca_mvm_engine::BOOT_ARGS
+            .split_whitespace()
+            .filter(|option| option.starts_with("i8042."))
+            .peekable();
+        assert!(options.peek().is_some());
+        for option in options {
+            assert!(CX_BOOT.split(' ').any(|word| word == option), "{option}");
+        }
+    }
 }
