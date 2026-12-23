@@ -59,9 +59,9 @@ Content-Type: application/json
 {"error":"starting, try again in 9 minutes"}
 ```
 
-`Retry-After` is the rest of `policy.bootGraceS` in seconds, and at least 1. Set `bootGraceS` to the time that the machine needs to boot and load the model. Set `idleStopS` long enough for the caller to come back. If the budget is spent, the placement policy forbids the slot or nothing serves the model, the gateway starts no machine and never sends this message.
+`Retry-After` is the rest of `policy.bootGraceS` in seconds, counted from the first request that needed the machine. Once that time is over, the gateway stops promising a machine. It keeps metering and tracking whatever it may have started, and only a new request starts another wake. Set `bootGraceS` to the time that the machine needs to boot and load the model. Set `idleStopS` long enough for the caller to come back. If the budget is spent, the placement policy forbids the slot or nothing serves the model, the gateway starts no machine and never sends this message.
 
-On the default listener, declare the floor's `model`. A floor without one may serve any model, so it receives every request while a burst slot wakes.
+On the default listener, declare the floor's `model`. A floor without one may serve any model, so it receives every request while a burst slot wakes. A floor that declares another model never receives a request for a burst model. If no burst slot is ready or waking, the caller gets a plain 503. Requests for the floor's own model do not keep a burst slot awake, unless that slot declares the same model or none.
 
 ## Registered slots
 
@@ -106,7 +106,7 @@ Profile requests try eligible slots in tier order. An upstream 529, 503, 502, tr
 ## Burst providers
 
 - `vast` requires a numeric `instanceId`, a positive hourly compute estimate in `dphUsd`, and `tokenFile`. The ledger uses the higher of the configured and observed rates for compute and stopped storage. The gateway starts and stops the existing instance, preserving its disk until destruction. If a start response is lost, the lease begins at once. It ends early only after at least three consecutive stopped readings spanning `policy.createReconcileS`, including after a restart. After destruction, configure a new instance ID before reuse. Set `fallback` to a second burst slot to retire a rental that stays in scheduling past the timeout.
-- `verda` requires a lowercase UUID for `instanceId`, a positive hourly compute estimate in `dphUsd`, and `deployment` with `instanceType`, `locationCode`, `hostname`, optional `sshKeyIds` and one [disk mode](#verda-disk-modes). The gateway deletes the machine at every stop and creates another on the next wake. Set `endpoint` to an inference address that follows the replacement instance. See [Verda spot machines](#verda-spot-machines) for interruptible compute. If a create response is lost, the gateway looks for a machine with the generation marker of that create. Another create requires at least three empty inspections spanning `policy.createReconcileS` (default 60 seconds).
+- `verda` requires a lowercase UUID for `instanceId`, a positive hourly compute estimate in `dphUsd`, and `deployment` with `instanceType`, `locationCode`, `hostname`, optional `sshKeyIds` and one [disk mode](#verda-disk-modes). The gateway deletes the machine at every stop and creates another on the next wake. Set `endpoint` to an inference address that follows the replacement instance. See [Verda spot machines](#verda-spot-machines) for interruptible compute. If a create response is lost, the gateway looks for a machine with the generation marker of that create. Another create requires at least three empty inspections in a row, spanning `policy.createReconcileS` (default 60 seconds).
 - `cloudRun` uses the service URL in `endpoint` and requires a positive hourly compute estimate in `dphUsd`. Configure the service for request-based billing with minimum instances zero. The gateway tracks demand, stops probing the idle service, and leaves physical replica scaling to Cloud Run.
 - `mock` models compute in process and uses the configured HTTP inference endpoint. Set `mockRunning` to true to exercise watchdog recovery after startup.
 
@@ -138,19 +138,31 @@ Use no disk when a script can prepare the machine from an image:
 - `osVolume` takes a `name` and a `size` in GB. `onSpotDiscontinue` defaults to `delete_permanently`, and a spot slot accepts no other value.
 - `startupScriptId` names a script stored at Verda. `startupScriptFile` is a local script instead. Set at most one. The file must be a regular file of at most 64 KiB that starts with `#!`, and its path must have no symlinks. The gateway reads it for every create and never records its content.
 
-To change the disk mode of a slot, stop its machine first. A no-disk slot adopts any running machine with its marker and later deletes that machine's OS volume.
+To change the disk mode of a slot, stop its machine first. If the journal ties a running machine to the other mode, the gateway neither uses nor deletes it, and you must delete it by hand.
+
+A no-disk slot adopts a running machine only if its description is exactly the slot's marker with a generation number, and later deletes that machine's OS volume. It ignores a machine with any other description.
 
 The gateway confirms that a machine is gone, but it does not list volumes. Verda performs the volume deletion as part of the same request.
 
-A retained volume serves one machine at a time, which also rules out a second machine for its slot. A no-disk slot has only the wait for a created machine that Verda does not list. If Verda lists the first machine later than `policy.createReconcileS` allows, two machines can run. The gateway then changes neither of them, and you must delete one by hand.
+The gateway writes every create to the journal before it sends it, and records the ID of the machine that appears. A restart continues from there and does not create a second machine for an unanswered create.
+
+A machine that is missing from the instance list is not gone yet. The gateway keeps metering it, and creates no other, until one of these is true:
+
+- Verda lists the machine as ended.
+- Verda acknowledged its deletion.
+- Three empty inspections in a row span `policy.createReconcileS`.
+
+If Verda hides a machine for longer than that, two machines can run. The gateway then uses neither, but the lease and the budget still apply. When either runs out, the gateway deletes every machine of the slot.
+
+The `alert` field of each burst slot in `/_arca/fabric/status` says why the gateway could not read or use its machine.
 
 ### Verda spot machines
 
-Set `deployment.spot` to `true` to rent interruptible compute. Every create then asks for `is_spot: true` with the `SPOT` contract. If Verda refuses it or has no capacity, the gateway never rents an on-demand machine instead. It retries with a growing delay until the boot time runs out, then waits for new demand. The same limit applies when it cannot reach Verda or renew its access token.
+Set `deployment.spot` to `true` to rent interruptible compute. Every create then asks for `is_spot: true` with the `SPOT` contract. If Verda refuses it or has no capacity, the gateway never rents an on-demand machine instead. It also never starts or uses an existing machine unless Verda reports it as spot. It meters such a machine and deletes it at the next idle stop. It retries with a growing delay until the boot time runs out, then waits for new demand. The same limit applies when it cannot reach Verda or renew its access token.
 
-When Verda evicts a machine, it may drop it from the instance list or keep it there as `discontinued`. The next reconcile, every `reconcileIntervalS`, ends the lease and returns the slot to `stopped`. The next request that needs the slot rents one replacement. If the create response is lost, the gateway looks for that machine before it creates another.
+When Verda evicts a machine, it may drop it from the instance list or keep it there as `discontinued`. The next reconcile, every `reconcileIntervalS`, ends the lease of a `discontinued` machine and returns the slot to `stopped`. A machine that left the list needs the confirmation above first. The next request that needs the slot rents one replacement. If the create response is lost, the gateway looks for that machine before it creates another.
 
-A machine that disappears while it boots ends its lease at the next inspection, and the same wake rents a replacement within its boot time. If Verda accepted the create but never listed the machine, the gateway first waits for three empty inspections spanning `policy.createReconcileS`.
+The same rules apply while a machine boots. Once the machine is gone, the same wake rents a replacement if its boot time allows.
 
 This example keeps the paid slot off until a request names `chat-large`. After 15 idle minutes it deletes the machine with its disk, so an idle slot costs nothing:
 

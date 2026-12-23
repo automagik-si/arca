@@ -83,6 +83,13 @@ pub(crate) enum OnSpotDiscontinue {
     DeletePermanently,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DiskMode {
+    Keep,
+    Ephemeral,
+}
+
 pub(crate) enum Disk<'a> {
     /// Boot this existing OS volume, and leave it behind with every machine.
     Keep(&'a str),
@@ -94,6 +101,14 @@ pub(crate) enum Disk<'a> {
 }
 
 impl Deployment {
+    pub fn disk_mode(&self) -> DiskMode {
+        if self.os_volume_id.is_some() {
+            DiskMode::Keep
+        } else {
+            DiskMode::Ephemeral
+        }
+    }
+
     pub fn disk(&self) -> Result<Disk<'_>> {
         match (&self.os_volume_id, &self.image, &self.os_volume) {
             (Some(id), None, None) => {

@@ -1,5 +1,6 @@
 use crate::{
     Result,
+    budget::Meter,
     config::{
         Deployment, Disk, Kind, OauthCredentials, Slot, instance_id_valid, oauth_credentials,
         token, valid_secret,
@@ -12,7 +13,7 @@ use reqwest::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -28,8 +29,11 @@ pub(crate) struct InspectionBudget {
 }
 
 #[derive(Debug)]
-struct InspectError {
-    message: &'static str,
+pub(crate) struct InspectError {
+    pub message: &'static str,
+    /// Live machines that certainly belong to the slot when it has more than one, or
+    /// one that the latest create did not make. A forced stop must delete them all.
+    pub owned: Vec<String>,
     retry_after: Option<Duration>,
     scope_limited: bool,
 }
@@ -38,6 +42,7 @@ impl From<&'static str> for InspectError {
     fn from(message: &'static str) -> Self {
         Self {
             message,
+            owned: Vec::new(),
             retry_after: None,
             scope_limited: false,
         }
@@ -58,6 +63,7 @@ fn inspect_response(response: Response) -> std::result::Result<Response, Inspect
             });
         return Err(InspectError {
             message: "provider inspection rate limited",
+            owned: Vec::new(),
             retry_after,
             scope_limited: true,
         });
@@ -100,6 +106,11 @@ pub(crate) struct Inspection {
     // The provider lists the machine of the latest create as ended. Unlike an absent
     // record, this cannot be a create that is not visible yet.
     pub create_ended: bool,
+    /// Machines that the provider lists as ended.
+    pub ended: Vec<String>,
+    /// Whether the provider rents this machine out as spot, or None when it does not say.
+    pub contract_spot: Option<bool>,
+    pub alert: Option<&'static str>,
     pub rate: f64,
     pub gpu_util: Option<f64>,
     pub storage_cost: Option<f64>,
@@ -113,6 +124,12 @@ impl Inspection {
                     self.status,
                     ProviderStatus::Stopped | ProviderStatus::Exited
                 ))
+    }
+
+    /// Whether the slot may start this machine or send requests to it. A spot slot
+    /// takes only a machine that the provider confirms as spot.
+    pub fn activates(&self, slot: &Slot) -> bool {
+        !slot.spot() || self.contract_spot == Some(true)
     }
 }
 
@@ -151,6 +168,14 @@ fn create_marker(slot: &Slot, generation: u64) -> String {
     format!("{}{generation}", create_prefix(slot))
 }
 
+pub(crate) const NOT_SPOT: &str = "refused a Verda machine that is not confirmed as spot";
+
+/// Stands for a machine whose ID is unknown or must stay out of receipts.
+pub(crate) const HIDDEN_ID: &str = "burst-slot";
+
+/// Checked right before a paid request leaves, since preparing it can take seconds.
+pub(crate) type Admit<'a> = &'a (dyn Fn() -> bool + Sync);
+
 /// The bearer of one control request, and every secret to keep out of receipts.
 struct Access {
     bearer: String,
@@ -163,7 +188,7 @@ impl Access {
         let client = self.client.iter();
         let secrets = client.flat_map(|c| [&c.client_id, &c.client_secret]);
         if secrets.chain([&self.bearer]).any(|s| id.contains(s)) {
-            "burst-slot".to_owned()
+            HIDDEN_ID.to_owned()
         } else {
             id.to_owned()
         }
@@ -190,11 +215,20 @@ fn set_bearer(request: &mut Request, bearer: &str) -> Result<()> {
     Ok(())
 }
 
-// Machines seen for this slot, and those that already existed at the latest create.
+struct Seen {
+    marker: Option<String>,
+    receipt_id: String,
+}
+
 #[derive(Default)]
 struct Creates {
-    seen: HashSet<String>,
+    // Machines of this slot. One that Verda no longer lists stays only while it carries
+    // the marker of the latest create, because it could pass for that create's machine.
+    seen: HashMap<String, Seen>,
+    // The marker of the latest create, and the machines that already carried it.
     latest: Option<(String, HashSet<String>)>,
+    // Machines on record from before the slot changed its disk mode, by ID or marker.
+    other_mode: Vec<String>,
 }
 
 pub(crate) struct Provider {
@@ -219,6 +253,57 @@ impl Provider {
             session: Mutex::default(),
             creates: std::sync::Mutex::default(),
         }
+    }
+
+    /// Continue from the create and the machine on record.
+    pub fn resume(&self, slot: &Slot, meter: &Meter) {
+        let Some(mode) = slot.deployment.as_ref().map(Deployment::disk_mode) else {
+            return;
+        };
+        let mut creates = self.creates.lock().expect("create history");
+        if let Some(create) = &meter.create {
+            let marker = create_marker(slot, create.generation);
+            if create.disk != mode {
+                creates.other_mode.push(marker.clone());
+            }
+            for id in &create.before {
+                let seen = Seen {
+                    marker: Some(marker.clone()),
+                    receipt_id: id.clone(),
+                };
+                creates.seen.insert(id.clone(), seen);
+            }
+            creates.latest = Some((marker, create.before.iter().cloned().collect()));
+        }
+        if let Some(machine) = meter.machine.as_ref().filter(|m| m.disk_mode != mode) {
+            creates.other_mode.push(machine.id.clone());
+        }
+    }
+
+    /// Note which machines precede the next create. Returns them for its record.
+    /// `unlisted` means that an earlier create with this marker never showed a machine.
+    pub fn begin_create(&self, slot: &Slot, generation: u64, unlisted: bool) -> Vec<String> {
+        let marker = create_marker(slot, generation);
+        let mut creates = self.creates.lock().expect("create history");
+        let hidden = unlisted.then(|| HIDDEN_ID.to_owned());
+        let same = |s: &Seen| s.marker.as_ref() == Some(&marker);
+        let earlier = || creates.seen.iter().filter(|(_, seen)| same(seen));
+        let ids: HashSet<_> = earlier()
+            .map(|(id, _)| id.clone())
+            .chain(hidden.clone())
+            .collect();
+        let mut recorded: Vec<_> = earlier()
+            .map(|(_, seen)| seen.receipt_id.clone())
+            .chain(hidden)
+            .collect();
+        recorded.sort();
+        creates.latest = Some((marker, ids));
+        recorded
+    }
+
+    #[cfg(test)]
+    pub fn remembered(&self) -> usize {
+        self.creates.lock().expect("create history").seen.len()
     }
 
     /// The current credential, renewed when it is due or was `rejected`.
@@ -278,9 +363,9 @@ impl Provider {
             return Err("invalid access token response");
         }
         // Renew before expiry. The cap only keeps the deadline representable.
-        let life = grant.expires_in - (grant.expires_in / 4).min(60);
-        let renew_at = requested + Duration::from_secs(life.min(365 * 86400));
-        Ok((grant.access_token, renew_at))
+        let life = Duration::from_secs(grant.expires_in.min(365 * 86400));
+        let margin = (life / 4).min(Duration::from_secs(60));
+        Ok((grant.access_token, requested + (life - margin)))
     }
 
     async fn authorize(
@@ -303,8 +388,13 @@ impl Provider {
     }
 
     /// Submit a request. A 401 means that the provider did not act on it, so an OAuth2
-    /// slot renews its token and repeats the request once.
-    async fn execute(&self, slot: &Slot, call: Authorized) -> (reqwest::Result<Response>, Access) {
+    /// slot renews its token and repeats the request once, if `admit` still allows it.
+    async fn execute(
+        &self,
+        slot: &Slot,
+        call: Authorized,
+        admit: Admit<'_>,
+    ) -> (reqwest::Result<Response>, Access) {
         let Authorized { request, access } = call;
         let repeat = access.client.as_ref().and_then(|_| request.try_clone());
         let response = self.http.execute(request).await;
@@ -312,6 +402,7 @@ impl Provider {
             && matches!(&response, Ok(r) if r.status() == StatusCode::UNAUTHORIZED)
             && let Ok(renewed) = self.access(slot, Some(&access.bearer)).await
             && set_bearer(&mut repeat, &renewed.bearer).is_ok()
+            && admit()
         {
             return (self.http.execute(repeat).await, renewed);
         }
@@ -320,18 +411,24 @@ impl Provider {
 
     async fn read(&self, slot: &Slot, path: &str) -> Result<(Response, Access)> {
         let call = self.authorize(slot, Method::GET, path, None).await?;
-        let (response, access) = self.execute(slot, call).await;
+        let (response, access) = self.execute(slot, call, &|| true).await;
         Ok((response.map_err(|_| "provider unavailable")?, access))
     }
 
-    async fn action(&self, slot: &Slot, method: Method, path: &str, body: Value) -> Result<()> {
+    /// Send a request that can start paid compute.
+    async fn submit_start(
+        &self,
+        slot: &Slot,
+        method: Method,
+        path: &str,
+        body: Value,
+        admit: Admit<'_>,
+    ) -> Result<reqwest::Result<Response>> {
         let call = self.authorize(slot, method, path, Some(body)).await?;
-        let response = self.execute(slot, call).await.0;
-        let response = response.map_err(|_| "provider unavailable")?;
-        if !response.status().is_success() || response.status() == StatusCode::MULTI_STATUS {
-            return Err("provider action refused");
+        if !admit() {
+            return Err("provider start no longer wanted");
         }
-        Ok(())
+        Ok(self.execute(slot, call, admit).await.0)
     }
 }
 
@@ -354,10 +451,29 @@ impl VerdaRecord {
         is("discontinued") || is("notfound") || (spot && is("no_capacity"))
     }
 
-    fn created_by(&self, slot: &Slot) -> bool {
+    /// What follows the marker prefix of this slot.
+    fn marker_suffix(&self, slot: &Slot) -> Option<&str> {
         self.description
-            .as_ref()
-            .is_some_and(|d| d.starts_with(&create_prefix(slot)))
+            .as_ref()?
+            .strip_prefix(&create_prefix(slot))
+    }
+
+    // Only the exact form that the gateway writes proves that it created the machine.
+    fn created_by(&self, slot: &Slot) -> bool {
+        self.marker_suffix(slot).is_some_and(|suffix| {
+            suffix
+                .parse::<u64>()
+                .is_ok_and(|g| g > 0 && g.to_string() == suffix)
+        })
+    }
+
+    fn contract_spot(&self) -> Option<bool> {
+        let contract = self.contract.as_ref().map(|c| c == "SPOT");
+        match (self.is_spot, contract) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), _) => Some(true),
+            (None, _) => None,
+        }
     }
 }
 
@@ -438,6 +554,9 @@ impl Provider {
             receipt_id: slot.instance_id.clone(),
             replacement_present: false,
             create_ended: false,
+            ended: Vec::new(),
+            contract_spot: None,
+            alert: None,
             rate: slot.dph_usd,
             gpu_util: None,
             storage_cost: None,
@@ -488,10 +607,22 @@ impl Provider {
                 };
                 let (ended, active): (Vec<_>, Vec<_>) =
                     records.iter().partition(|r| r.ended(deploy.spot));
-                let mut found = active.iter().copied().filter(|r| match target {
-                    Some(id) => r.id == id,
-                    None => r.id == slot.instance_id || matches_slot(r),
-                });
+                info.ended = ended.iter().map(|r| r.id.clone()).collect();
+                if matches!(disk, Disk::Ephemeral { .. })
+                    && active
+                        .iter()
+                        .any(|r| r.marker_suffix(slot).is_some() && !r.created_by(slot))
+                {
+                    info.alert = Some("ignored a Verda machine with a malformed slot marker");
+                }
+                let found: Vec<_> = active
+                    .iter()
+                    .copied()
+                    .filter(|r| match target {
+                        Some(id) => r.id == id,
+                        None => r.id == slot.instance_id || matches_slot(r),
+                    })
+                    .collect();
                 info.replacement_present =
                     target.is_some_and(|id| active.iter().any(|r| r.id != id && matches_slot(r)));
                 if let Some(target) = target {
@@ -503,21 +634,39 @@ impl Provider {
                 };
                 {
                     let mut creates = self.creates.lock().expect("create history");
+                    let creates = &mut *creates;
+                    let other_mode = |r: &VerdaRecord| {
+                        let known = |name: &String| creates.other_mode.contains(name);
+                        known(&r.id) || r.description.as_ref().is_some_and(known)
+                    };
+                    if active.iter().any(|r| other_mode(r)) {
+                        return Err("the Verda machine was rented in another disk mode".into());
+                    }
                     info.create_ended = creates.latest.as_ref().is_some_and(|(marker, before)| {
-                        ended
-                            .iter()
-                            .any(|r| created(r, marker) && !before.contains(&r.id))
+                        !before.contains(HIDDEN_ID)
+                            && ended
+                                .iter()
+                                .any(|r| created(r, marker) && !before.contains(&r.id))
                     });
                     let ours = |r: &&VerdaRecord| {
                         r.id == slot.instance_id || matches_slot(r) || r.created_by(slot)
                     };
-                    creates
-                        .seen
-                        .extend(records.iter().filter(ours).map(|r| r.id.clone()));
+                    for r in records.iter().filter(ours) {
+                        let seen = Seen {
+                            marker: r.description.clone(),
+                            receipt_id: access.receipt_id(&r.id),
+                        };
+                        creates.seen.insert(r.id.clone(), seen);
+                    }
+                    let listed: HashSet<_> = records.iter().map(|r| &r.id).collect();
+                    let latest = creates.latest.as_ref().map(|(marker, _)| marker);
+                    creates.seen.retain(|id, seen| {
+                        listed.contains(id) || (latest.is_some() && seen.marker.as_ref() == latest)
+                    });
                 }
-                if let Some(r) = found.next() {
+                if let Some(r) = found.first() {
                     if !instance_id_valid(Kind::Verda, &r.id)
-                        || found.next().is_some()
+                        || found.len() > 1
                         || !matches_slot(r)
                         || create_generation.is_some_and(|g| {
                             r.description
@@ -525,11 +674,19 @@ impl Provider {
                                 .is_some_and(|d| d != &create_marker(slot, g))
                         })
                     {
-                        return Err("ambiguous Verda compute identity".into());
+                        let mut err = InspectError::from("ambiguous Verda compute identity");
+                        if target.is_none() {
+                            let owned = active.iter().filter(|r| {
+                                matches_slot(r) && instance_id_valid(Kind::Verda, &r.id)
+                            });
+                            err.owned = owned.map(|r| r.id.clone()).collect();
+                        }
+                        return Err(err);
                     }
                     info.id = r.id.clone();
                     info.receipt_id = access.receipt_id(&r.id);
                     info.create_ended = false;
+                    info.contract_spot = r.contract_spot();
                     info.status = ProviderStatus::parse(&r.status);
                     if info.status == ProviderStatus::Deleted {
                         info.status = ProviderStatus::Unknown;
@@ -553,18 +710,30 @@ impl Provider {
 }
 
 impl Provider {
+    #[cfg(test)]
     pub async fn inspect(
         &self,
         slot: &Slot,
         target: Option<&str>,
         create_generation: Option<u64>,
     ) -> Result<InspectOutcome> {
+        let result = self.inspect_owned(slot, target, create_generation).await;
+        result.map_err(|e| e.message)
+    }
+
+    /// Read the machine of this slot. An error names the machines that a forced stop
+    /// must still delete.
+    pub async fn inspect_owned(
+        &self,
+        slot: &Slot,
+        target: Option<&str>,
+        create_generation: Option<u64>,
+    ) -> std::result::Result<InspectOutcome, InspectError> {
         if !matches!(slot.provider, Kind::Vast | Kind::Verda) {
             return self
                 .inspect_raw(slot, target, create_generation)
                 .await
-                .map(InspectOutcome::Observed)
-                .map_err(|e| e.message);
+                .map(InspectOutcome::Observed);
         }
         let mut local = self.target_budget.lock().await;
         let mut scope = self.budget.lock().await;
@@ -596,7 +765,7 @@ impl Provider {
                 budget.next = Some(Instant::now() + delay);
             }
         }
-        result.map(InspectOutcome::Observed).map_err(|e| e.message)
+        result.map(InspectOutcome::Observed)
     }
 
     pub async fn start(
@@ -604,20 +773,20 @@ impl Provider {
         slot: &Slot,
         prior: &Inspection,
         generation: u64,
+        admit: Admit<'_>,
     ) -> Result<StartOutcome> {
         match slot.provider {
             Kind::Vast => {
                 let path = format!("/instances/{}/", slot.instance_id);
                 let body = json!({"state":"running"});
-                let call = self.authorize(slot, Method::PUT, &path, Some(body)).await?;
-                return start_outcome(self.execute(slot, call).await.0);
+                let sent = self.submit_start(slot, Method::PUT, &path, body, admit);
+                return start_outcome(sent.await?);
             }
             Kind::Verda if prior.status == ProviderStatus::Deleted => {
                 let d = deployment(slot)?;
-                let marker = create_marker(slot, generation);
                 let mut body = json!({
                     "instance_type":d.instance_type, "hostname":d.hostname,
-                    "description":marker, "location_code":d.location_code,
+                    "description":create_marker(slot, generation), "location_code":d.location_code,
                     "ssh_key_ids":d.ssh_key_ids
                 });
                 match d.disk()? {
@@ -637,23 +806,19 @@ impl Provider {
                     body["is_spot"] = json!(true);
                     body["contract"] = json!("SPOT");
                 }
-                let call = self
-                    .authorize(slot, Method::POST, "/instances", Some(body))
-                    .await?;
-                {
-                    let mut creates = self.creates.lock().expect("create history");
-                    creates.latest = Some((marker, creates.seen.clone()));
-                }
-                return start_outcome(self.execute(slot, call).await.0);
+                let sent = self.submit_start(slot, Method::POST, "/instances", body, admit);
+                return start_outcome(sent.await?);
             }
+            Kind::Verda if !prior.activates(slot) => Err(NOT_SPOT),
             Kind::Verda => {
-                self.action(
-                    slot,
-                    Method::PUT,
-                    "/instances",
-                    json!({"action":"start","id":prior.id}),
-                )
-                .await
+                let body = json!({"action":"start","id":prior.id});
+                let sent = self.submit_start(slot, Method::PUT, "/instances", body, admit);
+                let response = sent.await?.map_err(|_| "provider unavailable")?;
+                if !response.status().is_success() || response.status() == StatusCode::MULTI_STATUS
+                {
+                    return Err("provider action refused");
+                }
+                Ok(())
             }
             Kind::Mock | Kind::CloudRun => {
                 self.destroyed.store(false, Ordering::Release);
@@ -679,10 +844,12 @@ impl Provider {
         self.authorize(slot, method, &path, body).await.map(Some)
     }
 
-    pub async fn submit_destroy(&self, slot: &Slot, request: Option<Authorized>) {
+    /// Returns whether the provider acknowledged the request.
+    pub async fn submit_destroy(&self, slot: &Slot, request: Option<Authorized>) -> bool {
         // Keep inspecting until deletion is confirmed, even after a lost acknowledgement.
-        self.submit_stop(slot, request).await;
+        let acknowledged = self.submit_stop(slot, request).await;
         self.destroyed.store(true, Ordering::Release);
+        acknowledged
     }
 
     pub async fn prepare_stop(&self, slot: &Slot, id: &str) -> Result<Option<Authorized>> {
@@ -697,11 +864,16 @@ impl Provider {
             .map(Some)
     }
 
-    pub async fn submit_stop(&self, slot: &Slot, request: Option<Authorized>) {
+    /// Returns whether the provider acknowledged the request.
+    pub async fn submit_stop(&self, slot: &Slot, request: Option<Authorized>) -> bool {
+        // A deletion stays authorized, however long its token renewal takes.
         if let Some(request) = request {
-            let _ = self.execute(slot, request).await;
+            let response = self.execute(slot, request, &|| true).await.0;
+            response
+                .is_ok_and(|r| r.status().is_success() && r.status() != StatusCode::MULTI_STATUS)
         } else {
             self.active.store(false, Ordering::Release);
+            true
         }
     }
 }

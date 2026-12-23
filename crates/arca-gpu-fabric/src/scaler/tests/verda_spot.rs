@@ -54,6 +54,8 @@ struct Fake {
     valid: Option<String>,
     // Revoke the current token on the next request with this method.
     revoke_on: Option<Method>,
+    // Every create must already be on record in this journal.
+    journal: Option<PathBuf>,
 }
 
 type Api = Arc<Mutex<Fake>>;
@@ -172,6 +174,13 @@ async fn create(
     if !api.authorize(&Method::POST, &headers) {
         return StatusCode::UNAUTHORIZED;
     }
+    if let Some(journal) = &api.journal {
+        let journal = fs::read_to_string(journal).unwrap();
+        let last: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+        let generation = &last["pending_create"]["generation"];
+        let marker = format!("fabric-{}-{generation}", last["slot_id"].as_str().unwrap());
+        assert_eq!(body["description"], marker);
+    }
     api.posts.push(body.clone());
     if let Create::Refuse(status) = api.create {
         return StatusCode::from_u16(status).unwrap();
@@ -205,6 +214,10 @@ async fn act(Shared(api): Shared<Api>, headers: HeaderMap, Json(body): Json<Valu
     let mut api = api.lock().unwrap();
     if !api.authorize(&Method::PUT, &headers) {
         return StatusCode::UNAUTHORIZED;
+    }
+    if body["action"] == "start" {
+        api.puts.push(body);
+        return StatusCode::ACCEPTED;
     }
     assert_eq!(body["action"], "delete");
     let at = api.machines.iter().position(|m| m["id"] == body["id"]);
@@ -268,6 +281,7 @@ async fn verda(machines: Vec<Value>) -> (String, Api) {
         token: None,
         valid: None,
         revoke_on: None,
+        journal: None,
     }));
     let url = server(
         Router::new()
@@ -354,6 +368,36 @@ async fn until(f: &Fabric, wanted: &str, limit: usize) {
         step(f, false).await;
     }
     assert_eq!(state(f), wanted);
+}
+
+/// Wait until the slot accepts that its machine is gone. Only a machine that Verda
+/// lists as ended is certainly gone. Any other may just be missing from the list.
+async fn settle_eviction(f: &Fabric, listed: Option<&str>, window: usize) {
+    let mut waited = 0;
+    while state(f) != "stopped" {
+        assert_eq!(f.status()["tier1"]["billable"], true);
+        step(f, waited == 0).await;
+        waited += 1;
+        assert!(waited <= window + 5);
+    }
+    if listed.is_some() {
+        assert_eq!(waited, 1);
+    } else {
+        assert!(waited >= window, "{waited}");
+    }
+}
+
+fn events_of(f: &Fabric, name: &str) -> usize {
+    events(&f.status(), name).len()
+}
+
+fn starting(f: &Fabric) -> Option<u64> {
+    f.starting(None, Some("burst"), &HashSet::new())
+}
+
+/// The slot telemetry that names a machine which the slot refuses to use.
+fn alert(f: &Fabric) -> Value {
+    f.status()["slots"][1]["alert"].clone()
 }
 
 async fn ask(f: &Fabric, url: &str, model: &str) -> (StatusCode, Option<u64>, String) {
@@ -613,8 +657,7 @@ async fn no_disk_preemption_leaves_no_volume_and_demand_rents_one_replacement() 
                     api.evict(listed);
                     assert!(api.live_volumes().is_empty());
                 }
-                step(&f, true).await;
-                assert_eq!(state(&f), "stopped");
+                settle_eviction(&f, listed, 15).await;
                 assert_not_billing(&f);
                 assert!(!f.lock().rentals[0].retired);
                 // No demand, no replacement, and nothing left to delete.
@@ -861,8 +904,7 @@ async fn preemption_stops_billing_and_demand_rents_one_replacement() {
         if detached {
             api.lock().unwrap().machines[0]["os_volume_id"] = Value::Null;
         }
-        step(&f, true).await;
-        assert_eq!(state(&f), "stopped");
+        settle_eviction(&f, listed, 60).await;
         assert_not_billing(&f);
         assert!(!f.lock().rentals[0].retired);
         assert_eq!(events(&f.status(), "rental_deleted").len(), 1);
@@ -923,8 +965,7 @@ async fn a_lost_create_reply_after_preemption_never_rents_twice() {
                 api.evict(listed);
                 api.create = Create::Lose { hidden };
             }
-            step(&f, true).await;
-            assert_eq!(state(&f), "stopped");
+            settle_eviction(&f, listed, 15).await;
             drop(f.route(Some("burst"), false));
             step(&f, false).await;
             for _ in 0..=hidden {
@@ -984,8 +1025,8 @@ async fn a_machine_evicted_during_its_boot_is_replaced_once() {
             waited += 1;
             assert!(waited <= 20, "{case}");
         }
-        // Only a machine that Verda never listed can still appear, so wait for it.
-        if listed.is_none() && !seen {
+        // A machine that is only missing from the list can still appear, so wait for it.
+        if listed.is_none() {
             assert!(waited >= 15, "{case} {waited}");
         } else {
             assert_eq!(waited, 1, "{case}");
@@ -1327,8 +1368,13 @@ async fn a_cold_start_tells_the_caller_when_to_return() {
         assert_eq!((reply.0, reply.1), (expected, None), "{model}");
         assert!(!reply.2.contains("starting"));
     }
+    // Past the boot time, nobody is told to wait any longer.
     elapsed(600).await;
-    assert_eq!(ask(&f, &legacy, "burst").await.1, Some(1));
+    for gateway in [&legacy, &profiled] {
+        let reply = ask(&f, gateway, "burst").await;
+        assert_eq!((reply.0, reply.1), (StatusCode::SERVICE_UNAVAILABLE, None));
+        assert!(!reply.2.contains("starting"));
+    }
     assert_eq!(f.status()["generation"], 1);
     until(&f, "ready", 5).await;
     for gateway in [&legacy, &profiled] {
@@ -1497,4 +1543,807 @@ fn oauth_credentials_are_private_exclusive_and_well_formed() {
     // The journal cannot alias the credential file.
     fs::hard_link(&path, dir.0.join("journal")).unwrap();
     assert!(!valid(&slot));
+}
+
+#[tokio::test]
+async fn a_short_boot_grace_is_not_stretched_by_the_scheduling_timeout() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let slot = with_oauth(&dir, &api, spot(&dir, &backend("burst").await, &url));
+    // The scheduling timeout keeps its default of 45 seconds.
+    let policy = json!({"dailyBudgetUsd":50,"bootGraceS":5});
+    let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+    drop(f.route(Some("burst"), false));
+    {
+        let mut api = api.lock().unwrap();
+        api.valid = None;
+        api.grant_status = 401;
+    }
+    for _ in 0..6 {
+        step(&f, false).await;
+    }
+    assert_eq!(state(&f), "stopped");
+    assert_eq!(starting(&f), None);
+    api.lock().unwrap().grant_status = 200;
+    for _ in 0..40 {
+        step(&f, true).await;
+    }
+    assert!(api.lock().unwrap().posts.is_empty());
+    drop(f.route(Some("burst"), false));
+    until(&f, "ready", 4).await;
+    assert_eq!(api.lock().unwrap().posts.len(), 1);
+}
+
+#[tokio::test]
+async fn losing_access_after_a_create_ends_the_promise_but_not_the_cleanup() {
+    for create in [Create::Accept, Create::Refuse(503)] {
+        let dir = Scratch::new();
+        let (url, api) = verda(vec![]).await;
+        let slot = with_oauth(&dir, &api, spot(&dir, &backend("burst").await, &url));
+        let policy = json!({"dailyBudgetUsd":50,"bootGraceS":60,"createReconcileS":15,
+            "idleStopS":30,"drainGraceS":0});
+        let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+        let gateway = server(inference_router(f.clone(), false)).await;
+        api.lock().unwrap().create = create;
+        drop(f.route(Some("burst"), false));
+        step(&f, false).await;
+        {
+            let mut api = api.lock().unwrap();
+            api.valid = None;
+            api.grant_status = 401;
+        }
+        for second in 1..=130 {
+            step(&f, false).await;
+            if second >= 60 {
+                assert_ne!(state(&f), "waking", "{create:?} {second}");
+                assert_eq!(starting(&f), None);
+            }
+        }
+        let reply = ask(&f, &gateway, "burst").await;
+        assert_eq!((reply.0, reply.1), (StatusCode::SERVICE_UNAVAILABLE, None));
+        assert!(!reply.2.contains("starting"));
+        // A machine may be running, so the slot stays metered.
+        assert_eq!(f.status()["tier1"]["billable"], true);
+        let spent = &f.status()["budget"]["run_spent_micros"];
+        assert_eq!(*spent, 130_000);
+
+        // Once access returns, the slot resolves the create without renting again.
+        {
+            let mut api = api.lock().unwrap();
+            api.grant_status = 200;
+            api.create = Create::Accept;
+        }
+        elapsed(65).await;
+        for _ in 0..40 {
+            step(&f, true).await;
+        }
+        assert_eq!(state(&f), "stopped", "{create:?}");
+        assert_not_billing(&f);
+        let created = usize::from(create == Create::Accept);
+        {
+            let api = api.lock().unwrap();
+            assert_eq!((api.posts.len(), api.puts.len()), (1, created));
+            api.assert_safe();
+        }
+        drop(f.route(Some("burst"), false));
+        until(&f, "ready", 5).await;
+        assert_eq!(api.lock().unwrap().posts.len(), 2);
+        api.lock().unwrap().assert_safe();
+    }
+}
+
+#[tokio::test]
+async fn a_gap_in_the_list_never_rents_a_second_machine_or_loses_the_first() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let booting = server(Router::new()).await;
+    let slot = no_disk(&api, spot(&dir, &booting, &url));
+    let policy = json!({"dailyBudgetUsd":50,"createReconcileS":60,"leaseTtlS":15});
+    let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+    drop(f.route(Some("burst"), false));
+    step(&f, false).await;
+    step(&f, false).await;
+    let machine = api.lock().unwrap().active()[0]["id"].clone();
+    assert_eq!(
+        f.lock().rentals[0].meter.machine.as_ref().unwrap().id,
+        machine
+    );
+    api.lock().unwrap().hidden = 3;
+    for _ in 0..90 {
+        step(&f, false).await;
+        assert!(api.lock().unwrap().active().len() <= 1);
+    }
+    assert_eq!(events_of(&f, "lease_started"), 1);
+    assert_eq!(events_of(&f, "lease_expired_destroyed"), 1);
+    assert_not_billing(&f);
+    let api = api.lock().unwrap();
+    assert_eq!((api.posts.len(), api.puts.len()), (1, 1));
+    assert!(api.live_volumes().is_empty());
+    api.assert_safe();
+}
+
+#[tokio::test]
+async fn a_ready_or_stopping_machine_survives_a_gap_in_the_list() {
+    for stopping in [false, true] {
+        let dir = Scratch::new();
+        let (url, api) = verda(vec![]).await;
+        let slot = no_disk(&api, spot(&dir, &backend("burst").await, &url));
+        let policy = json!({"dailyBudgetUsd":50,"idleStopS":30,"drainGraceS":0});
+        let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+        drop(f.route(Some("burst"), false));
+        until(&f, "ready", 5).await;
+        if stopping {
+            elapsed(31).await;
+            step(&f, false).await;
+            assert_eq!(state(&f), "draining");
+        }
+        api.lock().unwrap().hidden = 5;
+        for _ in 0..5 {
+            step(&f, true).await;
+            assert_eq!(f.status()["tier1"]["billable"], true);
+        }
+        assert_eq!(events_of(&f, "rental_deleted"), 0);
+        if stopping {
+            // The deletion waits until the machine is back in the list.
+            until(&f, "stopped", 5).await;
+            assert_not_billing(&f);
+        } else {
+            step(&f, true).await;
+            assert_eq!(state(&f), "ready");
+            assert_eq!(f.route(Some("burst"), false).unwrap().burst, Some(0));
+        }
+        let api = api.lock().unwrap();
+        assert_eq!(
+            (api.posts.len(), api.puts.len()),
+            (1, usize::from(stopping))
+        );
+        api.assert_safe();
+    }
+}
+
+#[tokio::test]
+async fn an_unanswered_deletion_needs_more_than_one_empty_reading() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![machine(FIRST, "running")]).await;
+    let policy = json!({"dailyBudgetUsd":50,"createReconcileS":15});
+    let slot = spot(&dir, &backend("burst").await, &url);
+    let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+    {
+        let r = &mut f.lock().rentals[0];
+        r.phase = Phase::Stopping(Stop::Idle);
+        r.stop_target = Some(FIRST.into());
+        r.stop_sent = Some(Instant::now());
+    }
+    api.lock().unwrap().hidden = 3;
+    drop(f.route(Some("burst"), false));
+    for _ in 0..3 {
+        step(&f, false).await;
+        assert_eq!(state(&f), "stopping");
+        assert_eq!(f.status()["tier1"]["billable"], true);
+    }
+    until(&f, "ready", 20).await;
+    let api = api.lock().unwrap();
+    assert_eq!((api.posts.len(), api.puts.len()), (1, 1));
+    api.assert_safe();
+}
+
+#[tokio::test]
+async fn a_restart_remembers_a_create_without_an_answer() {
+    let floor = backend("floor").await;
+    // A machine that shows up late, and a create that never made one.
+    for create in [Create::Lose { hidden: 2 }, Create::Refuse(502)] {
+        let dir = Scratch::new();
+        let (url, api) = verda(vec![]).await;
+        let slot = no_disk(&api, spot(&dir, &backend("burst").await, &url));
+        let policy = json!({"dailyBudgetUsd":50,"createReconcileS":15});
+        {
+            let mut api = api.lock().unwrap();
+            api.create = create;
+            api.journal = Some(dir.0.join("journal"));
+        }
+        let f = fabric(&dir, &floor, slot.clone(), policy.clone(), None).await;
+        drop(f.route(Some("burst"), false));
+        step(&f, false).await;
+        assert!(matches!(
+            f.lock().rentals[0].phase,
+            Phase::CreatePending { .. }
+        ));
+        drop(f);
+        wait_journal_closed(&dir.0.join("journal"));
+        api.lock().unwrap().create = Create::Accept;
+
+        let f = fabric(&dir, &floor, slot, policy, None).await;
+        assert_eq!(state(&f), "waking");
+        assert_eq!(f.status()["tier1"]["billable"], true);
+        assert!(f.status()["tier1"]["lease_started_utc"].is_string());
+        // New demand joins the unanswered create.
+        for _ in 0..2 {
+            drop(f.route(Some("burst"), false));
+            step(&f, false).await;
+            assert_eq!(api.lock().unwrap().posts.len(), 1);
+        }
+        until(&f, "ready", 25).await;
+        let api = api.lock().unwrap();
+        let creates = 1 + usize::from(create == Create::Refuse(502));
+        assert_eq!(api.posts.len(), creates, "{create:?}");
+        assert_eq!(api.live_volumes().len(), 1);
+        api.assert_safe();
+    }
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_deadline_and_the_marker_sequence() {
+    let floor = backend("floor").await;
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let slot = no_disk(&api, spot(&dir, &backend("burst").await, &url));
+    let policy = json!({"dailyBudgetUsd":50,"createReconcileS":15,"bootGraceS":60});
+    // The service stopped after it recorded the create, a minute ago.
+    let at = |s: i64| (chrono::Utc::now() - chrono::TimeDelta::seconds(s)).to_rfc3339();
+    let receipt = json!({"event":"create_requested","provider":"verda","slot_id":FIRST,
+        "timestamp_utc":at(60),"lease_started_utc":null,"generation":4,"pending_create":{
+        "generation":4,"started_utc":at(60),"demanded_utc":at(65),"disk_mode":"ephemeral",
+        "before":[]}});
+    let path = dir.0.join("journal");
+    fs::write(&path, format!("{receipt}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let f = fabric(&dir, &floor, slot, policy, None).await;
+    assert_eq!(state(&f), "unready");
+    assert_eq!(starting(&f), None);
+    // The time without the service is billed too.
+    let spent = &f.status()["budget"]["run_spent_micros"];
+    assert!(spent.as_u64().unwrap() >= 59_000, "{spent}");
+    for _ in 0..12 {
+        drop(f.route(Some("burst"), false));
+        step(&f, false).await;
+        assert!(api.lock().unwrap().posts.is_empty());
+    }
+    until(&f, "stopped", 10).await;
+    assert_not_billing(&f);
+    drop(f.route(Some("burst"), false));
+    until(&f, "ready", 5).await;
+    let api = api.lock().unwrap();
+    assert_eq!(api.posts.len(), 1);
+    assert_eq!(api.posts[0]["description"], format!("fabric-{FIRST}-5"));
+}
+
+#[tokio::test]
+async fn a_create_that_cannot_be_recorded_is_never_sent() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let slot = spot(&dir, &backend("burst").await, &url);
+    let policy = json!({"dailyBudgetUsd":50});
+    let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+    let path = dir.0.join("broken");
+    let options = fs::File::options()
+        .append(true)
+        .create_new(true)
+        .open(&path);
+    let write = |_: &mut fs::File, _: &[u8]| Err(std::io::Error::other("injected"));
+    f.lock().journal = Journal::with_write(options.unwrap(), 0, write);
+    drop(f.route(Some("burst"), false));
+    step(&f, false).await;
+    assert!(f.lock().rentals[0].meter.create.is_none());
+    assert_not_billing(&f);
+    assert!(api.lock().unwrap().posts.is_empty());
+}
+
+#[tokio::test]
+async fn a_forced_stop_deletes_every_machine_of_the_slot_and_no_other() {
+    let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let marked = |n: u32, marker: String| {
+        let mut m = machine(&id(n), "running");
+        m["description"] = json!(marker);
+        m
+    };
+    for (keeps, policy, event) in [
+        (false, json!({"leaseTtlS":15}), "lease_expired_destroyed"),
+        (true, json!({"leaseTtlS":15}), "lease_expired_destroyed"),
+        (
+            false,
+            json!({"dailyBudgetUsd":0.01}),
+            "budget_exhausted_destroyed",
+        ),
+    ] {
+        let dir = Scratch::new();
+        let mut others = vec![
+            marked(5, format!("fabric-{FIRST}-backup")),
+            marked(6, format!("fabric-{}-1", id(9))),
+        ];
+        for other in &mut others {
+            other["os_volume_id"] = json!("foreign");
+        }
+        let pair = [2, 3].map(|n| marked(n, format!("fabric-{FIRST}-{n}")));
+        let machines = pair.into_iter().chain(others.clone()).collect();
+        let (url, api) = verda(machines).await;
+        let mut slot = spot(&dir, &backend("burst").await, &url);
+        if !keeps {
+            slot = no_disk(&api, slot);
+        }
+        for volume in ["volume", "foreign"] {
+            let mut api = api.lock().unwrap();
+            api.volumes.insert(volume.into(), Volume::Attached);
+        }
+        let mut all = json!({"dailyBudgetUsd":50});
+        for (key, value) in policy.as_object().unwrap() {
+            all[key] = value.clone();
+        }
+        let f = fabric(&dir, &backend("floor").await, slot, all, None).await;
+        // The slot cannot tell which machine is its own, but it meters and limits both.
+        assert!(f.status()["tier1"]["lease_started_utc"].is_string());
+        assert_eq!(alert(&f), "ambiguous Verda compute identity");
+        for _ in 0..40 {
+            step(&f, false).await;
+        }
+        assert_eq!(state(&f), "stopped", "{keeps} {event}");
+        assert_not_billing(&f);
+        assert_eq!(events_of(&f, event), 1);
+        let api = api.lock().unwrap();
+        assert!(api.posts.is_empty());
+        let deleted: Vec<_> = api.puts.iter().map(|p| p["id"].clone()).collect();
+        assert_eq!(deleted, [id(2), id(3)]);
+        assert_eq!(api.machines, others);
+        assert_eq!(api.volumes["foreign"], Volume::Attached);
+        let kept = if keeps {
+            Volume::Detached
+        } else {
+            Volume::DeletedPermanently
+        };
+        assert_eq!(api.volumes["volume"], kept);
+    }
+}
+
+#[tokio::test]
+async fn only_an_exact_marker_lets_the_slot_adopt_and_delete_a_machine() {
+    let machine_id = "00000000-0000-4000-8000-000000000003";
+    let ours = format!("fabric-{FIRST}-");
+    for (description, owned) in [
+        (format!("{ours}1"), true),
+        (format!("{ours}{}", u64::MAX), true),
+        (ours.clone(), false),
+        (format!("{ours}backup"), false),
+        (format!("{ours}999999999999999999999999"), false),
+        (format!("{ours}1-old"), false),
+        (format!("{ours}1 "), false),
+        (format!("{ours} 1"), false),
+        (format!("{ours}+1"), false),
+        (format!("{ours}-1"), false),
+        (format!("{ours}01"), false),
+        (format!("{ours}0"), false),
+        (format!("{ours}\u{661}"), false),
+        (format!("fabric-{machine_id}-1"), false),
+        (format!("x{ours}1"), false),
+        (format!("Fabric-{FIRST}-1"), false),
+    ] {
+        let dir = Scratch::new();
+        let mut other = machine(machine_id, "running");
+        other["description"] = json!(description);
+        let (url, api) = verda(vec![other]).await;
+        let slot = no_disk(&api, spot(&dir, &backend("burst").await, &url));
+        api.lock().unwrap().volumes = [("volume".into(), Volume::Attached)].into();
+        let policy = json!({"dailyBudgetUsd":50,"idleStopS":3,"drainGraceS":0});
+        let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+        step(&f, true).await;
+        assert_eq!(state(&f) == "ready", owned, "{description:?}");
+        let malformed = !owned && description.starts_with(&ours);
+        assert_eq!(alert(&f).is_string(), malformed, "{description:?}");
+        elapsed(5).await;
+        for _ in 0..5 {
+            step(&f, false).await;
+        }
+        assert_eq!(state(&f), "stopped");
+        assert_not_billing(&f);
+        let api = api.lock().unwrap();
+        assert!(api.posts.is_empty());
+        assert_eq!(api.puts.len(), usize::from(owned), "{description:?}");
+        let left = if owned {
+            Volume::DeletedPermanently
+        } else {
+            Volume::Attached
+        };
+        assert_eq!(api.volumes["volume"], left, "{description:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_changed_disk_mode_never_deletes_the_retained_volume() {
+    let (floor, burst) = (backend("floor").await, backend("burst").await);
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let keep = spot(&dir, &burst, &url);
+    let policy = json!({"dailyBudgetUsd":50,"idleStopS":3,"drainGraceS":0,"leaseTtlS":30});
+    let f = fabric(&dir, &floor, keep.clone(), policy.clone(), None).await;
+    drop(f.route(Some("burst"), false));
+    until(&f, "ready", 5).await;
+    drop(f);
+    wait_journal_closed(&dir.0.join("journal"));
+
+    // The machine carries a valid marker, but the journal ties it to the kept volume.
+    let slot = no_disk(&api, keep);
+    api.lock().unwrap().volumes = [("volume".into(), Volume::Attached)].into();
+    let f = fabric(&dir, &floor, slot, policy, None).await;
+    drop(f.route(Some("burst"), false));
+    for _ in 0..60 {
+        step(&f, true).await;
+    }
+    assert_eq!(
+        alert(&f),
+        "the Verda machine was rented in another disk mode"
+    );
+    assert_eq!(f.status()["tier1"]["billable"], true);
+    let api = api.lock().unwrap();
+    assert_eq!((api.posts.len(), api.puts.len()), (1, 0));
+    assert_eq!(api.volumes["volume"], Volume::Attached);
+}
+
+#[tokio::test]
+async fn traffic_for_the_floor_model_never_keeps_a_paid_rental_awake() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let slot = spot(&dir, &backend("burst").await, &url);
+    let policy = json!({"dailyBudgetUsd":50,"idleStopS":3,"drainGraceS":0});
+    let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+    let gateway = server(inference_router(f.clone(), false)).await;
+    drop(f.route(Some("burst"), false));
+    until(&f, "ready", 5).await;
+    // A stream for the rental's own model still protects it.
+    let stream = f.route(Some("burst"), false).unwrap();
+    assert_eq!(stream.burst, Some(0));
+    // One open floor stream and a steady flow of short ones.
+    let floor = f.route(Some("floor"), false).unwrap();
+    assert!(floor.floor());
+    for _ in 0..12 {
+        assert_eq!(ask(&f, &gateway, "floor").await.2, "floor");
+        step(&f, false).await;
+    }
+    assert_eq!(state(&f), "ready");
+    drop(stream);
+    for _ in 0..8 {
+        assert_eq!(ask(&f, &gateway, "floor").await.2, "floor");
+        step(&f, false).await;
+    }
+    assert_eq!(state(&f), "stopped");
+    assert_eq!(f.status()["active_streams"], 1);
+    drop(floor);
+    assert_not_billing(&f);
+    let api = api.lock().unwrap();
+    assert_eq!((api.posts.len(), api.puts.len()), (1, 1));
+    api.assert_safe();
+}
+
+#[tokio::test]
+async fn a_spot_slot_never_starts_or_serves_a_machine_that_is_not_spot() {
+    for (is_spot, contract) in [
+        (json!(false), json!("ON_DEMAND")),
+        (json!(false), json!("SPOT")),
+        (json!(true), json!("ON_DEMAND")),
+        (json!(false), Value::Null),
+        (Value::Null, json!("SPOT")),
+        (Value::Null, Value::Null),
+    ] {
+        for status in ["stopped", "running"] {
+            let case = format!("{is_spot} {contract} {status}");
+            let dir = Scratch::new();
+            let (url, api) = verda(vec![]).await;
+            let slot = spot(&dir, &backend("burst").await, &url);
+            let policy = json!({"dailyBudgetUsd":50,"idleStopS":30,"drainGraceS":5,
+                "bootGraceS":20});
+            let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+            let gateway = server(inference_router(f.clone(), false)).await;
+            let mut found = machine(FIRST, status);
+            found["is_spot"] = is_spot.clone();
+            found["contract"] = contract.clone();
+            {
+                let mut api = api.lock().unwrap();
+                api.machines.push(found);
+                api.volumes.insert("volume".into(), Volume::Attached);
+            }
+            for _ in 0..20 {
+                let reply = ask(&f, &gateway, "burst").await;
+                assert_eq!(reply.0, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+                step(&f, true).await;
+                assert_eq!(state(&f), "unready", "{case}");
+            }
+            assert_eq!(alert(&f), NOT_SPOT);
+            // The machine bills, so the slot meters it.
+            assert_eq!(f.status()["tier1"]["billable"], true);
+            assert!(api.lock().unwrap().puts.is_empty(), "{case}");
+
+            // The usual idle stop removes it, even while requests keep coming.
+            for _ in 0..30 {
+                drop(f.route(Some("burst"), false));
+                step(&f, true).await;
+            }
+            until(&f, "ready", 10).await;
+            assert_eq!(alert(&f), Value::Null);
+            let api = api.lock().unwrap();
+            assert_eq!((api.posts.len(), api.puts.len()), (1, 1), "{case}");
+            assert_eq!(api.puts[0]["id"], FIRST);
+            api.assert_safe();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_spot_slot_restarts_its_own_stopped_spot_machine() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let slot = spot(&dir, &backend("burst").await, &url);
+    let policy = json!({"dailyBudgetUsd":50});
+    let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+    api.lock().unwrap().machines.push(machine(FIRST, "stopped"));
+    drop(f.route(Some("burst"), false));
+    step(&f, false).await;
+    let api = api.lock().unwrap();
+    assert_eq!(api.puts, [json!({"action":"start","id":FIRST})]);
+    assert!(api.posts.is_empty());
+}
+
+#[tokio::test]
+async fn an_exhausted_budget_never_sends_a_burst_model_to_the_floor() {
+    let served = Arc::new(AtomicUsize::new(0));
+    let count = served.clone();
+    let floor = server(
+        Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                CHAT,
+                post(move || async move {
+                    count.fetch_add(1, SeqCst);
+                    "floor"
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let slot = spot(&dir, &backend("burst").await, &url);
+    let f = fabric(&dir, &floor, slot, json!({"dailyBudgetUsd":0}), None).await;
+    let gateway = server(inference_router(f.clone(), false)).await;
+    let reply = ask(&f, &gateway, "burst").await;
+    assert_eq!((reply.0, reply.1), (StatusCode::SERVICE_UNAVAILABLE, None));
+    assert!(!reply.2.contains("starting"));
+    assert_eq!(served.load(SeqCst), 0);
+    assert_eq!(f.status()["active_streams"], 0);
+    assert!(api.lock().unwrap().posts.is_empty());
+    // The floor still answers for its own model, and for one without an owner.
+    for model in ["floor", "unknown"] {
+        assert_eq!(ask(&f, &gateway, model).await.2, "floor");
+    }
+    assert_eq!(served.load(SeqCst), 2);
+
+    // A floor that declares no model may serve any of them.
+    let dir = Scratch::new();
+    let slot = spot(&dir, &backend("burst").await, &url);
+    let cfg = json!({"listen":"127.0.0.1:0","receiptsPath":dir.0.join("journal"),
+        "tier0":{"provider":"owned","endpoint":floor},"tier1":slot});
+    let f = Fabric::new(serde_json::from_value(cfg).unwrap()).unwrap();
+    f.initialize().await;
+    let gateway = server(inference_router(f.clone(), false)).await;
+    assert_eq!(ask(&f, &gateway, "burst").await.2, "floor");
+}
+
+#[tokio::test]
+async fn a_slow_token_renewal_never_revives_an_expired_create() {
+    // The renewal outlasts the boot time, or the budget runs out meanwhile.
+    for exhaust in [false, true] {
+        let fabric_slot = Arc::new(Mutex::new(None::<Arc<Fabric>>));
+        let during = fabric_slot.clone();
+        let slow = move |Shared(a): Shared<Api>, body: Json<Value>| {
+            let during = during.clone();
+            async move {
+                let fabric = during.lock().unwrap().clone();
+                if let Some(f) = fabric {
+                    if exhaust {
+                        f.lock().budget.totals.daily.spent = u64::MAX;
+                    } else {
+                        elapsed(2).await;
+                    }
+                }
+                grant(Shared(a), body).await
+            }
+        };
+        let dir = Scratch::new();
+        let (_, api) = verda(vec![]).await;
+        let url = server(
+            Router::new()
+                .route("/v1/instances", get(list).post(create).put(act))
+                .route("/v1/oauth2/token", post(slow))
+                .with_state(api.clone()),
+        )
+        .await;
+        let burst = backend("burst").await;
+        let slot = with_oauth(&dir, &api, spot(&dir, &burst, &format!("{url}/v1")));
+        let grace = if exhaust { 60 } else { 2 };
+        let policy = json!({"dailyBudgetUsd":50,"bootGraceS":grace,"schedulingTimeoutS":1});
+        let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+        drop(f.route(Some("burst"), false));
+        *fabric_slot.lock().unwrap() = Some(f.clone());
+        api.lock().unwrap().revoke_on = Some(Method::POST);
+        step(&f, false).await;
+        for _ in 0..5 {
+            step(&f, false).await;
+        }
+        assert_eq!(state(&f), "stopped");
+        assert_eq!(starting(&f), None);
+        {
+            let api = api.lock().unwrap();
+            assert_eq!(api.unauthorized, 1);
+            assert!(api.posts.is_empty());
+        }
+        assert!(f.lock().rentals[0].meter.create.is_none());
+        *fabric_slot.lock().unwrap() = None;
+
+        // Demand after that rents exactly one machine.
+        f.lock().budget.totals.daily.spent = 0;
+        drop(f.route(Some("burst"), false));
+        step(&f, false).await;
+        assert_eq!(api.lock().unwrap().posts.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_unhealthy_machine_is_deleted_as_its_disk_mode_demands() {
+    for keeps in [true, false] {
+        let dir = Scratch::new();
+        let (url, api) = verda(vec![]).await;
+        let mut slot = spot(&dir, &server(Router::new()).await, &url);
+        if !keeps {
+            slot = no_disk(&api, slot);
+        }
+        let policy = json!({"dailyBudgetUsd":50,"bootGraceS":3,"schedulingTimeoutS":1,
+            "zombieGraceS":2});
+        let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+        drop(f.route(Some("burst"), false));
+        for _ in 0..12 {
+            step(&f, true).await;
+        }
+        assert_eq!(events_of(&f, "zombie_auto_stopped"), 1);
+        assert_not_billing(&f);
+        let api = api.lock().unwrap();
+        assert_eq!((api.posts.len(), api.puts.len()), (1, 1));
+        assert!(api.active().is_empty());
+        api.assert_safe();
+    }
+}
+
+#[tokio::test]
+async fn demand_that_waits_for_a_stop_keeps_its_own_deadline() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let slot = with_oauth(&dir, &api, spot(&dir, &backend("burst").await, &url));
+    let policy = json!({"dailyBudgetUsd":50,"idleStopS":3,"drainGraceS":0,"bootGraceS":60});
+    let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+    drop(f.route(Some("burst"), false));
+    until(&f, "ready", 5).await;
+    elapsed(4).await;
+    step(&f, false).await;
+    step(&f, false).await;
+    assert_eq!(state(&f), "stopping");
+    assert_eq!(api.lock().unwrap().puts.len(), 1);
+    {
+        let mut api = api.lock().unwrap();
+        api.valid = None;
+        api.grant_status = 401;
+    }
+    drop(f.route(Some("burst"), false));
+    assert_eq!(starting(&f), Some(60));
+    for _ in 0..30 {
+        step(&f, false).await;
+    }
+    // The hint counts down, and another caller does not restart it.
+    drop(f.route(Some("burst"), false));
+    assert!(starting(&f).is_some_and(|s| (28..=30).contains(&s)));
+    for _ in 0..40 {
+        step(&f, false).await;
+    }
+    assert_eq!(state(&f), "stopping");
+    assert_eq!(starting(&f), None);
+    api.lock().unwrap().grant_status = 200;
+    elapsed(65).await;
+    for _ in 0..3 {
+        step(&f, false).await;
+    }
+    assert_eq!(state(&f), "stopped");
+    assert_not_billing(&f);
+    assert_eq!(api.lock().unwrap().posts.len(), 1);
+
+    drop(f.route(Some("burst"), false));
+    until(&f, "ready", 5).await;
+    let api = api.lock().unwrap();
+    assert_eq!(api.posts.len(), 2);
+    api.assert_safe();
+}
+
+#[tokio::test]
+async fn the_history_of_ended_machines_stays_bounded() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let slot = no_disk(&api, spot(&dir, &backend("burst").await, &url));
+    let policy = json!({"dailyBudgetUsd":5000,"createReconcileS":2});
+    let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+    for rental in 1..=40 {
+        drop(f.route(Some("burst"), false));
+        until(&f, "ready", 5).await;
+        api.lock().unwrap().evict(Some("discontinued"));
+        step(&f, true).await;
+        assert_eq!(state(&f), "stopped");
+        // Verda lists an ended machine for a while, then forgets it.
+        let forgotten = std::mem::take(&mut api.lock().unwrap().machines);
+        assert_eq!(forgotten.len(), 1);
+        step(&f, true).await;
+        assert!(f.providers[0].remembered() <= 1, "{rental}");
+    }
+    // An old machine that shows up again cannot answer for a newer create.
+    let mut old = machine("00000000-0000-4000-8000-000000000101", "discontinued");
+    old["description"] = json!(format!("fabric-{FIRST}-1"));
+    {
+        let mut api = api.lock().unwrap();
+        api.machines.push(old);
+        api.create = Create::Lose { hidden: 1 };
+    }
+    drop(f.route(Some("burst"), false));
+    until(&f, "ready", 5).await;
+    let api = api.lock().unwrap();
+    assert_eq!(api.posts.len(), 41);
+    assert_eq!(api.active().len(), 1);
+}
+
+#[tokio::test]
+async fn an_ended_machine_answers_for_only_one_create_of_its_wake() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let booting = server(Router::new()).await;
+    let slot = no_disk(&api, spot(&dir, &booting, &url));
+    let policy = json!({"dailyBudgetUsd":50,"bootGraceS":600,"createReconcileS":5});
+    let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+    // The first create never shows its machine, so the same wake creates again.
+    drop(f.route(Some("burst"), false));
+    step(&f, false).await;
+    let first = std::mem::take(&mut api.lock().unwrap().machines);
+    api.lock().unwrap().volumes.clear();
+    while api.lock().unwrap().posts.len() < 2 {
+        step(&f, false).await;
+    }
+    // Now the first machine appears as ended, while the second is not visible yet.
+    let mut late = first[0].clone();
+    late["status"] = json!("discontinued");
+    {
+        let mut api = api.lock().unwrap();
+        api.machines.insert(0, late);
+        api.hidden = 3;
+    }
+    for _ in 0..20 {
+        step(&f, false).await;
+    }
+    let api = api.lock().unwrap();
+    assert_eq!(api.posts.len(), 2);
+    assert_eq!(api.active().len(), 1);
+    api.assert_safe();
+}
+
+#[tokio::test]
+async fn short_oauth_grants_are_renewed_before_they_expire() {
+    let advance = |ms: u64| async move {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(ms)).await;
+        tokio::time::resume();
+    };
+    for life in [1_u64, 2, 3, 5] {
+        let dir = Scratch::new();
+        let (url, api) = verda(vec![machine(FIRST, "running")]).await;
+        let slot = with_oauth(&dir, &api, spot(&dir, &backend("burst").await, &url));
+        api.lock().unwrap().expires_in = life;
+        let policy = json!({"dailyBudgetUsd":50});
+        let f = fabric(&dir, &backend("floor").await, slot, policy, None).await;
+        let grants = || api.lock().unwrap().grants.len();
+        assert_eq!(grants(), 1);
+        advance(life * 500).await;
+        assert!(f.providers[0].prepare_stop(f.slot(0), FIRST).await.is_ok());
+        assert_eq!(grants(), 1, "{life}");
+        // Four fifths of the lifetime, so the token has not expired yet.
+        advance(life * 300).await;
+        assert!(f.providers[0].prepare_stop(f.slot(0), FIRST).await.is_ok());
+        assert_eq!(grants(), 2, "{life}");
+    }
 }

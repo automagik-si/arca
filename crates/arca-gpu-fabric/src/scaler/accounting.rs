@@ -1,5 +1,5 @@
 use super::*;
-use crate::budget::{Charge, Time};
+use crate::budget::{Charge, Machine, PendingCreate, Time};
 use chrono::{Datelike, TimeDelta};
 
 impl State {
@@ -11,7 +11,7 @@ impl State {
         charge: Charge,
         window: Option<&str>,
         saved: Option<f64>,
-    ) {
+    ) -> Option<u64> {
         let r = &self.rentals[idx];
         let m = &r.meter;
         let t = &self.budget.totals;
@@ -45,6 +45,8 @@ impl State {
             "stopped_since_utc": m.stopped.map(|t| t.to_rfc3339()),
             "accounted_utc": m.through.map(|t| t.to_rfc3339()),
             "unconfirmed_start": m.unconfirmed_start,
+            "pending_create": m.create.as_ref().map(PendingCreate::describe),
+            "machine": m.machine.as_ref().map(Machine::describe),
             "compute_remainder": m.compute_remainder,
             "storage_remainder": m.storage_remainder,
             "compute_micros": charge.compute,
@@ -59,17 +61,19 @@ impl State {
         }
         let r = &mut self.rentals[idx];
         r.recorded_unconfirmed = r.meter.unconfirmed_start;
-        self.publish(receipt);
+        self.publish(receipt)
     }
 
-    pub(super) fn publish(&mut self, receipt: Value) {
-        self.journal.enqueue(receipt.clone());
+    pub(super) fn publish(&mut self, receipt: Value) -> Option<u64> {
+        let place = self.journal.enqueue(receipt.clone());
         self.recent.push(receipt);
+        place
     }
 
-    pub(super) fn event(&mut self, idx: usize, event: &str, saved: Option<f64>) {
+    /// Record a lifecycle event. Returns its place in the journal queue.
+    pub(super) fn event(&mut self, idx: usize, event: &str, saved: Option<f64>) -> Option<u64> {
         self.flush(self.budget.now);
-        self.record(idx, event, self.budget.now, Charge::default(), None, saved);
+        self.record(idx, event, self.budget.now, Charge::default(), None, saved)
     }
 
     // Itemize the spend accrued since the previous receipt. Accounting stays exact
