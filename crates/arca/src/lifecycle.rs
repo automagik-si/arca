@@ -23,8 +23,8 @@
 //! durable refuses the call before any change. The start sent after a failed restart has its own `separate_start` line,
 //! written before it is sent, and the `end` line's outcome is then `started_after_restart`, `running_after_restart` (the
 //! start was not needed in the end) or the restart's failure. A restart still running when Arca stops waiting has a
-//! `restart_unfinished` line. Startup uses the journal to recover Firecracker workspaces. A start or a restart of one that
-//! a stop of the host cut short has no `end` line, so that startup does it again.
+//! `restart_unfinished` line. Startup uses the journal to recover Firecracker workspaces. An action on one that was cut
+//! short when Arca itself ended has no `end` line, so that startup does it again.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -375,11 +375,10 @@ impl InstanceLifecycle {
                         }
                         (done.outcome, Some(done.state.status), None)
                     }
-                    Err(error) if self.host_stops.load(Ordering::SeqCst) => {
-                        // The host cut it short, which is no failure of the guest. Only Arca's own repeat ends here:
-                        // what the owner asked for stays open, and the next start of Arca does it.
+                    Err(error) if self.interrupted(&error) => {
+                        // Only Arca's own repeat ends here: what the owner asked for stays open.
                         pending.retain(|id| id.starts_with(RECOVERY_ACTION_PREFIX));
-                        ("host_stopped", None, Some(error))
+                        ("interrupted", None, Some(error))
                     }
                     Err(error) => ("recovery_failed", None, Some(error)),
                 }
@@ -395,6 +394,14 @@ impl InstanceLifecycle {
         drop(lifecycle);
         drop(write);
         error.map_or(Ok(()), Err)
+    }
+
+    /// Whether an action failed only because Arca was ending, with the whole host or alone.
+    fn interrupted(&self, error: &CallError) -> bool {
+        self.host_stops.load(Ordering::SeqCst)
+            || error.refusal().is_some_and(|(_, why)| {
+                arca_runners::firecracker::helper::ended_with_the_service(why)
+            })
     }
 
     /// Use the latest unfinished power request after this workspace's last settled action.
@@ -902,12 +909,12 @@ impl InstanceLifecycle {
                 "status": stopped.was,
             }),
         };
-        // The host cut this start short. Without an end the next start of Arca does it again.
-        let cut_short = workspace.is_some()
-            && action != StateAction::Stop
-            && outcome.is_err()
-            && self.host_stops.load(Ordering::SeqCst);
-        if !cut_short && self.append(&end).is_err() {
+        // Without an end the next start of Arca does it again.
+        let interrupted = workspace.is_some()
+            && outcome
+                .as_ref()
+                .is_err_and(|stopped| self.interrupted(&stopped.refusal));
+        if !interrupted && self.append(&end).is_err() {
             eprintln!("arca: the end of instance action {id} was not journalled");
         }
         // The gate is not held while a guest is waited for: another instance's action need not wait for it.
@@ -2599,6 +2606,8 @@ mod tests {
         let set_marker = |record: &ServiceConfig, running| {
             let lock = crate::workspace::start_lock(&node, record).unwrap();
             crate::workspace::set_intended_running(&node, record, &lock, running).unwrap();
+            // Closing it is not enough: a helper that another test is just starting has a copy until it runs.
+            lock.unlock().unwrap();
         };
         if matches!(tag, "post-crash-marker" | "post-crash-no-incus") {
             set_marker(&record, true);

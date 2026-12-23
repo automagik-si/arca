@@ -7750,8 +7750,8 @@ a guest that has halted already this does no harm.
 
 Workspaces and imported VMs run outside Arca's service, so an update or a restart of Arca leaves them running. When systemd stops
 the whole host (a power off, a restart, or the restart into a staged Arca OS version), Arca first shuts all of them down, the same
-way as Stop and all at once. From that moment on it starts none: a Start or Restart that is under way ends with an error, and
-Arca does it when it starts again. What still runs after 75 seconds is killed. Arca is then done within about 85 seconds.
+way as Stop and all at once. From that moment on it starts none. A Start, Stop or Restart that is under way may end with an
+error; Arca then does it when it starts again. What still runs after 75 seconds is killed. Arca is then done within about 85 seconds.
 
 This is not a Stop by the owner: the guests start again when Arca starts. Arca's log and `instance-actions.jsonl` say for each
 guest how it ended, in a line without an `id`:
@@ -7816,9 +7816,9 @@ path to complete the interrupted action.
 
 Arca records the outcome in the instance action journal. If Arca was interrupted during the repair itself
 and the guest still cannot report ready, the next pass records `recovery_aborted` and suppresses automatic
-retries until a later action settles the power state. A repair that a stop of the host cut short ends with `host_stopped`
-instead, and the next pass does it again. So does the next pass with a Start or Restart of yours that the host cut short, which
-has no `end` row.
+retries until a later action settles the power state. A repair that ended only because Arca itself was stopped,
+alone or with the host, ends with `interrupted` instead, and the next pass does it again. A Start, Stop or Restart of yours that
+was cut short in that way gets no `end` row, so it is an unfinished action for the next pass.
 
 ### On a tailnet instead
 

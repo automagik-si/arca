@@ -208,7 +208,7 @@ impl InstanceLifecycle {
             .filter(|id| id.starts_with(RECOVERY_ACTION_PREFIX))
         {
             let end = json!({
-                "kind": "end", "id": id, "outcome": "host_stopped", "status": null, "code": null, "uuid": null,
+                "kind": "end", "id": id, "outcome": "interrupted", "status": null, "code": null, "uuid": null,
             });
             if let Err(error) = self.append(&end) {
                 eprintln!("arca: workspace {}: {error}", guest.name);
@@ -238,16 +238,19 @@ mod tests {
     use crate::kernel::Kernel;
 
     /// A guest's folder is the last digit of its ID. It runs while the folder has the file `up`. While `slow` is there, a
-    /// boot does not get as far as that, and `seen` tells that somebody looked meanwhile.
+    /// boot does not get as far as that, and `seen` tells that somebody looked meanwhile. With `sigterm` the next call that
+    /// takes a while gets what systemd sends to every process of a service that stops.
     const HELPER: &str = r#"
         dir=$1; shift
         root=$dir/${3#"${3%?}"}
+        ends_with_arca() { [ ! -e "$dir/sigterm" ] || { rm "$dir/sigterm"; kill -TERM $$; }; }
         case "$1 $2" in
             'workspace inspect')
                 [ ! -e "$dir/booting" ] || touch "$dir/seen"
                 running=false; [ ! -e "$root/up" ] || running=true
                 printf '{"root":"%s","running":%s}' "$root" "$running";;
             'workspace wait')
+                ends_with_arca
                 while [ -e "$root/up" ]; do sleep 0.02; done
                 printf true;;
             'workspace kill')
@@ -256,6 +259,7 @@ mod tests {
             'workspace clean') test ! -e "$root/up";;
             'workspace rootfs-exists') printf true;;
             'workspace boot-imported')
+                ends_with_arca
                 printf 'boot %s\n' "$3" >> "$dir/calls"
                 if [ -e "$dir/slow" ]; then
                     touch "$dir/booting"
@@ -330,8 +334,18 @@ mod tests {
         fn lifecycle(&self) -> InstanceLifecycle {
             let host_stops = Arc::clone(&self.kernel.lock().unwrap().host_stops);
             host_stops.store(false, Ordering::SeqCst);
+            self.unlocked();
             InstanceLifecycle::without_incus(&self.dir)
                 .with_workspace(Arc::clone(&self.node), Arc::clone(&self.kernel))
+        }
+
+        /// Waits for locks that were let go. A helper that another test is just starting has a copy of them until it runs.
+        fn unlocked(&self) {
+            for guest in &self.guests {
+                until("the lock is free", || {
+                    workspace::start_lock(&self.node, guest).is_ok_and(|lock| lock.unlock().is_ok())
+                });
+            }
         }
 
         fn root(&self, guest: &ServiceConfig) -> PathBuf {
@@ -396,6 +410,12 @@ mod tests {
             })
         }
 
+        fn stop(&self, lifecycle: &Arc<InstanceLifecycle>, guest: &ServiceConfig) {
+            let stop = self.call(lifecycle, guest, StateAction::Stop);
+            stop.join().unwrap().unwrap();
+            self.unlocked();
+        }
+
         fn runs(&self, guest: &ServiceConfig) -> bool {
             self.root(guest).join("up").exists()
         }
@@ -425,6 +445,14 @@ mod tests {
             assert!(Instant::now() < end, "{what}");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The first line of a start in the journal.
+    fn begin(guest: &ServiceConfig, id: &str) -> Value {
+        json!({
+            "kind": "begin", "id": id, "at_ms": crate::handlers::now_ms(), "action": "start",
+            "project": guest.project, "instance": guest.instance, "workspace_id": guest.id,
+        })
     }
 
     fn rows(dir: &Path) -> Vec<Value> {
@@ -496,12 +524,7 @@ mod tests {
         let guest = &rig.guests[0];
         rig.run(guest, || true);
         let lifecycle = rig.lifecycle();
-        lifecycle
-            .append(&json!({
-                "kind": "begin", "id": "ia-recovery-1", "at_ms": crate::handlers::now_ms(), "action": "start",
-                "project": guest.project, "instance": guest.instance, "workspace_id": guest.id,
-            }))
-            .unwrap();
+        lifecycle.append(&begin(guest, "ia-recovery-1")).unwrap();
         // The start has the lock until its process is gone.
         let starting = workspace::start_lock(&rig.node, guest).unwrap();
         lifecycle.stop_guests(QUICK);
@@ -533,6 +556,7 @@ mod tests {
         assert_eq!(rig.ends(), [("machine-1".into(), "clean".into())]);
         assert!(format!("{refusal:?}").contains("the host stops"));
         // Nor does a new call.
+        rig.unlocked();
         let start = rig.call(&lifecycle, guest, StateAction::Start);
         assert!(start.join().unwrap().is_err() && !rig.runs(guest));
 
@@ -548,8 +572,7 @@ mod tests {
             let rig = Rig::new(&format!("cut-{repeated}"), 1);
             let guest = &rig.guests[0];
             let lifecycle = Arc::new(rig.lifecycle());
-            let stop = rig.call(&lifecycle, guest, StateAction::Stop);
-            stop.join().unwrap().unwrap();
+            rig.stop(&lifecycle, guest);
             let (up, first) = (rig.root(guest).join("up"), AtomicBool::new(true));
             rig.firecracker(guest, move |action| {
                 // The first boot is still at it when the guest is ended.
@@ -560,12 +583,7 @@ mod tests {
                 true
             });
             let start = if repeated {
-                lifecycle
-                    .append(&json!({
-                        "kind": "begin", "id": "ia-1", "at_ms": crate::handlers::now_ms(), "action": "start",
-                        "project": guest.project, "instance": guest.instance, "workspace_id": guest.id,
-                    }))
-                    .unwrap();
+                lifecycle.append(&begin(guest, "ia-1")).unwrap();
                 let lifecycle = Arc::clone(&lifecycle);
                 thread::spawn(move || lifecycle.recover_workspaces())
             } else {
@@ -579,6 +597,43 @@ mod tests {
 
             rig.lifecycle().recover_workspaces();
             assert!(rig.runs(guest), "repeated: {repeated}");
+        }
+    }
+
+    /// systemd's SIGTERM reaches the helper that Arca waits for before Arca knows what stops.
+    #[test]
+    fn an_action_whose_helper_ends_with_arca_is_done_at_the_next_start_of_arca() {
+        for (action, repeated) in [
+            (StateAction::Start, false),
+            (StateAction::Start, true),
+            (StateAction::Stop, false),
+        ] {
+            let rig = Rig::new(&format!("term-{}-{repeated}", action.as_str()), 1);
+            let guest = &rig.guests[0];
+            let lifecycle = Arc::new(rig.lifecycle());
+            if action == StateAction::Stop {
+                rig.run(guest, || true);
+            } else {
+                rig.stop(&lifecycle, guest);
+                rig.firecracker(guest, |_| true);
+            }
+            fs::write(rig.dir.join("sigterm"), []).unwrap();
+            if repeated {
+                lifecycle.append(&begin(guest, "ia-1")).unwrap();
+                lifecycle.recover_workspaces();
+            } else {
+                let answer = rig.call(&lifecycle, guest, action).join().unwrap();
+                assert!(format!("{answer:?}").contains("SIGTERM"), "{answer:?}");
+            }
+            assert!(!rig.dir.join("sigterm").exists() && rig.calls().is_empty());
+
+            until("the guest is down", || !rig.runs(guest));
+            rig.lifecycle().recover_workspaces();
+            assert_eq!(
+                rig.runs(guest),
+                action == StateAction::Start,
+                "{action:?}, repeated: {repeated}"
+            );
         }
     }
 
