@@ -13,6 +13,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   meanwhile is safe, only slower.
 - A repeated copy no longer joins two equal files that were one hard-linked file in the first attempt.
 - Install the new `arca-import-ssh-linux` and its manifest with this release.
+
+## 0.158.0 (2026-12-22)
+
 - **A machine with Arca OS 2 can be updated remotely,** with the steps the older machines already have: `os_update` shows
   what is there, and `os_update_apply` stages a version, restarts into it, retries it or goes back, each with your approval.
   The card names the version and the SHA-256 of its release, and exactly that one is installed. A version that leaves the
@@ -27,6 +30,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - `arca call action_approve` waits ten minutes instead of one. When a wait runs out, `arca call` says whether the node got the
   call and may still be working on it, or nothing was started.
 - The guide has the set-up steps of GPU services for a Linux machine with a shell, and what has run on a real card.
+
+- feat(os2): update a machine with Arca OS 2 remotely (#614)
+- fix(gpu): say in the status why a GPU service did not start or go (#624)
 
 ## 0.157.0 (2026-12-22)
 
