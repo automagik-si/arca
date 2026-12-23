@@ -2,6 +2,8 @@
 # payload.sh WORK: build WORK/payload.img, all that the two machines need, from
 #   ARCA, HELPER                  the daemon and the static helper to prove
 #   FIRECRACKER, KERNEL, BUSYBOX  a Firecracker release folder, a guest kernel and a static busybox
+#   OLD_ARCA, OLD_HELPER          the daemon and helper of a release before the first move, for the cases under older/;
+#                                 without them those cases are not run
 # The host needs mke2fs, nft and sha256sum. Only the machines run any of it.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); work=$1
@@ -15,6 +17,11 @@ cp -r "$here/node" "$p/node"
 # /payload/lib, as README.md says. The machine's own may be older.
 libraries() { ldd "$1" | grep -o '/[^ ]*' | grep -v '^/payload' | while read -r lib; do cp -L "$lib" "$p/lib/"; done; }
 install -m 0755 "$ARCA" "$p/bin/arca"; libraries "$ARCA"
+if [ -n "${OLD_ARCA:-}" ]; then
+  mkdir "$p/old"
+  install -m 0755 "$OLD_ARCA" "$p/old/arca"; libraries "$OLD_ARCA"
+  install -m 0755 "$OLD_HELPER" "$p/old/arca-fc-helper"
+fi
 nft=$(readlink -f "$(command -v nft)")
 install -m 0755 "$nft" "$p/lib/nft.bin"; libraries "$nft"
 printf '#!/bin/sh\nexec /payload/lib/ld-linux-x86-64.so.2 --library-path /payload/lib /payload/lib/nft.bin "$@"\n' > "$p/bin/nft"

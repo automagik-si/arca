@@ -33,8 +33,9 @@ question. A watcher that is dead fails the case.
 
 ## The cases
 
-`cases.py` is the table, and `stories.py` has the cases that need more than one
-move or call. `proof.py WORK --list` prints both, with the expected ends.
+`cases.py` is the table, `stories.py` has the cases that need more than one
+move or call, and `faults.py` those that cut the network, the power or the
+release of a whole node. `proof.py WORK --list` prints both, with the expected ends.
 
 | Cases | What they do |
 | --- | --- |
@@ -53,6 +54,12 @@ move or call. `proof.py WORK --list` prints both, with the expected ends.
 | `stopped/planned-again` | a stopped machine whose move failed is planned again |
 | `limits/` | the tenant's limit does not fit on B: a no-go, or a lower limit |
 | `restart/` | both daemons restart, then both nodes lose power |
+| `drop/` | a move fails before the stop, and A cannot tell B to forget the machine: the network is gone, or another helper on B holds the lock of the records. In two of them A or B also loses its power. B refuses to remove the machine and names the way out, and clears itself once it can be told |
+| `word/power-cut` | A loses its power between the word for older releases (`<id>`) and the mark that is the fence (`<id>.moved`). `node/word.py` holds the helper there |
+| `gone/source` | A is off: the owner ends the move on B with `instance_move_finish` and `keep: source`. The same card is refused for a machine that was handed over. Then A comes back after all |
+| `gone/moved-again` | the machines of these cases move after all, and `service_remove` and `tenant_remove` work on B |
+| `card/` | the same card on B while A is there and goes on: between two rounds, in a round, between two tries of a cut round, and after the stop |
+| `older/` | A goes back to a release before the first move after the handover, during the trial, after the move, and while a machine is held. It starts a machine that never moved, and neither starts nor removes the others. Then A has this release again and every move ends |
 | `cut/WHAT/POINT` | `WHAT` is cut while the move is held at `POINT` |
 | `cut/WHAT/finish-*` | the same inside a finish. The owner calls it again, and then A has no disk, no mark and no record, and B's guest was never stopped |
 
@@ -63,6 +70,25 @@ held, there is one cut, and each move must end as the table says. A copy that is
 held in its middle is begun again just before the cut, because the target gives
 up one that stands still for 120 s. While a finish removes a record, the daemon
 lets nothing else write, so those points are cut one after the other at the end.
+
+### What the cases of `faults.py` must catch
+
+Take one of these rules away, and the case must fail.
+
+| Case | Rule |
+| --- | --- |
+| `drop/link` | `source.rs`, `spawn`: `tidy` at the end of a move |
+| `drop/link-then-a-restarts` | `source.rs`, `recover`: `tidy` after a restart |
+| `drop/link-then-b-restarts` | `source.rs`, `tidy`: the loop, which asks again after a try that failed |
+| `drop/busy-helper` | `source.rs`, `drop_there`: only a confirmed request is written down as `dropped` |
+| `drop/`, `gone/` | `target.rs`, `Saved::way`: the refusal names the node and the way out |
+| `gone/moved-again` | `target.rs`, `forget`: `dropped` is saved, so B does not take the first move for open |
+| `word/power-cut` | `records.rs`: `lift_stale`, and in `cas` the word before the mark |
+| `gone/source` | `instance_move.rs`: the finish asks `arrivals` about a move of another node; `target.rs`, `end`: refused after the handover |
+| `card/between-rounds` | `target.rs`, `stopping`: refused for a machine that is `dropped` |
+| `card/in-a-round` | `target.rs`, `end`: the look at the disk before the approval is spent |
+| `card/after-the-stop`, `card/during-the-copy` | `cold.rs`, `accept`: no round without an admission; `source.rs`, `round`: a round that gets nowhere ends |
+| `older/` | `records.rs`: `bar`, the word in the ownership marker |
 
 A case whose verb Arca does not know yet ends as `NOT IMPLEMENTED`, never as
 passed.
@@ -79,14 +105,20 @@ host's libraries, which the payload then brings along:
       -C link-arg=-Wl,--dynamic-linker,/payload/lib/ld-linux-x86-64.so.2 -C link-arg=-Wl,-rpath,/payload/lib
     ARCA=target/debug/arca HELPER=target/x86_64-unknown-linux-musl/release/arca-fc-helper \
       FIRECRACKER=<release folder> KERNEL=<guest vmlinux> BUSYBOX=<static busybox> \
+      OLD_ARCA=<arca 0.163.0> OLD_HELPER=<its arca-fc-helper> \
       scripts/fc-cold-move-proof/payload.sh WORK
     scripts/fc-cold-move-proof/proof.py WORK
 
+The two `OLD_` files are built the same way from the tag `v0.163.0`. Without them
+the cases under `older/` end as `NOT IMPLEMENTED`.
+
 `--only REGEX` picks cases, such as `there-and-back`, `^self/`, `cut/node-b/` or
-`cut/.*/last`. A single case takes 2 to 7 minutes, a round of `cut/` 7 to 10, and
-the whole table 30 to 35 with three pairs. `--pairs N` says how many pairs of
+`cut/.*/last`. A single case takes 2 to 7 minutes and a round of `cut/` 7 to 10.
+`card/after-the-stop` waits 10 minutes and `card/during-the-copy` 30, because Arca
+does. The whole table takes about an hour with three pairs. `--pairs N` says how many pairs of
 nodes run at once; a pair takes up to 28 GiB of memory, but far less in practice,
 and a few GiB under `WORK` until it is done. The exit code is 0 if everything
 passed, 1 if something failed, and 2 if nothing failed but something is not
-implemented yet. The nodes' logs of each failed case stay in a `run.*` folder
-under `WORK`; `--keep` leaves the nodes' disks there too.
+implemented yet. A REGEX that matches nothing ends with 1. The nodes' logs of
+each failed case stay in a `run.*` folder under `WORK`; `--keep` leaves the
+nodes' disks there too.

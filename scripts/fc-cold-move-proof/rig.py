@@ -218,14 +218,25 @@ ExecStart=/bin/sh -c 'mkdir -p /payload && {{ mountpoint -q /payload || mount -o
                 self.events.append(event)
             return list(self.events)
 
-    def power_cut(self):
-        """Reset the machine. Its page cache and every process are gone."""
-        self.watch()
-        boot = self.boots + 1
+    def monitor(self, commands):
         monitor = self.connect("monitor")
-        monitor.sendall(b"system_reset\n")
+        monitor.sendall(commands.encode())
         time.sleep(0.3)
         monitor.close()
+
+    def cable(self, plugged):
+        """Pull this machine's network cable, or put it back. That outlives a power cut."""
+        self.monitor(f"set_link link {'on' if plugged else 'off'}\n")
+
+    def power_on(self):
+        """Switch a machine on again that power_cut left off."""
+        self.monitor("cont\n")
+
+    def power_cut(self, stays_off=False):
+        """Reset the machine. Its page cache and every process are gone. It boots at once, or it stays off."""
+        self.watch()
+        boot = self.boots + 1
+        self.monitor("stop\nsystem_reset\n" if stays_off else "system_reset\n")
         now, up = time.time(), {}
         for event in self.events:
             up[event["id"], event["pid"]] = event["up"]

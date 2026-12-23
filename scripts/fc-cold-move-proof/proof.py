@@ -8,22 +8,20 @@ not implemented yet. README.md says what has to be in WORK.
 """
 import argparse, collections, concurrent.futures, itertools, json, os, pathlib, re, shlex, shutil, signal, sys, tempfile, threading, time, traceback
 
-import cases, checks, owner, selftest, stories
-from checks import Broken
+import cases, checks, faults, owner, selftest, stories
+from checks import Broken, NotYet
 from rig import ENGINE, Gone, Pair, Refused
 
 HOLD = "/run/proof/hold"
 MIDDLE = {"cold-send-running": 2 << 20, "cold-send-last": 256 << 10}  # Bytes of the stream before a hold in its middle.
 MOVE_LIMIT = 600
+SENDS = "[a]rca-fc-helper workspace cold-send"
+RECEIVES = "[a]rca-fc-helper workspace hot-receive"
 SETTLE = 12  # Seconds in which a node that came back starts what it wants to start.
 
 
 def console(guest):
     return f"{ENGINE}/store/.workspace-data/{guest.id}.console"
-
-
-class NotYet(Exception):
-    """Arca does not know this verb, or not here, or not with this argument."""
 
 
 def ask(node, verb, **args):
@@ -204,6 +202,18 @@ class Lab:
     def release(self, guest, point):
         self.pair.nodes[point.node].sh(f"rm -f {HOLD}/{guest.id}.{point.command}.{point.when}")
 
+    def into_the_middle(self, copies):
+        """Begin the held copies again, so that each is in its middle now. B gives up one that stands still for 120 s."""
+        a, b = self.pair.a, self.pair.b
+        for guest, point in copies:
+            a.sh(f"rm -f /run/proof/held/{guest.id}.{point.command}.{point.when}; pkill -9 -f '[w]orkspace cold-send {guest.id}'; true")
+        for guest, point in copies:
+            self.held(guest, point)
+        for node, what in [(a, SENDS), (b, RECEIVES)] if copies else ():
+            for guest, point in copies:
+                if node.run(f"pgrep -f '{what} {guest.id}'")[0]:
+                    raise Broken(f"{point.says}: no helper on {node.name} copies {guest.id}")
+
     def aside(self, name, script):
         """Run a script beside everything else on this node."""
         self.pair.nodes[name].sh(f"systemd-run --quiet --collect timeout 900 sh -c {shlex.quote(script)}")
@@ -249,15 +259,18 @@ class Lab:
 
     # What must hold after it.
 
-    def left(self, guest, name):
-        """What this node has of a machine: its disk and mark files, and its record in the list of services."""
-        node = self.pair.nodes[name]
+    def files(self, guest, name):
+        """The disk and mark files that this node has of a machine, with inode and size."""
         # The lock file of a copy that came here once says nothing about the machine.
-        files = node.sh(f"cd {ENGINE} && stat -c '%n %i %s' store/.workspace-data/ws-{guest.id}.img store/.workspace-data/.ws-{guest.id}.cold "
+        return self.pair.nodes[name].sh(f"cd {ENGINE} && stat -c '%n %i %s' store/.workspace-data/ws-{guest.id}.img store/.workspace-data/.ws-{guest.id}.cold "
                         f"$(ls jails/arca-workspace-disks/{guest.id}* 2>/dev/null | grep -v 'transfer$') 2>/dev/null; true").splitlines()
+
+    def left(self, guest, name):
+        """What this node has of a machine: its files, and its record in the list of services."""
+        node = self.pair.nodes[name]
         known = any(tenant["id"] == guest.tenant for tenant in node.call("tenant_list")["tenants"])
         services = node.call("service_list", tenant=guest.tenant)["services"] if known else []
-        return {"files": files, "record": next((one["name"] for one in services if one["id"] == guest.id), None)}
+        return {"files": self.files(guest, name), "record": next((one["name"] for one in services if one["id"] == guest.id), None)}
 
     def gone(self, guest, name):
         """No disk, no mark and no record of the machine is left on this node."""
@@ -318,7 +331,7 @@ class Lab:
                     checks.stays_down(guest, name, since)
                 self.check(guest, guest.end)
             except Broken as error:
-                return f"{guest.kind} {guest.tenant}: {error}"
+                return f"{guest.kind} {guest.tenant}/{guest.name}: {error}"
 
         # Where a case failed on the way, nobody knows what its machine should do.
         guests = [guest for guest in self.guests if guest.end]
@@ -432,29 +445,12 @@ def make_late(lab, guest, step):
     lab.release(guest, point)
 
 
-SENDS = "[a]rca-fc-helper workspace cold-send"
-RECEIVES = "[a]rca-fc-helper workspace hot-receive"
-
-
-def into_the_middle(lab, copies):
-    """Begin the held copies again, so that each is in its middle now. B gives up one that stands still for 120 s."""
-    a, b = lab.pair.a, lab.pair.b
-    for guest, point in copies:
-        a.sh(f"rm -f /run/proof/held/{guest.id}.{point.command}.{point.when}; pkill -9 -f '[w]orkspace cold-send {guest.id}'; true")
-    for guest, point in copies:
-        lab.held(guest, point)
-    for node, what in [(a, SENDS), (b, RECEIVES)] if copies else ():
-        for guest, point in copies:
-            if node.run(f"pgrep -f '{what} {guest.id}'")[0]:
-                raise Broken(f"{point.says}: no helper on {node.name} copies {guest.id}")
-
-
 def cut(lab, how, held):
     """Cut once, for every move of the round. The helpers die one by one."""
     pair = lab.pair
     for guest, _, _ in held:
         guest.read_console()
-    into_the_middle(lab, [(guest, point) for guest, point, _ in held if point.when == "middle"])
+    lab.into_the_middle([(guest, point) for guest, point, _ in held if point.when == "middle"])
     if how.startswith("node-"):
         node = pair.nodes[how[-1]]
         node.wait_boot(node.power_cut())
@@ -590,6 +586,10 @@ def main():
     selves = {name: work for name, work in selftest.CASES.items() if wanted(name)}
     told = {name: work for name, work in stories.CASES.items() if wanted(name)}
     restarts = [name for name in ("restart/daemons", "restart/power") if wanted(name) or quiet]
+    groups = {name: [case for case in group.cases if wanted(case)] for name, group in faults.GROUPS.items()}
+    if not any((quiet, selves, told, restarts, *rounds.values(), *groups.values())):
+        print(f"no case matches {options.only!r}; --list shows them all", file=sys.stderr)
+        return 1
     if options.list:
         for name, work in (selves | told).items():
             print(f"{name:34} {' '.join(work.__doc__.split())}")
@@ -600,6 +600,11 @@ def main():
             print(f"{case.name:34} {case.guest} guest; {', '.join(ends)}")
         for name in restarts:
             print(f"{name:34} every machine of the cases above is where it was, and nothing starts on the other side")
+        for group, names in groups.items():
+            for name in names:
+                print(f"{name:34} {' '.join(faults.GROUPS[group].cases[name].__doc__.split())}")
+            for name in faults.GROUPS[group].last if names else ():
+                print(f"{name:34} {' '.join(faults.GROUPS[group].last[name].__doc__.split())}")
         for how, points in rounds.items():
             for name, point in points:
                 print(f"{name:34} {point.says}; {cases.CUTS[how]}: {cases.end_of(how, point).result}")
@@ -673,6 +678,21 @@ def main():
         finally:
             lab.pair.stop()
 
+    def fault_pair(name, names):
+        """These cut the network, the power or the release of a whole node, so they have a pair of their own."""
+        group = faults.GROUPS[name]
+        if never := known.result():
+            for one in [*names, *group.last]:
+                report.add(one, never[0], 0, never[1])
+            return
+        lab = pair(name, "14G")
+        try:
+            group.run(lab, report, {one: group.cases[one] for one in names})
+            for one, work in group.last.items():
+                report.run(one, lambda: work(lab), lab.pair)
+        finally:
+            lab.pair.stop()
+
     def guarded(name, names, work, *args):
         """A pair that breaks fails its cases. They must not vanish from the summary."""
         try:
@@ -686,6 +706,8 @@ def main():
     try:
         with concurrent.futures.ThreadPoolExecutor(options.pairs) as pool:
             jobs = [pool.submit(guarded, "quiet", [*selves, *(case.name for case in quiet), *restarts], quiet_pair)]
+            # The one with the longest wait comes first.
+            jobs += [pool.submit(guarded, name, [*names, *faults.GROUPS[name].last], fault_pair, name, names) for name, names in groups.items() if names]
             if told:
                 jobs.append(pool.submit(guarded, "stories", [*told, AFTER_STORIES], story_pair))
             jobs += [pool.submit(guarded, how, [name for name, _ in points], cut_pair, how, points) for how, points in rounds.items() if points]

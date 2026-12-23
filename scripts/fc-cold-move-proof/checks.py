@@ -14,6 +14,10 @@ class Broken(AssertionError):
     pass
 
 
+class NotYet(Exception):
+    """Arca does not know this verb, or not here, or not with this argument; or the payload lacks what a case needs."""
+
+
 class Guest:
     """One imported machine and all that it ever confirmed."""
     def __init__(self, pair, number, project, name, kind, running):
