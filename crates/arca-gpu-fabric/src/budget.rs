@@ -21,6 +21,18 @@ fn timestamp(v: &Value, field: &str, now: Time) -> Result<Option<Time>> {
     }
 }
 
+// Only the gateway writes this rate. A wrong one would misprice the time of an outage.
+fn journal_rate(v: &Value) -> Result<Option<u64>> {
+    match &v["rate_micros"] {
+        Value::Null => Ok(None),
+        rate => rate
+            .as_u64()
+            .filter(|rate| *rate > 0)
+            .map(Some)
+            .ok_or("invalid journal rate"),
+    }
+}
+
 /// The one create that a Verda slot has on record, and the exact machine that it made. It
 /// is on record before Verda receives it, so that nothing can rent a second machine for it.
 #[derive(Clone)]
@@ -202,6 +214,14 @@ impl Created {
         let held = self.formers.iter().filter(|f| f.unbilled.is_none());
         held.count() as u64
     }
+    /// Whether there are machines on record, but nothing charges any of them.
+    fn all_missing(&self) -> bool {
+        let own = self.create.iter().map(|c| c.unseen);
+        let mut since = own
+            .chain(self.formers.iter().map(|f| f.unbilled))
+            .peekable();
+        since.peek().is_some() && since.all(|t| t.is_some())
+    }
     /// Keep a place for the next machine. Only a machine that is certainly missing gives
     /// up its own. See `crowded`.
     pub fn make_room(&mut self) {
@@ -241,8 +261,11 @@ pub(crate) struct Meter {
     // The provider may have accepted a start that opened this lease without
     // acknowledging it. Persisted so that a restart keeps distrusting stopped reads.
     pub unconfirmed_start: bool,
-    /// Paid machines behind this lease. Zero counts as one.
+    /// Paid machines behind this lease. Zero counts as one, once `through` is set.
     pub machines: u64,
+    /// The hourly rate of each of these machines at Verda, once a reading listed one. None
+    /// means the configured rate.
+    pub rate_micros: Option<u64>,
     /// The generation of the latest Verda create, or of a later one that Verda lists.
     pub creates: u64,
     pub created: Created,
@@ -259,6 +282,7 @@ fn prorate(rate: u64, seconds: i64, carry: &mut u64) -> u64 {
 
 impl Meter {
     pub fn restore(&mut self, v: &Value, now: Time) -> Result<()> {
+        let rate = journal_rate(v)?;
         if v.get("lease_started_utc").is_some() || v.get("stopped_since_utc").is_some() {
             self.lease = timestamp(v, "lease_started_utc", now)?;
             self.stopped = timestamp(v, "stopped_since_utc", now)?;
@@ -271,7 +295,13 @@ impl Meter {
             self.storage_remainder = v["storage_remainder"].as_u64().unwrap_or_default();
             self.unconfirmed_start = v["unconfirmed_start"] == true;
             self.machines = v["machines"].as_u64().unwrap_or_default();
+            self.rate_micros = rate;
             self.created = Created::restore(v, now)?;
+            if self.lease.is_some() && v["machines"] == 0 && self.created.all_missing() {
+                // The last run stopped while it charged a machine that had come back. The
+                // record of that machine holds the rest, so the lease charges nothing yet.
+                self.through = None;
+            }
         }
         // A later create must not reuse the marker of an earlier machine.
         let latest = self.created.create.as_ref().map(|c| c.generation);
@@ -569,6 +599,39 @@ mod tests {
             .restore(&json!({"lease_started_utc":(now - hour).to_rfc3339()}), now)
             .unwrap();
         assert_eq!(meter.accrue(now, 3600, 0).compute, 3600);
+    }
+
+    #[test]
+    fn a_recorded_rate_is_a_positive_integer_or_absent() {
+        let now = Utc::now();
+        let restore = |rate: Option<Value>| {
+            let mut receipt = json!({"lease_started_utc":now.to_rfc3339()});
+            if let Some(rate) = rate {
+                receipt["rate_micros"] = rate;
+            }
+            // The last receipt decides, so an earlier rate never outlives it.
+            let mut meter = Meter {
+                rate_micros: Some(7),
+                ..Default::default()
+            };
+            meter.restore(&receipt, now).map(|()| meter.rate_micros)
+        };
+        assert_eq!(restore(None), Ok(None));
+        assert_eq!(restore(Some(Value::Null)), Ok(None));
+        for rate in [1, 1_314_000, u64::MAX] {
+            assert_eq!(restore(Some(json!(rate))), Ok(Some(rate)));
+        }
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("bad"),
+            json!({}),
+            json!([1]),
+            json!(true),
+        ] {
+            assert_eq!(restore(Some(bad)), Err("invalid journal rate"));
+        }
     }
 
     #[test]

@@ -2,8 +2,8 @@ use crate::{
     Result,
     budget::{Create, Created},
     config::{
-        Deployment, Kind, OauthCredentials, Slot, instance_id_valid, oauth_credentials, token,
-        valid_secret,
+        Deployment, Kind, OauthCredentials, Slot, instance_id_valid, micros, oauth_credentials,
+        token, valid_secret,
     },
 };
 use reqwest::{
@@ -14,7 +14,7 @@ use serde::{
     Deserialize, Deserializer,
     de::{self, IgnoredAny, MapAccess, Visitor},
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::HashSet,
     fmt,
@@ -147,6 +147,17 @@ pub(crate) struct Fleet {
     pub formers: Vec<String>,
     /// The latest generation in any marker of this slot.
     pub generation: u64,
+    /// The active machines in this list that count for the slot, its own included.
+    pub listed_counted: u64,
+    /// The highest hourly rate among them. None if the list has none of them.
+    pub live_compute_micros: Option<u64>,
+}
+
+impl Fleet {
+    fn count(&mut self, rate: u64) {
+        self.listed_counted += 1;
+        self.live_compute_micros = self.live_compute_micros.max(Some(rate));
+    }
 }
 
 pub(crate) enum InspectOutcome {
@@ -504,6 +515,16 @@ pub(crate) fn verda_ended(status: &str, is_spot: Option<bool>, contract: Option<
     is("discontinued") || is("notfound") || (maybe_spot && is("no_capacity"))
 }
 
+/// The value of a positive JSON number, or infinity if it is too large for an f64. Rust also
+/// parses words like "inf", but JSON has no such number.
+fn positive_number(text: &str) -> Option<f64> {
+    let number = serde_json::from_str::<&RawValue>(text).ok()?.get();
+    let value: f64 = number
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then(|| number.parse().ok())??;
+    (value > 0.0).then_some(value)
+}
+
 #[derive(Deserialize)]
 struct VerdaRecord {
     id: String,
@@ -511,9 +532,34 @@ struct VerdaRecord {
     description: Option<String>,
     is_spot: Option<bool>,
     contract: Option<String>,
+    // Any JSON text, so that a strange price never hides the machines in the list. A parsed
+    // value could not hold a number like 1e999.
+    price_per_hour: Option<Box<RawValue>>,
 }
 
 impl VerdaRecord {
+    /// The price that Verda reports, unless it is unusable or rounds to nothing.
+    fn price_micros(&self) -> Option<u64> {
+        let raw = self.price_per_hour.as_ref()?.get();
+        let price = if raw.starts_with('"') {
+            positive_number(&serde_json::from_str::<String>(raw).ok()?)?
+        } else {
+            positive_number(raw)?
+        };
+        // An out-of-range price must exhaust credit rather than drop the charge.
+        Some(micros(price).unwrap_or(u64::MAX)).filter(|rate| *rate > 0)
+    }
+
+    /// What this machine costs per hour. The configured rate already includes the disk.
+    fn hourly_micros(&self, slot: &Slot) -> u64 {
+        let (rate, disk) = match self.price_micros() {
+            Some(price) => (Ok(price), slot.storage_micros()),
+            None => (slot.compute_micros(), Ok(0)),
+        };
+        let [rate, disk] = [rate, disk].map(|r| r.unwrap_or(u64::MAX));
+        rate.saturating_add(disk)
+    }
+
     fn ended(&self) -> bool {
         verda_ended(&self.status, self.is_spot, self.contract.as_deref())
     }
@@ -664,6 +710,9 @@ impl Provider {
                     if created.id() == Some(&r.id) {
                         fleet.ended = r.ended();
                         machine = Some(r).filter(|r| !r.ended());
+                        if machine.is_some() {
+                            fleet.count(r.hourly_micros(slot));
+                        }
                     } else if !r.ended() {
                         let former = created.formers.iter().any(|f| f.id == r.id);
                         let quarantined = created.quarantined.as_ref() == Some(&r.id);
@@ -672,8 +721,10 @@ impl Provider {
                             fleet.formers.push(r.id.clone());
                         }
                         fleet.claimed |= claims;
-                        let counts = former || quarantined || claims || r.names(slot);
-                        fleet.strangers += u64::from(counts);
+                        if former || quarantined || claims || r.names(slot) {
+                            fleet.strangers += 1;
+                            fleet.count(r.hourly_micros(slot));
+                        }
                     }
                 }
                 fleet.generation = records
