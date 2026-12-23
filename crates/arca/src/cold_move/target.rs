@@ -681,19 +681,22 @@ impl Target {
         };
         let began = host.now();
         let (mut up, mut answered, mut now) = (None, machine.answered, Answers::default());
-        // A question that failed, or came late, does not show a silent guest.
+        // A question that failed, came late or took long does not show a silent guest.
         let mut unsure = false;
         let (runs, gone) = loop {
             // Taken before the questions, so that the last look also counts when this host was slow.
             let asked = host.now();
             let guest = host.disk(id).map(|disk| disk.guest);
-            unsure |= asked.saturating_sub(looked) > UNSEEN_MS;
+            let seen = host.now();
+            unsure |= seen.saturating_sub(looked) > UNSEEN_MS;
             if guest == Ok(GuestState::Running) {
                 let since = *up.get_or_insert(asked);
                 now = host.answers(id, &record.ipv4).unwrap_or_else(|_| {
                     unsure = true;
                     Answers::default()
                 });
+                looked = host.now();
+                unsure |= looked.saturating_sub(seen) > UNSEEN_MS;
                 if (now.arp || now.ssh) && !answered {
                     change(&|machine| machine.answered = true)?;
                     answered = true;
@@ -702,7 +705,6 @@ impl Target {
                 if good && asked.saturating_sub(since) >= STEADY_MS {
                     break (true, false);
                 }
-                looked = host.now();
             } else if guest == Ok(GuestState::Stopped) {
                 break (false, true);
             }
@@ -722,6 +724,7 @@ impl Target {
             return self.settled(digest, id, machine);
         }
         let lock = lock_patiently(host, &record)?;
+        unsure |= !gone && host.now().saturating_sub(looked) > UNSEEN_MS;
         host.stop(&record, &lock)?;
         host.intend(&record, &lock, false)?;
         // The guest's network takes and gives nothing on another address than its own here. So a guest that answered on

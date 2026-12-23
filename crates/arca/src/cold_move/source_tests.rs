@@ -742,6 +742,23 @@ fn a_handover_whose_answer_is_lost_is_still_a_handover() {
 }
 
 #[test]
+fn a_handover_that_shows_only_after_a_long_cut_is_still_a_handover() {
+    let pair = Pair::new(1);
+    {
+        let mut state = pair.world.state();
+        // Neither the copy nor the records answer until the last round gives up.
+        (state.lost, state.lost_with) = (Some("send last"), Some(("s", 200)));
+    }
+    let id = pair.begin(pair.refs());
+    let status = pair.wait(&id);
+    let one = &status["instances"][0];
+    assert_eq!(one["result"], "moved", "{one}");
+    assert!(pair.world.calls(0, "send last") > 3);
+    assert_eq!(pair.world.calls(0, "start"), 0);
+    assert!(pair.runs(1, 0) && !pair.runs(0, 0));
+}
+
+#[test]
 fn a_stopped_machine_that_does_not_come_up_there_stays_stopped_here() {
     let pair = Pair::new(1);
     pair.world
