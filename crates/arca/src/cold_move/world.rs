@@ -6,7 +6,8 @@ use arca_approval::{
     ARCA_NAMESPACE, ApprovalVerifier, FileNonces, OwnerKeys, PasskeyVerifier, SshSigVerifier,
 };
 use arca_kernel::identity::NodeKey;
-use std::sync::atomic::AtomicU64;
+use std::cell::RefCell;
+use std::sync::{Condvar, atomic::AtomicU64};
 
 use crate::test_passkey::{Assert, SoftPasskey, passkey_approval};
 
@@ -59,13 +60,104 @@ pub(super) struct State {
     pub crash: Option<(u64, bool)>,
     /// This many of the calls whose name starts so fail.
     pub fail: Option<(&'static str, u32)>,
+    /// After this many looks at the first host's records the next three looks fail.
+    pub busy_after: Option<u32>,
     /// The next call with this name acts, but its answer is lost.
     pub lost: Option<&'static str>,
     count: u64,
 }
 
-pub(super) struct World {
+/// The model's time. It stands still while one of the daemon's threads works, and goes on to the next end of a sleep
+/// once they all sleep. So a busy test machine is not a slow host.
+#[derive(Default)]
+struct Clock {
     time: AtomicU64,
+    sleeps: Mutex<Sleeps>,
+    woken: Condvar,
+}
+
+#[derive(Default)]
+struct Sleeps {
+    /// The daemon's threads that work.
+    awake: usize,
+    ends: Vec<u64>,
+}
+
+/// One of the daemon's threads, until it ends.
+struct Awake(Arc<Clock>);
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        self.0.sleeps().awake -= 1;
+        self.0.woken.notify_all();
+    }
+}
+
+thread_local! {
+    static AWAKE: RefCell<Option<Awake>> = const { RefCell::new(None) };
+}
+
+impl Clock {
+    fn sleeps(&self) -> MutexGuard<'_, Sleeps> {
+        self.sleeps.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn now(&self) -> u64 {
+        self.time.load(Ordering::SeqCst)
+    }
+
+    fn pass(&self, ms: u64) {
+        self.time.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// Whether this is a thread of the daemon. The test's own thread only looks on.
+    fn counts(self: &Arc<Self>) -> bool {
+        let ours = thread::current()
+            .name()
+            .is_some_and(|name| name.starts_with("arca-"));
+        if ours {
+            AWAKE.with_borrow_mut(|awake| {
+                awake.get_or_insert_with(|| {
+                    self.sleeps().awake += 1;
+                    Awake(self.clone())
+                });
+            });
+        }
+        ours
+    }
+
+    fn sleep(self: &Arc<Self>, ms: u64) {
+        let counts = usize::from(self.counts());
+        let began = std::time::Instant::now();
+        let mut sleeps = self.sleeps();
+        let end = self.now() + ms;
+        sleeps.ends.push(end);
+        sleeps.awake -= counts;
+        while self.now() < end {
+            // The test's thread needs a moment to see each state. One that works and waits for a sleeper would
+            // otherwise wait for ever.
+            let quiet = sleeps.awake == 0 && began.elapsed() >= Duration::from_micros(300);
+            let stuck = began.elapsed() >= Duration::from_secs(1);
+            if (quiet || stuck) && sleeps.ends.iter().min() == Some(&end) {
+                self.time.store(end, Ordering::SeqCst);
+                self.woken.notify_all();
+                break;
+            }
+            let wait = Duration::from_micros(300);
+            sleeps = self
+                .woken
+                .wait_timeout(sleeps, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let mine = sleeps.ends.iter().position(|one| *one == end).unwrap();
+        sleeps.ends.swap_remove(mine);
+        sleeps.awake += counts;
+    }
+}
+
+pub(super) struct World {
+    clock: Arc<Clock>,
     pub state: Mutex<State>,
     pub dirs: [PathBuf; 2],
 }
@@ -81,8 +173,10 @@ impl World {
             let mut make = std::fs::DirBuilder::new();
             make.recursive(true).mode(0o700).create(dir).unwrap();
         }
+        let clock = Arc::new(Clock::default());
+        clock.pass(1_800_000_000_000);
         Arc::new(Self {
-            time: AtomicU64::new(1_800_000_000_000),
+            clock,
             state: Mutex::default(),
             dirs,
         })
@@ -102,7 +196,7 @@ impl World {
     }
 
     pub fn now(&self) -> u64 {
-        self.time.load(Ordering::SeqCst)
+        self.clock.now()
     }
 
     pub fn calls(&self, side: usize, name: &str) -> usize {
@@ -123,6 +217,7 @@ impl World {
         id: &str,
         act: impl FnOnce(&mut State, u64) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.clock.counts();
         let now = self.now();
         let mut state = self.state();
         for copy in state.copies.values_mut() {
@@ -140,6 +235,15 @@ impl World {
         if let Some((_, false)) = crash {
             drop(state);
             std::panic::panic_any(Crash);
+        }
+        if side == 0 && name == "status" {
+            state.busy_after = match state.busy_after {
+                Some(0) => {
+                    state.fail = Some(("status", 3));
+                    None
+                }
+                looks => looks.map(|looks| looks - 1),
+            };
         }
         if let Some((what, left)) = &mut state.fail
             && *left > 0
@@ -197,9 +301,7 @@ impl Host for Side {
     }
 
     fn sleep(&self, time: Duration) {
-        let ms = time.as_millis() as u64;
-        self.world.time.fetch_add(ms, Ordering::SeqCst);
-        thread::sleep(Duration::from_micros(300));
+        self.world.clock.sleep(time.as_millis() as u64);
     }
 
     fn free_memory(&self) -> Result<u64, String> {
@@ -300,7 +402,7 @@ impl Host for Side {
         self.world.step(self.side, "start", id, |state, now| {
             let one = copy(state, self.side, id);
             let slow = one.guest.unwrap_or(GOOD).start_ms;
-            self.world.time.fetch_add(slow, Ordering::SeqCst);
+            self.world.clock.pass(slow);
             need(one.disk && one.mark.is_none(), "this copy is fenced")?;
             need(
                 matches!(one.arrival, None | Some(Arrival::Trying)),
@@ -409,7 +511,7 @@ impl source::Wire for Line {
             compared: 10 << 30,
             sent: USED / 2,
         };
-        self.world.time.fetch_add(10_000, Ordering::SeqCst);
+        self.world.clock.pass(10_000);
         watch(half);
         let name = if last { "send last" } else { "send" };
         self.world.step(0, name, id, |state, _| {

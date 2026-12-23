@@ -828,12 +828,17 @@ fn a_trial_that_does_not_get_on_says_why_until_it_does() {
 fn a_record_that_is_busy_for_a_moment_does_not_end_the_move() {
     let pair = Pair::new(1);
     let id = pair.begin(pair.refs());
-    wait_for(|| {
-        fold(&pair.moves.journal().lines())[&id]
-            .opened
-            .then_some(())
-    });
-    pair.world.state().fail = Some(("status", 3));
-    assert_eq!(pair.wait(&id)["phase"], "moved");
-    assert_eq!(pair.world.state().fail, Some(("status", 0)));
+    pair.wait(&id);
+    let calls = pair.world.state().calls.clone();
+    let looks = (calls.iter().take_while(|call| !call.starts_with("0 send")))
+        .filter(|call| call.starts_with("0 status"))
+        .count() as u32;
+    // The first look at the machine, and the one just before the stop.
+    for before in [looks - 1, looks] {
+        let pair = Pair::new(1);
+        pair.world.state().busy_after = Some(before);
+        let id = pair.begin(pair.refs());
+        assert_eq!(pair.wait(&id)["phase"], "moved", "{before} of {calls:?}");
+        assert_eq!(pair.world.state().fail, Some(("status", 0)));
+    }
 }
