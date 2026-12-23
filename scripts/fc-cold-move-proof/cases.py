@@ -20,6 +20,8 @@ class Move(typing.NamedTuple):
     into: str | None = None  # The label of a new tenant for this one machine.
     lower: bool = False
     same_disk: bool = False  # Compare the two whole disks before the target boots its copy.
+    unseen: End | None = None  # The right end if the target did not look at the guest for longer than UNSEEN.
+    late: tuple | None = None  # A question on the target, by command and point, that takes LATE seconds during the trial.
 
 
 class Refuse(typing.NamedTuple):
@@ -52,6 +54,9 @@ THERE = End("moved", "b")
 HOME = End("moved", "a")
 BACK = End("rolled_back", "a", lost=("b",))
 HELD = End("held", None)
+# In less than this a guest cannot boot, answer and go down again (OPERATING.md). After a longer gap nobody can say.
+UNSEEN = 5
+LATE = 8
 # Node B can promise 64 GiB to its tenants.
 LIMITS = {"b": {"memory": "64GiB"}}
 
@@ -60,7 +65,9 @@ QUIET = [
     Case("there-and-back", "plain", (Move("a", "b", THERE), Move("b", "a", HOME))),
     Case("stopped", "plain", (Move("a", "b", End("moved", "b", stop="was_stopped")),), running=False),
     Case("killed-guest", "stubborn", (Move("a", "b", End("moved", "b", stop="power_cut")),)),
-    Case("fixed-address", "fixed", (Move("a", "b", BACK),)),
+    Case("fixed-address", "fixed", (Move("a", "b", BACK, unseen=HELD),)),
+    Case("late-look/state", "fixed", (Move("a", "b", HELD, late=("cold-status", "before")),)),
+    Case("late-look/answer", "fixed", (Move("a", "b", HELD, late=("guest-answers", "after")),)),
     Case("silent", "silent", (Move("a", "b", THERE),)),
     Case("holes", "holes", (Move("a", "b", THERE, same_disk=True),)),
     Case("held/keep-source", "deaf", (Move("a", "b", HELD), Keep("source", BACK))),

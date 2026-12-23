@@ -65,9 +65,14 @@ def one_firecracker(guest, since=0):
     return spans
 
 
+def now_on(guest):
+    """The nodes on which a Firecracker holds this guest now."""
+    return {span[0] for span in guest.alive() if span[3] == float("inf")}
+
+
 def runs_on(guest, want):
     """A Firecracker holds this guest now on exactly these nodes."""
-    now = {span[0] for span in guest.alive() if span[3] == float("inf")}
+    now = now_on(guest)
     if now != want:
         raise Broken(f"a Firecracker runs on {' and '.join(sorted(now)) or 'no node'}, not on {' and '.join(sorted(want)) or 'no node'}")
 

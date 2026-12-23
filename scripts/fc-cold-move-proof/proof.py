@@ -13,8 +13,8 @@ from checks import Broken
 from rig import ENGINE, Gone, Pair, Refused
 
 HOLD = "/run/proof/hold"
-MIDDLE = {"cold-send-running": 2 << 20, "cold-send-last": 1}  # Bytes of the stream before a hold in its middle.
-MOVE_LIMIT = 900
+MIDDLE = {"cold-send-running": 2 << 20, "cold-send-last": 256 << 10}  # Bytes of the stream before a hold in its middle.
+MOVE_LIMIT = 600
 SETTLE = 12  # Seconds in which a node that came back starts what it wants to start.
 
 
@@ -60,7 +60,7 @@ class Report:
         text = traceback.format_exc()
         for node in pair.nodes.values() if pair else ():
             try:
-                text += f"\n==== node {node.name}\n" + node.sh("journalctl -u arca -u arca-link --no-pager -o short-precise | grep -v 'pam_unix' | tail -n 400", 30)
+                text += f"\n==== node {node.name}\n" + node.sh("journalctl -u arca -u arca-link --no-pager -o short-precise | grep -v 'pam_unix' | tail -n 6000", 30)
                 text += json.dumps(node.call("instance_move_status"), indent=1)
             except Exception as error:
                 text += f"\n(no journal: {error})"
@@ -166,11 +166,17 @@ class Lab:
 
     def result(self, step, move, end, limit=MOVE_LIMIT):
         """Wait until the move is over, and compare it with what the table says."""
+        seen = {}
+
         def over():
             now = self.status(step, move)
-            return now["instances"][0] if now.get("endedAt") else None
+            seen.update(now["instances"][0])
+            return seen if now.get("endedAt") else None
 
-        row = self.until(over, limit, f"the move did not end in {limit} s")
+        try:
+            row = self.until(over, limit, f"the move did not end in {limit} s")
+        except Broken as error:
+            raise Broken(f"{error}; its status says {seen.get('phase')}, stop {seen.get('stop')}, reason {seen.get('reason')}, note {seen.get('note')}") from None
         if row["result"] != end.result:
             raise Broken(f"ended as {row['result']}, not {end.result}: {row.get('reason')}")
         if end.stop and row.get("stop") != end.stop:
@@ -189,6 +195,13 @@ class Lab:
 
     def release(self, guest, point):
         self.pair.nodes[point.node].sh(f"rm -f {HOLD}/{guest.id}.{point.command}.{point.when}")
+
+    def unseen(self, guest, name):
+        """The longest pause between two questions of the target about the guest, or the longest question, since its trial began."""
+        looks = [line.split() for line in self.pair.nodes[name].sh(f"cat /run/proof/looks/{guest.id}").splitlines()]
+        trial = looks[max(at for at, (what, _) in enumerate(looks) if what == "cold-begin"):]
+        times = [float(at) for _, at in trial]
+        return max((later - before for before, later in zip(times, times[1:])), default=0.0)
 
     def finish(self, move, **choice):
         """The owner's second card: the source's copy goes, or, with a choice, one copy of a held machine."""
@@ -314,7 +327,20 @@ def one_move(lab, guest, step, notes):
         lab.held(guest, point)
         notes.append(checks.same_disk(*(guest.disks(lab.pair.nodes[name], "sums") for name in (step.source, step.target))))
         lab.release(guest, point)
-    row = lab.result(step, move, step.end)
+    if step.late:
+        make_late(lab, guest, step)
+    end = step.end
+    try:
+        row = lab.result(step, move, end)
+    except Broken as error:
+        if not step.unseen or (gap := lab.unseen(guest, step.target)) <= cases.UNSEEN:
+            raise
+        end = step.unseen
+        row = lab.result(step, move, end)
+        notes.append(f"{end.result}, because the target did not look for {gap:.1f} s")
+    else:
+        if step.unseen and (gap := lab.unseen(guest, step.target)) > cases.UNSEEN:
+            raise Broken(f"ended as {row['result']}, although the target did not look for {gap:.1f} s: it must be {step.unseen.result}")
     if row.get("oldAddress"):
         notes.append(f"{row['oldAddress']} to {row.get('newAddress')}, stop: {row.get('stop')}")
     if step.into:
@@ -327,8 +353,37 @@ def one_move(lab, guest, step, notes):
         # At home it is in its first tenant again, whatever tenant it had on B.
         guest.project = f"arcak-t-{guest.tenant}"
         lab.service(lab.pair.a, guest.tenant, guest.name)
-    lab.check(guest, step.end)
+    lab.check(guest, end)
     return move
+
+
+def make_late(lab, guest, step):
+    """Let one question of the target's daemon take long, after its first look at the running guest."""
+    command, when = step.late
+    point = cases.Point("late", step.target, command, when, f"{command} during the trial")
+    seen = lambda: lab.pair.nodes[step.target].run(f"grep -q answered /run/proof/looks/{guest.id}")[0] == 0
+    lab.until(seen, 300, "the target never looked at the guest")
+    lab.hold(guest, point)
+    lab.held(guest, point)
+    time.sleep(cases.LATE)
+    lab.release(guest, point)
+
+
+SENDS = "[a]rca-fc-helper workspace cold-send"
+RECEIVES = "[a]rca-fc-helper workspace hot-receive"
+
+
+def into_the_middle(lab, copies):
+    """Begin the held copies again, so that each is in its middle now. B gives up one that stands still for 120 s."""
+    a, b = lab.pair.a, lab.pair.b
+    for guest, point in copies:
+        a.sh(f"rm -f /run/proof/held/{guest.id}.{point.command}.{point.when}; pkill -9 -f '[w]orkspace cold-send {guest.id}'; true")
+    for guest, point in copies:
+        lab.held(guest, point)
+    for node, what in [(a, SENDS), (b, RECEIVES)] if copies else ():
+        for guest, point in copies:
+            if node.run(f"pgrep -f '{what} {guest.id}'")[0]:
+                raise Broken(f"{point.says}: no helper on {node.name} copies {guest.id}")
 
 
 def cut(lab, how, held):
@@ -336,6 +391,7 @@ def cut(lab, how, held):
     pair = lab.pair
     for guest, _, _ in held:
         guest.read_console()
+    into_the_middle(lab, [(guest, point) for guest, point, _ in held if point.when == "middle"])
     if how.startswith("node-"):
         node = pair.nodes[how[-1]]
         node.wait_boot(node.power_cut())
@@ -350,10 +406,10 @@ def cut(lab, how, held):
         if how != "helper":
             lab.release(guest, point)
         elif name.startswith("cut/receiver/"):
-            pair.b.sh(f"pkill -9 -f 'arca-fc-helper workspace hot-receive {guest.id}'")
+            pair.b.sh(f"pkill -9 -f '{RECEIVES} {guest.id}'")
             lab.release(guest, point)
         elif point.when == "middle":
-            node.sh(f"pkill -9 -f 'arca-fc-helper workspace cold-send {guest.id}'")
+            node.sh(f"pkill -9 -f '{SENDS} {guest.id}'")
             lab.release(guest, point)
         else:
             node.sh(f"printf die > {HOLD}/{guest.id}.{point.command}.{point.when}")
@@ -378,6 +434,9 @@ def cut_round(lab, report, how, points):
         row = lab.result(step, move, step.end)
         if point.name == "finishing" and guest.disks(lab.pair.a):
             raise Broken("the finish was cut, and node a has its disk again")
+        if how.startswith("node-") and step.end.owner:
+            # A node that lost its power starts its guests one after the other.
+            lab.until(lambda: step.end.owner in checks.now_on(guest), 90, f"node {step.end.owner} did not start the guest again")
         lab.check(guest, step.end)
         return f"{point.says}; {row.get('reason') or step.end.result}"
 
@@ -456,7 +515,7 @@ def main():
     signal.signal(signal.SIGINT, stopped)
 
     def pair(name, memory):
-        made = Pair(folder / name, options.work, person, memory, cases.LIMITS if name == "quiet" else None, pairs)
+        made = Pair(folder / name, options.work, person, memory, cases.LIMITS if name == "quiet" else None, pairs, options.keep)
         return Lab(made)
 
     known = concurrent.futures.Future()  # Why no move can be planned at all, as a verdict and a reason, or None.
@@ -513,8 +572,7 @@ def main():
         for one in pairs:
             one.stop()
         if not options.keep:
-            for disk in [*folder.glob("*/*/*.img"), *folder.glob("*/*/system.qcow2"), *folder.glob("*/*/vars.fd"), folder / "test-owner"]:
-                disk.unlink(missing_ok=True)
+            (folder / "test-owner").unlink(missing_ok=True)
     code = report.end()
     print(f"{(time.time() - began) / 60:.1f} minutes")
     return code

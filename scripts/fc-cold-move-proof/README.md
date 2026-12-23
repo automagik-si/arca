@@ -37,7 +37,8 @@ question. A watcher that is dead fails the case.
 | Cases | What they do |
 | --- | --- |
 | `there-and-back`, `stopped`, `killed-guest`, `silent`, `holes`, `finished` | moves that end on the other node, or come home |
-| `fixed-address` | a failed check on B: the guest keeps its old address, so A takes it back |
+| `fixed-address` | a failed check on B: the guest keeps its old address, so A takes it back. If a question of B about it, or a pause between two, took more than 5 s, measured outside the daemon, it must be held |
+| `late-look/` | the same guest, but one question of B about it takes 8 s, so nobody can say that it was silent: held |
 | `held/` | the guest may have worked on B, so both copies stay until the owner chooses |
 | `one-of-two`, `one-into-a-new-tenant` | one machine leaves a shared tenant, into the same one on B or one of its own, while the other one goes on |
 | `limits/` | the tenant's limit does not fit on B: a no-go, or a lower limit |
@@ -47,7 +48,9 @@ question. A watcher that is dead fails the case.
 A move is held at a helper command: the daemon calls the helper through
 `node/gate.sh`, which can wait before the command, in the middle of its output or
 after it. In a `cut/` round every point has its own guest. Once all of them are
-held, there is one cut, and each move must end as the table says.
+held, there is one cut, and each move must end as the table says. A copy that is
+held in its middle is begun again just before the cut, because the target gives
+up one that stands still for 120 s.
 
 A case whose verb Arca does not know yet ends as `NOT IMPLEMENTED`, never as
 passed.
@@ -68,8 +71,10 @@ host's libraries, which the payload then brings along:
     scripts/fc-cold-move-proof/proof.py WORK
 
 `--only REGEX` picks cases, such as `there-and-back`, `^self/`, `cut/node-b/` or
-`cut/.*/last`. `--pairs N` says how many pairs of nodes run at once; a pair takes
-up to 28 GiB of memory, but far less in practice. The exit code is 0 if everything
+`cut/.*/last`. A single case takes 2 to 6 minutes, a round of `cut/` 7 to 10, and
+the whole table 23 to 32 with three pairs. `--pairs N` says how many pairs of
+nodes run at once; a pair takes up to 28 GiB of memory, but far less in practice,
+and a few GiB under `WORK` until it is done. The exit code is 0 if everything
 passed, 1 if something failed, and 2 if nothing failed but something is not
 implemented yet. The nodes' logs of each failed case stay in a `run.*` folder
 under `WORK`; `--keep` leaves the nodes' disks there too.

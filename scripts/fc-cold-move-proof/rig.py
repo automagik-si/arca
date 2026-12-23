@@ -113,10 +113,16 @@ ExecStart=/bin/sh -c 'mkdir -p /payload && {{ mountpoint -q /payload || mount -o
                     raise
                 time.sleep(0.1)
 
+    def receive(self):
+        try:
+            return self.port.recv(1 << 20)
+        except OSError:
+            return b""  # The machine was stopped.
+
     def read(self):
         """Hand each answer to whoever waits for it. A new boot ends the waits of the one before."""
         buffer = b""
-        while data := self.port.recv(1 << 20):
+        while data := self.receive():
             *lines, buffer = (buffer + data).split(b"\n")
             for line in lines:
                 words = line.decode(errors="replace").strip("\0").split(" ")
@@ -245,8 +251,9 @@ def read_answer(verb, code, text):
 
 class Pair:
     """Node A and node B with everything between them."""
-    def __init__(self, folder, work, person, memory="8G", limits=None, started=None):
+    def __init__(self, folder, work, person, memory="8G", limits=None, started=None, keep=False):
         folder.mkdir()
+        self.keep = keep
         self.dir, self.person, self.nodes = folder, person, {}
         if started is not None:
             started.append(self)  # So that it is stopped even if this never ends.
@@ -269,5 +276,8 @@ class Pair:
         return node.call("action_approve", limit, plan=card["id"], approval=approval)["result"]
 
     def stop(self):
+        """Stop both machines. Their disks go at once, because a whole run has many pairs."""
         for node in self.nodes.values():
             node.stop()
+            for disk in [] if self.keep else [*node.dir.glob("*.img"), node.dir / "system.qcow2", node.dir / "vars.fd"]:
+                disk.unlink(missing_ok=True)

@@ -64,7 +64,7 @@ J
   sysctl -q -p /etc/sysctl.d/90-proof.conf
   touch /etc/arca/ready; sync
 fi
-install -d -o arca -g arca -m 0755 /run/proof /run/proof/hold /run/proof/held
+install -d -o arca -g arca -m 0755 /run/proof /run/proof/hold /run/proof/held /run/proof/looks
 nic=$(basename /sys/class/net/en*)
 ip link set lo up; ip addr add "10.99.0.$NODE_NUMBER/24" dev "$nic" 2>/dev/null || true; ip link set "$nic" up
 exec python3 -u /payload/node/agent.py
