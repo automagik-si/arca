@@ -839,6 +839,13 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     ));
     if incus_writer.is_some() {
         moves.recover();
+    } else if kernel_mode
+        && cfg.incus.is_none()
+        && cfg.kernel.workspace_microvm.is_some()
+        && let Err(error) =
+            crate::handlers::cold_move::serve(Arc::new(cfg.clone()), Arc::clone(&kernel))
+    {
+        eprintln!("arca: this node takes no virtual machines from others: {error}");
     }
     let cx = if kernel_mode && cfg.cx.is_some() {
         // The helper's global pool sweep includes configured CX pools. Run it

@@ -362,6 +362,8 @@ impl ActionKind {
         self.passkey_only()
             || (matches!(self, Self::ServiceUpdate | Self::ServiceReconfigure)
                 && args.get("workload").is_some())
+            // Which copy of a machine stays: the other node checks the passkey too.
+            || (self == Self::InstanceMoveFinish && args.get("keep").is_some())
     }
 
     /// Whether the card says what the action takes of the node: a create from a template does.

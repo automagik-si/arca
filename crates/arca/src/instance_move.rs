@@ -166,11 +166,22 @@ fn digest_of(value: &Value) -> String {
     Digest::of(text.as_bytes()).to_hex()
 }
 
-fn digest_ok(digest: &str) -> bool {
+pub(crate) fn digest_ok(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// The digest of a plan as it was made, without what was added to it afterwards.
+pub(crate) fn plan_digest(plan: &Value) -> String {
+    let mut bare = plan.clone();
+    if let Some(fields) = bare.as_object_mut() {
+        for added in ["digest", "createdAt", "expiresAt"] {
+            fields.remove(added);
+        }
+    }
+    digest_of(&bare)
 }
 
 /// Whether an instance may run, as its document reads: anything but Stopped (Running, Frozen, a status in between).
@@ -2108,7 +2119,7 @@ impl Moves {
             .collect()
     }
 
-    fn move_id(digest: &str) -> String {
+    pub(crate) fn move_id(digest: &str) -> String {
         format!("mv-{}", &digest[..12.min(digest.len())])
     }
 

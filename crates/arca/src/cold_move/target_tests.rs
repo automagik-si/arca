@@ -1,0 +1,487 @@
+use super::fit::tests::{caps, limits, machine};
+use super::world::*;
+use super::*;
+use fit::Fit;
+use target::Target;
+
+const PEER: &str = "source-link-key";
+const TENANT: &str = "aaaaaaaa";
+
+struct Bench {
+    world: Arc<World>,
+    target: Arc<Target>,
+    kernel: Arc<Mutex<Kernel>>,
+    ids: Vec<String>,
+    plan: Value,
+    args: Value,
+}
+
+fn target(world: &Arc<World>, kernel: &Arc<Mutex<Kernel>>) -> Arc<Target> {
+    let host = Side {
+        world: world.clone(),
+        side: 1,
+    };
+    Target::new(config(world, 1), kernel.clone(), Arc::new(host))
+}
+
+impl Bench {
+    /// A target that was asked about `count` machines of one tenant.
+    fn new(count: u32) -> Self {
+        let world = World::new();
+        let kernel = kernel(&world, 1);
+        let target = target(&world, &kernel);
+        let own = arca_link::State::new(&world.dirs[1]).unwrap();
+        let own = own.secret().unwrap().public().to_string();
+        let limits = caps(8, 32, 64, 300);
+        let vms: Vec<_> = (1..=count)
+            .map(|n| {
+                let address = format!("10.0.0.{}", 17 + n);
+                machine(n, TENANT, &address, 2, 20, limits.clone())
+            })
+            .collect();
+        let ids: Vec<String> = vms
+            .iter()
+            .map(|one| one.record.id.clone().unwrap())
+            .collect();
+        for id in &ids {
+            world.change(0, id, |copy| copy.disk = true);
+        }
+        let ask = json!({"op": "fit", "vms": vms, "lower": false,
+            "passkeys": [owner().fingerprint()]});
+        let fit = target.answer(PEER, &ask).unwrap();
+        let mut plan = json!({
+            "mode": MODE, "vms": vms, "fit": fit, "lowerLimits": false,
+            "source": {"node": NODES[0], "linkKey": PEER},
+            "target": {"name": NODES[1], "linkKey": own},
+        });
+        plan["digest"] = json!(crate::instance_move::plan_digest(&plan));
+        let args = json!({"plan": plan["digest"], "target": NODES[1], "instances": []});
+        Self {
+            world,
+            target,
+            kernel,
+            ids,
+            plan,
+            args,
+        }
+    }
+
+    fn refusals(&self) -> Vec<String> {
+        let fit: Fit = serde_json::from_value(self.plan["fit"].clone()).unwrap();
+        fit.refusals.into_values().flatten().collect()
+    }
+
+    fn open_request(&self) -> Value {
+        let approval = approve(&self.world, ActionKind::InstanceMove, "card-1", &self.args);
+        json!({"op": "open", "plan": self.plan, "args": self.args, "proposal": "card-1",
+            "approval": approval})
+    }
+
+    fn ask(&self, op: &str, more: Value) -> Result<Value, String> {
+        let mut request = json!({"op": op, "digest": self.plan["digest"], "id": self.ids[0]});
+        let fields = request.as_object_mut().unwrap();
+        fields.extend(more.as_object().unwrap().clone());
+        self.target.answer(PEER, &request).map_err(said)
+    }
+
+    fn records(&self) -> Vec<ServiceConfig> {
+        let kernel = self.kernel.lock().unwrap();
+        service_entries(kernel.entries())
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect()
+    }
+
+    /// Open the batch, and let the first machine arrive after it answered `saw` on its source.
+    fn arrive(&self, saw: Answers, running: bool) {
+        self.target.answer(PEER, &self.open_request()).unwrap();
+        self.ask("stopping", json!({"answers": saw, "running": running}))
+            .unwrap();
+        self.world
+            .change(0, &self.ids[0], |copy| copy.mark = Some("Activated"));
+        self.world.change(1, &self.ids[0], |copy| {
+            (copy.staged, copy.arrival) = (true, Some("Trying"));
+        });
+    }
+
+    /// Ask as the source does until the trial is over.
+    fn trial(&self) -> (String, String) {
+        wait_for(|| {
+            let answer = self.ask("trial", json!({})).ok()?;
+            let state = answer["state"].as_str().unwrap().to_string();
+            (state != "trying").then(|| {
+                let reason = answer["reason"].as_str().unwrap_or_default().to_string();
+                (state, reason)
+            })
+        })
+    }
+
+    fn restart(&mut self) {
+        self.world.state().crash = None;
+        self.target = target(&self.world, &self.kernel);
+        self.target.resume();
+    }
+
+    fn here(&self) -> Copy {
+        self.world.copy(1, &self.ids[0])
+    }
+}
+
+#[test]
+fn an_approved_batch_gets_its_tenant_and_stopped_records_once() {
+    let bench = Bench::new(2);
+    assert_eq!(bench.refusals(), Vec::<String>::new());
+    let request = bench.open_request();
+    bench.target.answer(PEER, &request).unwrap();
+    let records = bench.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].ipv4, "10.0.0.18");
+    assert_eq!(records[0].created, bench.world.now());
+    let kernel = bench.kernel.lock().unwrap();
+    let scope = tenants::scope_of(&config(&bench.world, 1), TENANT, kernel.entries()).unwrap();
+    assert_eq!(scope.config.caps, limits(caps(8, 32, 64, 300)));
+    drop(kernel);
+    assert!(bench.here().admitted && bench.here().up_since.is_none());
+    // Again: the approval is spent, and nothing more is needed.
+    bench.target.answer(PEER, &request).unwrap();
+    assert_eq!(bench.records().len(), 2);
+    // Another node cannot speak for this batch.
+    let other = json!({"op": "trial", "digest": bench.plan["digest"], "id": bench.ids[0]});
+    assert!(bench.target.answer("another-key", &other).is_err());
+    assert_eq!(bench.trial().0, "waiting");
+}
+
+#[test]
+fn a_batch_that_was_not_approved_as_it_is_changes_nothing() {
+    let bench = Bench::new(1);
+    let refuse = |bench: &Bench, request: &Value, word: &str| {
+        let why = said(bench.target.answer(PEER, request).unwrap_err());
+        assert!(why.contains(word), "{why}");
+        assert_eq!((bench.records().len(), bench.here().admitted), (0, false));
+    };
+    // The owner signed for another card.
+    let mut request = bench.open_request();
+    request["proposal"] = json!("card-2");
+    refuse(&bench, &request, "approval");
+    // The plan is not the approved one.
+    let mut request = bench.open_request();
+    request["plan"]["fit"]["addresses"][&bench.ids[0]] = json!("10.0.0.99");
+    refuse(&bench, &request, "approved");
+    // The target changed since the plan.
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.disk = true);
+    refuse(&bench, &bench.open_request(), "already has a disk");
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.disk = false);
+    bench.target.answer(PEER, &bench.open_request()).unwrap();
+}
+
+#[test]
+fn without_a_common_passkey_the_answer_is_no() {
+    let bench = Bench::new(1);
+    let ask = json!({"op": "fit", "vms": bench.plan["vms"], "lower": false, "passkeys": ["ab"]});
+    let fit = bench.target.answer(PEER, &ask).unwrap();
+    assert!(fit["refusals"][""][0].as_str().unwrap().contains("passkey"));
+}
+
+#[test]
+fn a_guest_that_answers_as_before_runs_here() {
+    let bench = Bench::new(1);
+    bench.arrive(GOOD.answers, true);
+    assert_eq!(bench.trial(), ("runs".into(), String::new()));
+    let here = bench.here();
+    assert!(
+        here.up_since
+            .is_some_and(|since| bench.world.now() - since >= 60_000)
+    );
+    assert_eq!((here.arrival, here.boots), (Some("Resumed"), 1));
+    // It is here now, and no request takes it away.
+    assert!(
+        bench
+            .ask("drop", json!({}))
+            .unwrap_err()
+            .contains("handed over")
+    );
+    assert_eq!(bench.records().len(), 1);
+}
+
+#[test]
+fn what_a_guest_must_show_is_what_it_showed_on_its_source() {
+    let arp = Answers {
+        arp: true,
+        ssh: false,
+    };
+    // SSH answered there and not here: held, although it answers.
+    let bench = Bench::new(1);
+    let guest = Guest {
+        answers: arp,
+        ..GOOD
+    };
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(guest));
+    bench.arrive(GOOD.answers, true);
+    assert_eq!(bench.trial().0, "held");
+    let here = bench.here();
+    assert!(here.disk && here.up_since.is_none());
+    assert_eq!(bench.world.calls(1, "intend false"), 2);
+
+    // Silent there as well: it runs, but nobody says that it is well inside.
+    let bench = Bench::new(1);
+    let guest = Guest {
+        answers: Answers::default(),
+        ..GOOD
+    };
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(guest));
+    bench.arrive(Answers::default(), true);
+    let (state, reason) = bench.trial();
+    assert_eq!(state, "runs");
+    assert!(reason.contains("not verified inside"), "{reason}");
+}
+
+#[test]
+fn a_guest_goes_back_only_if_nobody_can_have_reached_it() {
+    let run = |guest: Guest| {
+        let bench = Bench::new(1);
+        bench
+            .world
+            .change(1, &bench.ids[0], |copy| copy.guest = Some(guest));
+        bench.arrive(GOOD.answers, true);
+        (bench.trial().0, bench)
+    };
+    let silent = Answers::default();
+    // Firecracker never came up, or died without a word.
+    for guest in [
+        Guest {
+            starts: false,
+            ..GOOD
+        },
+        Guest {
+            answers: silent,
+            dies_ms: 20_000,
+            ..GOOD
+        },
+    ] {
+        let (state, bench) = run(guest);
+        assert_eq!(state, "given-back");
+        assert!(!bench.here().disk);
+        bench.ask("drop", json!({})).unwrap();
+        assert_eq!(bench.records().len(), 0);
+        assert_eq!(bench.kernel.lock().unwrap().entries().len(), 0);
+    }
+    // It ran without a word until we stopped it, it answered and fell silent, or it answered and died.
+    for guest in [
+        Guest {
+            answers: silent,
+            ..GOOD
+        },
+        Guest {
+            silent_ms: 20_000,
+            ..GOOD
+        },
+        Guest {
+            dies_ms: 20_000,
+            ..GOOD
+        },
+    ] {
+        let (state, bench) = run(guest);
+        assert_eq!(state, "held");
+        let here = bench.here();
+        assert!(here.disk && here.up_since.is_none());
+        assert!(bench.world.copy(0, &bench.ids[0]).disk);
+        assert!(bench.ask("drop", json!({})).is_err());
+    }
+}
+
+#[test]
+fn a_question_that_failed_is_no_proof_of_silence() {
+    let bench = Bench::new(1);
+    let guest = Guest {
+        answers: Answers::default(),
+        dies_ms: 20_000,
+        ..GOOD
+    };
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(guest));
+    bench.arrive(GOOD.answers, true);
+    bench.world.state().fail = Some(("answers", 1));
+    assert_eq!(bench.trial().0, "held");
+}
+
+#[test]
+fn after_a_restart_a_guest_that_died_is_held_and_not_given_back() {
+    let mut bench = Bench::new(1);
+    let guest = Guest {
+        answers: Answers::default(),
+        dies_ms: 20_000,
+        ..GOOD
+    };
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(guest));
+    bench.arrive(GOOD.answers, true);
+    // The node stops right after the guest started.
+    let count = |bench: &Bench| bench.world.calls(1, "");
+    let before = count(&bench) as u64;
+    // status, status, begin, status, start.
+    bench.world.state().crash = Some((before + 5, true));
+    bench.ask("trial", json!({})).unwrap();
+    wait_for(|| (bench.here().boots == 1).then_some(()));
+    bench.restart();
+    assert_eq!(bench.trial().0, "held");
+}
+
+#[test]
+fn a_restart_anywhere_in_a_trial_ends_the_same() {
+    let ended = |bench: &Bench| {
+        let digest = bench.plan["digest"].as_str().unwrap();
+        let file = bench.world.dirs[1].join(format!("vm-moves/{digest}.json"));
+        let saved: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        !saved["machines"][&bench.ids[0]]["end"].is_null()
+    };
+    let steps = |bench: &Bench| bench.world.calls(1, "") as u64;
+    let whole = {
+        let bench = Bench::new(1);
+        bench.arrive(GOOD.answers, true);
+        let before = steps(&bench);
+        bench.ask("trial", json!({})).unwrap();
+        wait_for(|| ended(&bench).then_some(()));
+        steps(&bench) - before
+    };
+    // All looks at the running guest are the same step, so one of them is enough.
+    for at in (1..12).chain(whole - 7..=whole) {
+        for after in [false, true] {
+            let mut bench = Bench::new(1);
+            bench.arrive(GOOD.answers, true);
+            let before = steps(&bench);
+            bench.world.state().crash = Some((before + at, after));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                bench.ask("trial", json!({}))
+            }));
+            wait_for(|| bench.world.state().crash.is_none().then_some(()));
+            bench.restart();
+            assert_eq!(bench.trial().0, "runs", "step {at}, after: {after}");
+            let here = bench.here();
+            assert!(here.disk && here.up_since.is_some() && here.boots == 1);
+        }
+    }
+}
+
+#[test]
+fn a_machine_that_was_stopped_is_checked_and_stopped_again() {
+    let bench = Bench::new(1);
+    bench.arrive(Answers::default(), false);
+    assert_eq!(bench.trial().0, "runs");
+    let here = bench.here();
+    assert_eq!((here.boots, here.up_since), (1, None));
+    let calls = bench.world.state().calls.clone();
+    let last = calls.iter().rfind(|call| call.contains("intend")).unwrap();
+    assert!(last.contains("intend false"));
+}
+
+fn held() -> (Bench, Value) {
+    let bench = Bench::new(1);
+    let guest = Guest {
+        silent_ms: 20_000,
+        ..GOOD
+    };
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(guest));
+    bench.arrive(GOOD.answers, true);
+    assert_eq!(bench.trial().0, "held");
+    let digest = bench.plan["digest"].as_str().unwrap();
+    let id = crate::instance_move::Moves::move_id(digest);
+    (bench, json!({"move": id}))
+}
+
+#[test]
+fn the_owner_chooses_which_copy_of_a_held_machine_stays() {
+    for (keep, state) in [("target", "runs"), ("source", "given-back")] {
+        let (bench, mut args) = held();
+        args["keep"] = json!(keep);
+        let approval = approve(
+            &bench.world,
+            ActionKind::InstanceMoveFinish,
+            "card-2",
+            &args,
+        );
+        let mut ask = json!({"args": args, "proposal": "card-2", "approval": approval});
+        // Without the owner's approval of just this, nothing happens.
+        ask["proposal"] = json!("card-3");
+        assert!(bench.ask("keep", ask.clone()).is_err());
+        assert_eq!(bench.trial().0, "held");
+        ask["proposal"] = json!("card-2");
+        bench.ask("keep", ask.clone()).unwrap();
+        assert_eq!(bench.trial().0, state);
+        let here = bench.here();
+        assert_eq!(
+            (here.disk, here.up_since.is_some()),
+            (keep == "target", keep == "target")
+        );
+        // The source asks again when it did not hear the answer.
+        bench.ask("keep", ask).unwrap();
+        assert_eq!(bench.trial().0, state);
+    }
+}
+
+#[test]
+fn a_machine_that_comes_home_takes_its_old_record_and_leaves_it_if_it_goes_back() {
+    let bench = Bench::new(1);
+    let mut old = machine(1, TENANT, "10.0.0.18", 2, 20, caps(8, 32, 64, 300)).record;
+    old.created = 5;
+    let (cidr, _) = tenants::network(&config(&bench.world, 1)).unwrap();
+    let tenant = json!({"id": TENANT, "project": old.project, "bridge": "",
+        "cidr": cidr, "block": "10.0.0.16/29", "pool": "", "caps": caps(8, 32, 64, 300),
+        "created": 1});
+    let entry = arca_kernel::ownership::tenant_entry(TENANT);
+    let changes = vec![
+        crate::desired_store::EntryChange::Put(service_entry(&entry, "arca.tenant", tenant)),
+        service_wiring::change(&old).unwrap(),
+    ];
+    let outcomes = bench.kernel.lock().unwrap().propose(changes, 6).unwrap();
+    assert!(!service_wiring::failed_for(
+        &outcomes,
+        &[&entry, &old.entry_id()]
+    ));
+    bench.world.change(1, &bench.ids[0], |copy| {
+        (copy.disk, copy.mark) = (true, Some("Retired"));
+    });
+    // Plan it again, now that the target has the old record.
+    let ask = json!({"op": "fit", "vms": bench.plan["vms"], "lower": false,
+        "passkeys": [owner().fingerprint()]});
+    let mut bench = bench;
+    bench.plan["fit"] = bench.target.answer(PEER, &ask).unwrap();
+    assert_eq!(bench.refusals(), Vec::<String>::new());
+    bench.plan["digest"] = json!(crate::instance_move::plan_digest(&bench.plan));
+    bench.args["plan"] = bench.plan["digest"].clone();
+
+    bench.target.answer(PEER, &bench.open_request()).unwrap();
+    assert_eq!(bench.records()[0].created, bench.world.now());
+    bench.ask("drop", json!({})).unwrap();
+    assert_eq!(bench.records()[0].created, 5);
+    assert_eq!(bench.kernel.lock().unwrap().entries().len(), 2);
+}
+
+#[test]
+fn a_batch_counts_what_another_open_batch_will_still_take() {
+    let bench = Bench::new(2);
+    bench.target.answer(PEER, &bench.open_request()).unwrap();
+    // The host has 64 GiB of memory, and the open batch will take 4 of them.
+    bench
+        .world
+        .change(0, &format!("svc_{:032x}", 9), |copy| copy.disk = true);
+    let more = |memory| {
+        let vm = machine(9, "bbbbbbbb", "10.0.0.34", memory, 20, caps(8, 32, 64, 300));
+        let ask = json!({"op": "fit", "vms": [vm], "lower": false,
+            "passkeys": [owner().fingerprint()]});
+        let fit: Fit = serde_json::from_value(bench.target.answer(PEER, &ask).unwrap()).unwrap();
+        fit.refusals.contains_key("")
+    };
+    assert_eq!((more(60), more(61)), (false, true));
+}

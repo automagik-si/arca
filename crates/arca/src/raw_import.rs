@@ -39,6 +39,9 @@ pub(crate) fn protocols(node: &NodeConfig) -> Vec<Protocol> {
             helper.clone(),
             node.state_dir.clone(),
         )))
+        .chain(std::iter::once(crate::handlers::cold_move::link::protocol(
+            node.state_dir.clone(),
+        )))
         .collect()
 }
 

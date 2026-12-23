@@ -74,9 +74,34 @@ async fn receive(
             .await?
             .map_err(io::Error::other)?
     };
+    // The trial of a machine that arrives cold is its daemon's work.
+    let arrives = match &start {
+        MigrateFrame::ColdStart { request } if request.last => Some(json!({
+            "op": "trial", "digest": request.plan, "id": request.workspace.to_string(),
+        })),
+        _ => None,
+    };
+    relay_target(helper, state, peer.clone(), start, recv, send).await?;
+    if let Some(request) = arrives {
+        // The source asks as well, so nothing depends on this answer.
+        let tell = crate::handlers::cold_move::link::forward(state, &peer, &request);
+        let _ = timeout(ADMISSION_TIMEOUT, tell).await;
+    }
+    Ok(())
+}
+
+async fn relay_target(
+    helper: &[String],
+    state: &Path,
+    peer: String,
+    start: MigrateFrame,
+    recv: &mut iroh::endpoint::RecvStream,
+    send: &mut iroh::endpoint::SendStream,
+) -> io::Result<()> {
     // Only names the workspace to lock. The helper checks the frame itself.
     let id = match &start {
         MigrateFrame::HotStart { request } => request.workspace,
+        MigrateFrame::ColdStart { request } => request.workspace,
         MigrateFrame::Proof { cert, .. } => cert.tuple.workspace_id,
         _ => return Err(io::Error::other("expected Firecracker migration request")),
     }
