@@ -489,7 +489,10 @@ pub(crate) struct Fabric {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Ask<'a> {
     pub model: Option<&'a str>,
+    // Prefers a rental, which it also wakes.
     pub heavy: bool,
+    // The prompt does not fit the floor, which must never get it.
+    pub too_long: bool,
     pub image: bool,
     // The floor never answers for another model here: no chat model can speak.
     pub audio: bool,
@@ -734,14 +737,34 @@ impl Fabric {
         slots.any(|slot| slot.declares(model))
     }
 
-    /// Whether the floor may see this request. A text-only floor gets an image only
-    /// for a model that no burst slot shares, so that the caller learns its answer.
+    /// Whether the floor may see this request. It never gets a prompt beyond its
+    /// context, and a text-only floor never gets an image.
     fn floor_fits(&self, ask: &Ask) -> bool {
+        !ask.too_long && self.floor_sees(ask)
+    }
+
+    fn floor_sees(&self, ask: &Ask) -> bool {
+        !(ask.image && self.cfg.tier0.text_only)
+    }
+
+    /// Whether this image names a model that only the text-only floor answers on this
+    /// listener. Waiting cannot help then, whatever the state of the floor.
+    pub fn cannot_read(&self, profile: Option<&ComputeProfile>, ask: &Ask) -> bool {
+        let Some(model) = ask.model else {
+            return false;
+        };
+        if self.floor_sees(ask) || self.burst_declares(model) {
+            return false;
+        }
         let floor = &self.cfg.tier0;
-        !(ask.image && floor.text_only)
-            || ask
-                .model
-                .is_some_and(|m| floor.declares(m) && !self.burst_declares(m))
+        // The default listener also sends the floor any name that no rental may serve.
+        let floor_answers = floor.declares(model)
+            || if profile.is_some() {
+                floor.fallback_rewrites.contains_key(model)
+            } else {
+                (0..self.providers.len()).all(|idx| !self.serves(idx, Some(model)))
+            };
+        floor_answers && !self.lock().registry.owns(model)
     }
 
     /// The floor model that may answer this request until a rental can.

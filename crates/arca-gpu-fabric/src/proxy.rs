@@ -13,7 +13,7 @@ use axum::{
     routing::{delete, get},
 };
 use futures_util::stream;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
@@ -145,16 +145,18 @@ fn audio_model(headers: &HeaderMap, body: &[u8]) -> Option<String> {
     form_model(boundary, body)
 }
 
+// A server may accept a part that has one of these fields and no type.
+const IMAGE_KEYS: [&str; 2] = ["image_url", "input_image"];
+const BYTES_PER_TOKEN: usize = 4;
+
 /// Whether this message, or anything inside it, is an image input. Chat completions name
-/// the part `image_url` and responses `input_image`; servers also take `image` and others.
+/// the part `image_url`, responses `input_image` and Anthropic messages `image`.
 fn holds_image(v: &Value) -> bool {
     match v {
         Value::Array(items) => items.iter().any(holds_image),
         Value::Object(part) => {
-            part.get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind == "input_image" || kind.starts_with("image"))
-                || ["image_url", "input_image"]
+            image_part(part)
+                || IMAGE_KEYS
                     .iter()
                     .any(|key| part.get(*key).is_some_and(|v| !v.is_null()))
                 || part.values().any(holds_image)
@@ -163,10 +165,54 @@ fn holds_image(v: &Value) -> bool {
     }
 }
 
+fn image_part(part: &Map<String, Value>) -> bool {
+    part.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "input_image" || kind.starts_with("image"))
+}
+
+/// The size of the text in this part of a prompt, without its images. The names inside a
+/// tool schema are text too. A number counts as one token, because it can be a token ID.
+fn text_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(text) => text.len(),
+        Value::Number(_) => BYTES_PER_TOKEN,
+        Value::Array(items) => items.iter().map(text_bytes).sum(),
+        Value::Object(part) if !image_part(part) => part
+            .iter()
+            .filter(|(key, _)| !IMAGE_KEYS.contains(&key.as_str()))
+            .map(|(key, v)| key.len() + text_bytes(v))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Estimate the prompt of a request in tokens. The answer that it asks for does not count.
+fn prompt_tokens(input: &Value) -> usize {
+    let fields = [
+        "messages",
+        "input",
+        "prompt",
+        "system",
+        "instructions",
+        "tools",
+    ];
+    let bytes: usize = fields
+        .iter()
+        .filter_map(|key| input.get(key))
+        .map(text_bytes)
+        .sum();
+    bytes.div_ceil(BYTES_PER_TOKEN)
+}
+
 fn inference(path: &str) -> bool {
     matches!(
         path,
-        "/v1/chat/completions" | "/v1/responses" | "/v1/embeddings" | "/v1/completions"
+        "/v1/chat/completions"
+            | "/v1/responses"
+            | "/v1/messages"
+            | "/v1/embeddings"
+            | "/v1/completions"
     ) || path.strip_prefix("/v1/audio/").is_some_and(|op| {
         !op.is_empty() && op.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
     })
@@ -263,22 +309,14 @@ async fn gateway(
             .and_then(|v| v["model"].as_str())
             .map(str::to_owned)
     };
-    let completion = input
+    let too_long = input
         .as_ref()
-        .and_then(|v| {
-            v.get("max_completion_tokens")
-                .or_else(|| v.get("max_output_tokens"))
-                .or_else(|| v.get("max_tokens"))
-        })
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let heavy = parts.headers.get("x-arca-tier").is_some_and(|v| v == "1")
-        || (!audio
-            && (bytes.len().div_ceil(4) as u64).saturating_add(completion)
-                > f.cfg.policy.tier0_max_context as u64);
+        .is_some_and(|v| prompt_tokens(v) > f.cfg.policy.tier0_max_context);
+    let heavy = too_long || parts.headers.get("x-arca-tier").is_some_and(|v| v == "1");
     let ask = Ask {
         model: requested.as_deref(),
         heavy,
+        too_long,
         // Only these fields carry content. A tool schema may name an image field too.
         image: input.as_ref().is_some_and(|v| {
             let content = ["messages", "input", "prompt"];
@@ -286,6 +324,13 @@ async fn gateway(
         }),
         audio,
     };
+    // Not 400 or 413: callers answer those by sending the text again without the image.
+    if f.cannot_read(profile, &ask) {
+        return refuse(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "this model cannot read images",
+        );
+    }
     let uri = parts.uri.path_and_query().expect("inference path").as_str();
     let headers = end_to_end(parts.headers);
     let policy = &f.cfg.policy;
@@ -362,6 +407,12 @@ async fn gateway(
     }
     if let Some(status) = last_failure {
         return status.into_response();
+    }
+    if too_long {
+        // Waiting does not help, but a shorter chat does. Clients compact on this code.
+        let error = json!({"type":"invalid_request_error","code":"context_length_exceeded",
+            "message":"chat too long for the local model, and the burst GPU is unavailable"});
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
     }
     refuse(
         StatusCode::SERVICE_UNAVAILABLE,

@@ -5,6 +5,8 @@ pub(super) const SMALL: &str = "org/small-chat";
 pub(super) const LARGE: &str = "large-chat";
 pub(super) const VOICE: &str = "voice";
 const RESPONSES: &str = "/v1/responses";
+const MESSAGES: &str = "/v1/messages";
+const COMPLETIONS: &str = "/v1/completions";
 const SPEECH: &str = "/v1/audio/speech";
 const PIXEL: &str = "data:image/png;base64,AA==";
 
@@ -135,7 +137,16 @@ type Reply = (StatusCode, Option<u64>, String);
 pub(super) async fn send(f: &Fabric, url: &str, path: &str, body: &Value) -> Reply {
     let request = f.upstream.post(format!("{url}{path}")).json(body);
     // The profile listener drops this header, and the default one treats it as demand.
-    let response = request.header("x-arca-tier", "1").send().await.unwrap();
+    reply(request.header("x-arca-tier", "1")).await
+}
+
+/// Send a request that asks for a rental only by its size.
+async fn send_plain(f: &Fabric, url: &str, path: &str, body: &Value) -> Reply {
+    reply(f.upstream.post(format!("{url}{path}")).json(body)).await
+}
+
+async fn reply(request: reqwest::RequestBuilder) -> Reply {
+    let response = request.send().await.unwrap();
     let after = response.headers().get(header::RETRY_AFTER);
     let after = after.map(|v| v.to_str().unwrap().parse().unwrap());
     (response.status(), after, response.text().await.unwrap())
@@ -164,6 +175,8 @@ fn images() -> Vec<(&'static str, Value)> {
             json!({"model":LARGE,"messages":[{"role":"user","content":content}]}),
         )
     };
+    let anthropic = json!([{"type":"image","source":{"type":"base64",
+        "media_type":"image/png","data":"AA=="}}]);
     let respond = |input: Value| (RESPONSES, json!({"model":LARGE,"input":input}));
     let part = json!({"type":"input_image","image_url":PIXEL});
     vec![
@@ -175,6 +188,15 @@ fn images() -> Vec<(&'static str, Value)> {
         respond(json!([{"role":"user","content":[{"type":"input_text","text":"?"},part]}])),
         respond(json!([part])),
         respond(json!([{"type":"function_call_output","call_id":"1","output":[part]}])),
+        (
+            MESSAGES,
+            json!({"model":LARGE,"messages":[{"role":"user","content":anthropic}]}),
+        ),
+        (
+            MESSAGES,
+            json!({"model":LARGE,"messages":[{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"1","content":anthropic}]}]}),
+        ),
     ]
 }
 
@@ -185,6 +207,17 @@ fn served(by: &str) -> Reply {
 fn assert_refused(reply: &Reply) {
     assert_eq!((reply.0, reply.1), (StatusCode::SERVICE_UNAVAILABLE, None));
     assert!(!reply.2.contains("starting"));
+}
+
+fn assert_unreadable(reply: &Reply) {
+    assert_eq!(
+        (reply.0, reply.1),
+        (StatusCode::UNSUPPORTED_MEDIA_TYPE, None)
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply.2).unwrap(),
+        json!({"error":"this model cannot read images"})
+    );
 }
 
 fn posts(api: &Api) -> usize {
@@ -262,7 +295,7 @@ async fn the_canary_asks_the_first_declared_model() {
 #[tokio::test]
 async fn a_model_of_the_floor_never_wakes_the_rental_or_keeps_it() {
     let policy = json!({"dailyBudgetUsd":50,"idleStopS":30,"drainGraceS":0,
-        "tier0Slots":1,"wakeConcurrency":1,"wakeQueueMs":0,"tier0MaxContext":1});
+        "tier0Slots":1,"wakeConcurrency":1,"wakeQueueMs":0});
     let b = bench(policy, json!({})).await;
     let mut picture = images()[0].1.clone();
     picture["model"] = json!(SMALL);
@@ -272,8 +305,8 @@ async fn a_model_of_the_floor_never_wakes_the_rental_or_keeps_it() {
         for reply in futures_util::future::join_all(asked).await {
             assert_eq!(reply, served("floor"));
         }
-        // No rental shares this model, so only the floor can answer for it.
-        assert_eq!(send(&b.f, gateway, CHAT, &picture).await, served("floor"));
+        // No rental shares this model, so nothing can read the image.
+        assert_unreadable(&send(&b.f, gateway, CHAT, &picture).await);
         step(&b.f, true).await;
     }
     assert_eq!(b.f.status()["generation"], 0);
@@ -447,10 +480,10 @@ async fn an_image_without_a_floor_model_waits_for_the_rental_too() {
     let policy = json!({"dailyBudgetUsd":50});
     let b = bench(policy, json!({})).await;
     let (path, mut body) = images().swap_remove(0);
+    // Only the default listener sends the floor a name that no slot declares.
     body["model"] = json!("unknown");
-    for gateway in &b.gateways {
-        assert_refused(&send(&b.f, gateway, path, &body).await);
-    }
+    assert_unreadable(&send(&b.f, &b.gateways[0], path, &body).await);
+    assert_refused(&send(&b.f, &b.gateways[1], path, &body).await);
     assert_eq!(b.f.status()["generation"], 0);
     body.as_object_mut().unwrap().remove("model");
     for gateway in &b.gateways {
@@ -477,6 +510,109 @@ async fn an_image_without_a_floor_model_waits_for_the_rental_too() {
 }
 
 #[tokio::test]
+async fn a_text_only_floor_refuses_images_for_its_own_models() {
+    const OTHER: &str = "other-chat";
+    const ALIAS: &str = "alias-chat";
+    let policy = json!({"dailyBudgetUsd":50,"idleStopS":30,"drainGraceS":0});
+    let floor = |text_only: bool| {
+        json!({"model":null,"models":[SMALL,OTHER],"textOnly":text_only,
+            "fallbackRewrites":{LARGE:SMALL,ALIAS:SMALL}})
+    };
+    let asks = || {
+        images().into_iter().flat_map(|(path, body)| {
+            [SMALL, OTHER, ALIAS].map(|model| {
+                let mut body = body.clone();
+                body["model"] = json!(model);
+                (path, body)
+            })
+        })
+    };
+    let b = bench(policy.clone(), floor(true)).await;
+    let refuse_all = async || {
+        for (path, body) in asks() {
+            for gateway in &b.gateways {
+                assert_unreadable(&send(&b.f, gateway, path, &body).await);
+            }
+        }
+        assert!(b.floor.take().is_empty());
+        assert!(b.burst.take().is_empty());
+    };
+    refuse_all().await;
+    // Waiting for a floor that is down would not help either.
+    b.f.lock().floor_healthy = false;
+    refuse_all().await;
+    b.f.lock().floor_healthy = true;
+    step(&b.f, true).await;
+    assert_eq!(
+        (b.f.status()["generation"].as_u64(), posts(&b.api)),
+        (Some(0), 0)
+    );
+
+    // The rental's own model still wakes it, and refused images do not keep it.
+    let (path, body) = images().swap_remove(0);
+    for gateway in &b.gateways {
+        assert_starting(&send(&b.f, gateway, path, &body).await, 5);
+    }
+    until(&b.f, "ready", 5).await;
+    for _ in 0..3 {
+        elapsed(10).await;
+        refuse_all().await;
+    }
+    until(&b.f, "stopped", 5).await;
+    assert_eq!(posts(&b.api), 1);
+    assert_nothing_left(&b.api);
+
+    // A floor that sees images gets them all, and the rental stays off.
+    let b = bench(policy, floor(false)).await;
+    for (path, mut body) in asks() {
+        for gateway in &b.gateways {
+            assert_eq!(send(&b.f, gateway, path, &body).await, served("floor"));
+        }
+        if body["model"] == ALIAS {
+            body["model"] = json!(SMALL);
+        }
+        let taken = b.floor.take();
+        assert_eq!(
+            taken,
+            [(path.to_owned(), body.clone()), (path.to_owned(), body)]
+        );
+    }
+    step(&b.f, true).await;
+    assert_eq!(
+        (b.f.status()["generation"].as_u64(), posts(&b.api)),
+        (Some(0), 0)
+    );
+}
+
+#[tokio::test]
+async fn a_registered_slot_reads_images_for_a_text_only_floor() {
+    let policy = json!({"dailyBudgetUsd":50});
+    let b = bench(policy, json!({})).await;
+    let (url, registered) = Upstream::start("registered", &[SMALL]).await;
+    let slot = json!({"slot_id":"local","endpoint":url,"models":[SMALL],"tier":"tier1",
+        "lease_ttl_s":600,"canary":"models"});
+    assert!(b.f.register(serde_json::from_value(slot).unwrap()).is_ok());
+    let (path, mut body) = images().swap_remove(0);
+    body["model"] = json!(SMALL);
+    // It may read images once its first canary passes, so this one is worth a retry.
+    for gateway in &b.gateways {
+        assert_refused(&send(&b.f, gateway, path, &body).await);
+    }
+    for target in b.f.due_canaries() {
+        b.f.canary(target).await;
+    }
+    for gateway in &b.gateways {
+        assert_eq!(send(&b.f, gateway, path, &body).await, served("registered"));
+        assert_eq!(registered.take(), [(path.to_owned(), body.clone())]);
+    }
+    assert!(b.floor.take().is_empty());
+    assert_eq!(
+        (b.f.status()["generation"].as_u64(), posts(&b.api)),
+        (Some(0), 0)
+    );
+}
+
+#[tokio::test]
 async fn a_floor_that_sees_images_answers_them_too() {
     let policy = json!({"dailyBudgetUsd":50});
     let b = bench(policy, json!({"textOnly":false})).await;
@@ -487,6 +623,161 @@ async fn a_floor_that_sees_images_answers_them_too() {
         }
     }
     assert_eq!(b.f.status()["generation"], 1);
+}
+
+// Both slots declare the large model, so only a heavy request needs the rental.
+fn shared() -> Value {
+    json!({"model":null,"models":[SMALL,LARGE],"fallbackRewrites":{},"textOnly":false})
+}
+
+const LIMIT: usize = 100;
+
+#[tokio::test]
+async fn only_the_prompt_text_counts_toward_the_context_of_the_floor() {
+    let policy = json!({"dailyBudgetUsd":50,"tier0MaxContext":LIMIT});
+    let b = bench(policy, shared()).await;
+    let mut light = Vec::new();
+    for (path, key) in [
+        (CHAT, "max_tokens"),
+        (CHAT, "max_completion_tokens"),
+        (RESPONSES, "max_output_tokens"),
+        (MESSAGES, "max_tokens"),
+    ] {
+        let mut body = json!({"model":LARGE,"input":"hello"});
+        if path != RESPONSES {
+            body = json!({"model":LARGE,"messages":[{"role":"user","content":"hello"}]});
+        }
+        body[key] = json!(LIMIT * 300);
+        light.push((path, body));
+    }
+    // A picture is much larger than the limit, wherever the request carries it.
+    let data = "A".repeat(LIMIT * 40);
+    let url = format!("data:image/png;base64,{data}");
+    for (path, body) in images() {
+        let body = body.to_string().replace(PIXEL, &url).replace("AA==", &data);
+        light.push((path, serde_json::from_str(&body).unwrap()));
+    }
+    light.push((
+        RESPONSES,
+        json!({"model":LARGE,"input":[{"type":"image_generation_call","result":data}]}),
+    ));
+    let largest = json!({"model":LARGE,"prompt":"a".repeat(LIMIT * 4)});
+    light.push((COMPLETIONS, largest));
+    for (path, body) in light {
+        for gateway in &b.gateways {
+            let reply = send_plain(&b.f, gateway, path, &body).await;
+            assert_eq!(reply, served("floor"), "{path}");
+            assert_eq!(b.floor.take(), [(path.to_owned(), body.clone())]);
+        }
+    }
+    step(&b.f, true).await;
+    assert_eq!(b.f.status()["generation"], 0);
+    assert_eq!(posts(&b.api), 0);
+
+    let over = json!({"model":LARGE,"prompt":"a".repeat(LIMIT * 4 + 1)});
+    for gateway in &b.gateways {
+        assert_starting(&send_plain(&b.f, gateway, COMPLETIONS, &over).await, 5);
+    }
+    assert!(b.floor.take().is_empty());
+}
+
+fn long_prompts() -> Vec<(&'static str, Value)> {
+    let text = "word ".repeat(LIMIT);
+    let ask = json!([{"role":"user","content":"hello"}]);
+    let part = json!([{"role":"user","content":[{"type":"text","text":text},
+        {"type":"image_url","image_url":{"url":PIXEL}}]}]);
+    vec![
+        (CHAT, json!({"messages":[{"role":"user","content":text}]})),
+        (CHAT, json!({"messages":part})),
+        (
+            CHAT,
+            json!({"messages":ask,"tools":[{"type":"function",
+            "function":{"name":"show","description":text}}]}),
+        ),
+        (RESPONSES, json!({"input":text})),
+        (RESPONSES, json!({"input":"hello","instructions":text})),
+        (MESSAGES, json!({"messages":ask,"system":text})),
+        (COMPLETIONS, json!({"prompt":text})),
+        // One number is one token.
+        (COMPLETIONS, json!({"prompt":vec![7; LIMIT + 1]})),
+    ]
+}
+
+fn assert_too_long(reply: &Reply) {
+    assert_eq!((reply.0, reply.1), (StatusCode::BAD_REQUEST, None));
+    let error = &serde_json::from_str::<Value>(&reply.2).unwrap()["error"];
+    assert_eq!(error["code"], "context_length_exceeded");
+    assert_eq!(error["type"], "invalid_request_error");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("chat too long"));
+}
+
+#[tokio::test]
+async fn a_prompt_beyond_the_context_of_the_floor_needs_the_rental() {
+    let policy = |budget: u64| json!({"dailyBudgetUsd":budget,"tier0MaxContext":LIMIT});
+    // The floor could answer a short prompt for this model, by rewrite or by itself.
+    for floor in [json!({"textOnly":false}), shared()] {
+        for (path, mut body) in long_prompts() {
+            body["model"] = json!(LARGE);
+            for first in [0, 1] {
+                let b = bench(policy(50), floor.clone()).await;
+                let gateways = [&b.gateways[first], &b.gateways[1 - first]];
+                for gateway in gateways {
+                    assert_starting(&send_plain(&b.f, gateway, path, &body).await, 5);
+                }
+                assert_eq!(b.f.status()["generation"], 1);
+                until(&b.f, "ready", 5).await;
+                for gateway in gateways {
+                    let reply = send_plain(&b.f, gateway, path, &body).await;
+                    assert_eq!(reply, served("burst"));
+                }
+                // The machine fails before the gateway notices. A short prompt could move.
+                b.burst.answer(503);
+                for gateway in gateways {
+                    let reply = send_plain(&b.f, gateway, path, &body).await;
+                    assert_eq!(reply.0, StatusCode::SERVICE_UNAVAILABLE);
+                }
+                b.f.lock().budget.totals.daily.spent = u64::MAX;
+                b.f.lock().breakers.clear();
+                for gateway in gateways {
+                    assert_too_long(&send_plain(&b.f, gateway, path, &body).await);
+                }
+                assert_eq!(posts(&b.api), 1);
+                assert!(b.floor.take().is_empty(), "{path}");
+            }
+        }
+
+        // Without a budget, nothing can wake.
+        let b = bench(policy(0), floor).await;
+        for (path, mut body) in long_prompts() {
+            body["model"] = json!(LARGE);
+            for gateway in &b.gateways {
+                assert_too_long(&send_plain(&b.f, gateway, path, &body).await);
+            }
+        }
+        assert!(b.floor.take().is_empty());
+        // The header alone does not make a prompt long.
+        let short = json!({"model":LARGE,"messages":[{"role":"user","content":"hello"}]});
+        for gateway in &b.gateways {
+            assert_eq!(send(&b.f, gateway, CHAT, &short).await, served("floor"));
+        }
+        step(&b.f, true).await;
+        assert_eq!(b.f.status()["generation"], 0);
+        assert_eq!(posts(&b.api), 0);
+    }
+
+    // No rental serves this model, so not even a budget helps.
+    let b = bench(policy(50), json!({"textOnly":false})).await;
+    for (path, mut body) in long_prompts() {
+        body["model"] = json!(SMALL);
+        for gateway in &b.gateways {
+            assert_too_long(&send_plain(&b.f, gateway, path, &body).await);
+        }
+    }
+    step(&b.f, true).await;
+    assert_eq!(b.f.status()["generation"], 0);
+    assert_eq!(posts(&b.api), 0);
+    assert!(b.floor.take().is_empty());
 }
 
 #[tokio::test]

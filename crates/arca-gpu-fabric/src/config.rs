@@ -172,7 +172,7 @@ pub(crate) struct Slot {
     // Floor only: the floor model that answers for a burst model until a rental can.
     #[serde(default)]
     pub fallback_rewrites: BTreeMap<String, String>,
-    // Floor only: it never answers for another model when the request holds an image.
+    // Floor only: it never receives a request that holds an image.
     #[serde(default)]
     pub text_only: bool,
     pub heartbeat_url: Option<String>,
