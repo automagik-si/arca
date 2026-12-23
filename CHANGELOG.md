@@ -10,6 +10,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   reaches the edge, and the answer says what is missing. Routes you have keep their certificates as they are. It needs an
   edge, so a node without Incus cannot do it yet. See "A domain whose DNS is not at Cloudflare" in `docs/OPERATING.md`.
 
+## 0.164.0 (2026-12-23)
+
+- fix(gpu-fabric): meter Verda spot slots from live price_per_hour plus disk (#646)
+
 ## 0.163.0 (2026-12-23)
 
 - fix(gpu-fabric): bound floor queue and add cold-start boot hint (#644)

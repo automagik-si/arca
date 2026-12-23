@@ -5,7 +5,10 @@
 //! journal holds this ID on disk. Any other machine with its name blocks the slot and
 //! counts as spend, and the gateway leaves it alone.
 use super::*;
-use crate::budget::{Create, Former};
+use crate::{
+    budget::{Create, Former},
+    provider::Fleet,
+};
 
 pub(crate) const UNRECORDED: &str =
     "unexpected unrecorded Verda machine; refusing adoption and create";
@@ -37,7 +40,9 @@ pub(super) struct Decrease {
 impl Rental {
     /// Continue from the journal. A create on record keeps the deadline of its demand.
     pub(super) fn restore_verda(&mut self, now: Time, boot_grace: Duration) {
-        let machines = self.meter.lease.map_or(0, |_| self.meter.machines.max(1));
+        // See `Meter::restore` for a lease that charges nothing yet.
+        let charged = self.meter.lease.and(self.meter.through);
+        let machines = charged.map_or(0, |_| self.meter.machines.max(1));
         let create = self.meter.created.create.as_ref();
         let own = u64::from(create.is_some_and(|c| c.unseen.is_none()));
         let held = self.meter.created.held();
@@ -59,6 +64,17 @@ impl Rental {
             self.demand = Some(demanded);
             self.boot = demanded;
         }
+        // Without a lease nothing runs, so the next machine starts at the configured rate.
+        if self.meter.lease.is_none() {
+            self.meter.rate_micros = None;
+        } else if let Some(rate) = self.meter.rate_micros {
+            self.set_rate(rate);
+        }
+    }
+
+    fn set_rate(&mut self, micros: u64) {
+        self.compute = micros;
+        self.rate = micros as f64 / 1_000_000.0;
     }
 
     /// Whether Verda must be read at every step until the outcome is known.
@@ -174,8 +190,10 @@ impl State {
         if let Some(create) = &mut r.meter.created.create {
             if found || fleet.claimed {
                 returned = create.unseen.is_some();
+                r.gone_rate = None;
             } else if fleet.ended || (r.stop_acked && create.id.is_some()) {
                 r.absent = None;
+                r.gone_rate.get_or_insert(r.rate);
                 let gone = r.meter.created.create.take();
                 // A deletion can take a while. Delete the machine again if it returns.
                 if let Some(gone) = gone.filter(|_| !fleet.ended)
@@ -186,20 +204,21 @@ impl State {
                 notes.push("create_settled");
             } else if create.unseen.is_none() && absent(&mut r.absent, window) {
                 r.absent = None;
+                r.gone_rate = Some(r.rate);
                 create.unseen = Some(now);
                 notes.push("machine_missing");
             }
         }
 
         // Each earlier machine needs readings of its own, whatever happened to the others.
-        let mut formers_back = vec![];
+        let mut back = vec![];
         for (n, former) in r.meter.created.formers.iter_mut().enumerate() {
             if fleet.formers.contains(&former.id) {
                 former.absent = None;
                 former.unseen = None;
                 if former.unbilled.is_some() {
                     former.delete_acked = false;
-                    formers_back.push(n);
+                    back.push(Some(n));
                 }
                 continue;
             }
@@ -220,28 +239,39 @@ impl State {
         let listed = fleet.strangers.saturating_sub(fleet.formers.len() as u64);
         r.recount(listed, window);
 
+        // Every machine that may be running, with those that this reading brought back.
+        r.strangers = r.meter.created.held() + back.len() as u64 + r.others;
+        let create = r.meter.created.create.as_ref();
+        let own = create.is_some_and(|c| returned || c.unseen.is_none()) && !fleet.claimed;
+        let own = u64::from(own);
+        let machines = own + r.strangers;
+        // The time without a machine that came back is charged at the new rate too.
+        let repriced = self.reprice(idx, machines, fleet);
+
         // A machine that comes back may have run all along, so charge the time without it.
+        notes.extend(returned.then_some("machine_returned"));
+        notes.extend(back.iter().map(|_| "former_returned"));
         if returned {
-            notes.push("machine_returned");
-            self.backfill(idx, None);
-            let meter = &mut self.rentals[idx].meter;
-            if meter.lease.is_none() {
-                meter.lease = meter.created.create.as_ref().map(|c| c.started);
-                meter.through = Some(now);
+            back.push(None);
+        }
+        if !back.is_empty() {
+            let meter = &self.rentals[idx].meter;
+            let create = meter.created.create.as_ref().filter(|_| returned);
+            let start = create.map_or(now, |c| c.started);
+            let (opens, counted) = (meter.lease.is_none(), meter.machines);
+            self.backfill(idx, &back, machines, start);
+            if opens {
+                self.event(idx, "lease_started", None);
+            } else if counted != machines {
+                self.event(idx, "machines_counted", None);
             }
         }
-        for n in formers_back {
-            notes.push("former_returned");
-            self.backfill(idx, Some(n));
-        }
 
-        // Charge every machine that may be running.
-        let r = &mut self.rentals[idx];
-        r.strangers = r.meter.created.held() + r.others;
-        let create = r.meter.created.create.as_ref();
-        let own = u64::from(create.is_some_and(|c| c.unseen.is_none()) && !fleet.claimed);
-        let machines = own + r.strangers;
         self.expose(idx, machines);
+        // Put the new rate on disk at once. A restart charges the time until then with it.
+        if repriced && machines > 0 {
+            notes.push("rate_updated");
+        }
         for note in notes {
             self.event(idx, note, None);
         }
@@ -291,6 +321,33 @@ impl State {
         act
     }
 
+    /// Charge each machine at the highest rate in this reading from now on. The time until
+    /// now is charged already. Returns whether the rate or its record changed.
+    fn reprice(&mut self, idx: usize, machines: u64, fleet: &Fleet) -> bool {
+        let r = &self.rentals[idx];
+        let (rate, recorded) = match fleet.live_compute_micros {
+            _ if machines == 0 => (r.base_compute, None),
+            // This reading does not show the price of every machine that still counts.
+            live if machines > 1 && machines > fleet.listed_counted => {
+                let least = r.compute.max(r.base_compute);
+                let rate = live.map_or(least, |live| live.max(least));
+                (rate, Some(rate))
+            }
+            Some(live) => (live, Some(live)),
+            None => (r.compute, r.meter.rate_micros),
+        };
+        // The record matters even if it equals the configured rate, which can change later.
+        let changed = (rate, recorded) != (r.compute, r.meter.rate_micros);
+        if changed {
+            // Itemize earlier spend under the rate that produced it.
+            self.flush(self.budget.now);
+            let r = &mut self.rentals[idx];
+            r.set_rate(rate);
+            r.meter.rate_micros = recorded;
+        }
+        changed
+    }
+
     /// Show why the slot is blocked as soon as the journal is read. Its first reading can
     /// come much later.
     pub(super) fn restore_alarm(&mut self, idx: usize) {
@@ -320,6 +377,9 @@ impl State {
             }
         }
         if machines > 0 {
+            // See `Meter::restore` for a lease that charges nothing yet.
+            let now = self.budget.now;
+            self.rentals[idx].meter.through.get_or_insert(now);
             self.observe(idx, ProviderStatus::Loading);
         }
     }
@@ -383,6 +443,7 @@ impl Fabric {
             }
             r.meter.created.make_room();
             r.stop_acked = false;
+            r.gone_rate = None;
             r.billable = true;
             let place = s.event(idx, "create_requested", None);
             (generation, s.journal.synced(place), demand)
