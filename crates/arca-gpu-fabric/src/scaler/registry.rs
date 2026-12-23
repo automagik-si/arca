@@ -457,7 +457,7 @@ impl Fabric {
                 "healthy": s.burst_available(idx),
                 "lease_expires_utc": expires,
                 "active_streams": r.active_streams,
-                "estimated_dph_usd": if r.billable { r.rate } else { 0.0 },
+                "estimated_dph_usd": if r.billable { r.hourly() } else { 0.0 },
                 "alert": r.alert,
             });
             r.canary.describe(&mut v);

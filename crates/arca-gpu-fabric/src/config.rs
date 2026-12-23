@@ -8,7 +8,7 @@ use arca_provider::{
 };
 use reqwest::Url;
 use rustix::fs::{CWD, Mode, OFlags, openat};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use std::{
     fs::{self, File},
     io::Read,
@@ -49,17 +49,26 @@ pub(crate) struct Deployment {
     pub instance_type: String,
     pub location_code: String,
     pub hostname: String,
-    // Either this retained volume, or `image` with `os_volume`. See `disk`.
-    pub os_volume_id: Option<String>,
+    /// The OS image that every machine boots, on an OS volume of its own.
     pub image: Option<String>,
     pub os_volume: Option<OsVolume>,
+    // A slot never keeps a disk. These exist only to refuse one with a clear reason.
+    #[serde(default, deserialize_with = "present")]
+    os_volume_id: bool,
+    #[serde(default, deserialize_with = "present")]
+    disk_mode: bool,
     pub startup_script_id: Option<String>,
     pub startup_script_file: Option<PathBuf>,
     #[serde(default)]
     pub ssh_key_ids: Vec<String>,
-    // Rent interruptible compute only. A refusal never falls back to on-demand.
+    // Required. The gateway rents interruptible compute only.
     #[serde(default)]
     pub spot: bool,
+}
+
+// Any value counts, even null.
+fn present<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<bool, D::Error> {
+    IgnoredAny::deserialize(value).map(|_| true)
 }
 
 /// The OS volume that Verda creates with a machine.
@@ -73,8 +82,9 @@ pub(crate) struct OsVolume {
     pub on_spot_discontinue: OnSpotDiscontinue,
 }
 
-/// What Verda does with the OS volume when it evicts a spot machine.
-#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+/// What Verda does with the OS volume when it evicts a spot machine. A slot accepts only
+/// a permanent deletion.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OnSpotDiscontinue {
     KeepDetached,
@@ -83,60 +93,35 @@ pub(crate) enum OnSpotDiscontinue {
     DeletePermanently,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum DiskMode {
-    Keep,
-    Ephemeral,
-}
-
-pub(crate) enum Disk<'a> {
-    /// Boot this existing OS volume, and leave it behind with every machine.
-    Keep(&'a str),
-    /// Create an OS volume from this image, and delete it with its machine.
-    Ephemeral {
-        image: &'a str,
-        volume: &'a OsVolume,
-    },
-}
-
 impl Deployment {
-    pub fn disk_mode(&self) -> DiskMode {
-        if self.os_volume_id.is_some() {
-            DiskMode::Keep
-        } else {
-            DiskMode::Ephemeral
+    /// The image and the OS volume of every create. Both end with their machine.
+    pub fn disk(&self) -> Result<(&str, &OsVolume)> {
+        if self.os_volume_id || self.disk_mode {
+            return Err("a Verda slot never keeps a disk: use image and osVolume");
         }
-    }
-
-    pub fn disk(&self) -> Result<Disk<'_>> {
-        match (&self.os_volume_id, &self.image, &self.os_volume) {
-            (Some(id), None, None) => {
-                if self.startup_script_id.is_some() || self.startup_script_file.is_some() {
-                    return Err("a startup script requires image and osVolume");
-                }
-                if !valid_id(id) {
-                    return Err("invalid osVolumeId");
-                }
-                Ok(Disk::Keep(id))
-            }
-            (None, Some(image), Some(volume)) => {
-                if !valid_image(image) {
-                    return Err("invalid Verda image");
-                }
-                if volume.name.trim().is_empty()
-                    || volume.name.chars().any(char::is_control)
-                    || volume.size == 0
-                {
-                    return Err("osVolume requires a name and a positive size");
-                }
-                if self.spot && volume.on_spot_discontinue != OnSpotDiscontinue::DeletePermanently {
-                    return Err("a spot osVolume requires delete_permanently");
-                }
-                Ok(Disk::Ephemeral { image, volume })
-            }
-            _ => Err("Verda requires either osVolumeId, or image with osVolume"),
+        if !self.spot {
+            return Err("a Verda slot rents spot machines only: set spot to true");
         }
+        let (Some(image), Some(volume)) = (&self.image, &self.os_volume) else {
+            return Err("Verda requires image and osVolume");
+        };
+        if !valid_image(image) {
+            return Err("invalid Verda image");
+        }
+        // Verda would boot an existing volume with this ID, and lose it with the machine.
+        if instance_id_valid(Kind::Verda, &image.to_ascii_lowercase()) {
+            return Err("a Verda image requires a name, not an ID");
+        }
+        if volume.name.trim().is_empty()
+            || volume.name.chars().any(char::is_control)
+            || volume.size == 0
+        {
+            return Err("osVolume requires a name and a positive size");
+        }
+        if volume.on_spot_discontinue != OnSpotDiscontinue::DeletePermanently {
+            return Err("a spot osVolume requires delete_permanently");
+        }
+        Ok((image, volume))
     }
 
     /// The create field for the startup script, and its value. This reads the file.
@@ -148,18 +133,6 @@ impl Deployment {
             (None, Some(path)) => Ok(Some(("startup_script", read_script(path)?))),
             (Some(_), Some(_)) => Err("set only one of startupScriptId and startupScriptFile"),
         }
-    }
-
-    // A volume that one slot keeps must not serve another slot, even as its image.
-    fn shares_volume(&self, other: &Self) -> bool {
-        let same = |a: &Option<String>, b: &Option<String>| {
-            a.as_ref()
-                .zip(b.as_ref())
-                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-        };
-        same(&self.os_volume_id, &other.os_volume_id)
-            || same(&self.os_volume_id, &other.image)
-            || same(&self.image, &other.os_volume_id)
     }
 }
 
@@ -323,7 +296,7 @@ pub(crate) fn endpoint(raw: &str, private: bool, credential: bool) -> Result<()>
     Ok(())
 }
 
-/// An OS image slug or ID. A slug may hold dots, such as in a version number.
+/// An OS image slug. It may hold dots, such as in a version number.
 fn valid_image(image: &str) -> bool {
     !image.is_empty()
         && image.len() <= 128
@@ -599,10 +572,6 @@ impl Slot {
             .to_owned())
     }
 
-    pub fn spot(&self) -> bool {
-        self.deployment.as_ref().is_some_and(|d| d.spot)
-    }
-
     /// Every configured secret, for checks that no public field repeats one.
     fn secrets(&self) -> Result<Vec<String>> {
         let mut secrets = Vec::new();
@@ -785,12 +754,9 @@ impl Config {
         }
         if let Some(f) = &self.fallback
             && f.provider == self.tier1.provider
-            && ((f.api_base()? == self.tier1.api_base()?
-                && f.instance_id == self.tier1.instance_id)
-                || f.deployment
-                    .as_ref()
-                    .zip(self.tier1.deployment.as_ref())
-                    .is_some_and(|(a, b)| a.shares_volume(b)))
+            // The journal knows a slot only by its provider and ID.
+            && (f.provider == Kind::Verda || f.api_base()? == self.tier1.api_base()?)
+            && f.instance_id == self.tier1.instance_id
         {
             return Err("fallback requires a distinct instance");
         }
