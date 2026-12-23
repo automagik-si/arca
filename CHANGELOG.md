@@ -17,6 +17,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - A VM keeps the kernel it started with. After this update, put the new `vmlinux` in place and start each imported VM once more. That
   one stop is still forced, unless you run `reboot` inside the VM first, which ends it cleanly.
 
+## 0.164.0 (2026-12-23)
+
+- fix(gpu-fabric): meter Verda spot slots from live price_per_hour plus disk (#646)
+
 ## 0.163.0 (2026-12-23)
 
 - fix(gpu-fabric): bound floor queue and add cold-start boot hint (#644)
