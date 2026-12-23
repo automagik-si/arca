@@ -1012,6 +1012,22 @@ fn a_finish_leaves_a_machine_that_comes_home_alone() {
 }
 
 #[test]
+fn a_finish_that_was_approved_before_the_way_home_deletes_nothing_after_it() {
+    let pair = Pair::new(1);
+    let first = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&first)["phase"], "moved");
+    let ask = json!({"move": first});
+    let (_, approved) = pair.card(ActionKind::InstanceMoveFinish, &ask).unwrap();
+    let back = pair.back();
+    let home = back.begin(back.refs());
+    assert_eq!(back.wait(&home)["phase"], "moved");
+    let done = pair.call("instance_move_finish", approved).unwrap();
+    assert_eq!((&done["deleted"], &done["kept"]), (&json!([]), &json!([])));
+    assert!(pair.runs(0, 0) && pair.world.copy(0, &pair.ids[0]).disk);
+    assert_eq!(pair.records(0).len(), 1);
+}
+
+#[test]
 fn a_finish_removes_only_the_record_of_its_own_move() {
     let pair = Pair::new(1);
     let mut vm = machine(1, SHARED, "10.0.0.18", 2, 20, caps(8, 32, 64, 300));
@@ -1102,6 +1118,7 @@ fn a_finish_that_was_cut_is_done_by_the_next_one() {
     for (step, lost) in ["finish", "remove", "unrecord"]
         .into_iter()
         .flat_map(|step| [(step, false), (step, true)])
+        .chain([("status", false)])
     {
         let mut pair = Pair::new(1);
         let id = pair.begin(pair.refs());
@@ -1136,4 +1153,24 @@ fn a_finish_that_was_cut_is_done_by_the_next_one() {
     assert_eq!(done["deleted"].as_array().unwrap().len(), 1, "{done}");
     assert_eq!(pair.records(0).len(), 0);
     assert_eq!(pair.world.copy(0, &pair.ids[0]).mark, None);
+}
+
+#[test]
+fn a_machine_comes_home_also_after_a_finish_that_was_cut() {
+    let pair = Pair::new(1);
+    let first = pair.begin(pair.refs());
+    pair.wait(&first);
+    pair.world.state().fail = Some(("remove", 1));
+    pair.finish(&first);
+    // Its disk is gone here and its record is not.
+    let here = pair.world.copy(0, &pair.ids[0]);
+    assert!(!here.disk && here.mark.is_none());
+    assert_eq!(pair.records(0)[0].created, 1);
+    let back = pair.back();
+    let home = back.begin(back.refs());
+    assert_eq!(back.wait(&home)["phase"], "moved");
+    assert!(pair.runs(0, 0) && !pair.runs(1, 0));
+    assert_eq!(pair.records(0).len(), 1);
+    assert_ne!(pair.records(0)[0].created, 1);
+    assert_eq!(pair.status(&first)["finish"]["available"], false);
 }
