@@ -94,6 +94,19 @@ impl Bench {
         let now = self.now + TimeDelta::seconds(at_s);
         Watchdog::new(self.config()).unwrap().pass(now).await
     }
+    /// Let Verda list exactly this body, and still act on every deletion.
+    async fn list_raw(&mut self, body: String) {
+        let raw = get(move || async move { body }).put(act);
+        let app = Router::new().route("/v1/instances", raw);
+        let url = server(app.with_state(self.api.clone())).await;
+        self.cfg["apiBase"] = json!(format!("{url}/v1"));
+    }
+    fn set(&self, field: &str, value: Value) {
+        self.api.lock().unwrap().machines[0][field] = value;
+    }
+    fn state(&self) -> String {
+        fs::read_to_string(self.dir.0.join("state")).unwrap()
+    }
     fn ids(&self) -> Vec<Value> {
         let api = self.api.lock().unwrap();
         api.machines.iter().map(|m| m["id"].clone()).collect()
@@ -287,7 +300,7 @@ async fn only_the_newest_of_several_marked_machines_stays() {
 async fn ended_machines_are_no_duplicates_and_unreadable_ones_are_reported() {
     let b = Bench::new().await;
     b.add(OURS, marker(2), 60);
-    for status in ["discontinued", "deleted", "notfound", "no_capacity"] {
+    for status in ["discontinued", "notfound", "no_capacity"] {
         let mut ended = machine(FOREIGN, status);
         ended["description"] = marker(1);
         ended["created_at"] = json!("2020-01-01T00:00:00Z");
@@ -391,6 +404,314 @@ async fn an_id_that_is_also_listed_without_the_marker_is_left_alone() {
     assert_eq!(summary["deleted"], json!([deleted(OURS, "max_age")]));
     assert_eq!(summary["problems"].as_array().unwrap().len(), 2);
     assert_eq!(b.api.lock().unwrap().deleted(), [OURS]);
+}
+
+/// A running record of 2020 with this ID, marker and further fields, as Verda would send it.
+fn raw(id: &str, description: &Value, more: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","description":{description},"status":"running","is_spot":true,
+            "contract":"SPOT","created_at":"2020-01-01T00:00:00Z"{more}}}"#
+    )
+}
+
+#[tokio::test]
+async fn a_record_with_two_identities_stops_every_deletion() {
+    let theirs = json!("somebody else");
+    let marked = raw(OURS, &marker(1), "");
+    let twice = |field: &str, value: &str| format!(r#","{field}":{value}"#);
+    let other = format!("\"{FOREIGN}\"");
+    for list in [
+        // The marked record names two machines, in either order or with an escaped name.
+        vec![raw(OURS, &marker(1), &twice("id", &other))],
+        vec![raw(
+            FOREIGN,
+            &marker(1),
+            &twice("id", &format!("\"{OURS}\"")),
+        )],
+        vec![raw(OURS, &marker(1), &twice(r"\u0069d", &other))],
+        vec![raw(OURS, &marker(1), &twice("id", "null"))],
+        // An unmarked record hides that it names the marked machine too.
+        vec![
+            marked.clone(),
+            raw(OURS, &theirs, &twice("id", &format!("\"{TWIN}\""))),
+        ],
+        vec![
+            raw(OURS, &theirs, &twice("id", &format!("\"{TWIN}\""))),
+            marked.clone(),
+        ],
+        // The marker or the status of a record is uncertain.
+        vec![raw(
+            FOREIGN,
+            &theirs,
+            &twice("description", &marker(1).to_string()),
+        )],
+        vec![raw(FOREIGN, &marker(1), &twice("description", "null"))],
+        vec![
+            marked.clone(),
+            raw(TWIN, &theirs, &twice("status", "\"running\"")),
+        ],
+        vec![raw(OURS, &marker(1), &twice("status", "\"discontinued\""))],
+    ] {
+        let mut b = Bench::new().await;
+        for id in [OURS, TWIN, FOREIGN] {
+            b.add(id, Value::Null, 0);
+        }
+        let before = b.ids();
+        let body = format!("[{}]", list.join(","));
+        b.list_raw(body.clone()).await;
+        // Neither the age nor a silent fabric authorizes a deletion then.
+        for (at, status) in [(0, 200), (60, 500), (1000, 500)] {
+            let healthy = json!({"budget":{},"tier1":{}}).to_string();
+            b.answer(status, &healthy);
+            let summary = b.once(at).await;
+            assert_eq!(summary["deleted"], json!([]), "{body}");
+            assert_eq!(
+                (&summary["checked"], &summary["problems"]),
+                (&json!(0), &json!(["ambiguous active compute list"])),
+                "{body}"
+            );
+        }
+        b.assert_deleted(&before, &[]);
+    }
+}
+
+#[tokio::test]
+async fn odd_fields_and_records_of_others_do_not_protect_a_machine() {
+    let mut b = Bench::new().await;
+    b.add(OURS, marker(1), 0);
+    b.add(FOREIGN, Value::Null, 0);
+    let before = b.ids();
+    let list = [
+        r#"null,true,-1,2,0.5,"text",[{"id":1}],{}"#.to_owned(),
+        r#"{"id":7,"tag":1,"tag":2,"nested":{"id":1,"id":2}}"#.into(),
+        raw(FOREIGN, &json!("somebody else"), r#","tag":1,"tag":2"#),
+        // The age and the contract of this machine are unknown, but not its identity.
+        raw(
+            OURS,
+            &marker(1),
+            r#","created_at":1,"created_at":2,"is_spot":"yes","contract":7,"tag":{},"tag":[]"#,
+        ),
+    ];
+    b.list_raw(format!("[{}]", list.join(","))).await;
+    assert_eq!(b.once(0).await["deleted"], json!([]));
+    let summary = b.once(14_400).await;
+    assert_eq!(summary["deleted"], json!([deleted(OURS, "max_age")]));
+    assert_eq!(summary["ignored_unmarked_count"], 10);
+    b.assert_deleted(&before, &[OURS]);
+}
+
+#[tokio::test]
+async fn a_shared_id_counts_in_any_case() {
+    const MIXED: &str = "abcdef00-0000-4000-8000-000000000011";
+    let mut b = Bench::new().await;
+    b.add(MIXED, marker(1), 20_000);
+    let before = b.ids();
+    let ours = raw(MIXED, &marker(1), "");
+    let theirs = raw(&MIXED.to_uppercase(), &json!("somebody else"), "");
+    for list in [format!("[{ours},{theirs}]"), format!("[{theirs},{ours}]")] {
+        b.list_raw(list).await;
+        let summary = b.once(0).await;
+        assert_eq!(summary["deleted"], json!([]));
+        assert_eq!(
+            summary["problems"],
+            json!(["a marked machine has an invalid record"])
+        );
+    }
+    b.assert_deleted(&before, &[]);
+}
+
+#[tokio::test]
+async fn a_silent_fabric_loses_its_machine_whatever_its_age_says() {
+    let start = Utc::now().timestamp();
+    for (created, readable) in [
+        (json!(start), true),
+        (json!(start * 1000), true),
+        (json!(start as f64 + 0.5), true),
+        (Value::Null, false),
+        (json!("yesterday"), false),
+        (json!(start.to_string()), false),
+        (json!(0), false),
+        (json!(-1_700_000_000), false),
+        (json!(1e300), false),
+        (json!(u64::MAX), false),
+        (json!("0001-01-01T00:00:00Z"), false),
+        (json!("9999-01-01T00:00:00Z"), false),
+        (json!({"seconds":start}), false),
+        (json!([start]), false),
+        (json!(true), false),
+    ] {
+        let b = Bench::new().await;
+        b.add_foreign();
+        b.add(OURS, marker(1), 0);
+        let before = b.ids();
+        {
+            let mut api = b.api.lock().unwrap();
+            api.machines.last_mut().unwrap()["created_at"] = created.clone();
+        }
+        b.answer(500, "");
+        let problem = format!("cannot read the age of machine {OURS}");
+        let problems = if readable {
+            json!([])
+        } else {
+            json!([problem])
+        };
+        for at in [0, 899] {
+            let summary = b.once(at).await;
+            assert_eq!(summary["checked"], 1, "{created}");
+            assert_eq!(summary["deleted"], json!([]), "{created}");
+            assert_eq!(summary["problems"], problems, "{created}");
+        }
+        let summary = b.once(900).await;
+        assert_eq!(
+            summary["deleted"],
+            json!([deleted(OURS, "fabric_silent")]),
+            "{created}"
+        );
+        b.assert_deleted(&before, &[OURS]);
+    }
+}
+
+#[tokio::test]
+async fn a_numeric_creation_time_counts_toward_the_age_limit() {
+    for unit in [1, 1000] {
+        let b = Bench::new().await;
+        b.add(OURS, marker(1), 0);
+        b.set("created_at", json!((b.now.timestamp() - 14_000) * unit));
+        let summary = b.once(399).await;
+        assert_eq!(
+            (&summary["deleted"], &summary["problems"]),
+            (&json!([]), &json!([]))
+        );
+        assert_eq!(
+            b.once(400).await["deleted"],
+            json!([deleted(OURS, "max_age")])
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_machine_that_verda_still_deletes_is_not_gone() {
+    let b = Bench::new().await;
+    b.add(OURS, marker(1), 0);
+    b.set("status", json!("deleted"));
+    let before = b.ids();
+    assert_eq!(b.once(14_399).await["checked"], 1);
+    let summary = b.once(14_400).await;
+    assert_eq!(summary["deleted"], json!([deleted(OURS, "max_age")]));
+    b.assert_deleted(&before, &[OURS]);
+}
+
+#[tokio::test]
+async fn the_age_of_an_undated_machine_survives_separate_runs() {
+    let b = Bench::new().await;
+    let start = b.now.timestamp();
+    let problem = format!("cannot read the age of machine {OURS}");
+    b.add(OURS, marker(1), 0);
+    b.add(FOREIGN, Value::Null, 0);
+    b.set("created_at", Value::Null);
+    let before = b.ids();
+    let summary = b.once(0).await;
+    assert_eq!(summary["problems"], json!([problem]));
+    assert_eq!(b.state(), format!("{start}\n{OURS} {start}\n"));
+    // Neither a silent fabric nor an incomplete list restarts the count.
+    b.answer(500, "");
+    b.once(60).await;
+    assert_eq!(b.state(), format!("{start}\n{OURS} {start}\n"));
+    let healthy = json!({"budget":{},"tier1":{}}).to_string();
+    b.answer(200, &healthy);
+    b.api.lock().unwrap().revoke_on = Some(Method::GET);
+    b.api.lock().unwrap().oauth = true;
+    assert_eq!(
+        b.once(120).await["problems"],
+        json!(["cannot inspect compute"])
+    );
+    b.api.lock().unwrap().oauth = false;
+    assert_eq!(b.once(14_399).await["deleted"], json!([]));
+    b.assert_deleted(&before, &[]);
+    let summary = b.once(14_400).await;
+    assert_eq!(summary["deleted"], json!([deleted(OURS, "max_age")]));
+    b.assert_deleted(&before, &[OURS]);
+    // Verda lists it no longer, so the state forgets it.
+    b.once(14_460).await;
+    assert_eq!(b.state(), format!("{}\n", start + 14_460));
+}
+
+#[tokio::test]
+async fn damaged_state_cannot_postpone_the_age_limit_without_end() {
+    let b = Bench::new().await;
+    let start = b.now.timestamp();
+    b.add(OURS, marker(1), 0);
+    b.set("created_at", Value::Null);
+    let future = start + 1_000_000;
+    for (text, problems) in [
+        (format!("{start}\n{OURS} {future}\n"), 1),
+        (format!("{start}\n{OURS} soon\n"), 2),
+        (format!("{start}\n../1 {start}\n"), 2),
+    ] {
+        b.once(0).await;
+        fs::write(b.dir.0.join("state"), text).unwrap();
+        let summary = b.once(0).await;
+        assert_eq!(summary["problems"].as_array().unwrap().len(), problems);
+        assert_eq!(b.state(), format!("{start}\n{OURS} {start}\n"));
+    }
+    // A process that stays up remembers the machine when the file disappears.
+    let mut running = Watchdog::new(b.config()).unwrap();
+    running.pass(b.now).await;
+    fs::remove_file(b.dir.0.join("state")).unwrap();
+    let later = b.now + TimeDelta::seconds(14_400);
+    assert_eq!(
+        running.pass(later).await["deleted"],
+        json!([deleted(OURS, "max_age")])
+    );
+}
+
+#[tokio::test]
+async fn the_state_remembers_a_bounded_number_of_machines() {
+    let b = Bench::new().await;
+    for i in 0..80 {
+        b.add(&format!("{}{i:02}", &OURS[..34]), marker(1), 0);
+    }
+    for m in &mut b.api.lock().unwrap().machines {
+        m["created_at"] = Value::Null;
+    }
+    // All but one go as duplicates, and that one still has a limit.
+    assert_eq!(b.once(0).await["deleted"].as_array().unwrap().len(), 79);
+    assert_eq!(b.state().lines().count(), 1 + 64);
+    b.once(60).await;
+    assert_eq!(b.state().lines().count(), 2);
+    let last = b.once(60 + 14_400).await;
+    assert_eq!(last["deleted"].as_array().unwrap().len(), 1);
+    assert!(b.api.lock().unwrap().live_volumes().is_empty());
+}
+
+#[tokio::test]
+async fn the_public_entry_points_refuse_an_invalid_configuration() {
+    for changes in [
+        json!({"markerPrefix":"fabric-"}),
+        json!({"deletePermanently":false}),
+        json!({"pollIntervalS":0}),
+        json!({"tokenFile":null}),
+    ] {
+        let mut b = Bench::new().await;
+        b.add(OURS, json!("fabric-42"), 20_000);
+        b.add(TWIN, marker(1), 20_000);
+        let before = b.ids();
+        for (key, value) in changes.as_object().unwrap() {
+            b.cfg[key] = value.clone();
+        }
+        let cfg = || serde_json::from_value::<WatchdogConfig>(b.cfg.clone()).unwrap();
+        assert!(crate::watch_once(cfg()).await.is_err(), "{changes}");
+        let reported = |summary| panic!("{changes}: {summary}");
+        assert!(crate::watch(cfg(), reported).await.is_err(), "{changes}");
+        assert_eq!(b.api.lock().unwrap().calls, 0);
+        b.assert_deleted(&before, &[]);
+        assert!(!b.dir.0.join("state").exists());
+    }
+    // The same call works once the configuration is valid.
+    let b = Bench::new().await;
+    b.add(OURS, marker(1), 20_000);
+    let summary = crate::watch_once(b.config()).await.unwrap();
+    assert_eq!(summary["deleted"], json!([deleted(OURS, "max_age")]));
 }
 
 #[tokio::test]
@@ -595,6 +916,43 @@ async fn the_machine_of_an_unanswered_create_goes_at_its_age_limit() {
     assert_eq!(alert(&f), verda::UNRESOLVED);
     let api = b.api.lock().unwrap();
     assert_eq!(api.posts.len(), 1);
+    assert!(api.machines.is_empty() && api.live_volumes().is_empty());
+}
+
+#[tokio::test]
+async fn an_unanswered_create_without_a_date_goes_at_the_age_limit_too() {
+    let mut b = Bench::new().await;
+    b.api.lock().unwrap().create = Create::Lose { hidden: 0 };
+    let f = gateway(&mut b, json!({"dailyBudgetUsd":50})).await;
+    drop(f.route(Some(LARGE), false));
+    step(&f, true).await;
+    assert!(
+        b.api.lock().unwrap().machines[0]
+            .get("created_at")
+            .is_none()
+    );
+    for at in [0, 7200, 14_399] {
+        let summary = b.once(at).await;
+        assert_eq!(summary["fabric_healthy"], true);
+        assert_eq!(summary["deleted"], json!([]), "{at}");
+    }
+    // Verda refuses the first deletion, and the next run tries again.
+    let url = b.cfg["apiBase"].clone();
+    let list = json!(b.api.lock().unwrap().machines);
+    let refusing = Router::new().route(
+        "/v1/instances",
+        get(move || async move { Json(list) }).put(|| async { StatusCode::CONFLICT }),
+    );
+    b.cfg["apiBase"] = json!(format!("{}/v1", server(refusing).await));
+    let summary = b.once(14_400).await;
+    assert_eq!(summary["deleted"], json!([]));
+    let problem = json!(format!("cannot delete machine {CREATED} (max_age)"));
+    assert!(summary["problems"].as_array().unwrap().contains(&problem));
+    b.cfg["apiBase"] = url;
+    let summary = b.once(14_460).await;
+    assert_eq!(summary["deleted"], json!([deleted(CREATED, "max_age")]));
+    let api = b.api.lock().unwrap();
+    assert_eq!((api.posts.len(), api.puts.len()), (1, 1));
     assert!(api.machines.is_empty() && api.live_volumes().is_empty());
 }
 

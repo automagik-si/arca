@@ -147,19 +147,33 @@ fn audio_model(headers: &HeaderMap, body: &[u8]) -> Option<String> {
 
 // A server may accept a part that has one of these fields and no type.
 const IMAGE_KEYS: [&str; 2] = ["image_url", "input_image"];
+// The fields of a message or content part that hold more content. Every other field is data,
+// such as the arguments of a tool call, whose names mean nothing here.
+const CONTENT_KEYS: [&str; 6] = [
+    "content",
+    "output",
+    "outputs",
+    "attachments",
+    "images",
+    "source",
+];
+// A stored prompt takes content under names that the caller chose.
+const VARIABLES: &str = "variables";
 const BYTES_PER_TOKEN: usize = 4;
 
-/// Whether this message, or anything inside it, is an image input. Chat completions name
-/// the part `image_url`, responses `input_image` and Anthropic messages `image`.
+/// Whether this message or content part, or any content inside it, is an image input. Chat
+/// completions name the part `image_url`, responses `input_image` and Anthropic messages
+/// `image`.
 fn holds_image(v: &Value) -> bool {
     match v {
         Value::Array(items) => items.iter().any(holds_image),
         Value::Object(part) => {
             image_part(part)
-                || IMAGE_KEYS
-                    .iter()
-                    .any(|key| part.get(*key).is_some_and(|v| !v.is_null()))
-                || part.values().any(holds_image)
+                || part.iter().any(|(key, v)| match (key.as_str(), v) {
+                    (VARIABLES, Value::Object(named)) => named.values().any(holds_image),
+                    (key, v) if IMAGE_KEYS.contains(&key) => !v.is_null(),
+                    (key, v) => CONTENT_KEYS.contains(&key) && holds_image(v),
+                })
         }
         _ => false,
     }
@@ -171,17 +185,37 @@ fn image_part(part: &Map<String, Value>) -> bool {
         .is_some_and(|kind| kind == "input_image" || kind.starts_with("image"))
 }
 
-/// The size of the text in this part of a prompt, without its images. The names inside a
-/// tool schema are text too. A number counts as one token, because it can be a token ID.
+/// The size of the text in this message or content part, without its images.
 fn text_bytes(v: &Value) -> usize {
+    match v {
+        Value::Array(items) => items.iter().map(text_bytes).sum(),
+        Value::Object(part) if image_part(part) => 0,
+        Value::Object(part) => part
+            .iter()
+            .map(|(key, v)| match (key.as_str(), v) {
+                (VARIABLES, Value::Object(named)) => named
+                    .iter()
+                    .map(|(name, v)| name.len() + text_bytes(v))
+                    .sum(),
+                (key, _) if IMAGE_KEYS.contains(&key) => 0,
+                (key, v) if CONTENT_KEYS.contains(&key) => key.len() + text_bytes(v),
+                (key, v) => key.len() + data_bytes(v),
+            })
+            .sum(),
+        _ => data_bytes(v),
+    }
+}
+
+/// The size of data that a prompt repeats in full, such as a tool schema or the arguments of
+/// a tool call. A number counts as one token, because it can be a token ID.
+fn data_bytes(v: &Value) -> usize {
     match v {
         Value::String(text) => text.len(),
         Value::Number(_) => BYTES_PER_TOKEN,
-        Value::Array(items) => items.iter().map(text_bytes).sum(),
-        Value::Object(part) if !image_part(part) => part
+        Value::Array(items) => items.iter().map(data_bytes).sum(),
+        Value::Object(fields) => fields
             .iter()
-            .filter(|(key, _)| !IMAGE_KEYS.contains(&key.as_str()))
-            .map(|(key, v)| key.len() + text_bytes(v))
+            .map(|(key, v)| key.len() + data_bytes(v))
             .sum(),
         _ => 0,
     }
@@ -189,19 +223,9 @@ fn text_bytes(v: &Value) -> usize {
 
 /// Estimate the prompt of a request in tokens. The answer that it asks for does not count.
 fn prompt_tokens(input: &Value) -> usize {
-    let fields = [
-        "messages",
-        "input",
-        "prompt",
-        "system",
-        "instructions",
-        "tools",
-    ];
-    let bytes: usize = fields
-        .iter()
-        .filter_map(|key| input.get(key))
-        .map(text_bytes)
-        .sum();
+    let content = ["messages", "input", "prompt", "system", "instructions"];
+    let content = content.iter().filter_map(|key| input.get(key));
+    let bytes = content.map(text_bytes).sum::<usize>() + input.get("tools").map_or(0, data_bytes);
     bytes.div_ceil(BYTES_PER_TOKEN)
 }
 

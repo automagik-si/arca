@@ -104,7 +104,7 @@ The slot is ready only when `/v1/models` lists every declared model. It has one 
 - If the budget is spent, the floor keeps answering text, and nothing wakes.
 - A rewritten request wakes the rental but does not count as activity on it afterwards.
 - `textOnly` tells the gateway that the floor cannot see images, so it never sends the floor one. If only the floor answers for the model, the gateway replies `415 Unsupported Media Type` with `{"error":"this model cannot read images"}` and wakes nothing. With `textOnly` set to `false` (the default), the floor gets the image.
-- The gateway finds images in `messages`, `input` and `prompt`, as `image_url`, `input_image` or `image` parts. It does not look for audio or video parts.
+- The gateway finds images in `messages`, `input` and `prompt`, as `image_url`, `input_image` or `image` parts of their content, including tool results. The arguments of a tool call are text, whatever their names. It does not look for audio or video parts.
 - The floor never gets a prompt over `policy.tier0MaxContext` tokens (default 8192), so set it to the context of the floor's model. The gateway estimates one token per four bytes of text in `messages`, `input`, `prompt`, `system`, `instructions` and `tools`. Images and the requested answer length, such as `max_tokens`, do not count.
 - If a prompt is too long for the floor and no burst slot is ready or can wake for it, the gateway replies `400 Bad Request`. The error has the code `context_length_exceeded`. Its message contains `maximum context length` and the value of `tier0MaxContext`, so that clients can compact the chat.
 - Audio requests never fall back.
@@ -303,9 +303,10 @@ The watchdog only touches a machine whose description is exactly `markerPrefix` 
 
 - `watchdog` runs a pass every `pollIntervalS` (default 60). With `--once`, it runs one pass and exits, for use in a timer. `watchdog-check` only validates the configuration.
 - Each pass prints a JSON summary. `problems` lists what the pass could not do, and the next pass tries again. A `--once` run with problems exits with code 3.
-- `statePath` keeps the time of the last answer between runs, in a file with mode `0600`. Time in which the watchdog did not run counts as silence, so run it at least once a minute. If the gateway never answered, the silence starts at the first pass.
+- `statePath` keeps the time of the last answer between runs, in a file with mode `0600`. Give each watchdog its own. Time in which the watchdog did not run counts as silence, so run it at least once a minute. If the gateway never answered, the silence starts at the first pass.
 - Every deletion is permanent and includes the OS volume of the machine, because a Verda slot never keeps a disk. `deletePermanently` accepts only `true`, the default.
-- It trusts only a complete instance list with status 200, as the gateway does. After any other answer, the pass deletes nothing and reports a problem.
+- It trusts only a complete instance list with status 200, as the gateway does. After any other answer, or if a machine in the list has two values for its ID, description or status, the pass deletes nothing and reports a problem.
+- If Verda gives no usable creation time for a machine, the pass reports a problem. `maxAgeS` then counts from the first pass that listed the machine, which `statePath` keeps too.
 - `duplicate` keeps the newest machine, even if the gateway uses an older one.
 - It cannot tell that a [create got no usable answer](#when-a-create-gets-no-usable-answer). The machine of such a create goes at `maxAgeS`, or when the gateway falls silent. The slot still waits for an operator.
 - Set `maxAgeS` above the `leaseTtlS` of the slot. Otherwise the watchdog deletes machines that the gateway still uses.

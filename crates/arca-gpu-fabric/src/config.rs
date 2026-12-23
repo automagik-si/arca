@@ -838,6 +838,9 @@ impl Config {
         {
             return Err("invalid GPU fabric policy");
         }
+        if p.tier0_max_context == 0 {
+            return Err("tier0MaxContext must be at least 1");
+        }
         Ok(())
     }
 }
@@ -862,6 +865,21 @@ mod tests {
         };
         assert!(policy.daily_budget_micros().is_ok());
         assert!(policy.weekly_budget_micros().is_err());
+    }
+
+    #[test]
+    fn the_context_of_the_floor_is_never_zero() {
+        let check = |context: usize| {
+            let cfg = serde_json::json!({"listen":"127.0.0.1:0","receiptsPath":"journal",
+                "tier0":{"provider":"owned","endpoint":"http://127.0.0.1:8080"},
+                "tier1":{"provider":"mock","instanceId":"mock-1",
+                    "endpoint":"http://127.0.0.1:8081"},
+                "policy":{"tier0MaxContext":context}});
+            let cfg: Config = serde_json::from_value(cfg).unwrap();
+            cfg.validate_service()
+        };
+        assert_eq!(check(0), Err("tier0MaxContext must be at least 1"));
+        assert_eq!(check(1), Ok(()));
     }
 
     #[test]

@@ -200,6 +200,85 @@ pub(super) fn images() -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// Images at the other places where a request can carry content.
+fn nested_images() -> Vec<(&'static str, Value)> {
+    let typed = json!({"type":"image_url","image_url":{"url":PIXEL}});
+    let anthropic = json!([{"type":"image","source":{"type":"base64",
+        "media_type":"image/png","data":"AA=="}}]);
+    let message = |path, message: Value| (path, json!({"model":LARGE,"messages":[message]}));
+    let respond = |body: Value| (RESPONSES, body);
+    vec![
+        message(CHAT, json!({"role":"user","content":typed})),
+        message(
+            CHAT,
+            json!({"role":"user","content":"?","attachments":[typed]}),
+        ),
+        message(
+            CHAT,
+            json!({"role":"assistant","content":"!","images":[typed]}),
+        ),
+        message(
+            MESSAGES,
+            json!({"role":"user","content":[{"type":"document",
+                "source":{"type":"content","content":anthropic}}]}),
+        ),
+        // The call names an image field too, but only its result is one.
+        (
+            MESSAGES,
+            json!({"model":LARGE,"messages":[
+                {"role":"assistant","content":[tool_use("tool_use")]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"1",
+                    "content":[{"type":"text","text":"done"}, anthropic[0]]}]}]}),
+        ),
+        respond(
+            json!({"model":LARGE,"input":[{"type":"computer_call_output","call_id":"1",
+            "output":{"type":"computer_screenshot","image_url":PIXEL}}]}),
+        ),
+        respond(json!({"model":LARGE,"input":"?","prompt":{"id":"1",
+            "variables":{"picture":{"type":"input_image","image_url":PIXEL}}}})),
+    ]
+}
+
+fn tool_use(kind: &str) -> Value {
+    json!({"type":kind,"id":"1","name":"save","input":{
+        "image_url":"https://example.com/a.png","input_image":"x","type":"image",
+        "content":[{"type":"image","image_url":"https://example.com/b.png"}]}})
+}
+
+/// Requests without an image, whose tools name their fields like one.
+fn tool_calls() -> Vec<(&'static str, Value)> {
+    let arguments = tool_use("tool_use")["input"].clone();
+    let schema = json!({"type":"object","properties":{"image_url":{"type":"string"},
+        "input_image":{"type":"image"}}});
+    let mut requests: Vec<_> = ["tool_use", "server_tool_use", "mcp_tool_use"]
+        .map(|kind| {
+            let messages = json!([{"role":"user","content":"save this link"},
+                {"role":"assistant","content":[{"type":"text","text":"ok"}, tool_use(kind)]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"1",
+                    "content":[{"type":"text","text":"saved"}]}]}]);
+            let tools = json!([{"name":"save","input_schema":schema}]);
+            (MESSAGES, json!({"messages":messages,"tools":tools}))
+        })
+        .into();
+    requests.push((
+        CHAT,
+        json!({"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"1",
+            "type":"function","function":{"name":"save","arguments":arguments}}]},
+            {"role":"tool","tool_call_id":"1","content":"saved"}]}),
+    ));
+    requests.push((
+        RESPONSES,
+        json!({"input":[{"type":"mcp_list_tools","tools":[{"input_schema":schema}]},
+            {"type":"function_call","call_id":"1","name":"save","arguments":arguments},
+            {"type":"function_call_output","call_id":"1","output":"saved"}]}),
+    ));
+    requests.push((
+        RESPONSES,
+        json!({"input":"hello","prompt":{"id":"1","variables":{"image_url":"a link"}}}),
+    ));
+    requests
+}
+
 fn served(by: &str) -> Reply {
     (StatusCode::OK, None, by.into())
 }
@@ -476,6 +555,56 @@ async fn an_image_never_reaches_a_text_only_floor() {
 }
 
 #[tokio::test]
+async fn the_arguments_of_a_tool_call_are_no_image() {
+    for (path, body) in tool_calls() {
+        let ask = |model: &str| {
+            let mut body = body.clone();
+            body["model"] = json!(model);
+            body
+        };
+        let b = bench(json!({"dailyBudgetUsd":50}), json!({})).await;
+        let assert_answered = async |model: &str| {
+            for gateway in &b.gateways {
+                let reply = send(&b.f, gateway, path, &ask(model)).await;
+                assert_eq!(reply, served("floor"), "{body}");
+                // The floor gets the arguments unchanged.
+                assert_eq!(b.floor.take(), [(path.to_owned(), ask(SMALL))]);
+            }
+        };
+        assert_answered(SMALL).await;
+        step(&b.f, true).await;
+        assert_eq!(
+            (b.f.status()["generation"].as_u64(), posts(&b.api)),
+            (Some(0), 0)
+        );
+        // The rental is stopped, then waking, then over budget.
+        assert_answered(LARGE).await;
+        step(&b.f, false).await;
+        assert_eq!((state(&b.f).as_str(), posts(&b.api)), ("waking", 1));
+        assert_answered(LARGE).await;
+        b.f.lock().budget.totals.daily.spent = u64::MAX;
+        assert_answered(LARGE).await;
+    }
+}
+
+#[tokio::test]
+async fn an_image_is_found_wherever_a_request_carries_content() {
+    for (path, body) in nested_images() {
+        let b = bench(json!({"dailyBudgetUsd":50}), json!({})).await;
+        for gateway in &b.gateways {
+            let mut small = body.clone();
+            small["model"] = json!(SMALL);
+            assert_unreadable(&send(&b.f, gateway, path, &small).await);
+        }
+        assert_eq!(b.f.status()["generation"], 0);
+        for gateway in &b.gateways {
+            assert_starting(&send(&b.f, gateway, path, &body).await, 5);
+        }
+        assert!(b.floor.take().is_empty(), "{body}");
+    }
+}
+
+#[tokio::test]
 async fn an_image_without_a_floor_model_waits_for_the_rental_too() {
     let policy = json!({"dailyBudgetUsd":50});
     let b = bench(policy, json!({})).await;
@@ -653,7 +782,7 @@ async fn only_the_prompt_text_counts_toward_the_context_of_the_floor() {
     // A picture is much larger than the limit, wherever the request carries it.
     let data = "A".repeat(LIMIT * 40);
     let url = format!("data:image/png;base64,{data}");
-    for (path, body) in images() {
+    for (path, body) in images().into_iter().chain(nested_images()) {
         let body = body.to_string().replace(PIXEL, &url).replace("AA==", &data);
         light.push((path, serde_json::from_str(&body).unwrap()));
     }
@@ -693,6 +822,32 @@ fn long_prompts() -> Vec<(&'static str, Value)> {
             CHAT,
             json!({"messages":ask,"tools":[{"type":"function",
             "function":{"name":"show","description":text}}]}),
+        ),
+        // The names inside a tool are text, also when an image part has the same.
+        (
+            CHAT,
+            json!({"messages":ask,"tools":[{"type":"function","function":{"name":"show",
+                "parameters":{"type":"object","properties":{"image_url":{"type":"string",
+                    "description":text}}}}}]}),
+        ),
+        (
+            MESSAGES,
+            json!({"messages":ask,"tools":[{"name":"show","input_schema":{"type":"object",
+                "properties":{"input_image":{"type":"image","description":text}}}}]}),
+        ),
+        (
+            RESPONSES,
+            json!({"input":"hello","tools":[{"type":"image_search","description":text}]}),
+        ),
+        (
+            MESSAGES,
+            json!({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"1",
+                "name":"show","input":{"image_url":text}}]}]}),
+        ),
+        (
+            MESSAGES,
+            json!({"messages":[{"role":"assistant","content":[{"type":"server_tool_use",
+                "id":"1","name":"show","input":{"type":"image","note":text}}]}]}),
         ),
         (RESPONSES, json!({"input":text})),
         (RESPONSES, json!({"input":"hello","instructions":text})),

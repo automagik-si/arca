@@ -15,10 +15,14 @@ use crate::{
 use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode};
 use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
+    fmt::{self, Write as _},
     fs::{self, File},
     io::{Read, Write},
     os::unix::fs::MetadataExt,
@@ -30,6 +34,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 // Shown instead of a machine ID that holds a credential.
 const HIDDEN_ID: &str = "burst-slot";
+// How many machines the state file remembers. Of several, all but one are deleted.
+const MAX_SEEN: usize = 64;
+const MAX_STATE: u64 = 8192;
+// A creation time before the year 2000 or beyond the clock skew is a placeholder.
+const EARLIEST: i64 = 946_684_800;
+const CLOCK_SKEW_S: i64 = 300;
 
 fn default_true() -> bool {
     true
@@ -48,7 +58,8 @@ fn default_poll() -> u64 {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WatchdogConfig {
     fabric_status_url: String,
-    // When the fabric last answered, so that separate runs share one silence.
+    // When the fabric last answered and since when an undated machine is listed, so that
+    // separate runs share one silence and one age.
     state_path: PathBuf,
     api_base: Option<String>,
     token_file: Option<PathBuf>,
@@ -117,25 +128,127 @@ impl WatchdogConfig {
     }
 }
 
-#[derive(Deserialize)]
+/// The fields that decide about a listed machine, as Verda sent them.
+#[derive(Default)]
 struct Machine {
-    id: String,
-    #[serde(default)]
-    status: String,
-    created_at: Option<String>,
-    is_spot: Option<bool>,
-    contract: Option<String>,
+    id: Option<Value>,
+    description: Option<Value>,
+    status: Option<Value>,
+    created_at: Option<Value>,
+    is_spot: Option<Value>,
+    contract: Option<Value>,
+    // One of the first three came more than once, so this may be another machine.
+    ambiguous: bool,
+}
+
+/// A `Value` would keep the last of several equal fields and hide the others. A record that
+/// is no object names no machine.
+impl<'de> Deserialize<'de> for Machine {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Record;
+        impl<'de> Visitor<'de> for Record {
+            type Value = Machine;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a machine")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Machine, A::Error> {
+                let mut m = Machine::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let (field, identity) = match key.as_str() {
+                        "id" => (&mut m.id, true),
+                        "description" => (&mut m.description, true),
+                        "status" => (&mut m.status, true),
+                        "created_at" => (&mut m.created_at, false),
+                        "is_spot" => (&mut m.is_spot, false),
+                        "contract" => (&mut m.contract, false),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                            continue;
+                        }
+                    };
+                    if field.replace(map.next_value()?).is_some() {
+                        // Any other field is then unknown, which never protects a machine.
+                        *field = Some(Value::Null);
+                        m.ambiguous |= identity;
+                    }
+                }
+                Ok(m)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Machine, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Machine::default())
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Machine, E> {
+                Ok(Machine::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Machine, E> {
+                Ok(Machine::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Machine, E> {
+                Ok(Machine::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Machine, E> {
+                Ok(Machine::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Machine, E> {
+                Ok(Machine::default())
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Machine, E> {
+                Ok(Machine::default())
+            }
+        }
+        deserializer.deserialize_any(Record)
+    }
 }
 
 impl Machine {
+    fn id(&self) -> Option<&str> {
+        self.id.as_ref()?.as_str()
+    }
+
+    fn marked(&self, prefix: &str) -> bool {
+        let description = self.description.as_ref().and_then(Value::as_str);
+        description.is_some_and(|d| marker_generation(prefix, d).is_some())
+    }
+
+    /// Whether Verda finished with this machine, as the fabric decides it. A machine with an
+    /// unknown status may still bill.
     fn ended(&self) -> bool {
-        verda_ended(&self.status, self.is_spot, self.contract.as_deref())
-            || self.status.eq_ignore_ascii_case("deleted")
+        let status = self.status.as_ref().and_then(Value::as_str);
+        let is_spot = self.is_spot.as_ref().and_then(Value::as_bool);
+        let contract = self.contract.as_ref().and_then(Value::as_str);
+        status.is_some_and(|status| verda_ended(status, is_spot, contract))
     }
-    fn created(&self) -> Option<DateTime<Utc>> {
-        let raw = self.created_at.as_deref()?;
-        Some(DateTime::parse_from_rfc3339(raw).ok()?.to_utc())
+
+    /// When Verda created this machine: RFC 3339, or Unix seconds or milliseconds.
+    fn created(&self, now: i64) -> Option<i64> {
+        let at = match self.created_at.as_ref()? {
+            Value::String(raw) => DateTime::parse_from_rfc3339(raw).ok()?.timestamp(),
+            Value::Number(raw) => {
+                let raw = raw.as_f64()?;
+                // As seconds, this is the year 5138. As milliseconds, it is 1973.
+                (if raw < 1e11 { raw } else { raw / 1000.0 }) as i64
+            }
+            _ => return None,
+        };
+        (EARLIEST..=now.saturating_add(CLOCK_SKEW_S))
+            .contains(&at)
+            .then_some(at)
     }
+}
+
+/// A live machine with the marker.
+struct Marked {
+    id: String,
+    /// The ID to show for it.
+    shown: String,
+    created: Option<i64>,
 }
 
 pub(crate) struct Watchdog {
@@ -144,6 +257,7 @@ pub(crate) struct Watchdog {
     control: Control,
     // The state file can be lost while the process runs.
     seen: Option<i64>,
+    first_seen: FirstSeen,
 }
 
 impl Watchdog {
@@ -160,6 +274,7 @@ impl Watchdog {
             probe: client(PROBE_TIMEOUT)?,
             control: Control::new(client(CONTROL_TIMEOUT)?, base, token, oauth),
             seen: None,
+            first_seen: FirstSeen::new(),
             cfg,
         })
     }
@@ -175,51 +290,83 @@ impl Watchdog {
                 .is_ok_and(|v| v["budget"].is_object() && v["tier1"].is_object())
     }
 
+    /// Take over what earlier runs recorded.
+    fn recall(&mut self, now: i64, problems: &mut Vec<String>) {
+        let recorded = read_state(&self.cfg.state_path).unwrap_or_else(|msg| {
+            note(problems, msg);
+            None
+        });
+        if let Some((seen, first_seen)) = recorded {
+            self.seen = self.seen.max(Some(seen));
+            for (id, at) in first_seen {
+                let known = self.first_seen.entry(id).or_insert(at);
+                *known = at.min(*known);
+            }
+        }
+        // A time in the future would postpone a deletion without end.
+        self.seen = self.seen.filter(|at| *at <= now);
+        self.first_seen.retain(|_, at| *at <= now);
+    }
+
+    fn record(&self, seen: i64, problems: &mut Vec<String>) {
+        if let Err(msg) = write_state(&self.cfg.state_path, seen, &self.first_seen) {
+            note(problems, msg);
+        }
+    }
+
     /// Seconds since the fabric last answered. The first failure without any earlier
     /// answer starts the count, so a fabric that died before this watchdog was installed
     /// falls silent too.
     fn silence(&mut self, healthy: bool, now: i64, problems: &mut Vec<String>) -> u64 {
-        let recorded = if healthy {
-            None
-        } else {
-            let recorded = read_state(&self.cfg.state_path).unwrap_or_else(|msg| {
-                problems.push(msg.into());
-                None
-            });
-            // A timestamp in the future would postpone the silence without end.
-            recorded.max(self.seen).filter(|at| *at <= now)
-        };
+        let recorded = self.seen.filter(|_| !healthy);
         let seen = recorded.unwrap_or(now);
         self.seen = Some(seen);
-        if recorded.is_none()
-            && let Err(msg) = write_state(&self.cfg.state_path, now)
-        {
-            problems.push(msg.into());
+        if recorded.is_none() {
+            self.record(now, problems);
         }
         u64::try_from(now - seen).unwrap_or(0)
+    }
+
+    /// Remember when a machine without a readable age was first listed, until it is gone.
+    fn observe(&mut self, machines: &[Marked], now: i64, problems: &mut Vec<String>) {
+        let before = self.first_seen.clone();
+        self.first_seen
+            .retain(|id, _| machines.iter().any(|m| m.id == *id));
+        for m in machines.iter().filter(|m| m.created.is_none()) {
+            if self.first_seen.len() < MAX_SEEN {
+                self.first_seen.entry(m.id.clone()).or_insert(now);
+            }
+        }
+        if self.first_seen != before {
+            self.record(self.seen.unwrap_or(now), problems);
+        }
     }
 
     /// Check the fabric and every Verda machine once. `problems` in the summary names
     /// what this pass could not do; the next pass tries again.
     pub async fn pass(&mut self, now: DateTime<Utc>) -> Value {
+        let now = now.timestamp();
         let mut problems = Vec::new();
         let healthy = self.fabric_healthy().await;
-        let silent_s = self.silence(healthy, now.timestamp(), &mut problems);
+        self.recall(now, &mut problems);
+        let silent_s = self.silence(healthy, now, &mut problems);
         let silent = !healthy && silent_s >= self.cfg.fabric_silence_s;
         let (mut checked, mut ignored, mut deleted) = (0, 0, Vec::new());
-        match self.machines(&mut ignored, &mut problems).await {
+        match self.machines(now, &mut ignored, &mut problems).await {
             Err(msg) => problems.push(msg.into()),
             Ok(machines) => {
                 checked = machines.len();
+                self.observe(&machines, now, &mut problems);
                 // Without a readable age, a machine counts as the oldest.
-                let newest = (0..checked).max_by_key(|&i| machines[i].0.created());
-                for (i, (machine, shown)) in machines.iter().enumerate() {
-                    let age = machine.created().map(|at| (now - at).num_seconds());
-                    if age.is_none() {
+                let newest = (0..checked).max_by_key(|&i| machines[i].created);
+                for (i, Marked { id, shown, created }) in machines.iter().enumerate() {
+                    if created.is_none() {
                         problems.push(format!("cannot read the age of machine {shown}"));
                     }
-                    let old = age.is_some_and(|age| {
-                        u64::try_from(age).is_ok_and(|age| age >= self.cfg.max_age_s)
+                    // It is at least as old as this watchdog has known it.
+                    let since = created.iter().chain(self.first_seen.get(id)).min();
+                    let old = since.is_some_and(|at| {
+                        u64::try_from(now - at).is_ok_and(|age| age >= self.cfg.max_age_s)
                     });
                     let reason = if silent {
                         "fabric_silent"
@@ -230,7 +377,7 @@ impl Watchdog {
                     } else {
                         continue;
                     };
-                    if self.control.verda_delete(&machine.id).await {
+                    if self.control.verda_delete(id).await {
                         deleted.push(json!({"id":shown,"reason":reason}));
                     } else {
                         problems.push(format!("cannot delete machine {shown} ({reason})"));
@@ -248,58 +395,87 @@ impl Watchdog {
         })
     }
 
-    /// The live machines that carry the marker, each with the ID to show for it.
+    /// The live machines that carry the marker.
     async fn machines(
         &self,
+        now: i64,
         ignored: &mut usize,
         problems: &mut Vec<String>,
-    ) -> Result<Vec<(Machine, String)>> {
+    ) -> Result<Vec<Marked>> {
         let (response, access) = self.control.verda_list().await.map_err(|e| e.message)?;
         // One odd record of someone else must not hide a machine of the fabric.
-        let records: Vec<Value> = response
+        let records: Vec<Machine> = response
             .json()
             .await
             .map_err(|_| "invalid active compute list")?;
-        let (ours, others): (Vec<_>, Vec<_>) = records.into_iter().partition(|r| {
-            let description = r["description"].as_str();
-            description.is_some_and(|d| marker_generation(&self.cfg.marker_prefix, d).is_some())
-        });
+        // Any record may name the machine that another one marks, so none is safe to delete.
+        if records.iter().any(|m| m.ambiguous) {
+            return Err("ambiguous active compute list");
+        }
+        let (ours, others): (Vec<_>, Vec<_>) = records
+            .into_iter()
+            .partition(|m| m.marked(&self.cfg.marker_prefix));
         *ignored = others.len();
         // An ID that is also listed without the marker may be a machine of someone else.
-        let mut taken: HashSet<_> = others.iter().filter_map(|r| r["id"].as_str()).collect();
+        let mut taken: HashSet<_> = others
+            .iter()
+            .filter_map(|m| Some(m.id()?.to_ascii_lowercase()))
+            .collect();
         let mut marked = Vec::new();
-        for record in &ours {
-            match Machine::deserialize(record) {
-                Ok(m) if m.ended() => {}
-                Ok(m)
-                    if instance_id_valid(Kind::Verda, &m.id)
-                        && record["id"].as_str().is_some_and(|id| taken.insert(id)) =>
-                {
-                    let secret = access.appears_in(&m.id);
-                    let shown = if secret { HIDDEN_ID } else { &m.id }.to_owned();
-                    marked.push((m, shown));
-                }
-                _ => problems.push("a marked machine has an invalid record".into()),
-            }
+        for m in ours.iter().filter(|m| !m.ended()) {
+            let id = m.id().filter(|id| instance_id_valid(Kind::Verda, id));
+            let Some(id) = id.filter(|id| taken.insert((*id).to_owned())) else {
+                problems.push("a marked machine has an invalid record".into());
+                continue;
+            };
+            let secret = access.appears_in(id);
+            marked.push(Marked {
+                id: id.to_owned(),
+                shown: if secret { HIDDEN_ID } else { id }.to_owned(),
+                created: m.created(now),
+            });
         }
         Ok(marked)
     }
 }
 
-fn read_state(path: &Path) -> Result<Option<i64>> {
+/// When each machine without a readable age was first listed, in Unix seconds.
+type FirstSeen = BTreeMap<String, i64>;
+
+// Reading and writing the state file can fail for the same reason.
+fn note(problems: &mut Vec<String>, msg: &str) {
+    if !problems.iter().any(|p| p == msg) {
+        problems.push(msg.into());
+    }
+}
+
+/// The first line holds when the fabric last answered. Each other line holds a machine ID
+/// and when it was first listed.
+fn read_state(path: &Path) -> Result<Option<(i64, FirstSeen)>> {
     let Some(file) = private_file(path, FileUse::JournalCheck)? else {
         return Ok(None);
     };
     let mut text = String::new();
-    file.take(32)
+    file.take(MAX_STATE)
         .read_to_string(&mut text)
         .map_err(|_| "cannot read watchdog state")?;
-    let at = text.trim().parse();
-    at.map(Some).map_err(|_| "watchdog state was unreadable")
+    parse_state(&text)
+        .map(Some)
+        .ok_or("watchdog state was unreadable")
 }
 
-// Replace the file in one step, so that a crash leaves the old or the new timestamp.
-fn write_state(path: &Path, at: i64) -> Result<()> {
+fn parse_state(text: &str) -> Option<(i64, FirstSeen)> {
+    let mut lines = text.lines();
+    let seen = lines.next()?.trim().parse().ok()?;
+    let machine = |line: &str| {
+        let (id, at) = line.split_once(' ')?;
+        instance_id_valid(Kind::Verda, id).then_some((id.to_owned(), at.parse().ok()?))
+    };
+    Some((seen, lines.map(machine).collect::<Option<_>>()?))
+}
+
+// Replace the file in one step, so that a crash leaves the old or the new state.
+fn write_state(path: &Path, seen: i64, first_seen: &FirstSeen) -> Result<()> {
     const FAILED: &str = "cannot write watchdog state";
     let (dir, name) = private_parent(path)?;
     let mut temporary = name.to_owned();
@@ -309,7 +485,12 @@ fn write_state(path: &Path, at: i64) -> Result<()> {
     let mut file = openat(&dir, &temporary, flags, Mode::RUSR | Mode::WUSR)
         .map(File::from)
         .map_err(|_| FAILED)?;
-    let written = writeln!(file, "{at}")
+    let mut text = format!("{seen}\n");
+    for (id, at) in first_seen {
+        let _ = writeln!(text, "{id} {at}");
+    }
+    let written = file
+        .write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .is_ok()
         && renameat(&dir, &temporary, &dir, name).is_ok();
@@ -322,11 +503,13 @@ fn write_state(path: &Path, at: i64) -> Result<()> {
 
 /// Run one pass and return its summary.
 pub async fn watch_once(cfg: WatchdogConfig) -> Result<Value> {
+    cfg.validate()?;
     Ok(Watchdog::new(cfg)?.pass(Utc::now()).await)
 }
 
 /// Run a pass every `pollIntervalS` without end, and report each summary.
 pub async fn watch(cfg: WatchdogConfig, mut report: impl FnMut(Value)) -> Result<()> {
+    cfg.validate()?;
     let mut poll = tokio::time::interval(Duration::from_secs(cfg.poll_interval_s));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut watchdog = Watchdog::new(cfg)?;
