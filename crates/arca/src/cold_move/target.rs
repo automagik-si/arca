@@ -53,7 +53,7 @@ struct Machine {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Saved {
+pub(super) struct Saved {
     digest: String,
     /// The Link identity of the source.
     peer: String,
@@ -100,7 +100,7 @@ fn path(state: &Path, digest: &str) -> PathBuf {
     state.join(BATCHES).join(format!("{digest}.json"))
 }
 
-fn batches(state: &Path) -> Vec<Saved> {
+pub(super) fn batches(state: &Path) -> Vec<Saved> {
     std::fs::read_dir(state.join(BATCHES))
         .into_iter()
         .flatten()
@@ -978,15 +978,15 @@ fn old_entry(record: &Value) -> Result<String, CallError> {
 }
 
 /// The open move that brings a machine here, or whose copy here waits for the owner's choice.
-pub(super) fn arriving(state: &Path, id: &str) -> Option<String> {
-    (batches(state).iter())
+pub(super) fn arriving(batches: &[Saved], id: &str) -> Option<String> {
+    (batches.iter())
         .find(|saved| saved.waits_for(id))
         .map(|saved| crate::instance_move::Moves::move_id(&saved.digest))
 }
 
 /// Whether a machine came to this node and stayed after `since`.
-pub(super) fn came(state: &Path, id: &str, since: u64) -> bool {
-    batches(state).iter().any(|saved| {
+pub(super) fn came(batches: &[Saved], id: &str, since: u64) -> bool {
+    batches.iter().any(|saved| {
         saved.opened_at > since
             && (saved.machines.get(id)).is_some_and(|one| one.end == Some(End::Runs))
     })
