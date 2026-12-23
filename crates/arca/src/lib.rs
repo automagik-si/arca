@@ -33,6 +33,7 @@ pub mod cmd_oauth;
 pub mod cmd_probe;
 #[cfg(feature = "provider-reads")]
 mod cmd_provider;
+mod cmd_runners;
 pub mod cmd_serve;
 pub mod cmd_setup_code;
 pub mod cmd_status;
@@ -195,6 +196,9 @@ const USAGE: &str = concat!("usage: arca <command>
   oauth revoke <client> [--config <file>] (disconnect one: its tokens stop working at once)
   store check [--config <file>]
   templates install [--config <file>] [--replace]
+  runners status [--config <file>] (whether this host takes new CI jobs, and the job machines left in Firecracker pools)
+  runners drain [--wait] [--config <file>] (take no new CI jobs; --wait ends when no Firecracker job machine is left)
+  runners resume [--config <file>] (take CI jobs again)
   update check [--config <file>] (whether a newer Arca release is published, and which programs it would replace)
   update run [--config <file>] (look, and install a newer release into every unit that runs Arca; what serve starts)
   service import plan --name <service> [--config <file>]
@@ -683,6 +687,7 @@ const COMMANDS: &[&str] = &[
     "oauth",
     "store",
     "templates",
+    "runners",
     "update",
     "service",
     "shim",
@@ -748,6 +753,7 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
                 Err(e) => Failure::Runtime(e.to_string()),
             }),
         "probe" => cmd_probe::probe(rest),
+        "runners" => cmd_runners::command(rest),
         "adopt" => cmd_adopt::adopt(rest),
         "service" => service_import::command(rest),
         "store" => match rest.split_first() {

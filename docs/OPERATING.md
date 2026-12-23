@@ -94,6 +94,9 @@ node takes a new token after `arca token reload` or a restart.
 | `arca metrics --json [--sample-for <s>] [--config <file>]` | the host and the configured pools | the `node_metrics` result |
 | `arca store check [--config <file>]` | nothing from the node: it opens a scratch store in the state directory and removes it | the SQLite version and the pragmas the store reads back, as JSON; see "The store" |
 | `arca templates install [--config <file>] [--replace]` | nothing from Incus: it writes the shipped service templates, each with its entrypoint or first-boot script, into `<stateDir>/templates` | `{ "dir", "installed", "unchanged", "kept", "replaced" }` as JSON. A file that is an earlier release's own, byte for byte, is brought up to this release's and named under `replaced`; any other file that differs is the owner's edit and is kept unless `--replace` is given |
+| `arca runners status [--config <file>]` | `<stateDir>/runners` on this host: no network call, no token | `{ "draining", "machines": { "<pool>": n }, "left" }` as JSON; the count covers Firecracker pools. See "Emptying a host of CI jobs" |
+| `arca runners drain [--wait] [--config <file>]` | the same, and writes the drain mark: this host takes no new CI jobs | the same object, at once; with `--wait`, once no job machine is left |
+| `arca runners resume [--config <file>]` | the same, and clears the drain mark | the same object |
 | `arca update check [--config <file>]` | the releases and this systemd manager's units: nothing is changed and nothing is written | `{ "result", "reason", "available", "current", "detail": { "programs": [...] } }`: `available` when a program is behind the newest release; each program with its path, version, units and whether it is behind. See "Keeping Arca up to date: the kernel update" |
 | `arca update run [--config <file>]` | the same, and installs the release into every program behind it, restarts their units, and rolls back a unit that does not come back; what `serve` starts on its schedule | the same object, with the units moved under `detail.units`; exit 1 when the run `failed`, was `rolled-back` or `held-back` |
 | `arca probe consumer add --name <n> --image <fingerprint> [--config <file>]` / `remove --name <n> [--config <file>]` | locks desired state; add reads the default profile root pool with GET, then proposes a consumer entry | entry id and sequence |
@@ -8798,6 +8801,41 @@ first real job, and how to read a pool.
   start it moves to its own bridge.
 - **The machines alive now:** `incus list --project <project> user.arcakernel.runner=<pool>`. None stays after its job;
   the pool deletes any marked machine it does not know at start and every five minutes.
+
+## Emptying a host of CI jobs
+
+`arca runners drain --wait` tells this host to take no new CI jobs and ends when the running ones are done. It stops no
+job and no machine.
+
+**When it is needed:**
+
+- before a host reboot;
+- before a change of the host's kernel or of Firecracker;
+- before going back to an older release;
+- before the first update to the release that takes up running jobs.
+
+It is **not** needed for any later update: that release takes up the jobs that are running.
+
+**The order:**
+
+1. `arca runners drain --wait`
+2. Do the work.
+3. `arca runners resume`
+
+The drain mark is a file, `<stateDir>/runners/drain`, so it survives a restart and an update, and the running node reads
+it within seconds. Only `resume` clears it. Without `--wait`, `drain` sets the mark and answers at once;
+`arca runners status` then says how many job machines are left. With `--wait`, it looks every two seconds, says on
+stderr when the count changes, and ends once the count has been zero for ten seconds: a job handed over just before the
+mark may not have its machine yet. It has no time limit. Ctrl-C ends the wait and leaves the mark.
+
+**What is counted.** The count covers Firecracker pools. A machine of the Incus launcher has no record on the host and
+is not counted, so `left: 0` says nothing about an Incus pool: look at its machines with
+`incus list --project <project> user.arcakernel.runner=<pool>`.
+
+Each command reads the node's config and `<stateDir>/runners`, so run it as the user who runs the node. A node with no
+`runners` key is refused.
+
+An alert `runner-queue` with the limit `draining` means someone forgot `resume`.
 
 ## A pool of GitLab runners
 
