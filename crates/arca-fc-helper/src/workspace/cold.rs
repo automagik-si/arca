@@ -10,13 +10,13 @@ use super::migration::{
 use super::records::{MarkFile, arrival};
 use super::*;
 use arca_fc_migrate::{
-    cold::{self, Duplex, Request, Round, Source, Staging},
+    cold::{self, Arrival, Duplex, Mark, Request, Round, Source, Staging, Status},
     handover::Signer,
     host::unix_now,
     transport::{FramedStream, MigrateFrame, MigrationStream as _},
     v2_core::{
         CoreError, Digest32, Keep, LedgerEntry, MigrationId, SourceMark, SourceStore as _,
-        TargetLedger as _, Verdict, VmControl as _, VmState, end_trial, resolve_held,
+        TargetLedger as _, Verdict, VmControl as _, end_trial, resolve_held,
     },
 };
 use rustix::fs::OFlags;
@@ -317,10 +317,6 @@ pub(super) fn status(settings: &Settings, cgroups: &Path, id: &str) -> Result<St
     let owner = DiskOwnership::lock_with(settings, id, true)?;
     let mark = MarkFile::open(&owner.marker)?.load().map_err(core)?;
     let held = arrival(&owner.marker)?;
-    let word = |value: serde_json::Result<serde_json::Value>| match value {
-        Ok(serde_json::Value::Object(map)) => map.keys().next().cloned(),
-        _ => None,
-    };
     let size = |path: PathBuf| match fs::metadata(path) {
         Ok(meta) => Ok(Some((meta.len(), meta.blocks() * 512))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -329,22 +325,15 @@ pub(super) fn status(settings: &Settings, cgroups: &Path, id: &str) -> Result<St
     let disk = size(disk_path(settings, id))?;
     let stage = size(stage_path(settings, id))?;
     let room = rustix::fs::statvfs(&settings.store).map_err(err)?;
-    let guest = match HostVm::new(settings, cgroups, id).state() {
-        Ok(VmState::Running) => "running",
-        Ok(VmState::Paused) => "paused",
-        Ok(VmState::Stopped) => "stopped",
-        Err(_) => "unknown",
+    let status = Status {
+        guest: HostVm::new(settings, cgroups, id).state().into(),
+        mark: mark.as_ref().map(Mark::from),
+        // A fence without its entry was cut before the machine could be handed over.
+        arrival: held.map(|entry| entry.as_ref().map_or(Arrival::Admitted, Arrival::from)),
+        bytes: disk.map(|(bytes, _)| bytes),
+        used_bytes: disk.map(|(_, used)| used),
+        staged_bytes: stage.map(|(_, used)| used),
+        free_bytes: room.f_bavail * room.f_frsize,
     };
-    Ok(json!({
-        "guest": guest,
-        "mark": mark.and_then(|mark| word(serde_json::to_value(mark))),
-        "arrival": held.map(|entry| {
-            entry.and_then(|entry| word(serde_json::to_value(entry))).unwrap_or("admitted".into())
-        }),
-        "bytes": disk.map(|(bytes, _)| bytes),
-        "usedBytes": disk.map(|(_, used)| used),
-        "stagedBytes": stage.map(|(_, used)| used),
-        "freeBytes": room.f_bavail * room.f_frsize,
-    })
-    .to_string())
+    serde_json::to_string(&status).map_err(err)
 }

@@ -41,8 +41,10 @@ pub(super) struct Copy {
     pub disk: bool,
     pub staged: bool,
     pub admitted: bool,
-    pub mark: Option<&'static str>,
-    pub arrival: Option<&'static str>,
+    pub mark: Option<Mark>,
+    pub arrival: Option<Arrival>,
+    /// The trial's outcome, for the source: whether the machine stays. The fence is gone by then.
+    pub outcome: Option<bool>,
     pub up_since: Option<u64>,
     pub boots: u32,
     pub guest: Option<Guest>,
@@ -57,6 +59,8 @@ pub(super) struct State {
     pub crash: Option<(u64, bool)>,
     /// This many of the calls whose name starts so fail.
     pub fail: Option<(&'static str, u32)>,
+    /// The next call with this name acts, but its answer is lost.
+    pub lost: Option<&'static str>,
     count: u64,
 }
 
@@ -159,6 +163,10 @@ impl World {
             drop(state);
             std::panic::panic_any(Crash);
         }
+        if state.lost == Some(name) {
+            state.lost = None;
+            return Err(format!("the answer of {name} is lost"));
+        }
         result
     }
 }
@@ -212,31 +220,36 @@ impl Host for Side {
                 let one = copy(state, self.side, &id);
                 let stopped = one.up_since.is_none();
                 match (name, word.as_str(), one.arrival) {
-                    ("prepare", _, None | Some("Admitted")) => {
-                        need(!one.disk || one.mark == Some("Retired"), "a disk is here")?;
+                    ("prepare", _, None | Some(Arrival::Admitted)) => {
+                        need(
+                            !one.disk || one.mark == Some(Mark::Retired),
+                            "a disk is here",
+                        )?;
                         (one.admitted, one.arrival) = (true, None);
                     }
                     ("discard", _, None) => (one.admitted, one.staged) = (false, false),
-                    ("begin", _, Some("Trying")) => {
+                    ("begin", _, Some(Arrival::Trying)) => {
                         one.disk |= std::mem::take(&mut one.staged);
                         one.mark = None;
                     }
-                    ("decide", "runs", Some("Trying")) => {
+                    ("decide", "runs", Some(Arrival::Trying)) => {
                         need(!stopped, "the guest does not run")?;
-                        one.arrival = Some("Resumed");
+                        (one.arrival, one.outcome) = (None, Some(true));
                     }
-                    ("decide", "never-served", Some("Trying"))
-                    | ("decide", "keep-source", Some("Held")) => {
+                    ("decide", "never-served", Some(Arrival::Trying))
+                    | ("decide", "keep-source", Some(Arrival::Held)) => {
                         need(stopped, "the guest runs")?;
-                        (one.arrival, one.disk) = (Some("Aborted"), false);
+                        (one.arrival, one.outcome, one.disk) = (None, Some(false), false);
                     }
-                    ("decide", "undecided", Some("Trying")) => {
+                    ("decide", "undecided", Some(Arrival::Trying)) => {
                         need(stopped, "the guest runs")?;
-                        one.arrival = Some("Held");
+                        one.arrival = Some(Arrival::Held);
                     }
-                    ("decide", "keep-target", Some("Held")) => one.arrival = Some("Trying"),
+                    ("decide", "keep-target", Some(Arrival::Held)) => {
+                        one.arrival = Some(Arrival::Trying);
+                    }
                     ("finish", ..) => {
-                        need(one.mark == Some("Retired"), "it was not moved")?;
+                        need(one.mark == Some(Mark::Retired), "it was not moved")?;
                         one.disk = false;
                     }
                     _ => return Err(format!("{name} {word} is refused: {:?}", one.arrival)),
@@ -245,20 +258,20 @@ impl Host for Side {
             })
     }
 
-    fn disk(&self, id: &str) -> Result<Disk, String> {
+    fn disk(&self, id: &str) -> Result<Status, String> {
         self.world.step(self.side, "status", id, |state, _| {
             let one = copy(state, self.side, id);
-            Ok(Disk {
+            Ok(Status {
                 guest: if one.up_since.is_some() {
-                    "running"
+                    GuestState::Running
                 } else {
-                    "stopped"
-                }
-                .into(),
-                mark: one.mark.map(Into::into),
-                arrival: one.arrival.map(Into::into),
+                    GuestState::Stopped
+                },
+                mark: one.mark,
+                arrival: one.arrival,
                 bytes: one.disk.then_some(20 << 30),
                 used_bytes: one.disk.then_some(USED),
+                staged_bytes: one.staged.then_some(USED),
                 free_bytes: 100 << 30,
             })
         })
@@ -290,7 +303,7 @@ impl Host for Side {
             self.world.time.fetch_add(slow, Ordering::SeqCst);
             need(one.disk && one.mark.is_none(), "this copy is fenced")?;
             need(
-                matches!(one.arrival, None | Some("Trying" | "Resumed")),
+                matches!(one.arrival, None | Some(Arrival::Trying)),
                 "this copy may not start",
             )?;
             need(
@@ -410,8 +423,8 @@ impl source::Wire for Line {
             )?;
             there.staged = true;
             if last {
-                (there.admitted, there.arrival) = (false, Some("Trying"));
-                copy(state, 0, id).mark = Some("Activated");
+                (there.admitted, there.arrival) = (false, Some(Arrival::Trying));
+                copy(state, 0, id).mark = Some(Mark::Activated);
             }
             Ok(())
         })?;
@@ -430,17 +443,15 @@ impl source::Wire for Line {
             let mark = copy(state, 0, id).mark;
             let moved = match mark {
                 None => return Err("this workspace has no move to settle".into()),
-                Some("Retired") => true,
+                Some(Mark::Retired) => true,
                 Some(_) => {
                     up?;
                     let there = copy(state, 1, id);
-                    let moved = match there.arrival {
-                        Some("Resumed") => true,
-                        Some("Aborted") => false,
-                        other => return Err(format!("no answer yet: {other:?}")),
-                    };
-                    there.arrival = None;
-                    copy(state, 0, id).mark = moved.then_some("Retired");
+                    let moved = there
+                        .outcome
+                        .take()
+                        .ok_or_else(|| format!("no answer yet: {:?}", there.arrival))?;
+                    copy(state, 0, id).mark = moved.then_some(Mark::Retired);
                     moved
                 }
             };

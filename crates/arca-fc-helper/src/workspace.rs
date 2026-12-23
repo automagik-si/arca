@@ -1043,6 +1043,8 @@ fn kill(settings: &Settings, cgroups: &Path, id: &str) -> Result<bool, String> {
     }
 }
 
+const SHARED_LOCK_WAIT: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskOwner {
     Rbd,
@@ -1062,7 +1064,9 @@ impl DiskOwnership {
         Self::lock_with(settings, id, false)
     }
 
-    fn lock_with(settings: &Settings, id: &str, nonblocking: bool) -> Result<Self, String> {
+    /// With `bounded` a lock that stays busy is an error. All IDs that begin with the same two characters share
+    /// it, so another machine's short step is waited for.
+    fn lock_with(settings: &Settings, id: &str, bounded: bool) -> Result<Self, String> {
         let dir = settings.jails.join("arca-workspace-disks");
         folder(&dir, 0o700)?;
         let shard = id.get(4..6).ok_or("missing workspace ID prefix")?;
@@ -1072,9 +1076,14 @@ impl DiskOwnership {
             .truncate(false)
             .open(dir.join(format!("{shard}.lock")))
             .map_err(|error| error.to_string())?;
-        if nonblocking {
-            lock.try_lock()
-                .map_err(|error| format!("workspace disk lock: {error}"))?;
+        if bounded {
+            let end = Instant::now() + SHARED_LOCK_WAIT;
+            while let Err(error) = lock.try_lock() {
+                if !matches!(error, fs::TryLockError::WouldBlock) || Instant::now() >= end {
+                    return Err(format!("workspace disk lock: {error}"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         } else {
             lock.lock().map_err(|error| error.to_string())?;
         }

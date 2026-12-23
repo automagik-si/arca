@@ -101,16 +101,36 @@ impl Pair {
         )
     }
 
-    /// Propose and approve the card as the owner does. Answers its rows and the call's arguments with the grant.
+    /// Propose through `action_propose` and approve the card as the owner does. Answers its rows and the call's
+    /// arguments with the grant.
     fn card(&self, action: ActionKind, args: &Value) -> Result<(Value, Value), String> {
         let now = self.world.now();
         let fact = crate::instance_move::check_proposal(&config(&self.world, 0), action, args, now)
             .map_err(|why| format!("{why:?}"))?;
         let rows = serde_json::from_str::<Value>(&fact).unwrap()["rows"].clone();
-        let mut kernel = self.kernels[0].lock().unwrap();
-        let proposal = kernel
-            .propose_action(action, args.clone(), now, Some(&fact))
+        let clock = self.world.clone();
+        let door = crate::handlers::ActionPropose {
+            kernel: self.kernels[0].clone(),
+            clock: Arc::new(move || clock.now()),
+            postgres_image: None,
+            rate: Arc::default(),
+            gpu: None,
+            storage: None,
+            node: Some(config(&self.world, 0)),
+            lifecycle: None,
+            versions: Arc::new(crate::image_version::VersionLookup::ghcr()),
+            os_update: None,
+            os_update_flight: Default::default(),
+        };
+        let asked = json!({"action": action.as_str(), "args": args});
+        let shown = door
+            .call(asked, &doctor())
             .map_err(|why| format!("{why:?}"))?;
+        let mut kernel = self.kernels[0].lock().unwrap();
+        let proposal = (kernel.action_proposals().iter())
+            .find(|proposal| shown["id"] == proposal.id)
+            .unwrap()
+            .clone();
         let approval = approve(&self.world, action, &proposal.id, &proposal.args);
         let approved = kernel
             .approve_action(&proposal.id, &approval, now)
@@ -188,19 +208,22 @@ fn moves(world: &Arc<World>, kernel: &Arc<Mutex<Kernel>>, line: &Arc<Line>) -> A
     Arc::new(moves)
 }
 
+fn doctor() -> Caller {
+    Caller {
+        token_id: "doctor-1".into(),
+        scope: Scope::Doctor,
+        tools: None,
+        limits: Default::default(),
+    }
+}
+
 fn call(moves: &Arc<Moves>, verb: &str, args: Value) -> Result<Value, String> {
     let handler: Arc<dyn ToolHandler> = move_handlers(moves.clone())
         .into_iter()
         .find(|(name, _)| *name == verb)
         .unwrap()
         .1;
-    let caller = Caller {
-        token_id: "doctor-1".into(),
-        scope: Scope::Doctor,
-        tools: None,
-        limits: Default::default(),
-    };
-    handler.call(args, &caller).map_err(|why| {
+    handler.call(args, &doctor()).map_err(|why| {
         why.refusal()
             .map_or(format!("{why:?}"), |(_, why)| why.into())
     })
@@ -229,6 +252,7 @@ fn a_machine_moves_and_its_source_goes_only_when_the_owner_finishes() {
     assert_eq!(one["roundsDone"], 3);
     assert!(pair.runs(1, 0) && !pair.runs(0, 0));
     assert!(pair.world.copy(0, &pair.ids[0]).disk);
+    assert_eq!(pair.world.calls(0, "intend false"), 1);
     assert_eq!(status["finish"]["available"], true);
 
     let args = json!({"move": id});
@@ -279,7 +303,7 @@ fn one_plan_answer_has_every_reason_of_every_machine() {
         vec![service_wiring::change(&one).unwrap()],
     );
     pair.world
-        .change(0, &pair.ids[1], |copy| copy.mark = Some("Activated"));
+        .change(0, &pair.ids[1], |copy| copy.mark = Some(Mark::Activated));
     let mut asked = pair.refs();
     asked.as_array_mut().unwrap().push(reference(9));
     let answer = pair.plan_of(asked.clone());
@@ -413,11 +437,11 @@ fn a_copy_that_is_cut_goes_on_and_one_that_gets_nowhere_stops_nothing() {
 fn a_machine_that_was_handed_over_waits_for_the_target_however_long_it_is_away() {
     let pair = Pair::new(1);
     let id = pair.begin(pair.refs());
-    wait_for(|| (pair.world.copy(0, &pair.ids[0]).mark == Some("Activated")).then_some(()));
+    wait_for(|| (pair.world.copy(0, &pair.ids[0]).mark == Some(Mark::Activated)).then_some(()));
     pair.line.down.store(true, Ordering::SeqCst);
     let until = pair.world.now() + 3_600_000;
     wait_for(|| (pair.world.now() > until).then_some(()));
-    if pair.world.copy(0, &pair.ids[0]).mark == Some("Activated") {
+    if pair.world.copy(0, &pair.ids[0]).mark == Some(Mark::Activated) {
         assert!(pair.status(&id)["endedAt"].is_null());
         assert!(!pair.runs(0, 0));
     }
@@ -701,4 +725,115 @@ fn a_machine_that_was_changed_during_the_copy_is_not_stopped() {
     assert!(pair.runs(0, 0) && !pair.world.copy(1, &pair.ids[0]).disk);
     let calls = pair.world.state().calls.clone();
     assert!(!calls.iter().any(|call| call.contains("stop")), "{calls:?}");
+}
+
+#[test]
+fn a_handover_whose_answer_is_lost_is_still_a_handover() {
+    let pair = Pair::new(1);
+    pair.world.state().lost = Some("send last");
+    let id = pair.begin(pair.refs());
+    let status = pair.wait(&id);
+    let one = &status["instances"][0];
+    assert_eq!(one["result"], "moved", "{one}");
+    // It asks the target at once and does not send the last round again.
+    assert_eq!(pair.world.calls(0, "send last"), 1);
+    assert_eq!(pair.world.calls(0, "start"), 0);
+    assert!(pair.runs(1, 0) && !pair.runs(0, 0));
+}
+
+#[test]
+fn a_stopped_machine_that_does_not_come_up_there_stays_stopped_here() {
+    let pair = Pair::new(1);
+    pair.world
+        .change(0, &pair.ids[0], |copy| copy.up_since = None);
+    pair.guest_there(
+        0,
+        Guest {
+            starts: false,
+            ..GOOD
+        },
+    );
+    let id = pair.begin(pair.refs());
+    let status = pair.wait(&id);
+    let one = &status["instances"][0];
+    assert_eq!(one["result"], "rolled_back");
+    assert!(text(one).contains("stopped here, as it was"), "{one}");
+    assert_eq!(pair.world.calls(0, "start"), 0);
+    let here = pair.world.copy(0, &pair.ids[0]);
+    assert!(here.disk && here.mark.is_none() && here.up_since.is_none());
+}
+
+#[test]
+fn a_machine_in_a_move_that_has_not_ended_starts_no_second_one() {
+    let pair = Pair::new(1);
+    let plan = pair.plan_of(pair.refs())["plan"].clone();
+    let args =
+        json!({"plan": plan["digest"], "target": NODES[1], "instances": Moves::refs_of(&plan)});
+    let (_, args) = pair.card(ActionKind::InstanceMove, &args).unwrap();
+    // Another approved plan with the same machine came first.
+    let one = json!({"project": SHARED, "name": "vm1", "uuid": pair.ids[0]});
+    assert!(pair.moves.note(
+        json!({"event": "begin", "at": pair.world.now(), "move": "mv-first", "plan": "first",
+            "mode": super::MODE, "target": NODES[1], "instances": [one]})
+    ));
+    let why = pair.call("instance_move", args.clone()).unwrap_err();
+    assert!(why.contains("mv-first, which has not ended"), "{why}");
+    assert_eq!(pair.world.calls(0, "stop"), 0);
+
+    // The refusal did not spend the approval.
+    assert!(
+        pair.moves
+            .note(json!({"event": "end", "at": pair.world.now(), "move": "mv-first"}))
+    );
+    let id = pair.call("instance_move", args).unwrap()["move"].clone();
+    assert_eq!(pair.wait(id.as_str().unwrap())["phase"], "moved");
+}
+
+#[test]
+fn a_choice_that_the_target_cannot_hear_changes_nothing() {
+    let (pair, id) = held_pair();
+    let args = json!({"move": id, "keep": "source"});
+    let (_, args) = pair.card(ActionKind::InstanceMoveFinish, &args).unwrap();
+    pair.line.down.store(true, Ordering::SeqCst);
+    let why = pair.call("instance_move_finish", args.clone()).unwrap_err();
+    assert!(why.contains("nothing changed"), "{why}");
+    assert_eq!(pair.status(&id)["phase"], "needs_owner");
+    assert!(!pair.runs(0, 0) && !pair.runs(1, 0));
+
+    // The refusal did not spend the approval.
+    pair.line.down.store(false, Ordering::SeqCst);
+    pair.call("instance_move_finish", args).unwrap();
+    assert_eq!(pair.wait(&id)["instances"][0]["result"], "rolled_back");
+}
+
+#[test]
+fn a_trial_that_does_not_get_on_says_why_until_it_does() {
+    let pair = Pair::new(1);
+    pair.world.state().fail = Some(("begin", u32::MAX));
+    let id = pair.begin(pair.refs());
+    let one = wait_for(|| {
+        let one = pair.status(&id)["instances"][0].clone();
+        (one["reason"].is_string() && one["phase"] == "checking_on_target").then_some(one)
+    });
+    assert!(text(&one["reason"]).contains("begin  failed"), "{one}");
+    pair.world.state().fail = None;
+    let one = pair.wait(&id)["instances"][0].clone();
+    assert_eq!(
+        (&one["result"], &one["reason"]),
+        (&json!("moved"), &Value::Null)
+    );
+}
+
+#[test]
+fn a_record_that_is_busy_for_a_moment_does_not_end_the_move() {
+    let pair = Pair::new(1);
+    let id = pair.begin(pair.refs());
+    wait_for(|| {
+        fold(&pair.moves.journal().lines())[&id]
+            .opened
+            .then_some(())
+    });
+    pair.world.state().fail = Some(("status", 3));
+    assert_eq!(pair.wait(&id)["phase"], "moved");
+    assert_eq!(pair.world.state().fail, Some(("status", 0)));
 }

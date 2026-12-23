@@ -2132,6 +2132,8 @@ impl ToolHandler for ActionPropose {
         if self.node.as_ref().is_some_and(|node| node.incus.is_none()) {
             match action {
                 ActionKind::GithubLink | ActionKind::HostNetworkRestore => {}
+                // Its own check below refuses a node that cannot move machines either.
+                ActionKind::InstanceMove | ActionKind::InstanceMoveFinish => {}
                 ActionKind::TenantCreate
                 | ActionKind::TenantCapsSet
                 | ActionKind::TenantRemove

@@ -287,9 +287,9 @@ impl Target {
         for id in ids {
             let disk = self.host.disk(id).map_err(workspace::refused)?;
             free_disk = free_disk.min(disk.free_bytes);
-            match (disk.arrival, disk.mark.as_deref(), disk.bytes) {
+            match (disk.arrival, disk.mark, disk.bytes) {
                 (Some(_), ..) => busy.push((id, "an earlier move of it to the target is not over")),
-                (None, Some("Retired"), _) => {
+                (None, Some(Mark::Retired), _) => {
                     gone.insert(id.to_string());
                 }
                 (None, None, None) => {}
@@ -584,11 +584,7 @@ impl Target {
             json!(end)
         } else {
             let disk = self.host.disk(id).map_err(workspace::refused)?;
-            if disk
-                .arrival
-                .is_some_and(|word| word != "Admitted" && word != "admitted")
-                || machine.tried
-            {
+            if disk.arrival.is_some_and(|word| word != Arrival::Admitted) || machine.tried {
                 self.spawn(digest, id);
                 json!("trying")
             } else {
@@ -641,31 +637,35 @@ impl Target {
         };
         let kept = machine.choice.as_ref().map(|choice| choice.keep);
         let disk = host.disk(id)?;
-        match (disk.arrival.as_deref(), kept) {
-            (Some("Trying"), _) => {}
-            (Some("Held"), None) => return end(End::Held, HELD),
-            (Some("Held"), Some(Keep::Target)) => decide("keep-target")?,
-            (Some("Held"), Some(Keep::Source)) => {
+        match (disk.arrival, kept) {
+            (Some(Arrival::Trying), _) => {}
+            (Some(Arrival::Held), None) => return end(End::Held, HELD),
+            (Some(Arrival::Held), Some(Keep::Target)) => decide("keep-target")?,
+            (Some(Arrival::Held), Some(Keep::Source)) => {
                 decide("keep-source")?;
                 return end(End::GivenBack, "you chose the copy on the source");
             }
-            (Some("Resumed"), _) => return self.settled(digest, id, machine),
+            (Some(Arrival::Resumed), _) => return self.settled(digest, id, machine),
             (None, _) if machine.tried && disk.bytes.is_some() => {
                 return self.settled(digest, id, machine);
             }
-            (Some("Aborted" | "RollbackAcknowledged") | None, _) => {
+            (Some(Arrival::Aborted | Arrival::RollbackAcknowledged) | None, _) => {
                 return end(End::GivenBack, "the machine was given back to the source");
             }
-            (Some(other), _) => return Err(format!("the target's record says {other}")),
+            (Some(other @ (Arrival::Admitted | Arrival::Committed | Arrival::Uncertain)), _) => {
+                return Err(format!("the target's record says {other:?}"));
+            }
         }
 
         let record = self.record(id)?;
         let lock = lock_patiently(host, &record)?;
         let first = !machine.tried;
-        change(&|machine| machine.tried = true)?;
         host.run(WorkspaceCommand::ColdBegin(id.into()))?;
+        let running = host.disk(id)?.guest == GuestState::Running;
+        // From here on the guest may have run. A step that failed before this is not a trial.
+        change(&|machine| machine.tried = true)?;
         let mut looked = host.now();
-        let started = if host.disk(id)?.guest == "running" {
+        let started = if running {
             drop(lock);
             Ok(())
         } else {
@@ -686,8 +686,8 @@ impl Target {
         let (runs, gone) = loop {
             // Taken before the questions, so that the last look also counts when this host was slow.
             let asked = host.now();
-            let guest = host.disk(id).map(|disk| disk.guest).unwrap_or_default();
-            if guest == "running" {
+            let guest = host.disk(id).map(|disk| disk.guest);
+            if guest == Ok(GuestState::Running) {
                 let since = *up.get_or_insert(asked);
                 now = host.answers(id, &record.ipv4).unwrap_or_else(|_| {
                     unsure = true;
@@ -704,7 +704,7 @@ impl Target {
                 looked = host.now();
             } else {
                 unsure |= asked.saturating_sub(looked) > UNSEEN_MS;
-                if guest == "stopped" {
+                if guest == Ok(GuestState::Stopped) {
                     break (false, true);
                 }
             }
@@ -859,10 +859,7 @@ impl Target {
             .find(|one| one.record.id.as_ref() == Some(&id))
             .ok_or_else(internal)?;
         let mut arrival = self.host.disk(&id).map_err(workspace::refused)?.arrival;
-        if arrival
-            .as_deref()
-            .is_some_and(|word| word.eq_ignore_ascii_case("admitted"))
-        {
+        if arrival == Some(Arrival::Admitted) {
             // A last round that was cut before the source gave the machine away. Preparing again clears it.
             let _ = self.host.run(self.prepare(&saved, one)?);
             arrival = self.host.disk(&id).map_err(workspace::refused)?.arrival;

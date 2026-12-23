@@ -288,28 +288,28 @@ impl Source {
         } else if tenant.is_none() {
             whys.push("its tenant on this node is not known".into());
         }
-        let disk = match known("the state of its disk", self.host.disk(&id)) {
-            Ok(disk) => disk,
-            Err(why) => {
-                whys.push(why);
-                Disk::default()
+        let disk = known("the state of its disk", self.host.disk(&id))
+            .map_err(|why| whys.push(why))
+            .ok();
+        if let Some(disk) = &disk {
+            match (disk.mark, disk.arrival) {
+                (Some(Mark::Retired), _) => whys.push("it was moved away already".into()),
+                (Some(_), _) => whys.push("an earlier move of it is not settled".into()),
+                (None, Some(_)) => whys.push("its own move to this node is not over".into()),
+                (None, None) if disk.bytes.is_none() => {
+                    whys.push("this node has no local disk of it".into());
+                }
+                (None, None) => {}
             }
-        };
-        match (disk.mark.as_deref(), &disk.arrival) {
-            (Some("Retired"), _) => whys.push("it was moved away already".into()),
-            (Some(_), _) => whys.push("an earlier move of it is not settled".into()),
-            (None, Some(_)) => whys.push("its own move to this node is not over".into()),
-            (None, None) if disk.bytes.is_none() && !disk.guest.is_empty() => {
-                whys.push("this node has no local disk of it".into());
+            if !matches!(disk.guest, GuestState::Running | GuestState::Stopped) {
+                whys.push("whether it runs is not known".into());
             }
-            _ => {}
-        }
-        if !["running", "stopped", ""].contains(&disk.guest.as_str()) {
-            whys.push("whether it runs is not known".into());
         }
         let vm = tenant.map(|scope| Moved {
-            running: disk.guest == "running",
-            used_bytes: disk.used_bytes.unwrap_or_default(),
+            running: disk
+                .as_ref()
+                .is_some_and(|disk| disk.guest == GuestState::Running),
+            used_bytes: disk.and_then(|disk| disk.used_bytes).unwrap_or_default(),
             tenant: fit::Tenant {
                 id: scope.id,
                 label: scope.config.label,
@@ -803,22 +803,32 @@ impl Source {
         if !same {
             return Err("its settings changed since the plan was made".into());
         }
+        let planned = if vm.running {
+            GuestState::Running
+        } else {
+            GuestState::Stopped
+        };
         // After a restart of this node its machines may still be starting.
         let end = self.host.now() + LOCK_WAIT.as_millis() as u64;
         let lock = {
             let mut lock = Some(lock);
             loop {
-                let guest = self.host.disk(vm.id())?.guest;
-                if (guest == "running") == vm.running && ["running", "stopped"].contains(&&*guest) {
+                let guest = self.host.disk(vm.id()).map(|disk| disk.guest);
+                if guest == Ok(planned) {
                     break match lock {
                         Some(lock) => lock,
                         None => lock_patiently(&*self.host, &vm.record)?,
                     };
                 }
                 if self.host.now() >= end {
-                    return Err(format!(
-                        "it is {guest} now and was not when the plan was made"
-                    ));
+                    return Err(match guest {
+                        Err(why) => format!("whether it runs is not known: {why}"),
+                        Ok(GuestState::Unknown) => "whether it runs is not known".into(),
+                        Ok(_) if vm.running => {
+                            "it ran when the plan was made and does not run now".into()
+                        }
+                        Ok(_) => "it was stopped when the plan was made and is not now".into(),
+                    });
                 }
                 drop(lock.take());
                 self.host.sleep(Duration::from_secs(2));
@@ -940,8 +950,8 @@ impl Source {
         let ask = json!({"op": "trial", "digest": record.plan, "id": vm.id()});
         let mut wait = 2;
         let mut told = Value::Null;
+        show(moves, &record.id, one, "checking_on_target", "");
         loop {
-            show(moves, &record.id, one, "checking_on_target", "");
             let state = self.wire.ask(peer, &ask);
             if let Ok(now) = &state {
                 told = now.clone();
@@ -959,7 +969,8 @@ impl Source {
                         .map_or("", |_| "it is still held after your choice: ");
                     return Err(Failed::Held(checks, format!("{again}{reason}")));
                 }
-                Ok("trying") => {}
+                // The reason says why a trial does not get on.
+                Ok("trying") => show(moves, &record.id, one, "checking_on_target", &reason),
                 _ => {
                     // This also works without the target when its answer was already here.
                     let settled = lock_patiently(&*self.host, &vm.record)
@@ -990,7 +1001,7 @@ impl Source {
     }
 
     fn is_retired(&self, vm: &Moved) -> bool {
-        (self.host.disk(vm.id())).is_ok_and(|disk| disk.mark.as_deref() == Some("Retired"))
+        (self.host.disk(vm.id())).is_ok_and(|disk| disk.mark == Some(Mark::Retired))
     }
 
     fn gone(
@@ -1043,7 +1054,7 @@ impl Source {
         let mut wait = 2;
         loop {
             let tried = lock_patiently(&*self.host, &vm.record).and_then(|lock| {
-                if self.host.disk(vm.id())?.guest == "running" {
+                if self.host.disk(vm.id())?.guest == GuestState::Running {
                     return Ok(());
                 }
                 self.host.start(&vm.record, lock)
@@ -1322,9 +1333,7 @@ fn show(moves: &Moves, id: &str, one: &InstanceRecord, phase: &str, why: &str) {
     moves.set_live(id, &one.project, &one.name, |live| {
         live.phase = phase.into();
         live.left = None;
-        if !why.is_empty() {
-            live.note = Some(why.into());
-        }
+        live.note = (!why.is_empty()).then(|| why.into());
     });
 }
 
