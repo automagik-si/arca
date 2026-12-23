@@ -967,6 +967,19 @@ enum Keys {
     Refused(ApprovalRefusal),
 }
 
+/// Whether `target` is the id of a waiting card for `action`: a delete plan's whole digest, or a proposal's twelve hex digits.
+/// A service may be named like a proposal's id, but not as long as a plan's, and a `delete` of a service names the service: so
+/// `delete` takes a plan's id alone.
+fn names_a_card(action: crate::ArcaAction, target: &str) -> bool {
+    let (prefix, digits) = match action {
+        crate::ArcaAction::Delete => ("plan-", 64),
+        _ => ("act-", 12),
+    };
+    target.strip_prefix(prefix).is_some_and(|id| {
+        id.len() == digits && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 impl PasskeyVerifier {
     /// A verifier that trusts `lines`, keeping their sign counts in `counts`.
     pub fn new(lines: Vec<PasskeyLine>, counts: FileSignCounts) -> Self {
@@ -1042,8 +1055,7 @@ impl PasskeyVerifier {
     fn page_of(&self, statement: &[u8], proof: &PasskeyProof) -> Option<String> {
         if self.pages.is_empty()
             || !parse_statement(statement).is_ok_and(|parsed| {
-                (parsed.target.starts_with("act-") || parsed.target.starts_with("plan-"))
-                    && parsed.action.approved_from_pages()
+                names_a_card(parsed.action, &parsed.target) && parsed.action.approved_from_pages()
             })
         {
             return None;

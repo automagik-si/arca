@@ -2407,6 +2407,16 @@ mod tests {
         let unknown: Result<ApprovalConfig, _> =
             serde_json::from_value(serde_json::json!({ "trustOwnerKeys": [] }));
         assert!(unknown.is_err(), "an unknown key is refused");
+
+        let pages = parse(serde_json::json!({ "pages": ["https://void.localhost:7743"] }));
+        config.approval = Some(pages);
+        for (origin, ok) in [
+            ("https://alpha.example.com", true),
+            ("https://alpha.example.com:8443", false),
+        ] {
+            config.approval_origin = Some(origin.to_string());
+            assert_eq!(check(&config).is_ok(), ok, "{origin}");
+        }
     }
 
     #[test]

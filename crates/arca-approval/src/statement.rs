@@ -232,10 +232,11 @@ impl ArcaAction {
             | Self::McpAuthorize
             | Self::ReachSignIn
             | Self::GithubLink
-            | Self::OsUpdateApply => false,
-            Self::Delete
+            | Self::OsUpdateApply
+            // No card has these: they are owner approval requests, which the asker spends.
             | Self::Publish
-            | Self::Spend
+            | Self::Spend => false,
+            Self::Delete
             | Self::ProviderProvision
             | Self::ProviderScale
             | Self::ProviderRelease

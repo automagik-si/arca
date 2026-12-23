@@ -117,6 +117,8 @@ fn who_owns_or_enters_the_kernel_is_decided_on_its_own_page_alone() {
         "reach_sign_in",
         "github_link",
         "os_update_apply",
+        "publish",
+        "spend",
     ] {
         let asked = statement(action);
         assert_eq!(
@@ -125,17 +127,30 @@ fn who_owns_or_enters_the_kernel_is_decided_on_its_own_page_alone() {
             "{action}"
         );
     }
-    // An approval that is not of a waiting card is one its asker spends: `delete` of a named thing, not of a plan.
-    let direct = String::from_utf8(statement("delete"))
-        .expect("text")
-        .replace("act-0123456789ab", "web")
-        .into_bytes();
-    let from_void = from_page(&owner, &direct, PAGE);
-    assert!(!listed.from_page(&direct, &from_void));
-    assert_eq!(
-        listed.verify(ARCA_NAMESPACE, &direct, &from_void),
-        Err(ApprovalRefusal::WrongOrigin)
-    );
+    // An approval that is not of a waiting card is one its asker spends: `delete` of a named thing, also when its name looks
+    // like a card's id.
+    for (action, target) in [
+        ("delete", "web"),
+        ("delete", "act-web"),
+        ("delete", "act-0123456789ab"),
+        ("delete", "plan-b"),
+        ("instance_restart", "act-web"),
+        ("service_create", "web"),
+        ("service_create", "act-web"),
+        ("service_create", "act-0123456789abc"),
+    ] {
+        let direct = String::from_utf8(statement(action))
+            .expect("text")
+            .replace("act-0123456789ab", target)
+            .into_bytes();
+        let from_void = from_page(&owner, &direct, PAGE);
+        assert!(!listed.from_page(&direct, &from_void), "{action} {target}");
+        assert_eq!(
+            listed.verify(ARCA_NAMESPACE, &direct, &from_void),
+            Err(ApprovalRefusal::WrongOrigin),
+            "{action} {target}"
+        );
+    }
     let plan = String::from_utf8(statement("delete"))
         .expect("text")
         .replace("act-0123456789ab", &format!("plan-{}", "c".repeat(64)))

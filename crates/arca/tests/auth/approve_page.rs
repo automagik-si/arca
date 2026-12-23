@@ -1032,9 +1032,6 @@ fn a_passkey_approval_runs_an_action_proposal_exactly_once() {
     );
 }
 
-/// F4: an approval that Arca accepted, for an action that then failed, answers with the action's own message, keeps it
-/// in the proposals journal and retires the card, so the page has words to show in place of its spinner. A failure for
-/// want of room keeps its code and its fields beside the message, and says the action must be proposed again.
 #[test]
 fn a_waiting_action_is_approved_with_an_answer_from_the_owners_other_page() {
     let (rig, key) = Rig::new("page-other", true);
@@ -1052,6 +1049,9 @@ fn a_waiting_action_is_approved_with_an_answer_from_the_owners_other_page() {
     assert_eq!(rig.action_runs.load(Ordering::SeqCst), 1);
 }
 
+/// F4: an approval that Arca accepted, for an action that then failed, answers with the action's own message, keeps it
+/// in the proposals journal and retires the card, so the page has words to show in place of its spinner. A failure for
+/// want of room keeps its code and its fields beside the message, and says the action must be proposed again.
 #[test]
 fn an_approved_action_that_fails_answers_its_message_and_journals_it() {
     let (rig, key) = Rig::new("page-action-failed", true);
