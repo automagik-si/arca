@@ -282,6 +282,11 @@ impl Rental {
         self.wake_retry = None;
         self.wake_failures = 0;
     }
+    /// Count a floor stream that keeps this rental awake.
+    fn warm(&mut self) {
+        self.floor_streams += 1;
+        self.activity = Instant::now();
+    }
     fn drain(&mut self) {
         self.before_drain = self.phase;
         self.phase = Phase::Draining(Instant::now());
@@ -316,8 +321,8 @@ impl Rental {
         true
     }
     /// Seconds until a wake in progress should be ready, or None without one. A wake
-    /// past its boot time promises nothing.
-    fn ready_in(&self, boot_grace: Duration) -> Option<u64> {
+    /// past its boot time promises nothing. One past the hint only is just slow.
+    fn ready_in(&self, boot_grace: Duration, boot_hint: Duration) -> Option<u64> {
         let demanded = match self.phase {
             _ if self.retired => return None,
             Phase::Waking | Phase::RecoveringSleep { .. } => self.demand?,
@@ -326,9 +331,16 @@ impl Rental {
             Phase::Stopping(reason) if !reason.retires(self.kind) => self.wake_pending?,
             _ => return None,
         };
-        let left = boot_grace.saturating_sub(demanded.elapsed());
-        let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
-        (seconds > 0).then_some(seconds)
+        let elapsed = demanded.elapsed();
+        let left = |limit: Duration| {
+            let left = limit.saturating_sub(elapsed);
+            left.as_secs() + u64::from(left.subsec_nanos() > 0)
+        };
+        match (left(boot_grace), left(boot_hint)) {
+            (0, _) => None,
+            (grace, 0) => Some(grace.min(60)),
+            (_, hint) => Some(hint),
+        }
     }
     fn wake(&mut self, demanded: Instant) {
         self.wake_from_sleep = self.phase == Phase::SoftSleeping;
@@ -357,6 +369,8 @@ struct State {
     selected: usize,
     generation: u64,
     boot_grace: Duration,
+    // Only for the wait that callers are told.
+    boot_hint: Duration,
     floor_streams: usize,
     // Streams of the legacy listener on the floor, for any model.
     legacy_floor_streams: usize,
@@ -510,8 +524,10 @@ pub(crate) struct Lease {
     // The floor model that answers instead of the requested one.
     pub rewrite_model: Option<String>,
     profile_listener: bool,
-    // The rental that this legacy floor stream keeps warm, chosen at admission.
+    // The rental that this legacy floor stream keeps warm.
     warms: Option<usize>,
+    // The rental to keep warm once this request gets its slot in a bounded floor queue.
+    pending_warms: Option<usize>,
     pub permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -525,6 +541,22 @@ impl Lease {
     }
     pub fn floor(&self) -> bool {
         self.dynamic.is_none() && self.burst.is_none()
+    }
+    /// The request has its floor slot. Only now does it count as activity on a rental.
+    pub fn activate_floor(&mut self) {
+        if let Some(idx) = self.pending_warms.take() {
+            let mut s = self.fabric.lock();
+            let blocked = s.blocked(idx);
+            let r = &mut s.rentals[idx];
+            r.warm();
+            // Admission left the drain of an unready rental alone.
+            if matches!(r.phase, Phase::Draining(_)) && r.trusted && !r.wake_from_sleep && !blocked
+            {
+                r.phase = r.before_drain;
+            }
+            drop(s);
+            self.warms = Some(idx);
+        }
     }
 }
 
@@ -601,6 +633,10 @@ impl Fabric {
         let (journal, hydrated) = Journal::open_and_hydrate(&cfg);
         let budget = Budget::new(&cfg.policy, hydrated.totals, hydrated.now)?;
         let boot_grace = Duration::from_secs(cfg.policy.boot_grace_s);
+        let boot_hint = cfg
+            .policy
+            .boot_hint_s
+            .map_or(boot_grace, Duration::from_secs);
         let mut rentals = burst
             .clone()
             .zip(hydrated.meters)
@@ -635,6 +671,7 @@ impl Fabric {
                 selected: 0,
                 generation: 0,
                 boot_grace,
+                boot_hint,
                 floor_streams: 0,
                 legacy_floor_streams: 0,
                 burst_streams: 0,
@@ -815,6 +852,7 @@ impl Fabric {
             rewrite_model: None,
             profile_listener: true,
             warms: None,
+            pending_warms: None,
             permit: None,
         };
         if !prefer_burst || burst.is_none() {
@@ -891,7 +929,7 @@ impl Fabric {
                         None => self.serves(idx, model),
                     }
             })
-            .filter_map(|idx| s.rentals[idx].ready_in(s.boot_grace))
+            .filter_map(|idx| s.rentals[idx].ready_in(s.boot_grace, s.boot_hint))
             .min()
     }
 
@@ -969,6 +1007,7 @@ impl Fabric {
             rewrite_model: None,
             profile_listener: false,
             warms: None,
+            pending_warms: None,
             permit: None,
         };
         let (floor_owns, burst_owns) = self.owners(model);
@@ -992,10 +1031,17 @@ impl Fabric {
                 || rewrite.is_some()
                 || !fits
                 || self.floor_busy(s)
-                || matches!(
-                    s.rentals[idx].phase,
-                    Phase::Draining(_) | Phase::Sleeping | Phase::SoftSleeping
-                ))
+                || match s.rentals[idx].phase {
+                    Phase::Sleeping | Phase::SoftSleeping => true,
+                    // An unready rental cannot serve this request, and a bounded floor
+                    // queue may refuse it. Its drain ends only once the floor serves it.
+                    Phase::Draining(_) => {
+                        self.cfg.policy.tier0_queue_timeout_s.is_none()
+                            || s.rentals[idx].before_drain == Phase::Ready
+                            || s.rentals[idx].wake_from_sleep
+                    }
+                    _ => false,
+                })
         {
             self.wake(s, idx, model);
         }
@@ -1041,11 +1087,14 @@ impl Fabric {
             s.legacy_floor_streams += 1;
             // Demand for another model must not keep a paid rental awake. A rewritten
             // request already woke it, and the next one moves there once it is ready.
-            lease.warms = Some(s.selected)
+            let warms = Some(s.selected)
                 .filter(|&idx| lease.rewrite_model.is_none() && self.serves(idx, model));
-            if let Some(idx) = lease.warms {
-                s.rentals[idx].floor_streams += 1;
-                s.rentals[idx].activity = Instant::now();
+            if self.cfg.policy.tier0_queue_timeout_s.is_some() {
+                // The floor may still refuse this request.
+                lease.pending_warms = warms;
+            } else if let Some(idx) = warms {
+                s.rentals[idx].warm();
+                lease.warms = warms;
             }
         }
         Some(lease)
