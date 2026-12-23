@@ -126,6 +126,7 @@ fn with<T>(
         Some(ServiceBackend::Imported { .. }) => WorkspaceStorage::Local,
         None => WorkspaceStorage::Rbd,
     };
+    let live_move = (node.kernel.workspace_microvm.as_ref()).is_some_and(|spaces| spaces.live_move);
     #[cfg(test)]
     if let Some(helper) = TEST_HELPER.with(|helper| helper.borrow().clone()) {
         return action(Workspace {
@@ -133,6 +134,7 @@ fn with<T>(
             kernel,
             id: id(config)?,
             storage,
+            live_move,
         })
         .map_err(refused);
     }
@@ -142,6 +144,7 @@ fn with<T>(
         kernel,
         id: id(config)?,
         storage,
+        live_move,
     })
     .map_err(refused)
 }
@@ -822,6 +825,7 @@ mod tests {
         let cfg = WorkspaceMicrovm {
             tenant: Some("aaaaaaaa".into()),
             rootfs: "workspace.ext4".into(),
+            live_move: false,
         };
         assert_eq!(
             selected(Some(&cfg), Some("aaaaaaaa"), TEMPLATE, Some("cloud")),

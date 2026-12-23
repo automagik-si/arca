@@ -793,24 +793,6 @@ pub fn cold_boot(
     })
 }
 
-/// Boot an imported workspace with dirty-page tracking enabled for snapshot migration.
-pub fn cold_boot_imported(
-    root: &Path,
-    cpu: u32,
-    mib: u64,
-    boot_args: &str,
-    tap: &str,
-) -> Result<(), LaunchError> {
-    let socket = root.join(API_SOCKET);
-    api::wait_socket(&socket, Duration::from_secs(10))?;
-    cold_boot_with(cpu, mib, boot_args, tap, None, |path, mut body| {
-        if path == "/machine-config" {
-            body["track_dirty_pages"] = json!(true);
-        }
-        api::call(&socket, "PUT", path, Some(&body)).map(|_| ())
-    })
-}
-
 /// Sends the Firecracker boot configuration through the caller's API transport.
 pub fn cold_boot_with(
     cpu: u32,

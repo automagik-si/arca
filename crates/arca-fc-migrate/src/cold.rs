@@ -242,7 +242,7 @@ pub async fn send_round<A: ProofAuthority, C: Clock>(
         if theirs.len() != ours.as_flattened().len() {
             return Err("the target named another number of blocks".into());
         }
-        for (block, (our, their)) in (first..).zip(ours.iter().zip(theirs.chunks_exact(32))) {
+        for (block, (our, their)) in (first..).zip(ours.iter().zip(theirs.as_chunks::<32>().0)) {
             if our == their {
                 continue;
             }

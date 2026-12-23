@@ -11,7 +11,6 @@ use std::{fs::File, os::unix::fs::FileExt as _, os::unix::fs::MetadataExt as _};
 use support::proofs::{Keys, Ledger, Mark, Now, workspace};
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf, join};
 
-#[allow(dead_code)]
 mod support;
 
 const MIB: u64 = 1 << 20;

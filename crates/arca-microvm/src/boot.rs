@@ -1,10 +1,12 @@
 //! Cold boot uses the same Firecracker API and devices as a runner class.
 
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use arca_fc_agent::Identity;
 use arca_mvm_engine::LaunchError;
 use arca_mvm_engine::helper;
+use serde_json::json;
 
 use crate::snapshot::{FirecrackerApi, UnixFirecracker, boot_vm};
 
@@ -25,13 +27,49 @@ pub(crate) fn template_boot_args() -> String {
     format!("{BOOT_ARGS} arca.snapshot=template")
 }
 
+/// Boot an imported machine from its whole disk.
+pub(crate) fn boot_imported(
+    root: &Path,
+    vcpu: u32,
+    mib: u64,
+    address: Ipv4Addr,
+    tap: &str,
+    movable: bool,
+) -> Result<(), LaunchError> {
+    boot_imported_with(&UnixFirecracker, root, vcpu, mib, address, tap, movable)
+}
+
+fn boot_imported_with(
+    vm: &impl FirecrackerApi,
+    root: &Path,
+    vcpu: u32,
+    mib: u64,
+    address: Ipv4Addr,
+    tap: &str,
+    movable: bool,
+) -> Result<(), LaunchError> {
+    let mut args = format!(
+        "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={address}:::255.255.255.255::eth0:off"
+    );
+    if movable {
+        args = format!("{args} {MOVABLE_CLOCK}");
+    }
+    vm.wait(root)?;
+    arca_mvm_engine::cold_boot_with(vcpu, mib, &args, tap, None, |path, mut body| {
+        if movable && path == "/machine-config" {
+            body["track_dirty_pages"] = json!(true);
+        }
+        vm.call(root, "PUT", path, body)
+    })
+}
+
 pub(crate) fn boot(
     root: &Path,
     id: &str,
     identity: &Identity,
-    storage: helper::WorkspaceStorage,
+    movable: bool,
 ) -> Result<(), LaunchError> {
-    boot_with(&UnixFirecracker, root, id, identity, storage)
+    boot_with(&UnixFirecracker, root, id, identity, movable)
 }
 
 pub(crate) fn boot_with(
@@ -39,9 +77,8 @@ pub(crate) fn boot_with(
     root: &Path,
     id: &str,
     identity: &Identity,
-    storage: helper::WorkspaceStorage,
+    movable: bool,
 ) -> Result<(), LaunchError> {
-    let movable = storage == helper::WorkspaceStorage::Local;
     let mut args = format!("{BOOT_ARGS} systemd.machine_id={}", identity.machine_id);
     if movable {
         args = format!("{args} {MOVABLE_CLOCK}");
@@ -131,14 +168,7 @@ mod tests {
     fn cold_boot_passes_bdev_allow_write_mounted_zero() {
         let vm = RecordingFirecracker::default();
         let identity = test_identity();
-        boot_with(
-            &vm,
-            Path::new("/jail/root"),
-            "ws-1",
-            &identity,
-            helper::WorkspaceStorage::Local,
-        )
-        .unwrap();
+        boot_with(&vm, Path::new("/jail/root"), "ws-1", &identity, true).unwrap();
         assert_eq!(vm.calls.lock().unwrap()[0].2["track_dirty_pages"], true);
 
         let args = vm.boot_args();
@@ -155,6 +185,33 @@ mod tests {
         assert!(!words.contains(&"arca.snapshot=template"), "{args}");
         // On a real host the guest would pick the CPU's counter, which stands still while a move pauses it.
         assert!(words.contains(&"clocksource=kvm-clock"), "{args}");
+    }
+
+    /// What the released version sends, word for word. A move that nobody asked for changes no boot.
+    #[test]
+    fn a_machine_that_need_not_move_while_it_runs_boots_as_before() {
+        let vm = RecordingFirecracker::default();
+        let root = Path::new("/jail/root");
+        let address = Ipv4Addr::new(192, 0, 2, 10);
+        boot_imported_with(&vm, root, 4, 2048, address, "tap0", false).unwrap();
+        let calls = vm.calls.lock().unwrap().clone();
+        let (path, config) = (&calls[0].1, &calls[0].2);
+        assert_eq!(path, "/machine-config");
+        assert_eq!(
+            *config,
+            json!({"vcpu_count": 4, "mem_size_mib": 2048, "smt": false})
+        );
+        assert_eq!(
+            vm.boot_args(),
+            "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip=192.0.2.10:::255.255.255.255::eth0:off"
+        );
+        for movable in [false, true] {
+            let vm = RecordingFirecracker::default();
+            boot_with(&vm, root, "ws-1", &test_identity(), movable).unwrap();
+            let calls = vm.calls.lock().unwrap().clone();
+            assert_eq!(calls[0].2.get("track_dirty_pages").is_some(), movable);
+            assert_eq!(vm.boot_args().contains("clocksource"), movable);
+        }
     }
 
     #[test]
