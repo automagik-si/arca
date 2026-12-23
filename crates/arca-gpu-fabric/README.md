@@ -106,14 +106,14 @@ Profile requests try eligible slots in tier order. An upstream 529, 503, 502, tr
 ## Burst providers
 
 - `vast` requires a numeric `instanceId`, a positive hourly compute estimate in `dphUsd`, and `tokenFile`. The ledger uses the higher of the configured and observed rates for compute and stopped storage. The gateway starts and stops the existing instance, preserving its disk until destruction. If a start response is lost, the lease begins at once. It ends early only after at least three consecutive stopped readings spanning `policy.createReconcileS`, including after a restart. After destruction, configure a new instance ID before reuse. Set `fallback` to a second burst slot to retire a rental that stays in scheduling past the timeout.
-- `verda` rents one spot machine without a kept disk. It requires a lowercase UUID for `instanceId`, a positive hourly compute estimate in `dphUsd`, and a `deployment`. The UUID is only a name for the slot, so choose any that no other slot uses. Set `endpoint` to an inference address that follows each new machine. See [Verda spot machines](#verda-spot-machines).
+- `verda` rents one spot machine without a kept disk. It requires a lowercase UUID for `instanceId`, a positive hourly compute estimate in `dphUsd`, and a `deployment`. The UUID is only a name for the slot. No two Verda slots may share one, even at different API bases. Set `endpoint` to an inference address that follows each new machine. See [Verda spot machines](#verda-spot-machines).
 - `cloudRun` uses the service URL in `endpoint` and requires a positive hourly compute estimate in `dphUsd`. Configure the service for request-based billing with minimum instances zero. The gateway tracks demand, stops probing the idle service, and leaves physical replica scaling to Cloud Run.
 - `mock` models compute in process and uses the configured HTTP inference endpoint. Set `mockRunning` to true to exercise watchdog recovery after startup.
 
 Vast and Verda read their credential from a regular file owned by the service user, mode `0600` or `0400`. Vast requires `tokenFile`, which holds a bearer token. Verda requires either `tokenFile` or `oauthCredentialsFile`, never both.
 
 - The gateway rereads `tokenFile` for every control request. Verda's bearer tokens are short-lived, so renew the token before it expires and replace the file atomically with the same owner-only permissions.
-- `oauthCredentialsFile` holds a Verda API client as `{"clientId": "...", "clientSecret": "..."}`. The gateway exchanges it for access tokens and keeps them in memory only. It renews a token 60 seconds before expiry, or after three quarters of a lifetime under four minutes. If Verda answers a control request with 401, the gateway renews the token and repeats the request once. It rereads the file at each renewal.
+- `oauthCredentialsFile` holds a Verda API client as `{"clientId": "...", "clientSecret": "..."}`. The gateway exchanges it for access tokens and keeps them in memory only. It renews a token 60 seconds before expiry, or after three quarters of a lifetime under four minutes. If Verda answers a read or a deletion with 401, the gateway renews the token and repeats the request once. It never repeats a refused create. The same request reads a fresh instance list first, within its original deadline. It rereads the file at each renewal.
 
 Credential and journal paths must have symlink-free components. Use `apiBase` to point an adapter at an HTTP loopback test server or HTTPS control plane, including the provider's API version path.
 
@@ -127,33 +127,46 @@ A Verda slot creates a machine for a request and deletes it, with its disk, at e
 - `osVolume`, with a `name` and a `size` in GB. Its `onSpotDiscontinue` accepts only `delete_permanently`, the default.
 - `startupScriptId`, a script stored at Verda, or `startupScriptFile`, a local script. Set at most one. The file must be a regular file of at most 64 KiB that starts with `#!`, and its path must have no symlinks. The gateway reads it for every create and never records its content.
 
-The check refuses `osVolumeId` and `diskMode`. A slot never keeps a disk between machines.
+The check refuses `osVolumeId` and `diskMode`, even when they are null. A slot never keeps a disk between machines.
 
 #### Which machine belongs to the slot
 
-The gateway writes each create to the journal before it sends it, and then the exact ID that Verda returns. It uses and deletes only that ID, also after a restart. Each create has the description `fabric-<instanceId>-<generation>` with a new number.
+The gateway writes each create to the journal before it sends it. The answer of Verda to that create names the machine by its exact ID. The gateway writes this ID to the journal too, and waits until it is on disk. Only then does it use the machine, and it never deletes any other ID. The same holds after a restart. If the ID cannot be written, the slot raises an alert, keeps charging the machine, and neither creates nor deletes anything until the write succeeds.
 
-Before each create, the gateway reads the instance list. If the read fails, or any active machine has a description that starts with `fabric-<instanceId>-`, it creates nothing.
+Each create has the description `fabric-<instanceId>-<generation>` with a new number. A description never proves which machine belongs to the slot. It only shows that a machine may cost money.
+
+Before each create, the gateway reads the instance list. It accepts only a complete answer with status 200. If the read fails, or any active machine has a description that starts with `fabric-<instanceId>-`, it creates nothing.
 
 An active machine with such a description that is not on record blocks the slot. The gateway never uses it, never deletes it, and counts it against the budget at `dphUsd`. Requests for the slot's model get a 503 or the floor. The slot works again after you delete or rename that machine. Its own machine still ends at the idle stop, the lease limit or the budget limit.
 
-The slot also stops serving when the list cannot be read, when its machine is missing from the list, and when Verda does not report the machine as spot. It serves again after a clean read and a readiness check.
+If a recorded machine returns after it went missing, it also blocks the slot and counts, whatever its description says by then. The gateway deletes it by its recorded ID.
+
+The slot also stops serving when the list cannot be read, when its machine is missing from the list, and when Verda does not report the machine as spot. It serves again after a clean read and a readiness check. If Verda limits the rate of reads, that holds for every slot at the same `apiBase`. Due deletions of recorded machines still go out.
 
 #### When a machine ends
 
 One request leads to at most one machine. If Verda evicts the machine, has no capacity for it, or keeps it in scheduling past `policy.schedulingTimeoutS`, the slot returns to `stopped`. The next request creates another. After a create that brought up no machine, that waits for a delay that grows to about a minute. If Verda refuses the create itself, the same request may try again until `policy.bootGraceS` is over.
 
-A machine that is missing from the list is not gone yet. The gateway keeps charging it until Verda lists it as ended, Verda acknowledged its deletion, or three reads in a row span `policy.createReconcileS` (default 60 seconds). If the machine returns later, the gateway still knows its ID and deletes it.
+A machine that is missing from the list is not gone yet. The gateway keeps charging it until Verda lists it as ended, Verda acknowledged its deletion, or three reads in a row span `policy.createReconcileS` (default 60 seconds).
 
 #### When a create gets no answer
 
-The gateway never sends a second create. It looks for exactly one new spot machine with the description of that create:
+A create stays without an answer if the connection fails, Verda reports a server error, or the reply does not hold a valid machine ID. Then nobody can tell from the instance list which machine it made, because anybody can write a description. So the slot stays blocked, even after a restart:
 
-- If it finds one in time, the slot uses it. If the request is older than `policy.bootGraceS`, the gateway deletes it instead.
-- If it finds several, or one that is not spot, the slot stays blocked and the gateway deletes none of them.
-- If it finds none within `policy.createReconcileS`, the slot stays `stopped` with an alert and creates nothing, even after a restart. A machine that appears later is charged from its create and deleted. If you have checked in the Verda console that no such machine exists, give the slot a new `instanceId` to use it again.
+- It serves nothing and creates nothing. Requests get a 503 or the floor.
+- It never uses or deletes a machine that it finds, even if exactly one matches.
+- It charges every active machine that carries its name. If it finds none, it charges one machine until `policy.createReconcileS` is over.
+- Its alert stays until an operator resolves it.
 
-The `alert` field of each burst slot in `/_arca/fabric/status` says why the slot is blocked. The journal records each such alert as `verda_alarm`.
+To resolve it, look for machines of the slot in the Verda console and delete them there. Then give the slot a new `instanceId`.
+
+#### Journals of earlier versions
+
+Earlier versions could take over a machine by its description. If the journal shows that such a machine was still active, the slot counts it but neither uses nor deletes it, and waits for an operator as above. Stop the slot before the upgrade to avoid this. A journal with a machine that kept its disk is refused.
+
+#### Alerts
+
+The `alert` field of each burst slot in `/_arca/fabric/status` says why the slot is blocked. The journal records each new alert as `verda_alarm`, including a failed read of the instance list.
 
 This example keeps the paid slot off until a request names `chat-large`. After 15 idle minutes it deletes the machine with its disk, so an idle slot costs nothing:
 

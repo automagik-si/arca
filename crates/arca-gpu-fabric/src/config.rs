@@ -8,7 +8,7 @@ use arca_provider::{
 };
 use reqwest::Url;
 use rustix::fs::{CWD, Mode, OFlags, openat};
-use serde::{Deserialize, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use std::{
     fs::{self, File},
     io::Read,
@@ -53,8 +53,10 @@ pub(crate) struct Deployment {
     pub image: Option<String>,
     pub os_volume: Option<OsVolume>,
     // A slot never keeps a disk. These exist only to refuse one with a clear reason.
-    os_volume_id: Option<IgnoredAny>,
-    disk_mode: Option<IgnoredAny>,
+    #[serde(default, deserialize_with = "present")]
+    os_volume_id: bool,
+    #[serde(default, deserialize_with = "present")]
+    disk_mode: bool,
     pub startup_script_id: Option<String>,
     pub startup_script_file: Option<PathBuf>,
     #[serde(default)]
@@ -62,6 +64,11 @@ pub(crate) struct Deployment {
     // Required. The gateway rents interruptible compute only.
     #[serde(default)]
     pub spot: bool,
+}
+
+// Any value counts, even null.
+fn present<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<bool, D::Error> {
+    IgnoredAny::deserialize(value).map(|_| true)
 }
 
 /// The OS volume that Verda creates with a machine.
@@ -89,7 +96,7 @@ pub(crate) enum OnSpotDiscontinue {
 impl Deployment {
     /// The image and the OS volume of every create. Both end with their machine.
     pub fn disk(&self) -> Result<(&str, &OsVolume)> {
-        if self.os_volume_id.is_some() || self.disk_mode.is_some() {
+        if self.os_volume_id || self.disk_mode {
             return Err("a Verda slot never keeps a disk: use image and osVolume");
         }
         if !self.spot {
@@ -747,7 +754,8 @@ impl Config {
         }
         if let Some(f) = &self.fallback
             && f.provider == self.tier1.provider
-            && f.api_base()? == self.tier1.api_base()?
+            // The journal knows a slot only by its provider and ID.
+            && (f.provider == Kind::Verda || f.api_base()? == self.tier1.api_base()?)
             && f.instance_id == self.tier1.instance_id
         {
             return Err("fallback requires a distinct instance");

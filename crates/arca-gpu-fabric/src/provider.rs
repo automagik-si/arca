@@ -8,7 +8,7 @@ use crate::{
 };
 use reqwest::{
     Client, Method, Request, Response, StatusCode,
-    header::{AUTHORIZATION, HeaderValue},
+    header::{AUTHORIZATION, CONTENT_RANGE, HeaderValue},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -58,7 +58,7 @@ fn inspect_response(response: Response) -> std::result::Result<Response, Inspect
                 })
             });
         return Err(InspectError {
-            message: "provider inspection rate limited",
+            message: RATE_LIMITED,
             retry_after,
             scope_limited: true,
         });
@@ -96,7 +96,6 @@ impl ProviderStatus {
 pub(crate) struct Inspection {
     pub status: ProviderStatus,
     pub id: String,
-    pub receipt_id: String,
     /// Whether Verda confirms this machine as spot. The slot uses no other.
     pub spot: bool,
     pub fleet: Fleet,
@@ -119,25 +118,24 @@ impl Inspection {
 /// What the Verda list says about a slot, besides the state of its own machine.
 #[derive(Default)]
 pub(crate) struct Fleet {
-    /// The machine or create on record is listed as ended.
+    /// The machine on record is listed as ended.
     pub ended: bool,
-    /// Active machines that carry the name of this slot, but are not its machine.
+    /// Other active machines that carry the name of this slot or an ID on its record.
     pub strangers: u64,
-    /// The unconfirmed create may have made one of the strangers.
-    pub unconfirmed: bool,
-    /// Several machines claim the unconfirmed create.
-    pub contested: bool,
+    /// One of the strangers may come from the create without an answer.
+    pub claimed: bool,
     /// The earlier machine on record is active again.
     pub former: bool,
-    /// Machines of this slot that are listed as ended.
-    pub before: Vec<String>,
     /// The latest generation in any marker of this slot.
     pub generation: u64,
 }
 
 pub(crate) enum InspectOutcome {
     Observed(Inspection),
-    Deferred,
+    Deferred {
+        /// Verda or Vast refuses reads for now, to every slot that shares this API.
+        limited: bool,
+    },
 }
 
 pub(crate) enum StartOutcome {
@@ -189,35 +187,26 @@ fn created_id(body: &str) -> Option<String> {
     instance_id_valid(Kind::Verda, id).then(|| id.to_owned())
 }
 
+pub(crate) const RATE_LIMITED: &str = "provider inspection rate limited";
 pub(crate) const NOT_SPOT: &str = "refused a Verda machine that is not confirmed as spot";
 
-/// Stands for a machine whose ID is unknown or must stay out of receipts.
-pub(crate) const HIDDEN_ID: &str = "burst-slot";
-
-// Ended machines to note before a create. Their markers differ, so more prove nothing.
-const MAX_BEFORE: usize = 16;
 // A marker beyond this is not from the gateway, and must not use up its generations.
 const MAX_GENERATION: u64 = u64::MAX / 2;
 
 /// Checked right before a paid request leaves, since preparing it can take seconds.
 pub(crate) type Admit<'a> = &'a (dyn Fn() -> bool + Sync);
 
-/// The bearer of one control request, and every secret to keep out of receipts.
+/// The bearer of one control request, with the client that renews it.
 struct Access {
     bearer: String,
     client: Option<OauthCredentials>,
 }
 
 impl Access {
-    // Status and receipts repeat instance IDs, so replace one that holds a secret.
-    fn receipt_id(&self, id: &str) -> String {
+    fn appears_in(&self, text: &str) -> bool {
         let client = self.client.iter();
         let secrets = client.flat_map(|c| [&c.client_id, &c.client_secret]);
-        if secrets.chain([&self.bearer]).any(|s| id.contains(s)) {
-            HIDDEN_ID.to_owned()
-        } else {
-            id.to_owned()
-        }
+        secrets.chain([&self.bearer]).any(|s| text.contains(s))
     }
 }
 
@@ -345,31 +334,27 @@ impl Provider {
     }
 
     /// Submit a request. A 401 means that the provider did not act on it, so an OAuth2
-    /// slot renews its token and repeats the request once, if `admit` still allows it.
-    async fn execute(
-        &self,
-        slot: &Slot,
-        call: Authorized,
-        admit: Admit<'_>,
-    ) -> (reqwest::Result<Response>, Access) {
+    /// slot renews its token and repeats the request once. It never repeats a create,
+    /// because that needs a fresh list first.
+    async fn execute(&self, slot: &Slot, call: Authorized) -> (reqwest::Result<Response>, Access) {
         let Authorized { request, access } = call;
         let repeat = access.client.as_ref().and_then(|_| request.try_clone());
         let response = self.http.execute(request).await;
         if let Some(mut repeat) = repeat
             && matches!(&response, Ok(r) if r.status() == StatusCode::UNAUTHORIZED)
             && let Ok(renewed) = self.access(slot, Some(&access.bearer)).await
+            && repeat.method() != Method::POST
             && set_bearer(&mut repeat, &renewed.bearer).is_ok()
-            && admit()
         {
             return (self.http.execute(repeat).await, renewed);
         }
         (response, access)
     }
 
-    async fn read(&self, slot: &Slot, path: &str) -> Result<(Response, Access)> {
+    async fn read(&self, slot: &Slot, path: &str) -> Result<Response> {
         let call = self.authorize(slot, Method::GET, path, None).await?;
-        let (response, access) = self.execute(slot, call, &|| true).await;
-        Ok((response.map_err(|_| "provider unavailable")?, access))
+        let (response, _) = self.execute(slot, call).await;
+        response.map_err(|_| "provider unavailable")
     }
 
     /// Send a request that can start paid compute.
@@ -385,7 +370,7 @@ impl Provider {
         if !admit() {
             return Err("provider start no longer wanted");
         }
-        Ok(self.execute(slot, call, admit).await)
+        Ok(self.execute(slot, call).await)
     }
 }
 
@@ -419,11 +404,12 @@ impl VerdaRecord {
         self.id == slot.instance_id || self.description.as_ref().is_some_and(named)
     }
 
-    /// Whether this machine can come from an unconfirmed create.
-    fn answers(&self, slot: &Slot, create: &Create) -> bool {
+    /// Whether this machine may come from a create without an answer. Anybody can write
+    /// its description, so this proves only that it may cost money.
+    fn claims(&self, slot: &Slot, create: &Create) -> bool {
         let generation = |d: &String| marker_generation(slot, d);
         self.description.as_ref().and_then(generation) == Some(create.generation)
-            && !create.before.contains(&self.id)
+            || create.doubtful.as_ref() == Some(&self.id)
     }
 }
 
@@ -499,8 +485,7 @@ impl Provider {
     ) -> std::result::Result<Inspection, InspectError> {
         let mut info = Inspection {
             status: ProviderStatus::Unknown,
-            id: slot.instance_id.clone(),
-            receipt_id: slot.instance_id.clone(),
+            id: created.id().unwrap_or(&slot.instance_id).to_owned(),
             spot: false,
             fleet: Fleet::default(),
             rate: slot.dph_usd,
@@ -510,7 +495,7 @@ impl Provider {
         match slot.provider {
             Kind::Vast => {
                 let path = format!("/instances/{}/", slot.instance_id);
-                let (response, _) = self.read(slot, &path).await?;
+                let response = self.read(slot, &path).await?;
                 // Only interpret absence as deletion after a targeted DELETE.
                 let destroyed = self.destroyed.load(Ordering::Acquire);
                 let status = response.status();
@@ -538,8 +523,14 @@ impl Provider {
                 info.storage_cost = v.hourly_storage_rate();
             }
             Kind::Verda => {
-                let (response, access) = self.read(slot, "/instances").await?;
-                let records: Vec<VerdaRecord> = inspect_response(response)?
+                let response = inspect_response(self.read(slot, "/instances").await?)?;
+                // Any other answer may leave out a machine.
+                if response.status() != StatusCode::OK
+                    || response.headers().contains_key(CONTENT_RANGE)
+                {
+                    return Err("incomplete active compute list".into());
+                }
+                let records: Vec<VerdaRecord> = response
                     .json()
                     .await
                     .map_err(|_| "invalid active compute list")?;
@@ -547,40 +538,21 @@ impl Provider {
                 if !records.iter().all(|r| ids.insert(&r.id)) {
                     return Err("ambiguous active compute list".into());
                 }
-                let (ended, active): (Vec<_>, Vec<_>) = records.iter().partition(|r| r.ended());
                 let fleet = &mut info.fleet;
+                let create = created.create.as_ref();
                 let mut machine = None;
-                if let Some(id) = created.id() {
-                    machine = active.iter().find(|r| r.id == id).copied();
-                    fleet.ended = ended.iter().any(|r| r.id == id);
-                    info.id = id.to_owned();
-                } else if let Some(create) = &created.create {
-                    let answers = |r: &&VerdaRecord| r.answers(slot, create);
-                    let candidates: Vec<_> = records.iter().filter(answers).collect();
-                    fleet.unconfirmed = candidates.iter().any(|r| !r.ended());
-                    fleet.contested = create.contested || candidates.len() > 1;
-                    if let ([only], false) = (&candidates[..], fleet.contested) {
-                        fleet.ended = only.ended();
-                        // It is the machine of this create only if no other one is around.
-                        let alone = !active.iter().any(|r| r.names(slot) && r.id != only.id);
-                        let valid = instance_id_valid(Kind::Verda, &only.id);
-                        machine = (alone && valid && only.spot() && !fleet.ended).then_some(*only);
+                for r in &records {
+                    if created.id() == Some(&r.id) {
+                        fleet.ended = r.ended();
+                        machine = Some(r).filter(|r| !r.ended());
+                    } else if !r.ended() {
+                        let former = created.former.as_ref() == Some(&r.id);
+                        let claims = create.is_some_and(|c| c.id.is_none() && r.claims(slot, c));
+                        fleet.former |= former;
+                        fleet.claimed |= claims;
+                        fleet.strangers += u64::from(former || claims || r.names(slot));
                     }
                 }
-                let own = machine.map(|r| r.id.as_str());
-                let strangers = active
-                    .iter()
-                    .filter(|r| r.names(slot) && Some(r.id.as_str()) != own);
-                fleet.strangers = strangers.count() as u64;
-                let former = created.former.as_ref();
-                fleet.former = active.iter().any(|r| Some(&r.id) == former);
-                fleet.before = ended
-                    .iter()
-                    .filter(|r| r.names(slot) && access.receipt_id(&r.id) == r.id)
-                    .filter(|r| instance_id_valid(Kind::Verda, &r.id))
-                    .map(|r| r.id.clone())
-                    .take(MAX_BEFORE)
-                    .collect();
                 fleet.generation = records
                     .iter()
                     .filter_map(|r| marker_generation(slot, r.description.as_ref()?))
@@ -589,7 +561,6 @@ impl Provider {
                     .unwrap_or_default();
                 info.status = ProviderStatus::Deleted;
                 if let Some(r) = machine {
-                    info.id = r.id.clone();
                     info.spot = r.spot();
                     // Only a missing or ended record proves that the machine is gone.
                     info.status = match ProviderStatus::parse(&r.status) {
@@ -597,7 +568,6 @@ impl Provider {
                         status => status,
                     };
                 }
-                info.receipt_id = access.receipt_id(&info.id);
             }
             Kind::Owned | Kind::Mock | Kind::CloudRun => {
                 info.status = if self.destroyed.load(Ordering::Acquire) {
@@ -634,7 +604,8 @@ impl Provider {
             .flatten()
             .any(|next| now < next)
         {
-            return Ok(InspectOutcome::Deferred);
+            let limited = scope.failures > 0;
+            return Ok(InspectOutcome::Deferred { limited });
         }
         let result = self.inspect_raw(slot, created).await;
         scope.next = Some(Instant::now() + Duration::from_secs(1));
@@ -678,14 +649,14 @@ impl Provider {
         Ok(StartOutcome::Acknowledged)
     }
 
-    /// Ask Verda for one spot machine. Returns its ID, and whether that holds a credential.
-    /// None means that Verda may have created a machine without a usable answer.
+    /// Ask Verda for one spot machine. Returns the exact ID from the answer. None means
+    /// that Verda may have created a machine without a usable answer.
     pub async fn create(
         &self,
         slot: &Slot,
         generation: u64,
         admit: Admit<'_>,
-    ) -> Result<Option<(String, bool)>> {
+    ) -> Result<Option<String>> {
         let d = deployment(slot)?;
         let (image, volume) = d.disk()?;
         let mut body = json!({
@@ -700,17 +671,15 @@ impl Provider {
         }
         let sent = self.submit_start(slot, Method::POST, "/instances", body, admit);
         let (response, access) = sent.await?;
-        let StartOutcome::Acknowledged = start_outcome(&response)? else {
-            return Ok(None);
-        };
+        start_outcome(&response)?;
+        // Verda documents 202 for a create, with the ID of the machine.
+        let answers = [StatusCode::OK, StatusCode::CREATED, StatusCode::ACCEPTED];
         let body = match response {
-            Ok(response) => response.text().await.unwrap_or_default(),
-            Err(_) => return Ok(None),
+            Ok(r) if answers.contains(&r.status()) => r.text().await.unwrap_or_default(),
+            _ => return Ok(None),
         };
-        Ok(created_id(&body).map(|id| {
-            let hidden = access.receipt_id(&id) != id;
-            (id, hidden)
-        }))
+        // The journal must hold the ID, but never a credential.
+        Ok(created_id(&body).filter(|id| !access.appears_in(id)))
     }
 
     pub async fn prepare_destroy(&self, slot: &Slot, id: &str) -> Result<Option<Authorized>> {
@@ -747,7 +716,7 @@ impl Provider {
     pub async fn submit_stop(&self, slot: &Slot, request: Option<Authorized>) -> bool {
         // A deletion stays authorized, however long its token renewal takes.
         if let Some(request) = request {
-            let response = self.execute(slot, request, &|| true).await.0;
+            let response = self.execute(slot, request).await.0;
             response
                 .is_ok_and(|r| r.status().is_success() && r.status() != StatusCode::MULTI_STATUS)
         } else {

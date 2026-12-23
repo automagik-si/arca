@@ -1724,11 +1724,12 @@ async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility
                         };
                         if count == 1 {
                             match response {
-                                Some(status) => return status,
+                                Some(status) => return (status, ""),
                                 None => return std::future::pending().await,
                             }
                         }
-                        StatusCode::CREATED
+                        let id = "00000000-0000-4000-8000-000000000002";
+                        (StatusCode::CREATED, id)
                     }
                 }),
             ),
@@ -1762,12 +1763,19 @@ async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility
                 format!("fabric-{}-{}", f.slot(0).instance_id, n + 1)
             );
         }
-        assert_eq!(
-            f.lock().rentals[0].receipt_id,
-            "00000000-0000-4000-8000-000000000002"
-        );
         assert_eq!(f.status()["generation"], 1);
-        assert_eq!(f.admit(false).burst, Some(0));
+        if reject_first {
+            assert_eq!(
+                f.lock().rentals[0].receipt_id,
+                "00000000-0000-4000-8000-000000000002"
+            );
+            assert_eq!(f.admit(false).burst, Some(0));
+        } else {
+            // The machine is visible, but no answer names it.
+            assert_eq!(f.created(0).id(), None);
+            assert_eq!(f.admit(false).burst, None);
+            assert_eq!(f.status()["tier1"]["billable"], true);
+        }
     }
 }
 
@@ -2322,7 +2330,7 @@ async fn verda_offline_compute_stays_billable_until_budget_or_six_hour_deletion(
         let at = chrono::Utc::now().to_rfc3339();
         let receipt = json!({"event":"machine_confirmed","provider":"verda","slot_id":id,
             "timestamp_utc":at,"lease_started_utc":at,"machine":{"generation":1,"id":id,
-            "started_utc":at,"demanded_utc":"2026-01-01T00:00:00Z","before":[]}});
+            "started_utc":at,"demanded_utc":"2026-01-01T00:00:00Z"}});
         let path = dir.0.join("journal");
         fs::write(&path, format!("{receipt}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();

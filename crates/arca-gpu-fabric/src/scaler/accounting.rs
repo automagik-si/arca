@@ -63,13 +63,17 @@ impl State {
         if let Some(name) = window {
             receipt["window"] = json!(name);
         }
+        let place = self.publish(receipt);
         let r = &mut self.rentals[idx];
         r.recorded_unconfirmed = r.meter.unconfirmed_start;
-        self.publish(receipt)
+        if let Some(create) = r.meter.created.create.as_mut().filter(|c| c.id.is_some()) {
+            create.saved = create.saved.or(place);
+        }
+        place
     }
 
     pub(super) fn publish(&mut self, receipt: Value) -> Option<u64> {
-        let place = self.journal.enqueue(receipt.clone());
+        let place = self.journal.enqueue(&receipt);
         self.recent.push(receipt);
         place
     }

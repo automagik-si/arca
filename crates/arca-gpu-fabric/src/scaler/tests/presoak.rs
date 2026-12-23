@@ -884,19 +884,20 @@ async fn waking_the_fallback_never_strands_a_pending_primary_create() {
         let marker = format!("fabric-{}-1", f.slot(0).instance_id);
         assert_eq!(*markers.lock().unwrap(), [marker]);
         assert_eq!(f.status()["generation"], 2);
-        for (idx, model) in ["large", "spare"].into_iter().enumerate() {
-            assert!(f.lock().rentals[idx].phase == Phase::Ready, "{model}");
-            assert_eq!(f.route(Some(model), false).unwrap().burst, Some(idx));
-        }
+        // The fallback serves. The primary waits for an operator, and stays charged.
+        assert!(f.lock().rentals[1].phase == Phase::Ready);
+        assert_eq!(f.route(Some("spare"), false).unwrap().burst, Some(1));
+        assert!(f.lock().rentals[0].phase == Phase::Unready);
+        assert_eq!(f.lock().rentals[0].alert, Some(verda::UNRESOLVED));
         // Only the fallback reaches its own, shorter lease limit.
         elapsed(60).await;
         f.enforce_limits(false);
-        assert!(f.lock().rentals[0].phase == Phase::Ready);
         assert!(f.lock().rentals[1].phase == Phase::Stopping(Stop::LeaseExpired));
-        // Both rentals then exhaust the budget that they share.
+        // Both rentals exhaust the budget that they share. The gateway has no ID to delete.
         elapsed(120).await;
         f.enforce_limits(false);
-        assert!(f.lock().rentals[0].phase == Phase::Stopping(Stop::BudgetExhausted));
+        assert!(f.lock().budget.blocked());
+        assert!(f.lock().rentals[0].phase == Phase::Unready);
     }
 }
 

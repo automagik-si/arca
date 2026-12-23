@@ -1,7 +1,9 @@
 //! Integer USD micros. Keep sub-micro remainders across ticks and restarts.
-use crate::{Result, config::Policy, provider::HIDDEN_ID};
+use crate::{
+    Result,
+    config::{Kind, Policy, instance_id_valid},
+};
 use chrono::{DateTime, Datelike, Utc};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) type Time = DateTime<Utc>;
@@ -27,48 +29,61 @@ pub(crate) struct Create {
     pub started: Time,
     /// The demand behind it.
     pub demanded: Time,
-    /// Machines of this slot that Verda already listed before it.
-    pub before: Vec<String>,
-    /// The machine that it made. The gateway deletes no other. None while unconfirmed.
+    /// The machine that Verda named in its answer to this create. None without an answer.
     pub id: Option<String>,
-    /// The ID holds a credential, so no receipt may repeat it.
-    pub hidden: bool,
-    /// Several machines claimed this create, so its description proves nothing any more.
-    pub contested: bool,
+    /// Where the journal queue holds the first receipt with that ID.
+    pub saved: Option<u64>,
+    /// A machine that an earlier version recorded without proof that the slot created it.
+    /// It counts as spend. The gateway neither uses nor deletes it.
+    pub doubtful: Option<String>,
     /// Since when Verda no longer lists the machine, without any proof that it ended.
     pub unseen: Option<Time>,
 }
 
+// Receipts of earlier versions can hold a placeholder instead of an ID.
+fn machine_id(v: &Value) -> Option<String> {
+    let id = v.as_str()?;
+    instance_id_valid(Kind::Verda, id).then(|| id.to_owned())
+}
+
 impl Create {
-    fn restore(v: &Value, now: Time) -> Result<Option<Self>> {
+    fn restore(v: &Value, receipt: &Value, now: Time) -> Result<Option<Self>> {
         if v.is_null() {
             return Ok(None);
         }
-        let invalid = "invalid Verda create in journal";
         // Deleting a machine that kept its disk would lose that disk.
         if v["disk_mode"] == "keep" {
-            return Err(invalid);
+            return Err("a Verda machine in the journal kept its disk");
         }
-        let started = timestamp(v, "started_utc", now)?.ok_or(invalid)?;
-        let generation = v["generation"].as_u64().filter(|g| *g > 0);
+        let invalid = "invalid Verda create in journal";
+        let mut started = timestamp(v, "started_utc", now)?;
+        let mut generation = v["generation"].as_u64();
+        let (mut id, mut doubtful) = (machine_id(&v["id"]), machine_id(&v["doubtful"]));
+        // Earlier versions wrote these fields. They could take a machine over by its
+        // description, and they recorded less about it.
+        if ["disk_mode", "before"].iter().any(|f| v.get(f).is_some()) {
+            doubtful = id.take();
+            started = started
+                .or(timestamp(receipt, "lease_started_utc", now)?)
+                .or(timestamp(receipt, "timestamp_utc", now)?);
+            generation = generation.or(receipt["generation"].as_u64());
+            generation = Some(generation.unwrap_or_default().max(1));
+        }
+        let started = started.ok_or(invalid)?;
         Ok(Some(Self {
-            generation: generation.ok_or(invalid)?,
+            generation: generation.filter(|g| *g > 0).ok_or(invalid)?,
             started,
             demanded: timestamp(v, "demanded_utc", now)?.unwrap_or(started),
-            before: Vec::deserialize(&v["before"]).map_err(|_| invalid)?,
-            id: Option::deserialize(&v["id"]).map_err(|_| invalid)?,
-            hidden: false,
-            contested: v["contested"] == true,
+            saved: id.is_some().then_some(0),
+            id,
+            doubtful,
             unseen: timestamp(v, "unseen_since_utc", now)?,
         }))
     }
 
     fn describe(&self) -> Value {
-        let id = self.id.as_deref();
         json!({"generation":self.generation,"started_utc":self.started.to_rfc3339(),
-            "demanded_utc":self.demanded.to_rfc3339(),"before":self.before,
-            "id":id.map(|id| if self.hidden { HIDDEN_ID } else { id }),
-            "contested":self.contested,
+            "demanded_utc":self.demanded.to_rfc3339(),"id":self.id,"doubtful":self.doubtful,
             "unseen_since_utc":self.unseen.map(|t| t.to_rfc3339())})
     }
 }
@@ -86,17 +101,12 @@ impl Created {
     pub fn id(&self) -> Option<&str> {
         self.create.as_ref()?.id.as_deref()
     }
-    /// A create without an answer that never showed its machine. It blocks every other.
-    pub fn unresolved(&self) -> bool {
-        let lost = |c: &Create| c.id.is_none() && c.unseen.is_some();
-        self.create.as_ref().is_some_and(lost)
-    }
     fn restore(v: &Value, now: Time) -> Result<Self> {
-        let pending = Create::restore(&v["pending_create"], now)?;
-        let machine = Create::restore(&v["machine"], now)?;
+        let pending = Create::restore(&v["pending_create"], v, now)?;
+        let machine = Create::restore(&v["machine"], v, now)?;
         Ok(Self {
             create: machine.or(pending),
-            former: v["former_machine"].as_str().map(str::to_owned),
+            former: machine_id(&v["former_machine"]),
         })
     }
     pub fn describe(&self, receipt: &mut Value) {

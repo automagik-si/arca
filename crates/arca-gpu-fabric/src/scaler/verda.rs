@@ -1,8 +1,9 @@
 //! The life of a Verda spot machine: one create per demand, deleted by its exact ID.
 //!
 //! The slot creates a machine only while Verda lists none that carries its name. It uses
-//! and deletes only the machine that its journal records. Any other machine with its name
-//! blocks the slot and counts as spend, and the gateway leaves it alone.
+//! and deletes only the machine that Verda named in its answer to that create, once the
+//! journal holds this ID on disk. Any other machine with its name blocks the slot and
+//! counts as spend, and the gateway leaves it alone.
 use super::*;
 use crate::budget::Create;
 
@@ -10,7 +11,9 @@ pub(crate) const UNRECORDED: &str =
     "unexpected unrecorded Verda machine; refusing adoption and create";
 pub(crate) const AMBIGUOUS: &str = "ambiguous Verda compute identity";
 pub(crate) const UNRESOLVED: &str =
-    "Verda never answered a create; refusing another until its outcome is known";
+    "a Verda create has no usable answer; refusing another until an operator resolves it";
+pub(crate) const UNSAVED: &str =
+    "cannot record the ID of the Verda machine; refusing to use or delete it";
 
 /// Consecutive readings without a machine, and when they began.
 pub(super) type Absence = Option<(Instant, u32)>;
@@ -29,7 +32,7 @@ impl Rental {
         let create = self.meter.created.create.as_ref();
         let own = u64::from(create.is_some_and(|c| c.unseen.is_none()));
         self.strangers = machines.saturating_sub(own);
-        if let Some(create) = create.filter(|c| c.unseen.is_none())
+        if let Some(create) = create.filter(|c| c.id.is_some() && c.unseen.is_none())
             && let Ok(age) = (now - create.demanded).to_std()
             && let Some(demanded) = Instant::now().checked_sub(age).filter(|_| age < boot_grace)
         {
@@ -38,11 +41,6 @@ impl Rental {
             self.demand = Some(demanded);
             self.boot = demanded;
         }
-    }
-
-    /// Whether demand must not create a machine, whatever the next reading shows.
-    pub(super) fn barred(&self) -> bool {
-        self.strangers > 0 || self.meter.created.unresolved()
     }
 
     /// Whether Verda must be read at every step until the outcome is known.
@@ -65,9 +63,35 @@ impl Rental {
             self.wake_from_sleep = false;
         }
     }
+
+    // Drop the demand of a slot that must not use or create a machine.
+    fn suspend(&mut self) {
+        if !matches!(self.phase, Phase::Draining(_) | Phase::Terminating(..)) {
+            self.phase = Phase::Unready;
+        }
+        self.started = false;
+        self.wake_from_sleep = false;
+        self.demand = None;
+    }
 }
 
 impl State {
+    /// The exact ID of the machine on record, once it is on disk. The slot uses and deletes
+    /// no other machine.
+    pub(super) fn saved_id(&self, idx: usize) -> Option<&str> {
+        let create = self.rentals[idx].meter.created.create.as_ref()?;
+        create
+            .id
+            .as_deref()
+            .filter(|_| self.journal.reached(create.saved))
+    }
+
+    /// Whether demand must not create a machine, whatever the next reading shows.
+    pub(super) fn barred(&self, idx: usize) -> bool {
+        let r = &self.rentals[idx];
+        r.strangers > 0 || (r.meter.created.create.is_some() && self.saved_id(idx).is_none())
+    }
+
     /// Match a reading to the machine on record. Returns whether the slot may act on it:
     /// use or stop its machine, close a finished stop, or create for the current demand.
     pub(super) fn settle(&mut self, idx: usize, info: &Inspection, window: Duration) -> bool {
@@ -75,27 +99,22 @@ impl State {
         let now = self.budget.now;
         let fleet = &info.fleet;
         let found = info.status != ProviderStatus::Deleted;
+        let saved = self.saved_id(idx).is_some();
         let r = &mut self.rentals[idx];
         r.unread = false;
         r.meter.creates = r.meter.creates.max(fleet.generation);
 
         // The machine of this slot.
-        let (mut note, mut confirmed, mut returned) = (None, false, false);
-        if found {
+        let (mut note, mut returned) = (None, false);
+        if found || fleet.claimed {
             r.absent = None;
         }
         if let Some(create) = &mut r.meter.created.create {
-            if found {
-                create.hidden |= info.receipt_id != info.id;
-                if create.id.is_none() {
-                    create.id = Some(info.id.clone());
-                    confirmed = true;
-                    note = Some("machine_confirmed");
-                }
-                // It ran all along, so charge the time without it too.
+            if found || fleet.claimed {
+                // It may have run all along, so charge the time without it too.
                 if let Some(since) = create.unseen.take() {
                     returned = true;
-                    note = Some("machine_confirmed");
+                    note = Some("machine_returned");
                     if r.meter.lease.is_none() {
                         r.meter.lease = Some(create.started);
                         r.meter.through = Some(since);
@@ -104,27 +123,19 @@ impl State {
             } else if fleet.ended || (r.stop_acked && create.id.is_some()) {
                 r.absent = None;
                 let gone = r.meter.created.create.take();
-                // A deletion can take a while. Delete the machine again if it returns.
-                if let Some(gone) = gone.filter(|c| !fleet.ended && !c.hidden) {
+                // A deletion can take a while. Delete the machine again if it returns. An
+                // earlier machine that still runs keeps its place on record.
+                if let Some(gone) = gone.filter(|_| !fleet.ended && !fleet.former) {
                     r.meter.created.former = gone.id;
                     r.former_acked = false;
                     r.former_sent = None;
                 }
                 note = Some("create_settled");
-            } else if fleet.unconfirmed {
-                r.absent = None;
             } else if create.unseen.is_none() && absent(&mut r.absent, window) {
                 r.absent = None;
                 create.unseen = Some(now);
                 note = Some("machine_missing");
             }
-        }
-        if let Some(create) = &mut r.meter.created.create
-            && fleet.contested
-            && !create.contested
-        {
-            create.contested = true;
-            note = Some("create_contested");
         }
 
         // Any other machine that carries its name.
@@ -132,18 +143,16 @@ impl State {
         if former_gone {
             r.former_acked = false;
         }
-        let fewer = fleet.strangers < r.strangers && !confirmed && !former_gone;
+        let fewer = fleet.strangers < r.strangers && !former_gone;
         if !fewer || absent(&mut r.fewer, window) {
             r.strangers = fleet.strangers;
             r.fewer = None;
         }
 
         // Charge every machine that may be running.
-        let own = match &r.meter.created.create {
-            Some(c) if c.id.is_none() && fleet.unconfirmed => 0,
-            Some(c) => u64::from(c.unseen.is_none()),
-            None => 0,
-        };
+        let create = r.meter.created.create.as_ref();
+        let unanswered = create.is_some_and(|c| c.id.is_none());
+        let own = u64::from(create.is_some_and(|c| c.unseen.is_none()) && !fleet.claimed);
         let machines = own + r.strangers;
         self.account();
         self.expose(idx, machines);
@@ -153,14 +162,16 @@ impl State {
 
         let r = &mut self.rentals[idx];
         let known = fleet.former || r.meter.created.create.is_some();
-        let alert = if r.strangers > 0 && known {
+        let alert = if unanswered {
+            Some(UNRESOLVED)
+        } else if r.meter.created.create.is_some() && !saved {
+            Some(UNSAVED)
+        } else if r.strangers > 0 && known {
             Some(AMBIGUOUS)
         } else if r.strangers > 0 {
             Some(UNRECORDED)
-        } else if found && !info.spot {
-            Some(NOT_SPOT)
         } else {
-            r.meter.created.unresolved().then_some(UNRESOLVED)
+            (found && !info.spot).then_some(NOT_SPOT)
         };
         r.billable = machines > 0;
         let clean = found && alert.is_none();
@@ -171,15 +182,10 @@ impl State {
         let act = if matches!(r.phase, Phase::Stopping(_)) {
             // Wait while the machine is only missing.
             found || own == 0
-        } else if r.strangers > 0 || (found && !clean) {
-            if !matches!(r.phase, Phase::Draining(_) | Phase::Terminating(..)) {
-                r.phase = Phase::Unready;
-            }
-            r.started = false;
-            r.wake_from_sleep = false;
-            r.demand = None;
+        } else if r.strangers > 0 || (own > 0 && alert.is_some()) {
+            r.suspend();
             false
-        } else if found && (confirmed || returned) && r.demand_expired(boot_grace) {
+        } else if found && returned && r.demand_expired(boot_grace) {
             // Nobody waits for this machine any more, so never use it.
             r.phase = Phase::Stopping(Stop::Idle);
             false
@@ -237,8 +243,8 @@ impl State {
     pub(super) fn unreadable(&mut self, idx: usize, message: &'static str) {
         let boot_grace = self.boot_grace;
         let r = &mut self.rentals[idx];
-        r.alert = Some(message);
         if r.kind != Kind::Verda {
+            r.alert = Some(message);
             return;
         }
         // Only consecutive readings prove an absence.
@@ -250,19 +256,20 @@ impl State {
         r.expire_wake(boot_grace);
         r.billable = tracked || r.phase != Phase::Stopped;
         r.watchdog_due = tracked;
+        self.alarm(idx, Some(message));
     }
 }
 
 impl Fabric {
     /// Create one machine for the current demand. The caller has just read a list without
     /// any machine of this slot.
-    pub(super) async fn create(&self, idx: usize, info: &Inspection) {
+    pub(super) async fn create(&self, idx: usize) {
         let slot = self.slot(idx);
         let (generation, synced, demand) = {
             let mut s = self.lock();
-            let started = s.budget.now;
+            let (started, barred) = (s.budget.now, s.barred(idx));
             let r = &mut s.rentals[idx];
-            let (Some(demand), false) = (r.demand, r.barred()) else {
+            let (Some(demand), false) = (r.demand, barred) else {
                 return;
             };
             let Some(generation) = r.meter.creates.checked_add(1) else {
@@ -274,14 +281,13 @@ impl Fabric {
                 generation,
                 started,
                 demanded: started - age,
-                before: info.fleet.before.clone(),
                 id: None,
-                hidden: false,
-                contested: false,
+                saved: None,
+                doubtful: None,
                 unseen: None,
             });
             // An earlier machine may only be missing. Remember it, to delete it if it returns.
-            if let Some(earlier) = earlier.filter(|c| !c.hidden) {
+            if let Some(earlier) = earlier {
                 r.meter.created.former = earlier.id;
                 r.former_acked = false;
                 r.former_sent = None;
@@ -306,37 +312,49 @@ impl Fabric {
         } else {
             Err("cannot record the create")
         };
-        let mut s = self.lock();
-        let r = &mut s.rentals[idx];
-        let Ok(reply) = outcome else {
-            // Verda created nothing, so the same demand may try again later.
-            r.meter.created.create = None;
-            r.billable = r.meter.lease.is_some();
-            r.wake_refused();
-            s.event(idx, "create_refused", None);
-            return;
+        let synced = {
+            let mut s = self.lock();
+            let r = &mut s.rentals[idx];
+            let Ok(answer) = outcome else {
+                // Verda created nothing, so the same demand may try again later.
+                r.meter.created.create = None;
+                r.billable = r.meter.lease.is_some();
+                r.wake_refused();
+                s.event(idx, "create_refused", None);
+                return;
+            };
+            s.account();
+            let Some(id) = answer else {
+                // It may run, so it counts. No description can prove which machine it is.
+                s.rentals[idx].suspend();
+                s.expose(idx, 1);
+                s.alarm(idx, Some(UNRESOLVED));
+                return;
+            };
+            let r = &mut s.rentals[idx];
+            r.started = true;
+            if let Some(create) = &mut r.meter.created.create {
+                create.id = Some(id);
+            }
+            s.expose(idx, 1);
+            let place = s.event(idx, "machine_confirmed", None);
+            s.journal.synced(place)
         };
-        r.started = true;
-        if let Some(create) = &mut r.meter.created.create
-            && let Some((id, hidden)) = reply
-            && !create.before.contains(&id)
-        {
-            create.id = Some(id);
-            create.hidden = hidden;
+        // Until the exact ID is on disk, the slot neither uses nor deletes the machine.
+        if !synced.await {
+            self.lock().alarm(idx, Some(UNSAVED));
         }
-        s.account();
-        s.expose(idx, 1);
     }
 
     /// Delete the machine on record while Verda cannot be read.
     pub(super) async fn delete_unread(&self, idx: usize) {
         let id = {
             let mut s = self.lock();
+            let id = s.saved_id(idx).map(str::to_owned);
             let r = &mut s.rentals[idx];
-            let (Phase::Stopping(reason), Some(id)) = (r.phase, r.meter.created.id()) else {
+            let (Phase::Stopping(reason), Some(id)) = (r.phase, id) else {
                 return;
             };
-            let id = id.to_owned();
             let recent = |at: Instant| at.elapsed() < STOP_RESEND;
             let sent = r.stop_acked || r.stop_sent.is_some_and(recent);
             if sent || (!reason.destroy() && r.active_streams > 0) {

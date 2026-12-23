@@ -9,7 +9,9 @@ use crate::{
     budget::{Budget, Charge, Created, Meter, Time},
     config::{Kind, Slot, micros as usd_to_micros},
     journal::{Journal, Recent},
-    provider::{InspectOutcome, Inspection, NOT_SPOT, Provider, ProviderStatus, StartOutcome},
+    provider::{
+        InspectOutcome, Inspection, NOT_SPOT, Provider, ProviderStatus, RATE_LIMITED, StartOutcome,
+    },
 };
 use arca_provider::compute_profile::{BackendTier, ComputeProfile, evaluate_placement};
 use reqwest::{Client, StatusCode};
@@ -268,14 +270,11 @@ impl Rental {
     fn hourly(&self) -> f64 {
         self.rate * self.meter.machines.max(1) as f64
     }
-    fn record_identity(&mut self, info: &Inspection) {
-        if self.receipt_id != "burst-slot" {
-            self.receipt_id.clone_from(&info.receipt_id);
-        }
-    }
     fn became_ready(&mut self) {
         self.phase = Phase::Ready;
         self.demand = None;
+        // This machine serves the demand that waited for a stop, too.
+        self.wake_pending = None;
         self.wake_retry = None;
         self.wake_failures = 0;
     }
@@ -417,10 +416,10 @@ impl State {
         if self.block_wake(idx) {
             return;
         }
-        let r = &mut self.rentals[idx];
-        if r.barred() {
+        if self.barred(idx) {
             return;
         }
+        let r = &mut self.rentals[idx];
         let expired = |at: Instant| at.elapsed() >= boot_grace;
         let new_boot = r.wake_pending.is_none_or(expired)
             && match r.phase {
@@ -1087,7 +1086,7 @@ impl Fabric {
             let created = self.created(idx);
             let info = match provider.inspect(slot, &created).await {
                 Ok(InspectOutcome::Observed(info)) => info,
-                Ok(InspectOutcome::Deferred) => continue,
+                Ok(InspectOutcome::Deferred { .. }) => continue,
                 Err(err) => {
                     self.lock().unreadable(idx, err.message);
                     continue;
@@ -1101,7 +1100,7 @@ impl Fabric {
                 continue;
             }
             let unsettled = s.rentals[idx].start_unsettled(info.status, self.reconcile_window());
-            if !unsettled {
+            if !unsettled && slot.provider != Kind::Verda {
                 s.observe(idx, info.status);
             }
             s.record_confirmation(idx);
@@ -1109,7 +1108,7 @@ impl Fabric {
             let r = &mut s.rentals[idx];
             r.billable = unsettled || !off;
             r.rate = info.rate;
-            r.receipt_id.clone_from(&info.receipt_id);
+            r.receipt_id.clone_from(&info.id);
             if off {
                 r.phase = Phase::Stopped;
             } else if info.status == ProviderStatus::Scheduling {
@@ -1291,10 +1290,15 @@ impl Fabric {
         let provider = &self.providers[idx];
         let created = self.created(idx);
         let info = match provider.inspect(slot, &created).await {
-            Ok(InspectOutcome::Deferred) => {
+            Ok(InspectOutcome::Deferred { limited }) => {
                 // A long back-off must not extend a wake past its boot time.
                 let unread = {
-                    let r = &mut self.lock().rentals[idx];
+                    let mut s = self.lock();
+                    // The refusal of a read by another slot holds for this one.
+                    if limited && slot.provider == Kind::Verda && !s.rentals[idx].unread {
+                        s.unreadable(idx, RATE_LIMITED);
+                    }
+                    let r = &mut s.rentals[idx];
                     r.expire_wake(boot_grace);
                     r.unread
                 };
@@ -1355,11 +1359,13 @@ impl Fabric {
             // A stopped/absent read can lag an acknowledged or ambiguous start.
             let unsettled = s.rentals[idx].start_unsettled(info.status, self.reconcile_window());
             let pending = unsettled || (phase == Phase::Waking && s.rentals[idx].started);
-            if !pending
-                || !matches!(
-                    info.status,
-                    ProviderStatus::Stopped | ProviderStatus::Exited | ProviderStatus::Deleted
-                )
+            // The lease of a Verda slot covers every machine that it counts. See `settle`.
+            if slot.provider != Kind::Verda
+                && (!pending
+                    || !matches!(
+                        info.status,
+                        ProviderStatus::Stopped | ProviderStatus::Exited | ProviderStatus::Deleted
+                    ))
             {
                 s.observe(idx, info.status);
             }
@@ -1376,7 +1382,7 @@ impl Fabric {
                 return Ok(true);
             }
             if !info.off(slot.provider) {
-                r.record_identity(&info);
+                r.receipt_id.clone_from(&info.id);
                 r.rate = info.rate;
                 if !r.billable && phase == Phase::Stopped {
                     r.boot = Instant::now();
@@ -1483,7 +1489,7 @@ impl Fabric {
             let ok = if from_sleep {
                 self.sleep_action(slot, false).await == Some(true)
             } else if slot.provider == Kind::Verda && info.status == ProviderStatus::Deleted {
-                return self.create(idx, info).await;
+                return self.create(idx).await;
             } else if slot.provider == Kind::Verda {
                 true
             } else if matches!(
@@ -1685,7 +1691,17 @@ impl Fabric {
                 r.started = true;
                 r.scheduling_since = None;
                 r.boot = Instant::now();
+                // Demand from during the stop now waits for this machine.
+                let pending = r.wake_pending.take();
+                r.demand = r.demand.or(pending);
             }
+            return Ok(());
+        }
+        // Without its exact ID on disk, no Verda machine may be deleted.
+        if !off
+            && slot.provider == Kind::Verda
+            && self.lock().saved_id(idx) != Some(info.id.as_str())
+        {
             return Ok(());
         }
         let request = if off {
@@ -1744,7 +1760,7 @@ impl Fabric {
         let r = &mut s.rentals[idx];
         let saved = r.rate;
         r.billable = false;
-        r.record_identity(info);
+        r.receipt_id.clone_from(&info.id);
         r.phase = Phase::Stopped;
         r.stop_sent = None;
         r.stop_acked = false;
