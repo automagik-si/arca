@@ -4,6 +4,8 @@
 # names the boot that wrote it. /etc/kind says how the guest behaves:
 #   plain     takes the address that Arca gives at boot, answers ARP and port 22
 #   fixed     keeps the first address it ever had
+#   slow      the same, but like a whole system: the kernel has Arca's address until init gets to the network
+#   late      on another address, gets to the network only just after a trial of 3 minutes, and says so on its console
 #   silent    never answers on the network
 #   deaf      answers ARP and port 22 on its first address, only ARP on another
 #   dies      powers off some seconds after it answered on another address
@@ -15,13 +17,17 @@ kind=$(busybox cat /etc/kind)
 here=$(busybox sed 's/.* ip=\([0-9.]*\):.*/\1/' /proc/cmdline)
 [ -s /first ] || { echo "$here" > /first; busybox sync; }
 first=$(busybox cat /first); address=$here
-[ "$kind" = fixed ] && address=$first
+case $kind in fixed|slow) address=$first ;; esac
 [ "$here" = "$first" ] && home=1 || home=0
+[ "$kind:$home" = slow:0 ] && busybox sleep 8
 
 busybox ifconfig eth0 "$address" netmask 255.255.255.255 up
 busybox route add -host 169.254.1.1 dev eth0; busybox route add default gw 169.254.1.1
 case $kind:$home in
   silent:*) busybox ifconfig eth0 down ;;
+  late:0)
+    busybox ifconfig eth0 down
+    (busybox sleep 195; busybox ifconfig eth0 up; echo "NETWORK UP $address" > /dev/ttyS0) & ;;
   deaf:0) ;;
   *) (while :; do busybox nc -l -p 22 < /dev/null > /dev/null 2>&1; done) & ;;
 esac

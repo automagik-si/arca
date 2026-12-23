@@ -38,7 +38,7 @@ guest() { # KIND SIZE
   mke2fs -q -t ext4 -E root_owner=0:0 -d "$root" "$p/guests/$1.ext4" "$2"
   rm -rf "$root"
 }
-for kind in plain fixed silent deaf dies stubborn; do guest $kind 64M; done
+for kind in plain fixed slow late silent deaf dies stubborn; do guest $kind 64M; done
 guest holes 512M
 size=$(du -sm "$p" | cut -f1)
 rm -f "$work/payload.img"

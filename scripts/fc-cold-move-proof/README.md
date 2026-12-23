@@ -37,8 +37,10 @@ question. A watcher that is dead fails the case.
 | Cases | What they do |
 | --- | --- |
 | `there-and-back`, `stopped`, `killed-guest`, `silent`, `holes`, `finished` | moves that end on the other node, or come home |
-| `fixed-address` | a failed check on B: the guest keeps its old address, so A takes it back. If a question of B about it, or a pause between two, took more than 5 s, measured outside the daemon, it must be held |
-| `late-look/` | the same guest, but one question of B about it takes 8 s, so nobody can say that it was silent: held |
+| `fixed-address` | a failed check on B: the guest keeps its old address, so A takes it back. If the guest did answer on the new address, or if a question of B about it, or a pause between two, took more than 5 s, it must be held. The proof notes this outside the daemon |
+| `fixed-address/slow-boot` | the same, but like a whole system: until init sets the old address, the kernel has the one from Arca (`ip=`) and answers on it, so the machine is held |
+| `network-after-trial` | the guest gets to the network 195 s after its start on B, just after the trial. If A takes it back, it must never have come up on B |
+| `late-look/` | one question of B about a silent guest takes 8 s, so nobody can say that it was silent: held |
 | `held/` | the guest may have worked on B, so both copies stay until the owner chooses |
 | `one-of-two`, `one-into-a-new-tenant` | one machine leaves a shared tenant, into the same one on B or one of its own, while the other one goes on |
 | `limits/` | the tenant's limit does not fit on B: a no-go, or a lower limit |

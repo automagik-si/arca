@@ -20,7 +20,10 @@ class Move(typing.NamedTuple):
     into: str | None = None  # The label of a new tenant for this one machine.
     lower: bool = False
     same_disk: bool = False  # Compare the two whole disks before the target boots its copy.
-    unseen: End | None = None  # The right end if the target did not look at the guest for longer than UNSEEN.
+    doubt: End | None = None  # The right end if the guest answered at first, or if nobody looked for longer than UNSEEN.
+    # The kernel answers on the new address until init sets another one. Let the target ask only after that.
+    init_first: bool = False
+    never: str | None = None  # What the guest must never have said on the target if it is given back.
     late: tuple | None = None  # A question on the target, by command and point, that takes LATE seconds during the trial.
 
 
@@ -65,9 +68,11 @@ QUIET = [
     Case("there-and-back", "plain", (Move("a", "b", THERE), Move("b", "a", HOME))),
     Case("stopped", "plain", (Move("a", "b", End("moved", "b", stop="was_stopped")),), running=False),
     Case("killed-guest", "stubborn", (Move("a", "b", End("moved", "b", stop="power_cut")),)),
-    Case("fixed-address", "fixed", (Move("a", "b", BACK, unseen=HELD),)),
-    Case("late-look/state", "fixed", (Move("a", "b", HELD, late=("cold-status", "before")),)),
-    Case("late-look/answer", "fixed", (Move("a", "b", HELD, late=("guest-answers", "after")),)),
+    Case("fixed-address", "fixed", (Move("a", "b", BACK, doubt=HELD, init_first=True),)),
+    Case("fixed-address/slow-boot", "slow", (Move("a", "b", HELD),)),
+    Case("network-after-trial", "late", (Move("a", "b", BACK, doubt=HELD, init_first=True, never="NETWORK UP"),)),
+    Case("late-look/state", "fixed", (Move("a", "b", HELD, init_first=True, late=("cold-status", "before")),)),
+    Case("late-look/answer", "fixed", (Move("a", "b", HELD, init_first=True, late=("guest-answers", "after")),)),
     Case("silent", "silent", (Move("a", "b", THERE),)),
     Case("holes", "holes", (Move("a", "b", THERE, same_disk=True),)),
     Case("held/keep-source", "deaf", (Move("a", "b", HELD), Keep("source", BACK))),

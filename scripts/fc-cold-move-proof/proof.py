@@ -6,7 +6,7 @@ usage: proof.py WORK [--only REGEX] [--pairs N] [--list] [--keep]
 Exit code: 0 all passed, 1 something failed, 2 nothing failed but something is
 not implemented yet. README.md says what has to be in WORK.
 """
-import argparse, collections, concurrent.futures, itertools, json, os, pathlib, re, shutil, signal, sys, tempfile, threading, time, traceback
+import argparse, collections, concurrent.futures, itertools, json, os, pathlib, re, shlex, shutil, signal, sys, tempfile, threading, time, traceback
 
 import cases, checks, owner, selftest
 from checks import Broken
@@ -16,6 +16,10 @@ HOLD = "/run/proof/hold"
 MIDDLE = {"cold-send-running": 2 << 20, "cold-send-last": 256 << 10}  # Bytes of the stream before a hold in its middle.
 MOVE_LIMIT = 600
 SETTLE = 12  # Seconds in which a node that came back starts what it wants to start.
+
+
+def console(guest):
+    return f"{ENGINE}/store/.workspace-data/{guest.id}.console"
 
 
 class NotYet(Exception):
@@ -196,12 +200,31 @@ class Lab:
     def release(self, guest, point):
         self.pair.nodes[point.node].sh(f"rm -f {HOLD}/{guest.id}.{point.command}.{point.when}")
 
-    def unseen(self, guest, name):
-        """The longest pause between two questions of the target about the guest, or the longest question, since its trial began."""
-        looks = [line.split() for line in self.pair.nodes[name].sh(f"cat /run/proof/looks/{guest.id}").splitlines()]
-        trial = looks[max(at for at, (what, _) in enumerate(looks) if what == "cold-begin"):]
-        times = [float(at) for _, at in trial]
-        return max((later - before for before, later in zip(times, times[1:])), default=0.0)
+    def aside(self, name, script):
+        """Run a script beside everything else on this node."""
+        self.pair.nodes[name].sh(f"systemd-run --quiet --collect timeout 900 sh -c {shlex.quote(script)}")
+
+    def listen(self, guest, name, words):
+        """Keep what the guest says on this node's console, which goes away with the copy."""
+        self.aside(name, f"tail -n +1 -F {console(guest)} 2>/dev/null | grep --line-buffered '{words}' > /run/proof/looks/{guest.id}.said")
+
+    def init_first(self, guest, name):
+        """Hold this node's first question until the guest's init has set its address. It says BOOT after that."""
+        point = cases.Point("init", name, "guest-answers", "before", "before the first question")
+        self.hold(guest, point)
+        self.aside(name, f"until grep -qs '^BOOT' {console(guest)}; do sleep 0.05; done; rm -f {HOLD}/{guest.id}.{point.command}.{point.when}")
+
+    def doubt(self, guest, name):
+        """Why nobody can say that the guest was silent on the target since its trial began. None if it was."""
+        looks = [line.split(None, 2) for line in self.pair.nodes[name].sh(f"cat /run/proof/looks/{guest.id}").splitlines()]
+        trial = looks[max(at for at, look in enumerate(looks) if look[0] == "cold-begin"):]
+        times = [float(look[1]) for look in trial]
+        for time, look in zip(times, trial):
+            if look[0] == "answered" and '"arp":true' in look[-1]:
+                return f"the guest answered on its new address {time - times[0]:.1f} s after its trial began"
+        # The longest pause between two questions, or the longest question.
+        gap = max((later - before for before, later in zip(times, times[1:])), default=0.0)
+        return f"the target did not look for {gap:.1f} s" if gap > cases.UNSEEN else None
 
     def finish(self, move, **choice):
         """The owner's second card: the source's copy goes, or, with a choice, one copy of a held machine."""
@@ -322,6 +345,10 @@ def one_move(lab, guest, step, notes):
     point = cases.Point("same-disk", step.target, "cold-begin", "before", "before the trial")
     if step.same_disk:
         lab.hold(guest, point)
+    if step.init_first:
+        lab.init_first(guest, step.target)
+    if step.never:
+        lab.listen(guest, step.target, step.never)
     move = lab.start(guest, step)
     if step.same_disk:
         lab.held(guest, point)
@@ -332,15 +359,22 @@ def one_move(lab, guest, step, notes):
     end = step.end
     try:
         row = lab.result(step, move, end)
-    except Broken as error:
-        if not step.unseen or (gap := lab.unseen(guest, step.target)) <= cases.UNSEEN:
+    except Broken:
+        if not step.doubt or not (why := lab.doubt(guest, step.target)):
             raise
-        end = step.unseen
+        end = step.doubt
         row = lab.result(step, move, end)
-        notes.append(f"{end.result}, because the target did not look for {gap:.1f} s")
+        notes.append(f"{end.result}, because {why}")
     else:
-        if step.unseen and (gap := lab.unseen(guest, step.target)) > cases.UNSEEN:
-            raise Broken(f"ended as {row['result']}, although the target did not look for {gap:.1f} s: it must be {step.unseen.result}")
+        if step.doubt and (why := lab.doubt(guest, step.target)):
+            raise Broken(f"ended as {row['result']}, although {why}: it must be {step.doubt.result}")
+        if end.result == "held":
+            why = lab.doubt(guest, step.target)
+            notes.append(f"held: {why}")
+            if step.late and "did not look" not in (why or ""):
+                raise Broken(f"held, but not for the late look: {why}")
+    if step.never and end.result == "rolled_back" and (said := lab.pair.nodes[step.target].sh(f"cat /run/proof/looks/{guest.id}.said 2>/dev/null; true").split("\n")[0].strip()):
+        raise Broken(f"ended as {row['result']}, but the guest said {said!r} on {step.target}")
     if row.get("oldAddress"):
         notes.append(f"{row['oldAddress']} to {row.get('newAddress')}, stop: {row.get('stop')}")
     if step.into:
