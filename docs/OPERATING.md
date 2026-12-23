@@ -7814,6 +7814,10 @@ As soon as the guest reports ready, Arca leaves it serving and records `recovere
 interrupted action was a Stop. If the VM is down or the window expires, Arca uses the regular Stop or Restart
 path to complete the interrupted action.
 
+An imported VM counts as ready while its process runs, also when its guest is already shutting down. So if only Arca
+restarts during your Stop or Restart of such a VM, the VM goes off a little later and Arca boots it again at its own next
+start, even after a Stop. After a Stop that was cut short like this, look at the VM's state and stop it again.
+
 Arca records the outcome in the instance action journal. If Arca was interrupted during the repair itself
 and the guest still cannot report ready, the next pass records `recovery_aborted` and suppresses automatic
 retries until a later action settles the power state. A repair that ended only because Arca itself was stopped,
