@@ -1,5 +1,5 @@
 use super::*;
-use crate::budget::{Charge, Machine, PendingCreate, Time};
+use crate::budget::{Charge, Time};
 use chrono::{Datelike, TimeDelta};
 
 impl State {
@@ -45,8 +45,6 @@ impl State {
             "stopped_since_utc": m.stopped.map(|t| t.to_rfc3339()),
             "accounted_utc": m.through.map(|t| t.to_rfc3339()),
             "unconfirmed_start": m.unconfirmed_start,
-            "pending_create": m.create.as_ref().map(PendingCreate::describe),
-            "machine": m.machine.as_ref().map(Machine::describe),
             "compute_remainder": m.compute_remainder,
             "storage_remainder": m.storage_remainder,
             "compute_micros": charge.compute,
@@ -56,6 +54,12 @@ impl State {
             "weekly_total_micros": itemized(t.weekly.spent),
             "run_total_micros": itemized(t.run.spent)
         });
+        if r.kind == Kind::Verda {
+            m.created.describe(&mut receipt);
+            receipt["machines"] = json!(m.machines);
+            receipt["creates"] = json!(m.creates);
+            receipt["alert"] = json!(r.alert);
+        }
         if let Some(name) = window {
             receipt["window"] = json!(name);
         }
@@ -224,6 +228,10 @@ impl State {
     pub(super) fn enforce(&mut self, idx: usize, slot: &Slot, p: &crate::config::Policy) {
         let r = &self.rentals[idx];
         if !r.paid || matches!(r.phase,Phase::Stopping(reason) if reason.destroy()) {
+            return;
+        }
+        // Without an exact ID on record, a Verda slot may delete nothing.
+        if r.kind == Kind::Verda && r.meter.created.id().is_none() {
             return;
         }
         let expired = |start: Time, ttl: u64| {
