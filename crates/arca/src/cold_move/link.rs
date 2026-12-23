@@ -31,27 +31,22 @@ pub(crate) type Answer = Arc<dyn Fn(&str, &Value) -> Result<Value, CallError> + 
 
 /// Why the other node gave no answer to act on.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub(crate) enum AskError {
     /// It may or may not have received the request.
     Unreachable(String),
-    Refused {
-        code: String,
-        message: String,
-    },
+    Refused(String),
 }
 
 impl std::fmt::Display for AskError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreachable(why) => write!(f, "the other node did not answer: {why}"),
-            Self::Refused { message, .. } => f.write_str(message),
+            Self::Refused(why) => f.write_str(why),
         }
     }
 }
 
 /// Ask the paired node with this name. The source of a move does.
-#[allow(dead_code)]
 pub(crate) fn ask(state: &Path, peer: &str, request: &Value) -> Result<Value, AskError> {
     let answer = || -> io::Result<Value> {
         let (mut socket, mut read) = raw_import::dial(state, peer, ALPN)?;
@@ -63,16 +58,14 @@ pub(crate) fn ask(state: &Path, peer: &str, request: &Value) -> Result<Value, As
     open(answer().map_err(|error| AskError::Unreachable(error.to_string()))?)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn open(mut reply: Value) -> Result<Value, AskError> {
     if let Some(ok) = reply.get_mut("ok") {
         return Ok(ok.take());
     }
-    let word = |key: &str| reply["refused"][key].as_str().map(str::to_string);
-    match (word("code"), word("message")) {
-        (Some(code), Some(message)) => Err(AskError::Refused { code, message }),
-        _ => Err(AskError::Unreachable("its answer does not read".into())),
-    }
+    Err(match reply["refused"].as_str() {
+        Some(why) => AskError::Refused(why.into()),
+        None => AskError::Unreachable("its answer does not read".into()),
+    })
 }
 
 fn line(read: &mut impl io::BufRead) -> io::Result<Value> {
@@ -89,13 +82,14 @@ pub(crate) fn protocol(state: PathBuf) -> Protocol {
     let handler = Handler::Connection(Arc::new(move |connection| {
         let state = state.clone();
         Box::pin(async move {
-            let (mut send, recv) = timeout(REQUEST_WAIT, connection.accept_bi())
+            let (mut send, mut recv) = timeout(REQUEST_WAIT, connection.accept_bi())
                 .await
                 .map_err(|_| Error::Runtime("missing move request"))?
                 .map_err(|_| Error::Runtime("cannot accept a move request"))?;
+            // `recv` stays open until the answer went out: dropping it tells the other node to stop, and it hangs up.
             let relay = async {
                 let mut text = String::new();
-                tokio::io::BufReader::new(recv)
+                tokio::io::BufReader::new(&mut recv)
                     .take(MAX_LINE)
                     .read_line(&mut text)
                     .await?;
@@ -181,10 +175,8 @@ fn reply(mut socket: UnixStream, answer: &Answer) -> io::Result<()> {
     let reply = match result {
         Ok(Ok(value)) => json!({"ok": value}),
         Ok(Err(error)) => {
-            let (code, message) = error
-                .refusal()
-                .unwrap_or(("Internal", "the other node could not complete the request"));
-            json!({"refused": {"code": code, "message": message}})
+            let refusal = error.refusal().map(|(_, why)| why);
+            json!({"refused": refusal.unwrap_or("the other node could not complete the request")})
         }
         Err(_) => return Err(io::Error::other("the answer panicked")),
     };
@@ -222,7 +214,7 @@ mod tests {
         assert_eq!(ask("who").unwrap(), json!("peer-1"));
         assert!(matches!(
             ask("other"),
-            Err(AskError::Refused { message, .. }) if message == "no such op"
+            Err(AskError::Refused(why)) if why == "no such op"
         ));
         assert!(matches!(
             open(json!({"new": 1})),

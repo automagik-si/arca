@@ -723,6 +723,7 @@ async fn control(
                         | "arca/vm-import/1"
                         | "arca/vm-export/1"
                         | "arca/fc-migrate/1"
+                        | "arca/vm-move/1"
                 ) {
                     return Err(Error::Config("unsupported dial ALPN"));
                 }

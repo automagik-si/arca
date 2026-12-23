@@ -266,7 +266,7 @@ impl ActionKind {
                 "There is nothing to undo: it only puts the host back to what its declared file says, and the file is not changed."
             }
             Self::InstanceMove => {
-                "A failure before the moved copy passes its checks is rolled back by itself. After a verified move the source stays on this host, stopped: to go back, stop the copy on the target and start the source again, until you finish the move."
+                "A failure before the moved copy passes its checks is rolled back by itself. After a verified move the source stays on this host, stopped, until you finish the move; the card says how to go back."
             }
             Self::InstanceMoveFinish => {
                 "It cannot be undone: the source instances and their custom volumes are deleted from this host; the moved copies on the target stay."
@@ -303,6 +303,9 @@ impl ActionKind {
         }
         if self == Self::OsUpdateApply {
             return crate::os_update::undo_words_for(args);
+        }
+        if self == Self::InstanceMoveFinish && args.get("keep").is_some() {
+            return "It cannot be undone: what only the other copy has is lost.";
         }
         if self == Self::ServiceUpdate && args.get("settings").is_some() {
             return "Propose another settings update to restore previous values or choose a different supported value for a newly added setting.";
@@ -1520,15 +1523,20 @@ impl ActionKind {
                 let count = args["instances"].as_array().map_or(0, Vec::len);
                 if count == 1 {
                     format!(
-                        "Move the container {}/{} to {}",
+                        "Move the instance {}/{} to {}",
                         args["instances"][0]["project"].as_str().unwrap_or_default(),
                         args["instances"][0]["name"].as_str().unwrap_or_default(),
                         text("target")
                     )
                 } else {
-                    format!("Move {count} containers to {}", text("target"))
+                    format!("Move {count} instances to {}", text("target"))
                 }
             }
+            Self::InstanceMoveFinish if args.get("keep").is_some() => format!(
+                "Keep the copy on the {} of what the move {} holds",
+                text("keep"),
+                text("move")
+            ),
             Self::InstanceMoveFinish => format!(
                 "Finish the move {}: delete its sources on this host",
                 text("move")

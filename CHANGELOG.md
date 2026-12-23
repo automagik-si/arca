@@ -4,6 +4,15 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **Imported virtual machines move from one Arca node to another, with one approval.** `instance_move_plan` on a node without
+  Incus checks a whole batch against a paired node and lists everything that speaks against it. The disks go over Arca Link
+  while the guests run. Then each guest stops, boots on the other node and must answer there as it did before. At most one
+  copy ever runs, and the old one stays until you finish the move. A guest that may have worked on the other node and
+  failed its check is held until you choose a copy.
+- One machine can leave a shared tenant on the way and get a new one of its own.
+- Both nodes need this release. A moved machine gets a new address when the two nodes use different ranges. Machines with
+  secrets, routes, links, published ports or extra volumes do not move yet; the plan names each. See "Moving imported virtual
+  machines to a paired node" in `docs/OPERATING.md`.
 - **An operator can move a running workspace to a linked host, as an experiment.** `arca fc-migrate prepare`, `send`,
   `settle` and `finish` move a guest whose disk is a local file, with its memory and its open files. The two hosts sign each
   step, so the guest never runs on both, and `status` says on each host what to do next. Both need the same Firecracker

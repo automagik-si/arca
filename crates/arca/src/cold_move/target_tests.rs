@@ -4,7 +4,6 @@ use super::*;
 use fit::Fit;
 use target::Target;
 
-const PEER: &str = "source-link-key";
 const TENANT: &str = "aaaaaaaa";
 
 struct Bench {
@@ -16,20 +15,12 @@ struct Bench {
     args: Value,
 }
 
-fn target(world: &Arc<World>, kernel: &Arc<Mutex<Kernel>>) -> Arc<Target> {
-    let host = Side {
-        world: world.clone(),
-        side: 1,
-    };
-    Target::new(config(world, 1), kernel.clone(), Arc::new(host))
-}
-
 impl Bench {
     /// A target that was asked about `count` machines of one tenant.
     fn new(count: u32) -> Self {
         let world = World::new();
         let kernel = kernel(&world, 1);
-        let target = target(&world, &kernel);
+        let target = target_on(&world, &kernel);
         let own = arca_link::State::new(&world.dirs[1]).unwrap();
         let own = own.secret().unwrap().public().to_string();
         let limits = caps(8, 32, 64, 300);
@@ -118,7 +109,7 @@ impl Bench {
 
     fn restart(&mut self) {
         self.world.state().crash = None;
-        self.target = target(&self.world, &self.kernel);
+        self.target = target_on(&self.world, &self.kernel);
         self.target.resume();
     }
 
@@ -254,10 +245,14 @@ fn a_guest_goes_back_only_if_nobody_can_have_reached_it() {
         (bench.trial().0, bench)
     };
     let silent = Answers::default();
-    // Firecracker never came up, or died without a word.
+    // Firecracker never came up, or the guest never gave the answer that it gave on its source.
     for guest in [
         Guest {
             starts: false,
+            ..GOOD
+        },
+        Guest {
+            answers: silent,
             ..GOOD
         },
         Guest {
@@ -273,12 +268,8 @@ fn a_guest_goes_back_only_if_nobody_can_have_reached_it() {
         assert_eq!(bench.records().len(), 0);
         assert_eq!(bench.kernel.lock().unwrap().entries().len(), 0);
     }
-    // It ran without a word until we stopped it, it answered and fell silent, or it answered and died.
+    // It answered and fell silent, or it answered and died.
     for guest in [
-        Guest {
-            answers: silent,
-            ..GOOD
-        },
         Guest {
             silent_ms: 20_000,
             ..GOOD
@@ -295,6 +286,21 @@ fn a_guest_goes_back_only_if_nobody_can_have_reached_it() {
         assert!(bench.world.copy(0, &bench.ids[0]).disk);
         assert!(bench.ask("drop", json!({})).is_err());
     }
+}
+
+#[test]
+fn silence_proves_nothing_of_a_guest_that_was_silent_on_its_source() {
+    let bench = Bench::new(1);
+    let guest = Guest {
+        answers: Answers::default(),
+        dies_ms: 20_000,
+        ..GOOD
+    };
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(guest));
+    bench.arrive(Answers::default(), true);
+    assert_eq!(bench.trial().0, "held");
 }
 
 #[test]

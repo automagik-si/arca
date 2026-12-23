@@ -5,8 +5,9 @@ use std::net::Ipv4Addr;
 use arca_kernel::desired::Entry;
 use arca_netproject::tenant::{self as block, Block, TenantCaps};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::super::{service_used, tenants};
+use super::super::{instance_name_taken, service_entries, service_used, tenants};
 use crate::config::NodeConfig;
 use crate::service::{ServiceBackend, ServiceConfig, size_bytes};
 
@@ -20,7 +21,49 @@ pub(crate) struct Moved {
     pub running: bool,
     pub used_bytes: u64,
     pub tenant: Tenant,
+    /// Another tenant than its own that it goes into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<Into>,
     pub record: ServiceConfig,
+}
+
+impl Moved {
+    pub(crate) fn id(&self) -> &str {
+        self.record.id.as_deref().unwrap_or_default()
+    }
+
+    /// The tenant that it is in on the target.
+    pub(crate) fn goal(&self) -> &str {
+        self.into.as_ref().map_or(&self.tenant.id, |into| &into.id)
+    }
+
+    /// Whether a call means this machine. Its project is the one on the source.
+    pub(crate) fn is_called(&self, project: &Value, name: &Value) -> bool {
+        *project == self.record.project
+            && (*name == self.record.name || *name == self.record.instance)
+    }
+}
+
+/// The tenant that the owner chose for one machine alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Into {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub expect: Expect,
+}
+
+/// What must hold for that tenant on the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Expect {
+    /// The owner named it by its ID, so it may be there or not.
+    Any,
+    /// It is made for this machine.
+    New,
+    /// The machine goes back to the tenant that it left there.
+    Home,
 }
 
 /// A machine's tenant on its source.
@@ -56,10 +99,13 @@ pub(crate) struct TenantStep {
     pub id: String,
     pub label: Option<String>,
     pub step: Step,
-    /// The limits that the owner knows: the target's own of a tenant there, else the source's.
+    /// The limits that the owner knows: of a tenant there its own, of a tenant that moves along the source's, and of
+    /// one made for a single machine the target's default.
     pub before: TenantCaps,
     pub caps: TenantCaps,
     pub block: String,
+    /// The services that are in it on the target already.
+    pub there: Vec<String>,
 }
 
 /// The target's answer. It takes the batch only when `refusals` is empty.
@@ -91,30 +137,53 @@ pub(crate) fn unmovable(record: &ServiceConfig) -> Vec<String> {
     if !matches!(record.backend, Some(ServiceBackend::Imported { .. })) || record.id.is_none() {
         why.push("only an imported virtual machine with a local disk can move".to_string());
     }
+    let names = |names: Vec<&String>| {
+        let names: Vec<&str> = names.into_iter().map(String::as_str).collect();
+        names.join(", ")
+    };
+    // One line for each thing that a later version may move along, so that the owner sees all of them at once.
+    let secrets = names(record.secret_refs.keys().collect());
+    let routes = names(record.workload_routes.keys().collect());
+    let links = names(record.links.iter().map(|link| &link.to).collect());
+    let users = names(
+        record
+            .incoming
+            .iter()
+            .map(|grant| &grant.consumer)
+            .collect(),
+    );
     for (holds, what) in [
-        (!record.secret_refs.is_empty(), "it has secrets in Arca"),
-        (record.published.is_some(), "it is published"),
-        (!record.workload_routes.is_empty(), "it has a route"),
         (
-            !record.links.is_empty() || !record.incoming.is_empty(),
-            "it is linked to another service",
+            !secrets.is_empty(),
+            format!("it has secrets in Arca ({secrets})"),
+        ),
+        (record.published.is_some(), "it has a published port".into()),
+        (!routes.is_empty(), format!("it has routes ({routes})")),
+        (!links.is_empty(), format!("it is linked to {links}")),
+        (!users.is_empty(), format!("{users} is linked to it")),
+        (
+            !record.destinations.is_empty(),
+            "it has access to private addresses".into(),
         ),
         (
-            !record.destinations.is_empty() || record.private_port.is_some(),
-            "it has access to private addresses",
+            record.private_port.is_some(),
+            "it has a private port".into(),
         ),
-        (record.kernel_access.is_some(), "it has access to Arca"),
         (
-            record.data.is_some()
-                || record.data_volume.is_some()
-                || !record.ephemeral_mounts.is_empty(),
-            "it has another volume",
+            record.kernel_access.is_some(),
+            "it has access to Arca".into(),
         ),
-        (record.follow.is_some(), "it follows a release"),
         (
-            record.creating || record.removing,
-            "it is being created or removed",
+            record.data.is_some() || record.data_volume.is_some(),
+            "it has another data volume".into(),
         ),
+        (
+            !record.ephemeral_mounts.is_empty(),
+            "it has another mount".into(),
+        ),
+        (record.follow.is_some(), "it follows a release".into()),
+        (record.creating, "it is still being created".into()),
+        (record.removing, "it is being removed".into()),
     ] {
         if holds {
             why.push(format!("{what}, which does not move yet"));
@@ -180,7 +249,6 @@ fn with_amounts(caps: &TenantCaps, to: Amounts, pick: impl Fn(usize) -> bool) ->
 }
 
 /// The changed limits, such as `memory 64.0 GiB to 24.0 GiB`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn changes(before: &TenantCaps, after: &TenantCaps) -> Vec<String> {
     let (old, new) = (amounts(before), amounts(after));
     let mut out: Vec<String> = (0..4)
@@ -216,7 +284,10 @@ pub(super) fn room(one: &Moved) -> (u64, u64) {
 
 /// One tenant of the batch while its limits are worked out.
 struct Wanted<'a> {
-    tenant: &'a Tenant,
+    id: &'a str,
+    label: Option<&'a String>,
+    /// The limits and block of a tenant that moves along. One made for a single machine has none yet.
+    tenant: Option<&'a Tenant>,
     here: Option<tenants::TenantScope>,
     /// What its machines use on the target after the move.
     needs: Amounts,
@@ -231,6 +302,11 @@ pub(crate) fn fit(host: &Host<'_>, batch: &Batch) -> Fit {
         out.refusals.entry(id.to_string()).or_default().push(why);
     };
     let cfg = host.cfg;
+    for one in &batch.machines {
+        for why in unmovable(&one.record) {
+            refuse(one.id(), why);
+        }
+    }
     let (Some(limits), Some(cidr), Some(spaces)) = (
         cfg.kernel.tenants.as_ref(),
         cfg.kernel.service_cidr.as_deref(),
@@ -267,54 +343,68 @@ pub(crate) fn fit(host: &Host<'_>, batch: &Batch) -> Fit {
 
     let mut wanted: BTreeMap<&str, Wanted<'_>> = BTreeMap::new();
     for one in &batch.machines {
-        let id = one.record.id.as_deref().unwrap_or_default();
-        for why in unmovable(&one.record) {
-            refuse(id, why);
-        }
+        let id = one.id();
         if needs(&one.record)[3] > u128::from(arca_fc_migrate::cold::MAX_DISK_BYTES) {
             refuse(id, "its disk is larger than 2 TiB".into());
         }
-        let tenant = &one.tenant;
-        if spaces
-            .tenant
-            .as_ref()
-            .is_some_and(|only| *only != tenant.id)
-        {
+        let goal = one.goal();
+        if spaces.tenant.as_ref().is_some_and(|only| only != goal) {
             refuse(
                 id,
                 "the target runs virtual machines of another tenant only".into(),
             );
         }
-        let entry = crate::service::entry_id(Some(&tenant.id), &one.record.name);
+        let name = &one.record.name;
+        let entry = crate::service::entry_id(Some(goal), name);
         if entries.iter().any(|held| {
             held.id.0 == entry || (!id.is_empty() && id_of(held).as_deref() == Some(id))
-        }) {
+        }) || instance_name_taken(&entries, Some(goal), name)
+        {
             refuse(
                 id,
-                format!(
-                    "the target already has a service {} of this tenant",
-                    one.record.name
-                ),
+                format!("the target already has a service {name} of tenant {goal}"),
             );
         }
-        let slot = wanted.entry(&tenant.id).or_insert_with(|| {
-            let here = tenants::scope_of(cfg, &tenant.id, &entries).ok();
-            let before = here
-                .as_ref()
-                .map_or_else(|| tenant.caps.clone(), |scope| scope.config.caps.clone());
+        let here = tenants::scope_of(cfg, goal, &entries).ok();
+        match one.into.as_ref().map(|into| into.expect) {
+            Some(Expect::New) if here.is_some() => refuse(
+                id,
+                format!("the target already has a tenant {goal}; name it by its ID to use it"),
+            ),
+            Some(Expect::Home) if here.is_none() => refuse(
+                id,
+                format!(
+                    "the target no longer has tenant {goal}, which it came from; name the tenant that it goes into"
+                ),
+            ),
+            _ => {}
+        }
+        let own = one.into.is_none().then_some(&one.tenant);
+        let label = match &one.into {
+            Some(into) => into.label.as_ref(),
+            None => one.tenant.label.as_ref(),
+        };
+        let slot = wanted.entry(goal).or_insert_with(|| {
+            let before = match (&here, own) {
+                (Some(scope), _) => scope.config.caps.clone(),
+                (None, Some(tenant)) => tenant.caps.clone(),
+                (None, None) => limits.default_caps.clone(),
+            };
             Wanted {
                 needs: here.as_ref().map_or([0; 4], |scope| {
                     let held = tenants::used(scope, &entries, None);
                     [held.instances(), held.cpu, held.memory, held.disk]
                 }),
                 here,
-                tenant,
+                id: goal,
+                label,
+                tenant: own,
                 caps: before.clone(),
                 before,
             }
         });
-        if slot.tenant != tenant {
-            refuse(id, format!("tenant {} is described twice", tenant.id));
+        if slot.tenant != own || slot.label != label {
+            refuse(id, format!("tenant {goal} is described twice"));
         }
         slot.needs = plus(slot.needs, needs(&one.record));
     }
@@ -325,7 +415,7 @@ pub(crate) fn fit(host: &Host<'_>, batch: &Batch) -> Fit {
         let machines = batch
             .machines
             .iter()
-            .filter(|moved| moved.tenant.id == one.tenant.id)
+            .filter(|moved| moved.goal() == one.id)
             .count() as u32;
         let held = one.here.as_ref().map_or(0, |scope| {
             tenants::used(scope, &entries, None).virtual_machines
@@ -335,7 +425,7 @@ pub(crate) fn fit(host: &Host<'_>, batch: &Batch) -> Fit {
         if !block::caps_ok(&one.caps, |text| size_bytes(text).is_some()) {
             refuse(
                 "",
-                format!("tenant {} would need more than 16 instances", one.tenant.id),
+                format!("tenant {} would need more than 16 instances", one.id),
             );
         }
     }
@@ -361,6 +451,12 @@ pub(crate) fn fit(host: &Host<'_>, batch: &Batch) -> Fit {
             .filter(|one| one.here.is_none())
             .fold(settled, |sum, one| plus(sum, amounts(&one.caps)))
     };
+    // The default of a tenant made for one machine gives way first, and the owner sees it on the card.
+    let promised = sum(&wanted);
+    let made = |one: &&mut Wanted<'_>| one.here.is_none() && one.tenant.is_none();
+    for one in wanted.values_mut().filter(made) {
+        one.caps = with_amounts(&one.caps, one.needs, |i| promised[i] > capacity[i]);
+    }
     let promised = sum(&wanted);
     if batch.lower_limits {
         for one in wanted.values_mut().filter(|one| one.here.is_none()) {
@@ -417,7 +513,7 @@ pub(crate) fn fit(host: &Host<'_>, batch: &Batch) -> Fit {
                 && there + out.fitting.len() < limits.max_tenants as usize
             {
                 sum = with;
-                out.fitting.push(one.tenant.id.clone());
+                out.fitting.push(one.id.to_string());
             }
         }
     }
@@ -464,7 +560,7 @@ pub(crate) fn fit(host: &Host<'_>, batch: &Batch) -> Fit {
                 "",
                 format!(
                     "the target has no address block for the {} instances of tenant {}",
-                    one.caps.instances, one.tenant.id
+                    one.caps.instances, one.id
                 ),
             );
             continue;
@@ -476,7 +572,7 @@ pub(crate) fn fit(host: &Host<'_>, batch: &Batch) -> Fit {
             batch
                 .machines
                 .iter()
-                .filter(|moved| moved.tenant.id == one.tenant.id)
+                .filter(|moved| moved.goal() == one.id)
                 .filter_map(|moved| Some((moved.record.id.as_ref()?, &moved.record.ipv4)))
         };
         // First those that keep their address, so that no other machine takes it.
@@ -504,11 +600,18 @@ pub(crate) fn fit(host: &Host<'_>, batch: &Batch) -> Fit {
             }
         }
         out.tenants.push(TenantStep {
-            id: one.tenant.id.clone(),
+            id: one.id.to_string(),
             label: match &one.here {
                 Some(scope) => scope.config.label.clone(),
-                None => one.tenant.label.clone(),
+                None => one.label.cloned(),
             },
+            there: one.here.as_ref().map_or_else(Vec::new, |scope| {
+                service_entries(&entries)
+                    .into_iter()
+                    .filter(|(_, held)| held.project == scope.project)
+                    .map(|(_, held)| held.name)
+                    .collect()
+            }),
             step: match &one.here {
                 None => Step::Create,
                 Some(_) if one.caps == one.before => Step::Keep,
@@ -534,7 +637,8 @@ fn free_block(
             && !held.iter().any(|other| other.overlaps(*candidate))
             && !in_use.iter().any(|ip| candidate.holds(*ip))
     };
-    block::parse_block(&one.tenant.block, cidr)
+    one.tenant
+        .and_then(|tenant| block::parse_block(&tenant.block, cidr))
         .filter(free)
         .or_else(|| {
             let prefix = block::block_prefix(&one.caps);

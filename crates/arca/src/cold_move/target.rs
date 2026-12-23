@@ -81,6 +81,32 @@ fn word<'a>(request: &'a Value, key: &str) -> Result<&'a str, CallError> {
         .ok_or_else(|| workspace::refused(format!("the move request has no {key}")))
 }
 
+fn path(state: &Path, digest: &str) -> PathBuf {
+    state.join(BATCHES).join(format!("{digest}.json"))
+}
+
+fn batches(state: &Path) -> Vec<Saved> {
+    std::fs::read_dir(state.join(BATCHES))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            load(state, name.strip_suffix(".json")?).ok()
+        })
+        .collect()
+}
+
+fn load(state: &Path, digest: &str) -> Result<Saved, CallError> {
+    let unknown = || workspace::refused("this node knows no such move");
+    if !crate::instance_move::digest_ok(digest) {
+        return Err(unknown());
+    }
+    let bytes = std::fs::read(path(state, digest)).map_err(|_| unknown())?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| workspace::refused("this node's record of the move does not read"))
+}
+
 pub(crate) struct Target {
     cfg: Arc<NodeConfig>,
     kernel: Arc<Mutex<Kernel>>,
@@ -142,10 +168,17 @@ impl Target {
             Some("stopping") => {
                 let (digest, id) = self.named(peer, request)?;
                 let saw = parse(&request["answers"], "the guest's answers do not read")?;
+                let mut late = false;
                 self.change(&digest, &id, |machine| {
-                    machine.saw = Some(saw);
-                    machine.running = request["running"] == true;
+                    late = machine.tried || machine.dropped || machine.end.is_some();
+                    if !late {
+                        machine.saw = Some(saw);
+                        machine.running = request["running"] == true;
+                    }
                 })?;
+                if late {
+                    return Err(workspace::refused("the machine is past its stop already"));
+                }
                 Ok(json!({}))
             }
             Some("trial") => {
@@ -162,7 +195,7 @@ impl Target {
 
     /// Go on with every trial that a restart cut. The source may ask about them too.
     pub(crate) fn resume(self: &Arc<Self>) {
-        for saved in self.batches() {
+        for saved in batches(&self.cfg.state_dir) {
             for (id, machine) in &saved.machines {
                 if machine.end.is_none()
                     && !machine.dropped
@@ -177,37 +210,13 @@ impl Target {
         }
     }
 
-    fn path(&self, digest: &str) -> PathBuf {
-        let name = format!("{digest}.json");
-        self.cfg.state_dir.join(BATCHES).join(name)
-    }
-
-    fn batches(&self) -> Vec<Saved> {
-        let files = std::fs::read_dir(self.cfg.state_dir.join(BATCHES));
-        files
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|file| {
-                let name = file.file_name().into_string().ok()?;
-                self.load(name.strip_suffix(".json")?).ok()
-            })
-            .collect()
-    }
-
     fn load(&self, digest: &str) -> Result<Saved, CallError> {
-        let unknown = || workspace::refused("this node knows no such move");
-        if !crate::instance_move::digest_ok(digest) {
-            return Err(unknown());
-        }
-        let bytes = std::fs::read(self.path(digest)).map_err(|_| unknown())?;
-        serde_json::from_slice(&bytes)
-            .map_err(|_| workspace::refused("this node's record of the move does not read"))
+        load(&self.cfg.state_dir, digest)
     }
 
     fn save(&self, saved: &Saved) -> Result<(), CallError> {
         use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-        let path = self.path(&saved.digest);
+        let path = path(&self.cfg.state_dir, &saved.digest);
         let staging = path.with_extension("tmp");
         let dir = path.parent().expect("the batch folder");
         let write = || -> io::Result<()> {
@@ -256,8 +265,14 @@ impl Target {
     fn fit(&self, batch: &Batch, own: Option<&str>) -> Result<Fit, CallError> {
         let mut ids = BTreeSet::new();
         for one in &batch.machines {
-            let id = one.record.id.as_deref().unwrap_or_default();
+            let id = one.id();
             validate_id(id).map_err(workspace::refused)?;
+            let label = one.into.as_ref().and_then(|into| into.label.as_deref());
+            if !arca_kernel::ownership::tenant_id_ok(one.goal())
+                || label.is_some_and(|label| !arca_api::limits::tenant_label_ok(label))
+            {
+                return Err(workspace::refused("a machine's tenant does not read"));
+            }
             if !ids.insert(id) {
                 return Err(workspace::refused("a machine is named twice"));
             }
@@ -281,14 +296,12 @@ impl Target {
         }
         // What other batches may still take.
         let mut free_memory = self.host.free_memory().map_err(workspace::refused)?;
-        for other in self
-            .batches()
+        for other in batches(&self.cfg.state_dir)
             .iter()
             .filter(|other| Some(&*other.digest) != own)
         {
             for one in other.moved()? {
-                let id = one.record.id.as_deref().unwrap_or_default();
-                let open = other.machines.get(id);
+                let open = other.machines.get(one.id());
                 if open.is_some_and(|machine| machine.end.is_none() && !machine.dropped) {
                     let (disk, memory) = fit::room(&one);
                     free_disk = free_disk.saturating_sub(disk);
@@ -365,15 +378,17 @@ impl Target {
         }
         let mut kernel = lock(&self.kernel)?;
         for one in &batch.machines {
-            let entry = one.record.entry_id();
-            let here = kernel.entries().iter().find(|held| held.id.0 == entry);
+            // A machine that comes home may have been in another tenant here.
+            let here = service_entries(kernel.entries())
+                .into_iter()
+                .find(|(_, record)| record.id == one.record.id)
+                .map(|(entry, _)| entry.config);
             let machine = Machine {
                 running: one.running,
-                replaced: here.map(|held| held.config.clone()),
+                replaced: here,
                 ..Machine::default()
             };
-            let id = one.record.id.clone().unwrap_or_default();
-            saved.machines.insert(id, machine);
+            saved.machines.insert(one.id().into(), machine);
         }
         kernel
             .check_approval_of(
@@ -455,12 +470,13 @@ impl Target {
             }
             record.ipv4 = fit.addresses.get(&id).cloned().ok_or_else(internal)?;
             record.gateway = gateway.clone();
-            record.project = arca_kernel::ownership::tenant_project(&one.tenant.id, false);
+            record.project = arca_kernel::ownership::tenant_project(one.goal(), false);
+            record.instance = crate::service::instance_name(Some(one.goal()), &record.name);
             // The rows of an earlier life of this machine here are older, so they do not start it.
             record.created = saved.opened_at;
             record.tenant = Some(crate::service::TenantRef {
-                id: one.tenant.id.clone(),
-                block: (*blocks.get(&*one.tenant.id).ok_or_else(internal)?).into(),
+                id: one.goal().into(),
+                block: (*blocks.get(one.goal()).ok_or_else(internal)?).into(),
                 front: None,
                 deploy: None,
             });
@@ -469,6 +485,12 @@ impl Target {
                 .any(|held| ours(held, &record.entry_id(), saved))
             {
                 changes.push(service_wiring::change(&record)?);
+                let old = saved.machines[&id].replaced.as_ref();
+                if let Some(old) = old.map(old_entry).transpose()?
+                    && old != record.entry_id()
+                {
+                    changes.push(EntryChange::Remove(EntryId(old)));
+                }
             }
             arriving.push((one, record));
         }
@@ -501,7 +523,7 @@ impl Target {
             return Err(internal());
         };
         Ok(WorkspaceCommand::ColdPrepare {
-            id: one.record.id.clone().unwrap_or_default(),
+            id: one.id().into(),
             peer: saved.peer.clone(),
             plan: saved.digest.clone(),
             bytes,
@@ -548,7 +570,15 @@ impl Target {
             .machines
             .remove(id)
             .ok_or_else(internal)?;
-        let state = if let Some(end) = machine.end {
+        let state = if machine.end == Some(End::Runs) {
+            // The source deletes its copy on this answer, so the one here must still be there.
+            let disk = self.host.disk(id).map_err(workspace::refused)?;
+            if disk.bytes.is_some() && disk.mark.is_none() {
+                json!(End::Runs)
+            } else {
+                json!("gone")
+            }
+        } else if let Some(end) = machine.end {
             json!(end)
         } else {
             let disk = self.host.disk(id).map_err(workspace::refused)?;
@@ -651,9 +681,11 @@ impl Target {
         // A question that failed is not a silent guest.
         let mut unsure = false;
         let (runs, gone) = loop {
+            // Taken before the questions, so that the last look also counts when this host was slow.
+            let asked = host.now();
             let guest = host.disk(id).map(|disk| disk.guest).unwrap_or_default();
             if guest == "running" {
-                let since = *up.get_or_insert(host.now());
+                let since = *up.get_or_insert(asked);
                 now = host.answers(id, &record.ipv4).unwrap_or_else(|_| {
                     unsure = true;
                     Answers::default()
@@ -663,13 +695,13 @@ impl Target {
                     answered = true;
                 }
                 let good = now.arp >= saw.arp && now.ssh >= saw.ssh;
-                if good && host.now() - since >= STEADY_MS {
+                if good && asked.saturating_sub(since) >= STEADY_MS {
                     break (true, false);
                 }
             } else if guest == "stopped" {
                 break (false, true);
             }
-            if host.now() - began >= TRIAL_MS {
+            if asked.saturating_sub(began) >= TRIAL_MS {
                 break (false, false);
             }
             host.sleep(LOOK);
@@ -687,13 +719,24 @@ impl Target {
         let lock = lock_patiently(host, &record)?;
         host.stop(&record, &lock)?;
         host.intend(&record, &lock, false)?;
-        // Only a guest that nobody can have reached goes back without the owner.
-        if first && gone && !answered && !unsure {
+        // The guest's network takes and gives nothing on another address than its own here. So a guest that answered on
+        // its source and never here cannot have reached anyone. One that was silent there as well proves nothing.
+        let never_ran = started.is_err() && up.is_none();
+        let silent = machine.saw.is_some_and(|saw| saw.arp) && !answered && !unsure;
+        if first && (never_ran || silent) {
             decide("never-served")?;
-            let why = started
-                .err()
-                .unwrap_or_else(|| "it stopped by itself".into());
-            let why = format!("the machine did not come up on the target: {why}");
+            let why = match started {
+                Err(why) if never_ran => {
+                    format!("the machine did not come up on the target: {why}")
+                }
+                _ if gone => {
+                    "the machine stopped by itself on the target and never answered there".into()
+                }
+                _ => format!(
+                    "the machine ran on the target but never answered on its new address {}; it may have its old address fixed inside",
+                    record.ipv4
+                ),
+            };
             return end(End::GivenBack, &why);
         }
         decide("undecided")?;
@@ -736,11 +779,10 @@ impl Target {
         }
         let mut chosen = Vec::new();
         for one in saved.moved()? {
-            let id = one.record.id.unwrap_or_default();
+            let id = one.id().to_string();
             let named = args["instances"].as_array().map(|list| {
-                list.iter().any(|named| {
-                    named["project"] == one.record.project && named["name"] == one.record.name
-                })
+                list.iter()
+                    .any(|named| one.is_called(&named["project"], &named["name"]))
             });
             let Some(machine) = saved.machines.get(&id) else {
                 continue;
@@ -830,22 +872,30 @@ impl Target {
             self.host.run(command).map_err(workspace::refused)?;
         }
         let entries = lock(&self.kernel)?.entries().to_vec();
-        let entry = one.record.entry_id();
+        let entry = crate::service::entry_id(Some(one.goal()), &one.record.name);
         let mut changes = Vec::new();
         if entries.iter().any(|held| ours(held, &entry, &saved)) {
-            changes.push(match &machine.replaced {
-                Some(old) => EntryChange::Put(service_entry(&entry, "arca.service", old.clone())),
-                None => EntryChange::Remove(EntryId(entry.clone())),
-            });
+            let old = match &machine.replaced {
+                Some(old) => Some((old_entry(old)?, old)),
+                None => None,
+            };
+            if old.as_ref().is_none_or(|(old, _)| *old != entry) {
+                changes.push(EntryChange::Remove(EntryId(entry.clone())));
+            }
+            if let Some((id, old)) = old {
+                changes.push(EntryChange::Put(service_entry(
+                    &id,
+                    "arca.service",
+                    old.clone(),
+                )));
+            }
         }
-        let tenant = arca_kernel::ownership::tenant_entry(&one.tenant.id);
-        let made = saved.fit()?.tenants.iter().any(|step| {
-            step.id == one.tenant.id && step.step == Step::Create && machine.replaced.is_none()
-        });
+        let tenant = arca_kernel::ownership::tenant_entry(one.goal());
+        let project = arca_kernel::ownership::tenant_project(one.goal(), false);
+        let made = (saved.fit()?.tenants.iter())
+            .any(|step| step.id == one.goal() && step.step == Step::Create);
         let empty = !entries.iter().any(|held| {
-            held.id.0 != entry
-                && held.id.0 != tenant
-                && held.config["project"] == one.record.project
+            held.id.0 != entry && held.id.0 != tenant && held.config["project"] == project
         });
         if made && empty && entries.iter().any(|held| held.id.0 == tenant) {
             changes.push(EntryChange::Remove(EntryId(tenant)));
@@ -857,6 +907,24 @@ impl Target {
 }
 
 const HELD: &str = "the machine did not pass its check on the target, where it may already have done work. It is stopped on both nodes and both disks are kept until you choose one";
+
+fn old_entry(record: &Value) -> Result<String, CallError> {
+    let record: ServiceConfig = parse(record, "the machine's old record does not read")?;
+    Ok(record.entry_id())
+}
+
+/// The tenant that a machine left on the node `peer` when it came here, if it is in another one here.
+pub(super) fn origin(state: &Path, id: &str, peer: &str) -> Option<String> {
+    batches(state)
+        .into_iter()
+        .filter(|saved| saved.peer == peer)
+        .filter(|saved| (saved.machines.get(id)).is_some_and(|one| one.end == Some(End::Runs)))
+        .max_by_key(|saved| saved.opened_at)
+        .and_then(|saved| saved.moved().ok())?
+        .into_iter()
+        .find(|one| one.id() == id && one.into.is_some())
+        .map(|one| one.tenant.id)
+}
 
 /// Whether this batch made the record.
 fn ours(held: &Entry, id: &str, saved: &Saved) -> bool {

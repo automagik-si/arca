@@ -4330,6 +4330,78 @@ makes a longer cutover; a pool other than btrfs on both hosts gets no delta at a
 has been run on live daemons; dir, zfs, ceph and lvm have not); Incus may not report the bytes of a delta round; and two
 hosts that list one snapshot's time in different zones read as not sharing it, which costs a whole round.
 
+## Moving imported virtual machines to a paired node: `instance_move`
+
+On a node without Incus the same four verbs move an imported virtual machine (template `cloud-imported-vm`), with its whole
+disk, to another such node over Arca Link. The guest is stopped for the last part, so this is a cold move: it boots again on
+the target.
+
+One rule holds on every path: at most one copy runs, and the only copy is never deleted. The root helpers of the two nodes
+sign each handover, and their records, not this node's journal, say which copy may boot.
+
+**What it needs.** Both nodes run this release, have tenants and virtual machine workspaces switched on, are paired over Arca
+Link, and trust one owner passkey in common: the target checks your approval of the source's card itself. The target needs
+the used size of each disk plus 1 GiB, and the memory of every machine. Installing a release on the source stops
+its guests, at present without asking them to shut down first. Plan that stop as well.
+
+**1. The plan.** `instance_move_plan` takes 1 to 50 `{project, name}` references, the paired `target`, and `rounds`. It asks
+the target what it would do with the whole batch, and changes nothing. When the answer is no, it lists every reason of every
+machine at once (`blocked`), the reasons that belong to the batch (`reasons`), and the tenants that would fit without the
+others (`fitting`). What this node or the target cannot read is a reason too: it says that it is not known.
+
+A machine with any of these does not move yet, and each is named: secrets in Arca, a published or private port, routes, links
+in either direction, access to private addresses or to Arca, another data volume or mount, a release that it follows. An
+imported virtual machine on such a node has no snapshots in Arca.
+
+**Tenants.** A machine keeps its tenant: the target makes it with the same ID, label and limits, or uses the one with that ID.
+The rest of the tenant stays on the source. When the limits do not fit the target's capacity together, the plan is refused
+with the numbers. `lowerLimits: true` gives new tenants less, never below what their moved machines need, and the card names
+each change. To take one machine out of a shared tenant, give its reference a `tenant`:
+
+```sh
+arca call instance_move_plan '{"instances":[{"project":"arcak-t-abcdefgh","name":"web","tenant":{"label":"Web"}}],"target":"node-b"}'
+```
+
+A label alone makes a new tenant, with the target's default limits if they fit and are enough. An `id` names one, which may be
+there already; the card says who is in it. The machine keeps its ID and disk. It loses its private network to the others of its
+old tenant, and access rights are given per tenant, so give them again.
+
+**Addresses.** The card shows the old and the new address of each machine. A guest that takes its address from Arca at boot
+gets the new one. A guest that has its old address fixed inside stays silent on the target, because the target's network drops
+every packet from another address. That is a failed check, and the guest runs on the source again.
+
+**2. The move.** After the card (`action_propose` with `instance_move`; it takes the owner's passkey), machines go one after the
+other:
+
+1. The disk is copied while the guest runs, `rounds` times. Only blocks that differ go over, and empty ones not at all.
+   `instance_move_status` shows the bytes, the rate and the time left. A cut copy goes on by itself. After 30 minutes
+   without progress the machine's move ends, and the guest never stopped.
+2. The guest is asked to shut down. After 35 seconds its power is cut. The status says which it was (`stop`).
+3. A last round sends what changed since. Then the source signs the machine over and can no longer boot its copy.
+4. The target boots it. It must stay up for a minute and answer on its address as it did on the source, on the network and on
+   the SSH port, within 3 minutes. Arca does not look inside the guest.
+
+A machine that was stopped is started on the target for the check and stopped again. The card names other services from the
+same image, because a twin that wakes up may do their work a second time.
+
+**3. When the check fails.** If the guest never started or never answered on the target, although it answered on the source, nobody
+can have used it. Its copy there is deleted, and it runs on the source again. In every other case the machine is `held`: stopped
+on both nodes, with both disks kept. `choices` in the status says what each choice loses. Propose `instance_move_finish` with
+`{"move": "mv-...", "keep": "source"}` or `"target"`; `instances` limits it to some of the held machines. If a machine fails after
+its stop, the ones after it are not started.
+
+**4. Finishing.** The source keeps each moved machine, stopped and fenced, until you approve `instance_move_finish` with
+`{move}`. It deletes a source only while the target says that it has the running copy's disk. The image that the machine was
+imported from stays.
+
+**Going back** is the same move in the other direction. It also works before you finish; then only the blocks that changed go
+over. A machine that got a tenant of its own returns to the one that it left. If that one is gone, the plan says so, and you name
+another.
+
+**After a restart** of either node the move goes on where it was. A move whose target did not have the approval yet ends
+instead, with nothing stopped; plan it again. If the target is away after the handover, the machine waits stopped until the
+target is back, because only the target knows whether it ran.
+
 ## Snapshot storage and snapshots
 
 The owner plugs a disk (normally USB) into any Arca machine, picks it as snapshot storage, and copies every app and data

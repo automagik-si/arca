@@ -7,10 +7,12 @@
 //!
 //! - `fit`: what the target would do with a whole batch, or why it cannot take it. Changes nothing.
 //! - `link`: how the two daemons speak.
+//! - `source`: the plan, the cards, the move itself and what the owner chooses afterwards.
 //! - `target`: the target's answers, its saved batches, and the trial of a guest.
 use super::*;
 use crate::service::ServiceConfig;
 use crate::workspace;
+use arca_fc_migrate::{cold::Round, handover::Settled, transport::MigrateFrame};
 use arca_kernel::desired::Entry;
 use arca_microvm::stop::StopOutcome;
 use serde::Serialize;
@@ -20,6 +22,8 @@ use std::fs::File;
 pub(crate) mod fit;
 #[path = "cold_move/link.rs"]
 pub(crate) mod link;
+#[path = "cold_move/source.rs"]
+pub(crate) mod source;
 #[path = "cold_move/target.rs"]
 pub(crate) mod target;
 
@@ -59,7 +63,6 @@ pub(crate) enum Keep {
 /// The helper's `cold-status`: what this host's records and disks say about a machine.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub(crate) struct Disk {
     pub guest: String,
     /// The fence of a machine that is leaving this host, or left it.
@@ -68,7 +71,6 @@ pub(crate) struct Disk {
     pub arrival: Option<String>,
     pub bytes: Option<u64>,
     pub used_bytes: Option<u64>,
-    pub staged_bytes: Option<u64>,
     pub free_bytes: u64,
 }
 
@@ -86,21 +88,30 @@ pub(crate) trait Host: Send + Sync {
     fn start(&self, record: &ServiceConfig, lock: File) -> Result<(), String>;
     fn stop(&self, record: &ServiceConfig, lock: &File) -> Result<StopOutcome, String>;
     fn intend(&self, record: &ServiceConfig, lock: &File, running: bool) -> Result<(), String>;
+    /// Delete the machine that moved away: its old disk, then its record.
+    fn remove(&self, record: &ServiceConfig) -> Result<(), String>;
 }
 
-/// Answer the paired nodes, and go on with the trials that a restart of this node cut.
-pub(crate) fn serve(cfg: Arc<NodeConfig>, kernel: Arc<Mutex<Kernel>>) -> io::Result<()> {
-    let node = Node {
+/// Answer the paired nodes, and go on with the moves and trials that a restart of this node cut.
+pub(crate) fn serve(moves: &Arc<crate::instance_move::Moves>) -> io::Result<()> {
+    let (cfg, kernel) = (moves.cfg.clone(), moves.kernel.clone());
+    let node = Arc::new(Node {
         cfg: cfg.clone(),
         kernel: kernel.clone(),
-    };
+    });
+    let source = Arc::new(source::Source {
+        host: node.clone(),
+        wire: node.clone(),
+    });
+    let _ = moves.link.set(source.clone());
     let state = cfg.state_dir.clone();
-    let target = target::Target::new(cfg, kernel, Arc::new(node));
+    let target = target::Target::new(cfg, kernel, node);
     let answers = target.clone();
     link::serve(
         &state,
         Arc::new(move |peer, request| answers.answer(peer, request)),
     )?;
+    source.recover(moves);
     thread::Builder::new()
         .name("arca-vm-trials".into())
         .spawn(move || target.resume())
@@ -194,8 +205,116 @@ impl Host for Node {
     fn intend(&self, record: &ServiceConfig, lock: &File, running: bool) -> Result<(), String> {
         workspace::set_intended_running(&self.cfg, record, lock, running).map_err(said)
     }
+
+    fn remove(&self, record: &ServiceConfig) -> Result<(), String> {
+        let writes = lock(&self.kernel).map_err(said)?.write_gate();
+        let _write = writes.lock().map_err(|_| "the node is busy".to_string())?;
+        let id = record.id.clone().unwrap_or_default();
+        let held = lock_patiently(self, record)?;
+        // This refuses any copy that is not fenced as moved away.
+        self.run(WorkspaceCommand::HotFinish(id))?;
+        drop(held);
+        workspace_services::remove(&self.cfg, &self.kernel, record, now_ms()).map_err(said)
+    }
 }
 
+fn words(failure: crate::Failure) -> String {
+    use crate::Failure::{Config, Refused, Runtime, Tool, Unauthorized, Usage};
+    match failure {
+        Usage(why) | Config(why) | Runtime(why) | Unauthorized(why) | Refused(why) => why,
+        Tool(value) => value.to_string(),
+    }
+}
+
+impl Node {
+    /// A name can be paired anew. The plan is for one identity.
+    fn same(&self, peer: &source::Peer) -> Result<(), String> {
+        if source::Wire::peer(self, &peer.name)? == *peer {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} is another node now than when the plan was made",
+                peer.name
+            ))
+        }
+    }
+
+    fn carry(
+        &self,
+        peer: &source::Peer,
+        command: WorkspaceCommand,
+        watch: &mut (dyn FnMut(&MigrateFrame) + Send),
+    ) -> Result<MigrateFrame, String> {
+        self.same(peer)?;
+        crate::fc_migrate::carry(&self.cfg, &peer.name, command, false, watch).map_err(words)
+    }
+}
+
+impl source::Wire for Node {
+    fn own_key(&self) -> Result<String, String> {
+        arca_link::State::open(&self.cfg.state_dir)
+            .and_then(|state| state.existing_id())
+            .map_err(|error| error.to_string())?
+            .map(|id| id.to_string())
+            .ok_or_else(|| "Arca Link was never set up here".into())
+    }
+
+    fn peer(&self, name: &str) -> Result<source::Peer, String> {
+        let key = crate::fc_migrate::paired(&self.cfg, name)
+            .map_err(|_| format!("no single node named {name} is paired with this one"))?;
+        let name = name.to_string();
+        Ok(source::Peer { name, key })
+    }
+
+    fn ask(&self, peer: &source::Peer, request: &Value) -> Result<Value, link::AskError> {
+        self.same(peer).map_err(link::AskError::Unreachable)?;
+        link::ask(&self.cfg.state_dir, &peer.name, request)
+    }
+
+    fn send(
+        &self,
+        peer: &source::Peer,
+        id: &str,
+        plan: &str,
+        last: bool,
+        watch: &mut (dyn FnMut(source::Passed) + Send),
+    ) -> Result<Round, String> {
+        let command = WorkspaceCommand::ColdSend {
+            id: id.into(),
+            peer: peer.key.clone(),
+            plan: plan.into(),
+            last,
+        };
+        let mut passed = source::Passed::default();
+        let result = self.carry(peer, command, &mut |frame| match frame {
+            MigrateFrame::ExtentChunk { chunk, .. } => passed.sent += u64::from(chunk.raw_len),
+            MigrateFrame::KeepAlive => {
+                passed.compared += arca_fc_migrate::cold::PART_BYTES;
+                watch(passed);
+            }
+            _ => {}
+        })?;
+        match result {
+            MigrateFrame::ColdResult { result } => result,
+            _ => Err("the copy ended without a result".into()),
+        }
+    }
+
+    fn settle(&self, peer: &source::Peer, id: &str) -> Result<Settled, String> {
+        let command = WorkspaceCommand::HotSettle {
+            id: id.into(),
+            peer: peer.key.clone(),
+        };
+        match self.carry(peer, command, &mut |_| ())? {
+            MigrateFrame::SettleResult { result } => result,
+            _ => Err("the other node's answer does not read".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "cold_move/source_tests.rs"]
+mod source_tests;
 #[cfg(test)]
 #[path = "cold_move/target_tests.rs"]
 mod target_tests;

@@ -1000,7 +1000,7 @@ fn caps_json(caps: &TenantCaps) -> Value {
     })
 }
 
-fn fresh_id(taken: &[String]) -> Result<String, CallError> {
+pub(super) fn fresh_id(taken: &[String]) -> Result<String, CallError> {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
     for _ in 0..16 {
         let mut raw = [0u8; 8];

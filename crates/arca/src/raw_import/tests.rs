@@ -75,7 +75,12 @@ fn fc_migrate_registration_on_hybrid_and_pure_firecracker_nodes() {
     config.incus = None;
     assert_eq!(
         registered(&config),
-        [ALPN, EXPORT_ALPN, arca_fc_migrate::transport::MIGRATE_ALPN]
+        [
+            ALPN,
+            EXPORT_ALPN,
+            arca_fc_migrate::transport::MIGRATE_ALPN,
+            b"arca/vm-move/1"
+        ]
     );
     let workloads = config.workloads.take();
     assert!(registered(&config).is_empty());
@@ -194,6 +199,42 @@ async fn cli_pulls_through_paired_link_from_a_hybrid_node() {
         assert!(!output.with_extension("ext4.part").exists());
         source.shutdown().await;
         destination.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_move_request_goes_over_the_real_link_between_paired_nodes_only() {
+    use crate::handlers::cold_move::link::{AskError, ask, serve};
+    timeout(Duration::from_secs(90), async {
+        let scratch = Scratch::new();
+        let asks = State::new(scratch.0.join("r")).unwrap();
+        let answers = State::new(scratch.0.join("s")).unwrap();
+        let mut config = exporter(answers.dir(), json!(["helper"]));
+        config.incus = None;
+        serve(
+            answers.dir(),
+            Arc::new(|peer, request| Ok(json!([peer, request["op"]]))),
+        )
+        .unwrap();
+        let (one, two) = pair(answers.clone(), asks.clone(), &config).await;
+        let dir = asks.dir().to_path_buf();
+        let request = || {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || ask(&dir, PEER, &json!({"op": "fit"})))
+        };
+        let own = asks.existing_id().unwrap().unwrap().to_string();
+        assert_eq!(request().await.unwrap().unwrap(), json!([own, "fit"]));
+        // The other node forgets this one, as `arca link remove` does it, and does not answer any more.
+        for peer in answers.peers().unwrap() {
+            let removed = arca_link::remove_running(&answers, &peer.name).await;
+            assert_eq!(removed.unwrap(), 1);
+        }
+        let after = request().await.unwrap();
+        assert!(matches!(after, Err(AskError::Unreachable(_))), "{after:?}");
+        one.shutdown().await;
+        two.shutdown().await;
     })
     .await
     .unwrap();

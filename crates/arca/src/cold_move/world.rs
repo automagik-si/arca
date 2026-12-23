@@ -256,7 +256,6 @@ impl Host for Side {
                 arrival: one.arrival.map(Into::into),
                 bytes: one.disk.then_some(20 << 30),
                 used_bytes: one.disk.then_some(USED),
-                staged_bytes: one.staged.then_some(USED),
                 free_bytes: 100 << 30,
             })
         })
@@ -312,12 +311,148 @@ impl Host for Side {
         self.world
             .step(self.side, &format!("intend {running}"), id, |_, _| Ok(()))
     }
+
+    fn remove(&self, record: &ServiceConfig) -> Result<(), String> {
+        let id = record.id.as_deref().unwrap();
+        self.run(WorkspaceCommand::HotFinish(id.into()))?;
+        self.world.step(self.side, "remove", id, |state, _| {
+            copy(state, self.side, id).mark = None;
+            Ok(())
+        })
+    }
+}
+
+/// The way from the first host to the second, whose daemon starts again when it ends.
+pub(super) struct Line {
+    pub world: Arc<World>,
+    pub kernel: Arc<Mutex<Kernel>>,
+    pub target: Mutex<Arc<target::Target>>,
+    pub key: String,
+    pub down: std::sync::atomic::AtomicBool,
+}
+
+pub(super) const PEER: &str = "source-link-key";
+
+pub(super) fn target_on(world: &Arc<World>, kernel: &Arc<Mutex<Kernel>>) -> Arc<target::Target> {
+    let host = Side {
+        world: world.clone(),
+        side: 1,
+    };
+    target::Target::new(config(world, 1), kernel.clone(), Arc::new(host))
+}
+
+impl Line {
+    fn up(&self) -> Result<(), String> {
+        need(!self.down.load(Ordering::SeqCst), "nobody answers")
+    }
+}
+
+impl source::Wire for Line {
+    fn own_key(&self) -> Result<String, String> {
+        Ok(PEER.into())
+    }
+
+    fn peer(&self, name: &str) -> Result<source::Peer, String> {
+        need(name == NODES[1], "no such node is paired")?;
+        Ok(source::Peer {
+            name: name.into(),
+            key: self.key.clone(),
+        })
+    }
+
+    fn ask(&self, _: &source::Peer, request: &Value) -> Result<Value, link::AskError> {
+        self.up().map_err(link::AskError::Unreachable)?;
+        let target = self.target.lock().unwrap().clone();
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            target.answer(PEER, request)
+        }));
+        match answer {
+            Ok(answer) => answer.map_err(|why| link::AskError::Refused(said(why))),
+            Err(end) => {
+                assert!(end.is::<Crash>(), "the target panicked");
+                let target = target_on(&self.world, &self.kernel);
+                *self.target.lock().unwrap() = target.clone();
+                target.resume();
+                Err(link::AskError::Unreachable("it went away".into()))
+            }
+        }
+    }
+
+    fn send(
+        &self,
+        peer: &source::Peer,
+        id: &str,
+        plan: &str,
+        last: bool,
+        watch: &mut (dyn FnMut(source::Passed) + Send),
+    ) -> Result<Round, String> {
+        self.up()?;
+        let half = source::Passed {
+            compared: 10 << 30,
+            sent: USED / 2,
+        };
+        self.world.time.fetch_add(10_000, Ordering::SeqCst);
+        watch(half);
+        let name = if last { "send last" } else { "send" };
+        self.world.step(0, name, id, |state, _| {
+            let here = copy(state, 0, id);
+            need(here.disk && here.mark.is_none(), "this copy is fenced")?;
+            need(!last || here.up_since.is_none(), "the guest runs")?;
+            let there = copy(state, 1, id);
+            need(
+                there.admitted && there.arrival.is_none(),
+                "not approved there",
+            )?;
+            there.staged = true;
+            if last {
+                (there.admitted, there.arrival) = (false, Some("Trying"));
+                copy(state, 0, id).mark = Some("Activated");
+            }
+            Ok(())
+        })?;
+        if last {
+            let _ = self.ask(peer, &json!({"op": "trial", "digest": plan, "id": id}));
+        }
+        Ok(Round {
+            sent_bytes: USED,
+            handed_over: last,
+        })
+    }
+
+    fn settle(&self, _: &source::Peer, id: &str) -> Result<Settled, String> {
+        let up = self.up();
+        self.world.step(0, "settle", id, |state, _| {
+            let mark = copy(state, 0, id).mark;
+            let moved = match mark {
+                None => return Err("this workspace has no move to settle".into()),
+                Some("Retired") => true,
+                Some(_) => {
+                    up?;
+                    let there = copy(state, 1, id);
+                    let moved = match there.arrival {
+                        Some("Resumed") => true,
+                        Some("Aborted") => false,
+                        other => return Err(format!("no answer yet: {other:?}")),
+                    };
+                    there.arrival = None;
+                    copy(state, 0, id).mark = moved.then_some("Retired");
+                    moved
+                }
+            };
+            serde_json::from_value(json!({"moved": moved, "source_state": "Stopped"}))
+                .map_err(|error| error.to_string())
+        })
+    }
 }
 
 /// The configuration of one node, which has 40 instances, 100 CPUs, 200 GiB and 1000 GiB for tenants.
 pub(super) fn config(world: &World, side: usize) -> Arc<NodeConfig> {
     let mut cfg = fit::tests::node();
     cfg.state_dir = world.dirs[side].clone();
+    // The two hosts have different addresses, so a machine that moves gets a new one.
+    if side == 0 {
+        cfg.kernel.service_cidr = Some("10.1.0.0/24".into());
+    }
     cfg.approval_host = Some(NODES[side].into());
     Arc::new(cfg)
 }

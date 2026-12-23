@@ -18898,7 +18898,7 @@
           "name": "instances",
           "required": true,
           "schema": {
-            "description": "The containers to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
+            "description": "The containers or imported virtual machines to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -18922,6 +18922,24 @@
                   "minLength": 2,
                   "pattern": "^/[A-Za-z0-9._/-]+$",
                   "type": "string"
+                },
+                "tenant": {
+                  "additionalProperties": false,
+                  "description": "Imported virtual machines only: take this one out of its tenant. A label alone makes a new tenant for it on the target; an id names one, which may be there already. The card names who is in it and what the machine loses. Absent: its own tenant, and the rest of that tenant stays where it is.",
+                  "properties": {
+                    "id": {
+                      "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                      "pattern": "^[a-z2-7]{8}$",
+                      "type": "string"
+                    },
+                    "label": {
+                      "description": "The tenant's display label, on one line without surrounding whitespace or control characters.",
+                      "maxLength": 63,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
                 }
               },
               "required": [
@@ -19016,6 +19034,12 @@
                 "null"
               ]
             },
+            "fitting": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "go": {
               "type": "boolean"
             },
@@ -19037,6 +19061,12 @@
             },
             "preflight": {
               "type": "object"
+            },
+            "reasons": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "target": {
               "type": "string"

@@ -247,3 +247,56 @@ fn a_machine_may_come_back_to_the_host_that_gave_it_away() {
     assert_eq!(status(&home)["mark"], serde_json::Value::Null);
     assert!(bootable(&home));
 }
+
+#[test]
+fn a_move_never_touches_the_image_or_a_neighbour_that_was_made_from_it() {
+    let (source, target) = (Fixture::new(), Fixture::new());
+    let imports = source.0.store.join(".vm-imports");
+    fs::create_dir(&imports).unwrap();
+    fs::set_permissions(&imports, fs::Permissions::from_mode(0o700)).unwrap();
+    let shared = imports.join("shared.ext4");
+    image(&new_file(&shared).unwrap());
+    for id in [ID, NEIGHBOUR] {
+        local::adopt(&source.0, id, "shared.ext4", 4096).unwrap();
+    }
+    let kept = [shared, disk_path(&source.0, NEIGHBOUR)];
+    let facts = || {
+        kept.clone().map(|path| {
+            let meta = fs::metadata(&path).unwrap();
+            (meta.ino(), meta.mtime_nsec(), fs::read(path).unwrap())
+        })
+    };
+    let before = facts();
+    // The machine writes, and the change stays its own.
+    let own = fs::OpenOptions::new()
+        .write(true)
+        .open(disk_path(&source.0, ID))
+        .unwrap();
+    own.write_all_at(b"own", 0).unwrap();
+
+    let tuple = source.activated(&target);
+    fs::write(cold::stage_path(&target.0, ID), "copy").unwrap();
+    let (_, mut ledger) = target.records();
+    let admitted = LedgerEntry::Admitted(tuple);
+    let trying = LedgerEntry::Trying(tuple);
+    ledger
+        .cas(&tuple.migration_id, Some(&admitted), trying)
+        .unwrap();
+    cold::begin(&target.0, ID).unwrap();
+    let server = api(&jail(&target), &[RUNNING]);
+    end(&target, "runs").unwrap();
+    server.join().unwrap();
+    assert!(source.settle(&target).unwrap().moved);
+    let devices = source.0.store.join("block-devices");
+    fs::create_dir(&devices).unwrap();
+    finish(&source.0, &source.0.store, ID, &devices).unwrap();
+    assert!(absent(&disk_path(&source.0, ID)).unwrap());
+    assert!(before == facts());
+
+    // It may come back, and an attempt that is dropped or given back leaves them alone as well.
+    prepare_cold(&source).unwrap();
+    fs::write(cold::stage_path(&source.0, ID), "part").unwrap();
+    cold::discard(&source.0, ID).unwrap();
+    assert!(absent(&cold::stage_path(&source.0, ID)).unwrap());
+    assert!(before == facts());
+}

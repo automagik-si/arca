@@ -87,6 +87,7 @@ use serde_json::{Map, Value, json};
 use crate::action_proposal::ActionKind;
 use crate::config::{LinkedCeph, NodeConfig, host_name_ok};
 use crate::handlers::Clock;
+use crate::handlers::cold_move::source::{self, Source};
 use crate::kernel::Kernel;
 use crate::move_preflight::{
     MovePreflightHandler, human, instance_ok, project_ok, seg, vm_config_bytes,
@@ -146,22 +147,22 @@ pub const SNAPSHOT_POLICY: &str = "keep-last-shared";
 /// than a container starts.
 const VM_ANSWER_FACTOR: u32 = 5;
 
-fn refused(code: &str, message: impl Into<String>) -> CallError {
+pub(crate) fn refused(code: &str, message: impl Into<String>) -> CallError {
     CallError::Refused {
         code: code.to_string(),
         message: message.into(),
     }
 }
 
-fn invalid(message: impl Into<String>) -> CallError {
+pub(crate) fn invalid(message: impl Into<String>) -> CallError {
     CallError::Invalid(message.into())
 }
 
-fn internal() -> CallError {
+pub(crate) fn internal() -> CallError {
     CallError::Internal("the kernel could not complete the call".to_string())
 }
 
-fn digest_of(value: &Value) -> String {
+pub(crate) fn digest_of(value: &Value) -> String {
     let text = canonical_json(value).unwrap_or_default();
     Digest::of(text.as_bytes()).to_hex()
 }
@@ -372,13 +373,20 @@ impl Plans {
 
 /// One instance of a plan request.
 #[derive(Debug, Clone)]
-struct Wanted {
-    project: String,
-    name: String,
-    spot_check: String,
+pub(crate) struct Wanted {
+    pub(crate) project: String,
+    pub(crate) name: String,
+    pub(crate) spot_check: String,
 }
 
-fn parse_refs(list: &Value, spot_checks: bool) -> Result<Vec<Wanted>, CallError> {
+/// What a move verb answers for something that only the other kind of node has.
+fn only_link(what: &str) -> CallError {
+    invalid(format!(
+        "{what}: only the imported virtual machines of a node without Incus have it"
+    ))
+}
+
+pub(crate) fn parse_refs(list: &Value, spot_checks: bool) -> Result<Vec<Wanted>, CallError> {
     let list = list
         .as_array()
         .filter(|list| (1..=crate::move_preflight::MAX_INSTANCES).contains(&list.len()))
@@ -391,7 +399,7 @@ fn parse_refs(list: &Value, spot_checks: bool) -> Result<Vec<Wanted>, CallError>
             .as_object()
             .ok_or_else(|| invalid(format!("instances[{index}]: expected {{project, name}}")))?;
         let allowed: &[&str] = if spot_checks {
-            &["project", "name", "spotCheck"]
+            &["project", "name", "spotCheck", "tenant"]
         } else {
             &["project", "name"]
         };
@@ -459,7 +467,7 @@ fn spot_check_ok(path: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
 }
 
-fn target_arg(args: &Value) -> Result<String, CallError> {
+pub(crate) fn target_arg(args: &Value) -> Result<String, CallError> {
     args.get("target")
         .and_then(Value::as_str)
         .filter(|target| host_name_ok(target))
@@ -1420,24 +1428,26 @@ pub struct Planned {
 
 /// The moves of this node: the plans, the runs, their progress and their journal.
 pub struct Moves {
-    cfg: Arc<NodeConfig>,
+    pub(crate) cfg: Arc<NodeConfig>,
     storage_root: Option<PathBuf>,
-    kernel: Arc<Mutex<Kernel>>,
+    pub(crate) kernel: Arc<Mutex<Kernel>>,
     clock: Clock,
-    journal: Journal,
-    plans: Plans,
+    pub(crate) journal: Journal,
+    pub(crate) plans: Plans,
     /// The progress of each running copy, by move, project and name.
-    live: Mutex<BTreeMap<(String, String, String), Progress>>,
+    pub(crate) live: Mutex<BTreeMap<(String, String, String), Progress>>,
     /// The moves running in this process.
-    running: Mutex<Vec<String>>,
+    pub(crate) running: Mutex<Vec<String>>,
     /// Held from the checks that refuse a start to its `begin` line, so two starts never both pass them.
-    starting: Mutex<()>,
+    pub(crate) starting: Mutex<()>,
     poll: Duration,
     verify_wait: Duration,
     /// What runs `rbd` for a virtual machine copied by Ceph.
     ceph: Arc<dyn Runner>,
     /// Whether a moved virtual machine's guest answers at an address: a TCP connection from this node by default.
     guest_probe: GuestProbe,
+    /// Moves the imported virtual machines of a node without Incus.
+    pub(crate) link: std::sync::OnceLock<Arc<Source>>,
 }
 
 /// Whether the guest behind an address answers (see [`guest_answers`]).
@@ -1445,16 +1455,20 @@ pub type GuestProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// How a running copy stands.
 #[derive(Debug, Clone, Default)]
-struct Progress {
-    round: u64,
-    phase: String,
+pub(crate) struct Progress {
+    pub(crate) round: u64,
+    pub(crate) phase: String,
     /// Bytes of the objects this round already finished.
-    done: u64,
+    pub(crate) done: u64,
     /// The bytes Incus says it moved of the stream it sends now, and its rate.
-    processed: Option<u64>,
-    speed: Option<u64>,
+    pub(crate) processed: Option<u64>,
+    pub(crate) speed: Option<u64>,
     /// Whether the object it sends now goes whole (the first round, or a refresh without a shared snapshot).
-    full: bool,
+    pub(crate) full: bool,
+    /// The milliseconds left, when they are measured in another way.
+    pub(crate) left: Option<u64>,
+    /// Why it waits.
+    pub(crate) note: Option<String>,
 }
 
 /// What one instance's run made and did, for its rollback: the uuid of the copy it made on the target, the custom
@@ -1499,6 +1513,7 @@ impl Moves {
             verify_wait: Duration::from_secs(60),
             ceph: Arc::new(ProcessRunner),
             guest_probe: Arc::new(guest_answers),
+            link: std::sync::OnceLock::new(),
         }
     }
 
@@ -1533,12 +1548,12 @@ impl Moves {
         &self.journal
     }
 
-    fn now(&self) -> u64 {
+    pub(crate) fn now(&self) -> u64 {
         (self.clock)()
     }
 
     /// Appends a journal line; answers whether it was written. The callers that cannot go on without the line stop.
-    fn note(&self, line: Value) -> bool {
+    pub(crate) fn note(&self, line: Value) -> bool {
         match self.journal.append(&line) {
             Ok(()) => true,
             Err(error) => {
@@ -1556,7 +1571,7 @@ impl Moves {
         }
     }
 
-    fn source_name(&self) -> String {
+    pub(crate) fn source_name(&self) -> String {
         self.cfg
             .approval_host
             .clone()
@@ -2084,7 +2099,7 @@ impl Moves {
         }
         rows.push((
             "Source".to_string(),
-            "kept, stopped, with boot.autostart off, on this host after a verified move: it is deleted only when you finish the move".to_string(),
+            "kept, stopped, with boot.autostart off, on this host after a verified move: it is deleted only when you finish the move. To go back before that, stop the copy on the target and start the source again".to_string(),
         ));
         rows
     }
@@ -2110,7 +2125,7 @@ impl Moves {
         expected["instances"] == plan["instances"]
     }
 
-    fn refs_of(plan: &Value) -> Vec<Value> {
+    pub(crate) fn refs_of(plan: &Value) -> Vec<Value> {
         plan["instances"]
             .as_array()
             .into_iter()
@@ -2390,7 +2405,7 @@ impl Moves {
         self.late_result(proposal.as_deref(), &results);
     }
 
-    fn late_result(&self, proposal: Option<&str>, results: &[&str]) {
+    pub(crate) fn late_result(&self, proposal: Option<&str>, results: &[&str]) {
         let Some(proposal) = proposal else {
             return;
         };
@@ -2398,7 +2413,8 @@ impl Moves {
             .iter()
             .filter(|result| result.starts_with("moved"))
             .count();
-        let code = if results.contains(&"failed") || results.contains(&"moved_autostart_on") {
+        let owner = ["failed", "held", "moved_autostart_on"];
+        let code = if results.iter().any(|result| owner.contains(result)) {
             "MoveNeedsOwner"
         } else if moved == results.len() {
             "MoveVerified"
@@ -2412,7 +2428,13 @@ impl Moves {
         }
     }
 
-    fn set_live(&self, id: &str, project: &str, name: &str, update: impl FnOnce(&mut Progress)) {
+    pub(crate) fn set_live(
+        &self,
+        id: &str,
+        project: &str,
+        name: &str,
+        update: impl FnOnce(&mut Progress),
+    ) {
         if let Ok(mut live) = self.live.lock() {
             let entry = live
                 .entry((id.to_string(), project.to_string(), name.to_string()))
@@ -2421,7 +2443,7 @@ impl Moves {
         }
     }
 
-    fn clear_live(&self, id: &str, project: &str, name: &str) {
+    pub(crate) fn clear_live(&self, id: &str, project: &str, name: &str) {
         if let Ok(mut live) = self.live.lock() {
             live.remove(&(id.to_string(), project.to_string(), name.to_string()));
         }
@@ -4410,57 +4432,69 @@ fn rollback(
 
 /// One move as its journal lines tell it.
 #[derive(Debug, Clone, Default)]
-struct MoveRecord {
-    id: String,
-    plan: String,
-    target: String,
-    proposal: Option<String>,
-    started_at: u64,
-    ended_at: Option<u64>,
-    interrupted: bool,
-    finished: Option<Value>,
-    instances: Vec<InstanceRecord>,
+pub(crate) struct MoveRecord {
+    pub(crate) id: String,
+    pub(crate) plan: String,
+    pub(crate) target: String,
+    pub(crate) proposal: Option<String>,
+    pub(crate) started_at: u64,
+    pub(crate) ended_at: Option<u64>,
+    pub(crate) interrupted: bool,
+    pub(crate) finished: Option<Value>,
+    pub(crate) instances: Vec<InstanceRecord>,
+    /// The machines go to a paired node over Arca Link, see [`source`].
+    pub(crate) link: bool,
+    /// The target has taken the batch.
+    pub(crate) opened: bool,
 }
 
 #[derive(Debug, Clone, Default)]
-struct InstanceRecord {
-    project: String,
-    name: String,
-    uuid: Option<String>,
-    rounds_total: u64,
-    rounds_done: u64,
-    bytes_total: Option<u64>,
-    bytes_moved: u64,
-    last_rate: Option<u64>,
-    needed: u64,
-    target_pool: String,
-    volumes: Value,
-    target_uuid: Option<String>,
+pub(crate) struct InstanceRecord {
+    pub(crate) project: String,
+    pub(crate) name: String,
+    pub(crate) uuid: Option<String>,
+    pub(crate) rounds_total: u64,
+    pub(crate) rounds_done: u64,
+    pub(crate) bytes_total: Option<u64>,
+    pub(crate) bytes_moved: u64,
+    pub(crate) last_rate: Option<u64>,
+    pub(crate) needed: u64,
+    pub(crate) target_pool: String,
+    pub(crate) volumes: Value,
+    pub(crate) target_uuid: Option<String>,
     /// The source's own `boot.autostart` as the copy's creation recorded it ("" for unset).
-    source_autostart: Option<String>,
+    pub(crate) source_autostart: Option<String>,
     /// The rollback journaled the copy on the target removed (deleted, or read back gone).
-    target_removed: bool,
-    created_volumes: Vec<Value>,
-    stopped_source: bool,
-    copy_started: bool,
+    pub(crate) target_removed: bool,
+    pub(crate) created_volumes: Vec<Value>,
+    pub(crate) stopped_source: bool,
+    pub(crate) copy_started: bool,
     /// The copy went by Ceph: the source's snapshots were not copied and live only on the source.
-    by_ceph: bool,
-    verified: bool,
-    verify_downtime: Option<u64>,
-    phase: String,
-    result: Option<String>,
-    downtime: Option<u64>,
-    reason: Option<String>,
-    checks: Vec<Value>,
-    ended_at: Option<u64>,
+    pub(crate) by_ceph: bool,
+    pub(crate) verified: bool,
+    pub(crate) verify_downtime: Option<u64>,
+    pub(crate) phase: String,
+    pub(crate) result: Option<String>,
+    pub(crate) downtime: Option<u64>,
+    pub(crate) reason: Option<String>,
+    pub(crate) checks: Vec<Value>,
+    pub(crate) ended_at: Option<u64>,
     /// The move snapshots taken and not yet deleted on both sides, as the journal names them.
-    snapshots: Vec<Value>,
+    pub(crate) snapshots: Vec<Value>,
     /// Each round: its number, mode (`full`, `delta`, `refresh` or `mixed`), base, bytes, time and rate.
-    rounds: Vec<Value>,
+    pub(crate) rounds: Vec<Value>,
+    /// The rest is known of machines that go over Arca Link.
+    pub(crate) stopping_at: Option<u64>,
+    pub(crate) stop: Option<String>,
+    pub(crate) handed: bool,
+    pub(crate) dropped: bool,
+    pub(crate) keep: Option<String>,
+    pub(crate) old_address: Option<String>,
+    pub(crate) new_address: Option<String>,
 }
 
 /// Folds the journal into its moves, by id.
-fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
+pub(crate) fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
     let mut out: BTreeMap<String, MoveRecord> = BTreeMap::new();
     for line in lines {
         let Some(id) = line["move"].as_str() else {
@@ -4482,6 +4516,8 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
                     target_pool: one["targetPool"].as_str().unwrap_or_default().to_string(),
                     volumes: one["volumes"].clone(),
                     phase: "waiting".to_string(),
+                    old_address: one["oldAddress"].as_str().map(str::to_string),
+                    new_address: one["newAddress"].as_str().map(str::to_string),
                     ..InstanceRecord::default()
                 })
                 .collect();
@@ -4494,6 +4530,7 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
                     proposal: line["proposal"].as_str().map(str::to_string),
                     started_at: at,
                     instances,
+                    link: line["mode"] == "link",
                     ..MoveRecord::default()
                 },
             );
@@ -4507,7 +4544,19 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
                 record.ended_at = Some(at);
                 record.interrupted |= line["interrupted"] == true;
             }
-            Some("finish") => record.finished = Some(line.clone()),
+            Some("finish") => {
+                let mut line = line.clone();
+                // A machine that was held can be finished after the others.
+                if let Some(before) = record.finished.take().filter(|_| record.link)
+                    && let (Some(before), Some(deleted)) =
+                        (before["deleted"].as_array(), line["deleted"].as_array_mut())
+                {
+                    deleted.splice(0..0, before.iter().cloned());
+                }
+                record.finished = Some(line);
+            }
+            Some("opened") => record.opened = true,
+            Some("choice") => record.ended_at = None,
             _ => {}
         }
         let Some(instance) = record.instances.iter_mut().find(|one| {
@@ -4554,7 +4603,15 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
             Some("cutover") => {
                 instance.phase = "cutover".to_string();
                 match line["step"].as_str() {
-                    Some("stopped") => instance.stopped_source = line["wasRunning"] == true,
+                    Some("stopping") => {
+                        instance.stopping_at = Some(at);
+                        instance.stopped_source |= line["wasRunning"] == true;
+                    }
+                    Some("stopped") => {
+                        instance.stopped_source |= line["wasRunning"] == true;
+                        instance.stop = line["stop"].as_str().map(str::to_string);
+                    }
+                    Some("handed") => instance.handed = true,
                     Some("starting" | "started") => instance.copy_started = true,
                     _ => {}
                 }
@@ -4564,6 +4621,13 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
                 instance.phase = "verifying".to_string();
                 instance.verified = line["ok"] == true;
                 instance.verify_downtime = line["downtimeMs"].as_u64();
+            }
+            Some("dropped") => instance.dropped = true,
+            Some("choice") => {
+                instance.keep = line["keep"].as_str().map(str::to_string);
+                instance.result = None;
+                instance.ended_at = None;
+                instance.phase = "checking_on_target".to_string();
             }
             Some("rollback") => {
                 instance.phase = "rolling_back".to_string();
@@ -4588,7 +4652,10 @@ fn fold(lines: &[Value]) -> BTreeMap<String, MoveRecord> {
 
 impl MoveRecord {
     /// What finishing this move would delete, and whether it may be finished now.
-    fn finish_view(&self) -> (bool, String, Vec<String>) {
+    pub(crate) fn finish_view(&self) -> (bool, String, Vec<String>) {
+        if self.link {
+            return source::finish_view(self);
+        }
         if self.finished.is_some() {
             return (false, "the move was finished".to_string(), Vec::new());
         }
@@ -4677,10 +4744,11 @@ impl MoveRecord {
             .iter()
             .map(|one| one.result.as_deref())
             .collect();
-        let phase = if self.finished.is_some() {
+        // Over Arca Link a held machine may still be open after the others were finished.
+        let phase = if self.finished.is_some() && (!self.link || source::is_over(self)) {
             "finished"
         } else if self.ended_at.is_some() {
-            if results.contains(&Some("failed")) {
+            if results.contains(&Some("failed")) || results.contains(&Some("held")) {
                 "needs_owner"
             } else if results.iter().all(|result| *result == Some("moved")) {
                 "moved"
@@ -4708,6 +4776,8 @@ impl MoveRecord {
                 let rate = progress.and_then(|p| p.speed).or(one.last_rate);
                 let time_left = if one.result.is_some() {
                     Some(0)
+                } else if let Some(left) = progress.and_then(|p| p.left) {
+                    Some(left)
                 } else {
                     match (progress, rate, one.bytes_total) {
                         (Some(p), Some(rate), Some(total)) if p.full && rate > 0 => Some(
@@ -4733,7 +4803,8 @@ impl MoveRecord {
                                 == Some(format!("{}/{}", one.project, one.name).as_str())
                         })
                 });
-                json!({
+                let reason = one.reason.clone().filter(|_| one.result.is_some());
+                let mut row = json!({
                     "project": one.project,
                     "name": one.name,
                     "phase": if finished { "finished".to_string() } else { phase },
@@ -4746,11 +4817,15 @@ impl MoveRecord {
                     "elapsedMs": one.ended_at.unwrap_or(now).saturating_sub(self.started_at),
                     "timeLeftMs": time_left,
                     "downtimeMs": one.downtime,
-                    "reason": one.reason,
+                    "reason": reason.or_else(|| progress.and_then(|p| p.note.clone())),
                     "checks": one.checks,
                     "rounds": one.rounds,
                     "finalRoundBytes": one.rounds.iter().find(|round| round["final"] == true).map(|round| round["bytes"].clone()),
-                })
+                });
+                if self.link {
+                    source::describe(one, &mut row);
+                }
+                row
             })
             .collect();
         json!({
@@ -4777,7 +4852,7 @@ impl ToolHandler for MovePlanHandler {
         let object = args
             .as_object()
             .ok_or_else(|| invalid("arguments: expected an object"))?;
-        let allowed = ["instances", "target", "rounds"];
+        let allowed = ["instances", "target", "rounds", "lowerLimits"];
         if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
             return Err(invalid(arca_api::unknown_field("", key, &allowed)));
         }
@@ -4790,6 +4865,18 @@ impl ToolHandler for MovePlanHandler {
                 .filter(|rounds| (1..=5).contains(rounds))
                 .ok_or_else(|| invalid("rounds: expected 1 to 5"))?,
         };
+        if self.moves.cfg.incus.is_none()
+            && let Some(source) = self.moves.link.get()
+        {
+            return source.plan(&self.moves, &args);
+        }
+        if args.get("lowerLimits").is_some() {
+            return Err(only_link("lowerLimits"));
+        }
+        let mut named = args["instances"].as_array().into_iter().flatten();
+        if named.any(|one| one.get("tenant").is_some()) {
+            return Err(only_link("instances.tenant"));
+        }
         let planned = self.moves.compute(&wanted, &target, rounds)?;
         let plan =
             match planned.plan {
@@ -4832,7 +4919,7 @@ impl ToolHandler for MovePlanHandler {
 
 /// The approved plan the arguments of an `instance_move` name, checked against them: it is there, it has not expired,
 /// and its instances and target are the arguments'. Answers the plan.
-fn approved_plan(plans: &Plans, args: &Value, now: u64) -> Result<Value, CallError> {
+pub(crate) fn approved_plan(plans: &Plans, args: &Value, now: u64) -> Result<Value, CallError> {
     let digest = args["plan"].as_str().unwrap_or_default();
     let plan = plans.get(digest).ok_or_else(|| {
         refused(
@@ -4865,7 +4952,15 @@ pub fn check_proposal(
     args: &Value,
     now: u64,
 ) -> Result<String, CallError> {
+    let vms = cfg.kernel.workspace_microvm.is_some();
+    if cfg.incus.is_none() && vms {
+        let rows = source::proposal(cfg, action, args, now)?;
+        return Ok(json!({ "rows": rows }).to_string());
+    }
     crate::handlers::require_incus(cfg, action.as_str())?;
+    if args.get("keep").is_some() {
+        return Err(only_link("keep"));
+    }
     let journal = Journal::at(&cfg.state_dir);
     let rows = match action {
         ActionKind::InstanceMove => {
@@ -4929,7 +5024,7 @@ pub fn fact_rows(fact: Option<&str>) -> Option<Vec<(String, String)>> {
         .collect()
 }
 
-fn take_grant(args: Value) -> Result<(Value, String), CallError> {
+pub(crate) fn take_grant(args: Value) -> Result<(Value, String), CallError> {
     let mut bare = args;
     let grant = bare
         .as_object_mut()
@@ -4939,7 +5034,7 @@ fn take_grant(args: Value) -> Result<(Value, String), CallError> {
     Ok((bare, grant))
 }
 
-fn spend(
+pub(crate) fn spend(
     kernel: &Mutex<Kernel>,
     verb: &str,
     args: &Value,
@@ -4964,7 +5059,10 @@ pub struct MoveHandler {
 impl ToolHandler for MoveHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
         let verb = ActionKind::InstanceMove.as_str();
-        crate::handlers::require_incus(&self.moves.cfg, verb)?;
+        let link = self.moves.link.get();
+        if link.is_none() {
+            crate::handlers::require_incus(&self.moves.cfg, verb)?;
+        }
         if caller.scope < Scope::Doctor {
             return Err(CallError::Forbidden {
                 verb: verb.to_string(),
@@ -4975,6 +5073,9 @@ impl ToolHandler for MoveHandler {
             .prepare(&bare, None)
             .map_err(CallError::Invalid)?;
         let plan = approved_plan(&self.moves.plans, &args, self.moves.now())?;
+        if let Some(source) = link {
+            return source.begin(&self.moves, &plan, args, &grant);
+        }
         // A plan that ran, an instance another move holds, or one with a copy that may run keeps the grant unspent.
         let probe = |target: &str, project: &str, name: &str, uuid: &str| {
             probe_copy(&self.moves.cfg, target, project, name, uuid)
@@ -5042,10 +5143,10 @@ pub struct MoveFinishHandler {
 impl ToolHandler for MoveFinishHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
         let verb = ActionKind::InstanceMoveFinish.as_str();
-        let source = self
-            .moves
-            .source()
-            .ok_or_else(|| crate::handlers::substrate_absent(verb))?;
+        let link = self.moves.link.get();
+        if link.is_none() && self.moves.source().is_none() {
+            return Err(crate::handlers::substrate_absent(verb));
+        }
         if caller.scope < Scope::Doctor {
             return Err(CallError::Forbidden {
                 verb: verb.to_string(),
@@ -5061,6 +5162,14 @@ impl ToolHandler for MoveFinishHandler {
             .get(&id)
             .cloned()
             .ok_or_else(|| refused("NoSuchMove", format!("no move {id} on this node")))?;
+        if let (Some(source), true) = (link, record.link) {
+            return source.finish(&self.moves, &record, args, &grant);
+        }
+        let source =
+            (self.moves.source()).ok_or_else(|| crate::handlers::substrate_absent(verb))?;
+        if args.get("keep").is_some() {
+            return Err(only_link("keep"));
+        }
         let (available, why, _) = record.finish_view();
         if !available {
             return Err(refused(
@@ -5239,7 +5348,7 @@ impl ToolHandler for MoveFinishHandler {
     }
 }
 
-fn finish_phase(has_kept: bool) -> &'static str {
+pub(crate) fn finish_phase(has_kept: bool) -> &'static str {
     if has_kept {
         "partly_finished"
     } else {

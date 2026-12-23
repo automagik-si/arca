@@ -3657,6 +3657,13 @@ fn move_instances_schema() -> Value {
 }
 
 fn instance_move_plan_params() -> Value {
+    let mut tenant = params(vec![
+        ("id", false, tenant_id_schema()),
+        ("label", false, tenant_label_schema()),
+    ]);
+    tenant["description"] = json!(
+        "Imported virtual machines only: take this one out of its tenant. A label alone makes a new tenant for it on the target; an id names one, which may be there already. The card names who is in it and what the machine loses. Absent: its own tenant, and the rest of that tenant stays where it is."
+    );
     let reference = params(vec![
         ("project", true, move_project_schema()),
         ("name", true, instance_name_schema()),
@@ -3671,13 +3678,14 @@ fn instance_move_plan_params() -> Value {
                 "type": "string"
             }),
         ),
+        ("tenant", false, tenant),
     ]);
     params(vec![
         (
             "instances",
             true,
             json!({
-                "description": "The containers to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
+                "description": "The containers or imported virtual machines to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
                 "items": reference,
                 "maxItems": 50,
                 "type": "array"
@@ -3722,6 +3730,9 @@ fn instance_move_plan_result() -> Value {
                 ("reasons", true, array(string())),
             ])),
         ),
+        // What speaks against the whole batch, and the tenants that would fit without the others.
+        ("reasons", false, array(string())),
+        ("fitting", false, array(string())),
         ("preflight", true, json!({ "type": "object" })),
         ("message", true, string()),
     ])

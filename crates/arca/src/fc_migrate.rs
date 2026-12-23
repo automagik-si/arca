@@ -209,31 +209,7 @@ pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
         _ => WorkspaceCommand::HotSettle { id, peer: peer_id },
     };
 
-    let socket = match raw_import::dial(&cfg.state_dir, peer, MIGRATE_ALPN) {
-        Ok((_, reply)) if !reply.buffer().is_empty() => {
-            return Err(Failure::Runtime(
-                "unexpected data before migration request".into(),
-            ));
-        }
-        Ok((socket, _)) => socket,
-        // What is already decided needs no answer. The helper knows whether
-        // it is, and says so when it needs the other host.
-        Err(_) if action == "settle" => std::os::unix::net::UnixStream::pair()
-            .map(|(closed, _)| closed)
-            .map_err(runtime_error)?,
-        Err(error) => return Err(runtime_error(error)),
-    };
-    socket.set_nonblocking(true).map_err(runtime_error)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(runtime_error)?;
-    let result = runtime
-        .block_on(async {
-            let socket = tokio::net::UnixStream::from_std(socket)?;
-            source(socket, helper, command).await
-        })
-        .map_err(runtime_error)?;
+    let result = carry(&cfg, peer, command, true, &mut |_| ())?;
     match result {
         MigrateFrame::HotResult {
             result: Err(failure),
@@ -254,8 +230,54 @@ pub(crate) fn command(args: &[String]) -> Result<Option<Value>, Failure> {
     }
 }
 
+/// Run a source helper command against the paired node, and return the helper's own result.
+/// `watch` sees each frame that goes over.
+pub(crate) fn carry(
+    cfg: &NodeConfig,
+    peer: &str,
+    command: WorkspaceCommand,
+    interactive: bool,
+    watch: &mut (dyn FnMut(&MigrateFrame) + Send),
+) -> Result<MigrateFrame, Failure> {
+    let helper = helper(cfg)?;
+    let settles = matches!(command, WorkspaceCommand::HotSettle { .. });
+    let socket = match raw_import::dial(&cfg.state_dir, peer, MIGRATE_ALPN) {
+        Ok((_, reply)) if !reply.buffer().is_empty() => {
+            return Err(Failure::Runtime(
+                "unexpected data before migration request".into(),
+            ));
+        }
+        Ok((socket, _)) => socket,
+        // What is already decided needs no answer. The helper knows whether
+        // it is, and says so when it needs the other host.
+        Err(_) if settles => std::os::unix::net::UnixStream::pair()
+            .map(|(closed, _)| closed)
+            .map_err(runtime_error)?,
+        Err(error) => return Err(runtime_error(error)),
+    };
+    socket.set_nonblocking(true).map_err(runtime_error)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(runtime_error)?;
+    runtime
+        .block_on(async {
+            let socket = tokio::net::UnixStream::from_std(socket)?;
+            // Only a command on a terminal ends with Ctrl-C. The daemon has its own signals.
+            let interrupt = async {
+                if interactive {
+                    let _ = tokio::signal::ctrl_c().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            source(socket, helper, command, interrupt, watch).await
+        })
+        .map_err(runtime_error)
+}
+
 /// The Link identity of the one paired node with this name.
-fn paired(cfg: &NodeConfig, name: &str) -> Result<String, Failure> {
+pub(crate) fn paired(cfg: &NodeConfig, name: &str) -> Result<String, Failure> {
     let state = State::new(&cfg.state_dir).map_err(crate::cmd_link::failure)?;
     let peers = state.peers().map_err(crate::cmd_link::failure)?;
     let mut matching = peers.into_iter().filter(|peer| peer.name == name);
@@ -291,6 +313,8 @@ async fn source(
     socket: tokio::net::UnixStream,
     helper: &[String],
     command: WorkspaceCommand,
+    interrupt: impl Future<Output = ()>,
+    watch: &mut (dyn FnMut(&MigrateFrame) + Send),
 ) -> io::Result<MigrateFrame> {
     let mut child = raw_import::image_helper(helper, command)?
         .process_group(0)
@@ -298,7 +322,7 @@ async fn source(
     let input = child.stdin.take().expect("helper stdin");
     let output = child.stdout.take().expect("helper stdout");
     let (reader, writer) = socket.into_split();
-    let result = relay_source(input, output, reader, writer).await;
+    let result = relay_source(input, output, reader, writer, interrupt, watch).await;
     if !child.wait().await?.success() {
         return Err(io::Error::other(
             "Firecracker source helper exited without a verified outcome",
@@ -312,6 +336,8 @@ async fn relay_source(
     output: impl AsyncRead + Unpin + Send,
     mut reader: impl AsyncRead + Unpin,
     writer: impl AsyncWrite + Unpin + Send,
+    interrupt: impl Future<Output = ()>,
+    watch: &mut (dyn FnMut(&MigrateFrame) + Send),
 ) -> io::Result<MigrateFrame> {
     let mut read_helper = FramedStream::new(tokio::io::join(output, tokio::io::sink()));
     let mut write_peer = FramedStream::new(tokio::io::join(tokio::io::empty(), writer));
@@ -320,7 +346,7 @@ async fn relay_source(
         tokio::select! {
             _ = tokio::io::copy(&mut reader, &mut input) => (),
             _ = interrupted => (),
-            _ = tokio::signal::ctrl_c() => (),
+            () = interrupt => (),
         }
         drop(input);
     };
@@ -328,7 +354,11 @@ async fn relay_source(
         let mut disconnected = Some(disconnected);
         loop {
             let message = read_helper.recv().await.map_err(io::Error::other)?;
-            if let MigrateFrame::HotResult { .. } | MigrateFrame::SettleResult { .. } = message {
+            watch(&message);
+            if let MigrateFrame::HotResult { .. }
+            | MigrateFrame::SettleResult { .. }
+            | MigrateFrame::ColdResult { .. } = message
+            {
                 let _ = write_peer.into_inner().shutdown().await;
                 break Ok(message);
             }

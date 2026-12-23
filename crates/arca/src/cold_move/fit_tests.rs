@@ -65,6 +65,7 @@ pub(in super::super) fn machine(
             caps: serde_json::from_value(limits).unwrap(),
             block: block.expect("a block").text(),
         },
+        into: None,
         record: serde_json::from_value(record).unwrap(),
     }
 }
@@ -312,6 +313,87 @@ fn only_a_machine_that_left_may_come_back_to_its_own_record() {
     assert_eq!(answer.addresses[&id], "10.0.0.18");
 }
 
+/// Machine number 1 of `aaaaaaaa`, on its way into tenant `bbbbbbbb`.
+fn leaving(expect: Expect, label: &str) -> Moved {
+    let mut one = machine(1, "aaaaaaaa", "10.0.0.18", 8, 20, caps(16, 90, 190, 900));
+    one.into = Some(Into {
+        id: "bbbbbbbb".into(),
+        label: Some(label.into()),
+        expect,
+    });
+    one
+}
+
+#[test]
+fn a_machine_that_leaves_its_tenant_gets_the_targets_limits_and_not_its_old_ones() {
+    let answer = Try::default().fit(vec![leaving(Expect::New, "Own")], false);
+    assert_eq!(answer.refusals, BTreeMap::new());
+    let [tenant] = &answer.tenants[..] else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(
+        (&*tenant.id, tenant.label.as_deref()),
+        ("bbbbbbbb", Some("Own"))
+    );
+    assert_eq!(
+        (tenant.step, &tenant.caps),
+        (Step::Create, &limits(caps(8, 32, 64, 300)))
+    );
+
+    // The default does not fit any more, so it gets what it needs, and the card can say so.
+    let full = Try {
+        entries: vec![tenant_there(
+            "cccccccc",
+            "10.0.0.32/29",
+            caps(4, 16, 170, 300),
+        )],
+        ..Try::default()
+    };
+    let answer = full.fit(vec![leaving(Expect::New, "Own")], false);
+    assert_eq!(answer.refusals, BTreeMap::new());
+    let tenant = &answer.tenants[0];
+    assert_eq!(tenant.caps, limits(caps(8, 32, 8, 300)));
+    assert_eq!(
+        changes(&tenant.before, &tenant.caps),
+        ["memory 64.0 GiB to 8.0 GiB"]
+    );
+}
+
+#[test]
+fn a_tenant_on_the_target_is_used_only_if_it_was_named_and_says_who_is_in_it() {
+    let there = Try {
+        entries: vec![
+            tenant_there("bbbbbbbb", "10.0.0.32/29", caps(4, 16, 32, 300)),
+            machine_there(&machine(
+                9,
+                "bbbbbbbb",
+                "10.0.0.34",
+                8,
+                20,
+                caps(4, 16, 32, 300),
+            )),
+        ],
+        ..Try::default()
+    };
+    let id = format!("svc_{:032x}", 1);
+    let answer = there.fit(vec![leaving(Expect::New, "Own")], false);
+    assert!(
+        answer.refusals[&id][0].contains("already has a tenant"),
+        "{answer:?}"
+    );
+    for expect in [Expect::Any, Expect::Home] {
+        let answer = there.fit(vec![leaving(expect, "Own")], false);
+        assert_eq!(answer.refusals, BTreeMap::new());
+        assert_eq!(answer.tenants[0].there, ["vm9"]);
+        assert_eq!(answer.tenants[0].step, Step::Keep);
+    }
+    let answer = Try::default().fit(vec![leaving(Expect::Home, "Own")], false);
+    assert!(
+        answer.refusals[&id][0].contains("no longer has tenant"),
+        "{answer:?}"
+    );
+}
+
 #[test]
 fn what_does_not_move_yet_is_refused_by_name() {
     let mut one = machine(1, "aaaaaaaa", "10.0.0.18", 8, 20, caps(1, 4, 8, 20));
@@ -328,9 +410,14 @@ fn what_does_not_move_yet_is_refused_by_name() {
         free_memory: 0,
         gone: &BTreeSet::new(),
     };
-    let none = Batch {
-        machines: Vec::new(),
+    // The machine's own reasons are told all the same.
+    let mut one = machine(1, "aaaaaaaa", "10.0.0.18", 8, 20, caps(1, 4, 8, 20));
+    one.record.secret_refs.insert("KEY".into(), "ref".into());
+    let batch = Batch {
+        machines: vec![one],
         lower_limits: false,
     };
-    assert!(fit(&host, &none).refusals[""][0].contains("switched off"));
+    let refusals = fit(&host, &batch).refusals;
+    assert!(refusals[""][0].contains("switched off"));
+    assert!(refusals[&id][0].contains("secrets in Arca (KEY)"));
 }
