@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.163.0 (2026-12-23)
+
+- fix(gpu-fabric): bound floor queue and add cold-start boot hint (#644)
+
 ## 0.162.0 (2026-12-23)
 
 - feat(gpu-fabric): add a watchdog, model lists and a floor fallback (#638)
