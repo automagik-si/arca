@@ -844,6 +844,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
                             "port",
                             "reach",
                             "adopt_unmanaged_dns",
+                            "certificate",
                             "pathPrefix"
                         ]
                         .contains(&field.as_str()),

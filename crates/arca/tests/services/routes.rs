@@ -11,7 +11,7 @@ const TARGET: &str = "10.20.30.63";
 
 fn edge_template() -> Value {
     json!({"name":"edge","kind":"oci","image":"docker.io/library/example","digest":DIGEST,
-        "ports":[443],"env":{},"lan":{"port":443},"edge":true})
+        "ports":[443],"env":{"CLOUDFLARE_API_TOKEN":"synthetic-credential"},"lan":{"port":443},"edge":true})
 }
 
 /// A node with an edge (running) and an instance `app` in the project `other`, which Arca does not manage.
@@ -194,7 +194,10 @@ fn a_refused_tailnet_reload_keeps_the_previous_file_and_can_be_retried() {
             .contains("edge_tailnet_configure again")
     );
     assert_eq!(record(&rig).tailnet.unwrap().node_name, "edge");
-    assert_eq!(written(&rig), route::caddyfile(&EdgeRecord::default(), &[]));
+    assert!(
+        file(&rig, EDGE_CONFIG).is_none(),
+        "the edge starts as it did"
+    );
     assert!(file(&rig, EDGE_CONFIG_KEPT).is_none());
     reload(&rig, 0);
     let retried = rig.call("edge_tailnet_configure", args).unwrap();
@@ -270,6 +273,7 @@ fn route_add_records_the_route_writes_the_whole_config_reloads_and_opens_the_tar
         workload_id: None,
         group: None,
         peer_upstreams: Vec::new(),
+        certificate: None,
         address: TARGET.parse().unwrap(),
         port: 8317,
         reach: Reach::Private,
@@ -336,7 +340,7 @@ fn adding_a_hostname_again_re_points_it_and_remove_takes_it_all_back() {
 }
 
 #[test]
-fn a_config_caddy_took_is_kept_on_the_data_volume_and_a_refused_one_is_taken_back() {
+fn only_a_config_caddy_took_is_what_the_edge_starts_from() {
     let rig = edge_rig();
     reload(&rig, 0);
     rig.call(
@@ -347,7 +351,7 @@ fn a_config_caddy_took_is_kept_on_the_data_volume_and_a_refused_one_is_taken_bac
     let good = route::caddyfile(&record(&rig), &[]);
     assert_eq!(written(&rig), good);
     assert_eq!(file(&rig, EDGE_CONFIG_KEPT).as_deref(), Some(good.as_str()));
-    // Caddy refuses the next one: the root file goes back to the config that serves, and the kept copy stays.
+    // Caddy refuses the next one: neither the file the edge starts from nor the kept copy changes.
     reload(&rig, 1);
     let refused = rig
         .call(
@@ -359,9 +363,15 @@ fn a_config_caddy_took_is_kept_on_the_data_volume_and_a_refused_one_is_taken_bac
     assert!(
         refused["note"]
             .as_str()
-            .is_some_and(|note| note.contains("back in its file")),
+            .is_some_and(|note| note.contains("the edge starts with it")),
         "{refused}"
     );
+    assert_eq!(written(&rig), good);
+    assert_eq!(file(&rig, EDGE_CONFIG_KEPT).as_deref(), Some(good.as_str()));
+    // Nor do they after one more change, when the record already held what Caddy refuses.
+    reload(&rig, 1);
+    rig.call("route_remove", json!({"hostname":"three.example.com"}))
+        .expect("the config is written again");
     assert_eq!(written(&rig), good);
     assert_eq!(file(&rig, EDGE_CONFIG_KEPT).as_deref(), Some(good.as_str()));
     // The same add again retries the write and the reload.
@@ -443,7 +453,7 @@ fn edge_script(live: Option<&str>, kept: Option<&str>) -> (String, String, Strin
     fs::write(
         &caddy,
         format!(
-            "#!/bin/sh\nset -e\ntest -d '{}'\nprintf '%s\\n' \"$@\" > '{}'\n",
+            "#!/bin/sh\nset -e\nif [ \"$1\" = validate ]; then ! grep -q refused.example.com \"$3\"; exit; fi\ntest -d '{}'\nprintf '%s\\n' \"$@\" > '{}'\n",
             tsnet.display(),
             args.display()
         ),
@@ -484,6 +494,7 @@ fn the_edge_entrypoint_puts_the_kept_config_back_after_a_rebuild_and_keeps_a_new
         workload_id: None,
         group: None,
         peer_upstreams: Vec::new(),
+        certificate: None,
         address: TARGET.parse().unwrap(),
         port: 8080,
         reach: Reach::Private,
@@ -504,6 +515,14 @@ fn the_edge_entrypoint_puts_the_kept_config_back_after_a_rebuild_and_keeps_a_new
     let (live, _, on_volume) = edge_script(Some(&newer), None);
     assert_eq!(live, newer);
     assert_eq!(on_volume, newer);
+    // One that Caddy never took and refuses does not take the sites of the kept one down, nor is it kept.
+    let refused = kept.replace("app.example.com", "refused.example.com");
+    let (live, _, on_volume) = edge_script(Some(&refused), Some(&kept));
+    assert_eq!(live, kept);
+    assert_eq!(on_volume, kept);
+    let (live, _, on_volume) = edge_script(Some(&refused), None);
+    assert_eq!(live, refused);
+    assert_eq!(on_volume, "");
     // Nothing kept yet and nothing of Arca's: the image's file runs as it is, and nothing is kept.
     let (live, _, on_volume) = edge_script(Some(stock), None);
     assert_eq!(live, stock);

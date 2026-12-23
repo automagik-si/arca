@@ -25,7 +25,7 @@ fn rig() -> (Rig, common::SkKey) {
 
 fn prepare_edge(rig: &Rig) {
     arca::cmd_templates::install_into(&rig.dir.join("templates"), false).unwrap();
-    rig.template("edge", json!({"name":"edge","kind":"oci","image":"docker.io/library/example","digest":DIGEST,"ports":[443],"env":{},"lan":{"port":443},"edge":true,"provides":{"env":{"ARCA_EDGE_TARGET":"{{host}}:{{port}}"}}}));
+    rig.template("edge", json!({"name":"edge","kind":"oci","image":"docker.io/library/example","digest":DIGEST,"ports":[443],"env":{"CLOUDFLARE_API_TOKEN":"synthetic-credential"},"lan":{"port":443},"edge":true,"provides":{"env":{"ARCA_EDGE_TARGET":"{{host}}:{{port}}"}}}));
     rig.call("service_create", json!({"name":"edge","template":"edge"}))
         .unwrap();
     rig.fake.script_exec(ExecScript::new(

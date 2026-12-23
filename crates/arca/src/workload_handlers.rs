@@ -2352,6 +2352,9 @@ impl ServiceHandler {
             .map(str::to_ascii_lowercase)
             .filter(|host| crate::route::hostname_ok(host))
             .ok_or_else(|| CallError::Invalid("invalid route hostname".into()))?;
+        service_routes::readable_punycode(self.verb, &host)?;
+        // A private route never reaches the edge, whose handler checks the argument too.
+        crate::route::certificate_arg(args).map_err(CallError::Invalid)?;
         let previous = records
             .iter()
             .find(|(_, cfg)| cfg.workload_routes.contains_key(&host));
@@ -2462,6 +2465,7 @@ impl ServiceHandler {
                     reach,
                     group: None,
                     peer_upstreams: Vec::new(),
+                    certificate: None,
                 })
             };
             let change = WorkloadRouteChange {
@@ -2555,6 +2559,9 @@ fn copy_edge_result(reply: &mut Value, applied: Value) {
         "note",
         "cloudflareSynced",
         "cloudflareNote",
+        "certificate",
+        "certificateState",
+        "certificateNote",
     ] {
         if let Some(value) = applied.get(field) {
             reply[field] = value.clone();
@@ -2566,13 +2573,18 @@ pub(super) fn workload_route_rows(
     node: &Workloads,
     records: &[(arca_kernel::desired::Entry, ServiceConfig)],
 ) -> Vec<Value> {
+    let edge = records.iter().find_map(|(_, cfg)| cfg.edge.as_ref());
     let mut rows: Vec<_> = records
         .iter()
         .filter(|(_, cfg)| cfg.tenant.is_none() && !cfg.runtime.is_incus())
         .flat_map(|(_, cfg)| {
-            cfg.workload_routes
-                .iter()
-                .map(move |(host, route)| route_row(node, host, cfg, route))
+            cfg.workload_routes.iter().map(move |(host, route)| {
+                let mut row = route_row(node, host, cfg, route);
+                if let Some(served) = edge.and_then(|edge| edge.find(host)) {
+                    served.show_certificate(&mut row);
+                }
+                row
+            })
         })
         .collect();
     rows.sort_by(|a, b| a["hostname"].as_str().cmp(&b["hostname"].as_str()));
@@ -4894,6 +4906,31 @@ mod tests {
                 .as_ref()
                 .is_some_and(|app| app.image.ends_with(NEW_DIGEST))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_without_incus_says_it_has_no_edge_for_a_certificate_of_its_own() {
+        let rig = update_rig();
+        rig.add_app(true);
+        let before = rig.record("workit");
+        let args = json!({"hostname": "www.example.com", "instance": "workit", "port": 8080,
+            "reach": "public", "certificate": "tls-alpn"});
+        let mut tenants = args.clone();
+        tenants["tenant"] = json!(TENANT_A);
+        for refused in [
+            rig.propose_action("route_add", &args),
+            rig.call("route_add", args.clone(), &doctor()),
+            rig.call("route_add", tenants, &doctor()),
+        ] {
+            let error = refused.unwrap_err();
+            assert!(
+                service_routes::words(&error).contains("no Incus, so it has no edge"),
+                "{}",
+                service_routes::words(&error)
+            );
+        }
+        assert!(rig.kernel.lock().unwrap().action_proposals().is_empty());
+        assert_eq!(json!(rig.record("workit")), json!(before));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

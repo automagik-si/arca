@@ -7061,7 +7061,9 @@ it: it holds no rights over the host firewall.
 A route gives an instance of this node a name a person types, for example `https://app.example.com`. Each node has one
 **edge**, a Caddy container made from the shipped `arca-edge` template, and every route of the node is a site on it. The
 edge gets certificates by the Cloudflare ACME DNS challenge or, for embedded tailnet routes under `.ts.net`, from
-Tailscale. Arca generates the entire Caddyfile from the edge's desired state.
+Tailscale. A public route may instead get its own over port 443, for
+[a domain whose DNS is not at Cloudflare](#a-domain-whose-dns-is-not-at-cloudflare). Arca generates the entire Caddyfile
+from the edge's desired state.
 
 A route is kept in the edge's own desired-state record, so it is signed node state like the rest of the service:
 
@@ -7072,6 +7074,7 @@ A route is kept in the edge's own desired-state record, so it is signed node sta
 | `port` | The instance's tcp port. The edge speaks plain HTTP to it. |
 | `reach` | `lan` allows only `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16` (RFC1918) on host HTTPS `:443`. The legacy `private` mode is the default and also allows `100.64.0.0/10` on that listener. Both return 403 to other addresses. `tailnet` uses the embedded Tailscale listener (`tsnet`). `public` uses the configured Cloudflare tunnel (internal HTTP `:8080` by default) or direct host HTTPS `:443`. |
 | `address` | The instance's own IPv4 address, read from Incus when the route is added: the edge connects there. |
+| `certificate` | On a public route only: `tls-alpn` for [a domain whose DNS is not at Cloudflare](#a-domain-whose-dns-is-not-at-cloudflare). `cloudflare` is the default and stands for everything else. |
 
 ### The edge
 
@@ -7208,13 +7211,24 @@ on, and records the steps in `group-rollouts.jsonl`.
 The answer of a write says `applied` (the edge took the new config: it was written into the edge, and reloaded when the
 edge runs) and `reloaded` (Caddy reloaded it). An edge that is stopped gets the file and reads it when it starts, and
 an update of the stopped edge writes it again onto the rebuilt root, so the change is not lost (see below). A
-config Caddy refuses keeps the old one serving, and the old one is put back in its file, so a restart serves it too: the
-change stays recorded, the answer says why, and the same call again, or the next route change, writes it once more.
+running Caddy loads a new config from a file of its own, and only a config it took becomes the one the edge starts from.
+So one it refuses keeps the old one serving, after a restart too: the change stays recorded, the answer says why, and the
+same call again, or the next route change, writes it once more. Two kinds of route that Caddy would refuse are refused
+before anything is recorded: one that needs the Cloudflare DNS challenge on an edge without `CLOUDFLARE_API_TOKEN`, and a
+name with an `xn--` label that is no punycode.
+
+Caddy runs a new config a moment before Arca saves it. When the save fails, or Arca stops in between, the node finishes it
+within a minute: it saves what Caddy runs without loading it again, and loads again, at most three times an hour, only when
+it cannot know whether Caddy took it or when the edge shows its own certificate for a name that was issued one. A config
+that Caddy refused, also one that was written while the edge was stopped, is said in the log of `arca serve` and as
+`configNote` on the edge in `route_list`, until Caddy takes one.
 
 Once Caddy takes a config, the edge keeps a copy on its data volume (`/data/Caddyfile`), and the edge copies an Arca
 config on its root there each time it starts. An update of the edge rebuilds its root from the new image, and the update
 writes the config of the edge's routes onto the new root before it starts it (its journal shows the step `edge
-config`). A re-created edge starts from the image, and the template's entrypoint puts the kept copy back before Caddy
+config`). A config written while the edge was stopped was never tried, so at its start the entrypoint has Caddy check one
+that differs from the kept copy, and goes back to the copy when Caddy refuses it. An edge made before this check has it
+once `service_reconfigure` gave it the template's entrypoint. A re-created edge starts from the image, and the template's entrypoint puts the kept copy back before Caddy
 starts. A route changed while the edge was stopped, and an instance deleted before the edge started again, is the one
 case that comes back without that change; the next route change, or the same call again, writes it.
 
@@ -7272,6 +7286,89 @@ cause a conflict, including zone-apex CNAMEs, CNAMEs managed by another node, an
 
 `edge_cloudflare_configure` with `{"clear": true}` clears local settings and closes the internal listener. To remove a
 hostname from Cloudflare as well, remove its route and confirm synchronization before clearing the settings.
+
+### A domain whose DNS is not at Cloudflare
+
+A public route with `"certificate": "tls-alpn"` serves a name whose DNS is anywhere, such as a customer's own domain. Its
+owner points one DNS record at this node and needs no account with you. The edge gets a certificate from Let's Encrypt
+and renews it. The authority checks the name by connecting to its port 443 (the TLS-ALPN-01 challenge), so the edge needs
+no Cloudflare token for it. Such a route is always served on the edge's own port 443, also on a node with a Cloudflare
+tunnel, and Arca never writes its DNS. All other routes keep the certificates they have.
+
+What the node needs once:
+
+- An edge that runs. A new edge without a Cloudflare token is created stopped. `instance_start` starts it, and with only
+  such routes it needs no token.
+- Port 443 of a public address that leads to the edge: the edge listens on the public address itself, or the router
+  forwards the port to the address the edge listens on. The forward must also work from inside the network (hairpin NAT),
+  or the check below cannot pass. Port 80 is not used, so `http://` addresses of the name do not answer.
+
+1. Add the route, before the DNS changes:
+
+   ```json
+   {"hostname": "www.example.com", "instance": "web", "project": "default", "port": 8080, "reach": "public",
+    "certificate": "tls-alpn"}
+   ```
+
+   The answer says `certificateState: waiting`, and `certificateNote` says what is missing and where the record must
+   point. Until the certificate is there, the edge serves the name with a certificate of its own that no browser trusts,
+   so the site can be tried first:
+
+   ```sh
+   curl -k --resolve www.example.com:443:198.51.100.7 https://www.example.com/
+   ```
+
+2. The owner of the domain points the name at the node: an `A` record with the node's public address, or a `CNAME` to a
+   name that has one. An `AAAA` record must lead to this edge too, so an old one has to go: the authority may use it.
+   A proxy or CDN in front of the name must be off.
+3. Nothing more. The node looks every minute, asks for the certificate when the name reaches the edge, and `route_list`
+   then says `issued`. The same `route_add` again says at once what is still missing.
+
+| `certificateState` | What it means |
+| --- | --- |
+| `waiting` | The name does not reach this edge yet. Nothing was asked of the authority. |
+| `requested` | The authority was asked, and the certificate is not there yet. |
+| `issued` | A certificate that browsers trust is there, and Caddy renews it. No look takes this back (see below). |
+| `failed` | The authority was asked and gave none. Only the same `route_add` again starts over, at most once an hour. |
+
+Before anything is asked, Arca looks up every address of the name, refuses one that the internet cannot reach, and
+connects to port 443 of each. All of them must show the very certificate this edge serves for the name. That tells a
+closed port, a record that still names another server, and a proxy in front apart, and each has its own words in
+`certificateNote`. It cannot see a firewall that lets this node through and not the internet, nor a `CAA` record of the
+domain that does not allow `letsencrypt.org`: those end as `failed`.
+
+Let's Encrypt limits failed checks of a name to five an hour. Caddy starts over each time the edge's config is loaded,
+also when nothing in it changed. So a request ends as `failed` after ten minutes, or when Arca would load the config a
+fifth time before the certificate is there, and the next one starts at the earliest an hour after the last one began. The node keeps
+this per name for that hour, also when the route is removed and added again or Arca or the edge restarts. At most 100 names
+may be asked for without success in an hour; others stay `waiting`. A request goes on past its end only while the edge does
+not say whether the certificate is there. Leave the node's other routes alone for a minute while a name is `requested`.
+
+This keeps failed checks few. It does not promise to stay inside every limit of the authority: a start of the edge during
+the ten minutes is one more try that Arca does not count, Caddy may try twice in one load, and the limits per registered
+domain and per account are not followed.
+
+The node looks at issued certificates every hour. A look that fails, because the edge is slow, closed, or shows a
+certificate this node does not trust, never switches the site back to the edge's own certificate. `route_list` then has a
+`certificateNote` that says so, and the node looks every minute until it sees the certificate again. So a certificate that
+ran out also shows as `issued` with that note: look at the domain's DNS, and remove the route if the name has left. Two weeks
+before a certificate ends, when Caddy should have renewed it long ago, `certificateNote` says that too.
+
+What was asked for in the last hour is in `edge-certificates/asked.json` of the state folder. If that file cannot be read, no
+new name is asked for, and other changes of the edge go on. Removing the file is safe: it only forgets that hour.
+
+A name with such a certificate does not pass from one tenant's route to another's, or to or from a route of the node
+itself, by adding it again: `route_remove` it first. The rule is for the exact name. Arca sees that a name leads here, not
+who owns the domain: when one tenant's domain has a wildcard record that leads to this node, a route of another tenant for
+a name under it would get a certificate. Whoever approves the route has to know whose domain it is. When a customer leaves, remove the route and have the owner take the
+DNS record away. A `route_add` that leaves `certificate` out keeps what the route has, and `"certificate": "cloudflare"`
+switches back. A live site has no trusted certificate between such a switch and the new certificate, usually one or two
+minutes.
+
+Private keys stay where Caddy keeps all of them, on the edge's data volume (`/data`). Arca does not read them. A release
+before this one cannot read an edge record that holds such a route, so remove these routes before going back to one.
+
+A node without Incus, such as an Arca OS 2 node, has no edge. It refuses `tls-alpn` and says so.
 
 ## Publishing a service through a Cloudflare Tunnel
 

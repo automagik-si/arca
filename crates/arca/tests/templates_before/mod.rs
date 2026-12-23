@@ -141,7 +141,28 @@ fn the_edge_template_and_script_are_replaced_from_each_previous_version() {
         .replace(", \"CLOUDFLARE_INGRESS_TOKEN\"", "")
         .replace(", \"ARCA_EDGE_TUNNEL_TARGET\": \"{{host}}:8080\"", "");
     let script = shipped("arca-edge.sh");
-    let old_script = script
+    let part = |from: &str, to: &str| {
+        let start = script.find(from).unwrap();
+        &script[start..start + script[start..].find(to).unwrap()]
+    };
+    let before_check = script
+        .replace(part("#\n# A running Caddy took", "set -eu\n"), "")
+        .replace(part("takes() {", "if arcas \"$LIVE\""), "")
+        .replace(
+            part("  if cmp -s", "    { cp \"$LIVE\""),
+            "  if ! cmp -s \"$LIVE\" \"$KEPT\"; then\n",
+        )
+        .replace(
+            "elif arcas \"$KEPT\"; then\n  back\n",
+            "elif arcas \"$KEPT\"; then\n  { cp \"$KEPT\" \"$LIVE.arca-new\" && chmod 600 \"$LIVE.arca-new\" && mv -f \"$LIVE.arca-new\" \"$LIVE\"; } || true\n",
+        );
+    let before_check_hash = "39db21ce62d57e421843e75fcae5fdb2cd42e737fd484155597b2d905a392b07";
+    assert_eq!(
+        arca_kernel::canon::Digest::of(before_check.as_bytes()).to_hex(),
+        before_check_hash
+    );
+    assert!(arca::cmd_templates::EARLIER.contains(&("arca-edge.sh", before_check_hash)));
+    let old_script = before_check
         .replace("the arca-edge image (Alpine, BusyBox)", "the caddybuilds/caddy-cloudflare image (Alpine, busybox)")
         .replace("# The ARCA_EDGE_* overrides are for tests.", "# The two ARCA_EDGE_* names are for the tests; the image sets neither.")
         .replace(

@@ -43,8 +43,17 @@ application links as migration warnings. The standalone `templates/tailscale.jso
 `edge-ts`, is deprecated in favor of embedded Tailscale on `arca-edge`.
 
 `ingress_sync` refreshes backend addresses before the reconciler applies the edge's route policy and Caddyfile.
-Arca keeps a copy of an accepted configuration on the edge's data volume. Cloudflare tunnel ingress and managed
+A running Caddy loads a configuration from `Caddyfile.next`; only one it accepts becomes the file the edge starts from, and
+Arca keeps a copy of it on the edge's data volume. What a stop or a failed write leaves open in between is kept in
+`edge-certificates/config.json` of the state folder, and the minute look finishes it (`crates/arca/src/edge_config.rs`). Cloudflare tunnel ingress and managed
 DNS are derived from public routes only. Pending DNS removals stay in the edge record until reconciliation succeeds.
+A public route may carry a certificate of its own (`route::PortCertificate`), for a domain whose DNS is not at
+Cloudflare: Caddy gets it by TLS-ALPN-01 on port 443, and the route stays out of tunnel and DNS. The record holds where
+the certificate stands, and the rendered file lets Caddy ask the authority only after Arca saw every address of the name
+lead to this edge (`crates/arca/src/own_domain.rs`). A thread of `arca serve` takes that look each minute while such a
+route waits, and alone starts a request. Caddy orders again at every config load, so Arca counts its loads during a
+request, and `edge-certificates/asked.json` in the state folder keeps what was asked and not given for an hour, also after
+the route is gone. An issued certificate stays so whatever a look finds.
 Tailnet routes bind to the embedded listener. LAN routes permit RFC1918 clients and private routes also permit
 clients in the Tailscale address range.
 

@@ -2109,6 +2109,12 @@ impl ToolHandler for ActionPropose {
             .get("args")
             .cloned()
             .ok_or_else(|| CallError::Invalid("args is required".to_string()))?;
+        if action == ActionKind::RouteAdd
+            && payload["certificate"] == crate::route::TLS_ALPN
+            && self.node.as_ref().is_some_and(|node| node.incus.is_none())
+        {
+            return Err(service_routes::no_edge_without_incus());
+        }
         // Only this node can bind a workload or a runtime switch to an approval card.
         if matches!(
             action,
@@ -7163,6 +7169,7 @@ mod service_reach;
 #[path = "service_routes.rs"]
 mod service_routes;
 pub(crate) use service_routes::recover_standalone_routes;
+pub use service_routes::spawn_certificate_watch;
 #[path = "gpu_service_handlers.rs"]
 pub(crate) mod gpu_service_handlers;
 #[path = "workload_handlers.rs"]
@@ -9283,6 +9290,36 @@ enum ServiceCall<'a> {
 
 impl ToolHandler for ServiceHandler {
     fn call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
+        let mut answer = self.run_call(args, caller)?;
+        if self.verb == "route_add" {
+            self.note_certificate(&mut answer);
+        }
+        Ok(answer)
+    }
+
+    fn read_service_log_stream(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
+        if self.verb != "service_logs" {
+            return Err(CallError::NotFound);
+        }
+        if let Some(refusal) = service_external::recorded_refusal(&self.cfg, self.verb, &args) {
+            return Err(refusal);
+        }
+        if let Some(answer) = self.gpu_call(&args, caller)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.workspace_call(&args, caller)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.workload_call(&args, caller)? {
+            return Ok(answer);
+        }
+        self.call_service(ServiceCall::LogStream(args), caller, self.verb)
+    }
+}
+
+impl ServiceHandler {
+    /// The call itself, which holds the write gate for as long as it writes.
+    fn run_call(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
         // A program this node only records is the node's own row, read from its record before Incus is asked, and
         // a verb that acts on a service refuses it in words before a grant is spent.
         if let Some(refusal) = service_external::recorded_refusal(&self.cfg, self.verb, &args) {
@@ -9304,6 +9341,9 @@ impl ToolHandler for ServiceHandler {
             let listing = self.verb == "route_list";
             if !listing && node_only_looks(&self.cfg) {
                 return Err(only_looks());
+            }
+            if self.cfg.incus.is_none() && args["certificate"] == crate::route::TLS_ALPN {
+                return Err(service_routes::no_edge_without_incus());
             }
             if (self.cfg.incus.is_none() && (scoped || listing))
                 || (node_only_looks(&self.cfg) && scoped)
@@ -9368,25 +9408,6 @@ impl ToolHandler for ServiceHandler {
             rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         }
         Ok(answer)
-    }
-
-    fn read_service_log_stream(&self, args: Value, caller: &Caller) -> Result<Value, CallError> {
-        if self.verb != "service_logs" {
-            return Err(CallError::NotFound);
-        }
-        if let Some(refusal) = service_external::recorded_refusal(&self.cfg, self.verb, &args) {
-            return Err(refusal);
-        }
-        if let Some(answer) = self.gpu_call(&args, caller)? {
-            return Ok(answer);
-        }
-        if let Some(answer) = self.workspace_call(&args, caller)? {
-            return Ok(answer);
-        }
-        if let Some(answer) = self.workload_call(&args, caller)? {
-            return Ok(answer);
-        }
-        self.call_service(ServiceCall::LogStream(args), caller, self.verb)
     }
 }
 
@@ -10274,8 +10295,8 @@ impl ServiceHandler {
                 if config.backend.is_none() {
                     self.logout_before_remove(&entry, &config, caller);
                 }
-                // The edges this service is linked to, with the addresses they allow the PROXY header from now: the
-                // removal takes its grant off each, and its Caddyfile is written again once the removal ran.
+                // The edges this service is linked to: the removal takes its grant off each, and its Caddyfile is
+                // written again once the removal ran.
                 let edges = service_entries(&entries)
                     .into_iter()
                     .filter(|(_, other)| {
@@ -10284,7 +10305,7 @@ impl ServiceHandler {
                             && other.edge.is_some()
                             && other.incoming.iter().any(|grant| grant.consumer == name)
                     })
-                    .map(|(edge, cfg)| (edge.id, cfg.incoming))
+                    .map(|(edge, _)| edge.id)
                     .collect::<Vec<_>>();
                 let _write = self.writes.lock().map_err(|_| internal())?;
                 if crate::workspace::import::eligible(&config) {
@@ -10355,7 +10376,7 @@ impl ServiceHandler {
                 }
                 let edges = edges
                     .iter()
-                    .filter_map(|(edge, before)| self.edge_relinked(edge, before, caller))
+                    .filter_map(|edge| self.edge_relinked(edge, caller))
                     .collect::<Vec<_>>();
                 let mut result = json!({ "removed": true });
                 if let Some(edge) = reach_edge {
