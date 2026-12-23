@@ -74,12 +74,16 @@ def removals(guest):
     return ("service_remove", {"tenant": guest.tenant, "name": guest.name}), ("tenant_remove", {"id": guest.tenant})
 
 
-def told_the_way(lab, guest, move):
-    """B refuses to remove a machine that may still come, and says which node has the move and how it ends without that one."""
-    for verb, args in removals(guest):
-        why = refused(lambda: lab.pair.approve(lab.pair.b, verb, **args), f"{verb} on b", move)
+def not_removed(lab, guest, move):
+    """B refuses to remove a machine that may still come. Answers what it said."""
+    return [refused(lambda: lab.pair.approve(lab.pair.b, verb, **args), f"{verb} on b", move) for verb, args in removals(guest)]
+
+
+def told_the_way(said):
+    """Each refusal names the node that has the move, and how the move ends without that node."""
+    for why in said:
         if missing := [word for word in ("InstanceMoving", "node-a", "instance_move_finish") if word not in why]:
-            raise Broken(f"{verb} on b does not name {missing}: {why}")
+            raise Broken(f"the refusal on b does not name {missing}: {why}")
 
 
 def end_there(lab, guest, move):
@@ -138,7 +142,7 @@ def lost_drop(lab, how, restart=None):
         there = lab.left(guest, "b")
         if not there["files"] or not there["record"]:
             raise Broken(f"b has only {there}, so the request got through and this case shows nothing")
-        told_the_way(lab, guest, move)
+        said = not_removed(lab, guest, move)
         if restart:
             node = lab.pair.nodes[restart]
             node.wait_boot(node.power_cut())
@@ -155,6 +159,8 @@ def lost_drop(lab, how, restart=None):
     else:
         never_stopped(guest, before)
     lab.check(guest, STAYED)
+    # Last, so that a wrong word does not hide what B did.
+    told_the_way(said)
     return note
 
 
@@ -221,7 +227,7 @@ def source_gone(lab):
     points = {"copied": COPIED, "stopped": STOPPED, "handed-over": TRYING}
     guests = {name: lab.guest("plain", name) for name in points}
     steps = {name: AWAY if name == "handed-over" else STAYS for name in points}
-    moves = {}
+    moves, said = {}, []
     for name, guest in guests.items():
         lab.hold(guest, points[name])
         moves[name] = lab.start(guest, steps[name])
@@ -232,7 +238,7 @@ def source_gone(lab):
     try:
         for name in ("copied", "stopped"):
             guest, move = guests[name], moves[name]
-            told_the_way(lab, guest, move)
+            said += not_removed(lab, guest, move)
             refused(lambda: b.call("instance_move_status", move=move), "the status of the move on b", "node-a")
             end_there(lab, guest, move)
             refused(lambda: lab.finish(move, node="b", keep="source"), "a second card on b", "no such machine")
@@ -258,6 +264,7 @@ def source_gone(lab):
         if end is STAYED:
             never_on_b(guest)
             nothing_on_b(lab, guest)
+    told_the_way(said)
 
 
 def moved_again(lab):
