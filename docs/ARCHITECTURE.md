@@ -4,7 +4,7 @@
 
 | Crate | What it holds |
 |-------|---------------|
-| `arca` | the node binary: `serve` (the MCP server, the approval page and the canvas routes), `call`, `watch`, `metrics`, `token`, `link`, `adopt`, `service import`, `probe`, `templates`, `store`, `shim`, `update` (the kernel update), `version` |
+| `arca` | the node binary: `serve` (the MCP server, the approval page and the canvas routes), `call`, `watch`, `metrics`, `token`, `link`, `adopt`, `service import`, `probe`, `templates`, `store`, `shim`, `git` (the Lander), `update` (the kernel update), `version` |
 | `arca-kernel` | canonical JSON, digests, node identity, signed desired state, the ownership model |
 | `arca-approval` | signed owner approvals, spent once |
 | `arca-incus` | the Incus client over the unix socket, a fake Incus, a GET-only recording shim, and the writer (feature `write`) |
@@ -21,7 +21,7 @@
 | `arca-api`, `arca-mcp` | the verb table, the OpenRPC document, and the MCP server |
 | `arca-wit` | the WIT world `arca:plugin@0.1.0` |
 | `arca-janitor` | a polite, job-based cleanup runner (`arca-janitor`): space reports, growth, clean plans applied by id with every protection checked again, and rule-based insights on where the trash comes from; it depends on no other Arca crate yet ([`README`](../crates/arca-janitor/README.md)) |
-| `arca-git` | keeps a repository's main branch on your own machine: merges a change, tests the merged result in a sealed box, and moves the branch with a signed receipt; it depends on no other Arca crate yet ([`GIT.md`](GIT.md)) |
+| `arca-git` | keeps a repository's main branch on your own machine: merges a change, tests the merged result in a sealed box, and moves the branch with a signed receipt; it is `arca git`, and depends on no other Arca crate ([`GIT.md`](GIT.md)) |
 
 Those are the main crates under `crates/`. Beside them: `packages/arca-ui` (the shared browser UI and its build),
 `templates/` (the shipped service templates), `schema/` (the OpenRPC document, `arca.openrpc.json`, and the released

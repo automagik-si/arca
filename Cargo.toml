@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.156.0"
+version = "0.160.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/automagik-si/arca"
@@ -22,6 +22,7 @@ arca-fc-api = { path = "crates/arca-fc-api" }
 arca-fc-agent = { path = "crates/arca-fc-agent" }
 arca-fc-helper = { path = "crates/arca-fc-helper" }
 arca-fc-migrate = { path = "crates/arca-fc-migrate", default-features = false }
+arca-git = { path = "crates/arca-git" }
 arca-gpu-fabric = { path = "crates/arca-gpu-fabric" }
 arca-hostnet = { path = "crates/arca-hostnet" }
 arca-import = { path = "crates/arca-import" }

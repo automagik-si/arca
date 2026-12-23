@@ -1321,10 +1321,26 @@ fn a_program_hands_over_only_to_a_newer_staged_release() {
     assert!(!should_hand_over("2.0.0", "2.0.0"));
     assert!(!should_hand_over("3.0.0", "2.0.0"));
     assert!(!should_hand_over("1.0.0", "garbage"));
-    for role in [Role::Shim, Role::Node, Role::Link] {
+    for role in [Role::Shim, Role::Node, Role::Link, Role::Git] {
         assert!(role.hands_over());
     }
     assert!(!Role::Other.hands_over());
+    let role = |args: &str| Role::of(&args.split(' ').map(String::from).collect::<Vec<_>>());
+    for serving in [
+        "git serve",
+        "git --root /r serve",
+        "git --listen 127.0.0.1:1 --root /r serve",
+    ] {
+        assert_eq!(role(serving), Role::Git, "{serving}");
+    }
+    for once in [
+        "git update app",
+        "git --root serve update app",
+        "git verify serve",
+        "git",
+    ] {
+        assert_eq!(role(once), Role::Other, "{once}");
+    }
     // Two programs of one user never share a staging directory.
     let root = Path::new("/s");
     assert_ne!(

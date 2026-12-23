@@ -11,6 +11,56 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   must keep managing. Restart a guest once before its first move: only then its clock follows and its pause is short.
 - `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
   asks the target for its signed record. Settle any open move with the old release before you update.
+- **New command `arca git`: every Arca release now brings the Lander.** It needs no Arca node, and there is nothing more to
+  install. The separate `arca-git` program stays, with the same commands.
+- **A copy of somebody's repository can follow it.** Each update is merged, tested with your own checks, and waits for your
+  yes. [How it works](docs/GIT.md).
+
+## 0.160.0 (2026-12-23)
+
+- **You can approve from another page of yours, such as your Void, with the passkey you already have.** Name the page in
+  `approval.pages`. It works for actions only: passkeys, apps, GitHub connections, OS updates and signing in stay on the node's own
+  page. See "Approving from another page of yours" in `docs/OPERATING.md`.
+
+- feat(approval): approve actions from the owner's other pages, such as Void (#639)
+- feat(gpu-fabric): rent Verda spot machines with or without a kept disk (#635)
+
+## 0.159.0 (2026-12-23)
+
+- Repeating a large copy with `arca import apply` no longer needs `--max-silence 600`, which 0.152.0 told you to add. Reading on
+  the source now counts as moving data, also when the source compares files for hours and sends nothing. A source that hangs is
+  still stopped after 60 minutes.
+- When Arca ends during an import, all processes of that copy on this machine end at once. If one is still there, the next apply
+  says that an earlier copy is still ending and when to run it again. Arca ends no process on the source: after a lost
+  connection rsync there can read on until it next has something to send, for hours with a large database folder. A retry
+  meanwhile is safe, only slower.
+- A repeated copy no longer joins two equal files that were one hard-linked file in the first attempt.
+- Install the new `arca-import-ssh-linux` and its manifest with this release.
+
+- fix(import): do not stop a copy while the source still reads (#619)
+
+## 0.158.0 (2026-12-22)
+
+- **A machine with Arca OS 2 can be updated remotely,** with the steps the older machines already have: `os_update` shows
+  what is there, and `os_update_apply` stages a version, restarts into it, retries it or goes back, each with your approval.
+  The card names the version and the SHA-256 of its release, and exactly that one is installed. A version that leaves the
+  machine less reachable than before falls back by itself. It needs an OS image that holds the update step; no image
+  published before this release does. See "On Arca OS 2" in `docs/OPERATING.md`.
+- New step `follow` of `os_update_apply`: an Arca OS 2 machine takes its releases from another source or channel.
+- `lastErrorKind` of `os_update` can now be `space`: a disk of the machine has no room for the update.
+- **`service_status` and `service_list` say why a GPU service did not start, or that its removal did not finish**, as
+  `stoppedBecause`. Before, both looked like a service that somebody had stopped. The reason has the exit code or signal, and
+  not what the program wrote: that is in `service_logs`. The answers of a create, a start and a restart no longer have the
+  program's last lines either.
+- `arca call action_approve` waits ten minutes instead of one. When a wait runs out, `arca call` says whether the node got the
+  call and may still be working on it, or nothing was started.
+- The guide has the set-up steps of GPU services for a Linux machine with a shell, and what has run on a real card.
+
+- feat(os2): update a machine with Arca OS 2 remotely (#614)
+- fix(gpu): say in the status why a GPU service did not start or go (#624)
+
+## 0.157.0 (2026-12-22)
+
 - **A release now has the root helper of Firecracker microVMs**, `arca-fc-helper-<version>-linux-x86_64`, with its checksum in
   `SHA256SUMS`. Until now you had to build it yourself, and hosts kept an old one after an upgrade. On a host that has the
   helper, download the `install.sh` of the release you are going to and type `sudo sh install.sh --fc-helper`, then upgrade
@@ -24,6 +74,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   - Arca says in its log at start, and `install.sh` after an upgrade, when the helper is not the release's.
   - `arca-fc-helper --version` says which release it is from.
   [Install or update the root helper](docs/RUNNERS.md#install-or-update-the-root-helper) has the details.
+
+- fix(fc-migrate): keep the runtime alive while a hook of a cluster move blocks (#621)
+- feat(release): ship the Firecracker root helper and let root install it (#623)
 
 ## 0.156.0 (2026-12-22)
 
@@ -42,8 +95,7 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
   `alex-serve land`, merges it, runs the repository's checks on the merged result in a sealed box, and moves the branch with a
   signed receipt. A change to the checks themselves waits for a person. A hosting site can stay as a copy. It is not in the
-  release files yet: build it from source. A copy of somebody's repository can follow it: each update is merged,
-  tested with your own checks, and waits for your yes. [What it does and does not protect against](docs/GIT.md).
+  release files yet: build it from source. [What it does and does not protect against](docs/GIT.md).
 
 - feat(git): add arca-git, which lands changes on a branch kept on your own machine (#625)
 

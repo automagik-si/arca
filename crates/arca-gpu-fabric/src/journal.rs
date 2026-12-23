@@ -16,11 +16,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::watch;
 
 // Receipts are far smaller. Never buffer an unbounded line from a damaged file.
 const MAX_LINE: u64 = 64 * 1024;
 // A write that takes longer than this has stalled.
 const STALL_LIMIT: Duration = Duration::from_secs(10);
+// How long a create waits for its own record.
+const SYNC_LIMIT: Duration = Duration::from_secs(5);
 
 // Retain the valid JSONL prefix. The newline commits a record, so only a tail without
 // one is a torn write. Corruption in a committed record needs an operator.
@@ -65,10 +68,12 @@ struct Counters {
 }
 
 pub(crate) struct Journal {
-    sender: Option<SyncSender<Value>>,
+    sender: Option<SyncSender<Vec<u8>>>,
     counters: Arc<Counters>,
     finished: Receiver<()>,
     opened: Instant,
+    queued: AtomicU64,
+    synced: watch::Receiver<u64>,
 }
 
 fn millis(since: Instant) -> u64 {
@@ -159,6 +164,13 @@ pub(crate) fn check(cfg: &Config, file: &mut File) -> Result<()> {
 
 impl Journal {
     pub fn open_and_hydrate(cfg: &Config) -> (Self, HydratedState) {
+        Self::open_with(cfg, File::sync_data)
+    }
+
+    pub(super) fn open_with(
+        cfg: &Config,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> (Self, HydratedState) {
         let mut state = HydratedState::empty(cfg);
         let opened = (|| {
             let mut file = private_file(&cfg.receipts_path, FileUse::JournalAppend)?
@@ -168,10 +180,11 @@ impl Journal {
                 .map_err(|_| "journal already in use")?;
             let end = state.scan(cfg, &mut file)?;
             if file.metadata().map_err(|_| "cannot inspect journal")?.len() != end {
-                file.set_len(end)
-                    .and_then(|()| file.sync_data())
-                    .map_err(|_| "cannot repair journal")?;
+                file.set_len(end).map_err(|_| "cannot repair journal")?;
             }
+            // The last run may have stopped between a write and its sync. Nothing in the
+            // journal authorizes an action before it is certainly on disk.
+            sync(&file).map_err(|_| "cannot sync journal")?;
             Ok((file, end))
         })();
         let failed = opened.is_err();
@@ -179,6 +192,9 @@ impl Journal {
         if failed {
             journal.counters.degraded.store(true, Relaxed);
             state = HydratedState::empty(cfg);
+        }
+        for meter in &mut state.meters {
+            meter.lease_pending_create();
         }
         if !state.meters.iter().any(|meter| meter.lease.is_some()) {
             state.totals.run = Default::default();
@@ -217,8 +233,9 @@ impl Journal {
         open: impl FnOnce() -> Result<(File, u64)> + Send + 'static,
         mut write: impl FnMut(&mut File, &[u8]) -> io::Result<()> + Send + 'static,
     ) -> Self {
-        let (sender, receiver) = sync_channel::<Value>(64);
+        let (sender, receiver) = sync_channel::<Vec<u8>>(64);
         let (done, finished) = channel();
+        let (progress, synced) = watch::channel(0_u64);
         let counters = Arc::new(Counters::default());
         let worker = counters.clone();
         let opened = Instant::now();
@@ -231,6 +248,7 @@ impl Journal {
                         eprintln!("GPU fabric receipt journal degraded: {reason}");
                         worker.degraded.store(true, Relaxed);
                         worker.errors.fetch_add(1, Relaxed);
+                        drop(progress);
                         // Count records queued during startup as dropped too.
                         for _ in receiver {
                             worker.dropped.fetch_add(1, Relaxed);
@@ -239,12 +257,10 @@ impl Journal {
                     }
                 };
                 worker.ready.store(true, Relaxed);
-                for receipt in receiver {
-                    let mut line = receipt.to_string().into_bytes();
-                    line.push(b'\n');
+                for line in receiver {
                     loop {
                         worker.writing_since.store(millis(opened), Relaxed);
-                        // Restore the last synced boundary before retrying a partial write or failed sync.
+                        // The cleanup after a failed write can fail too, so repeat it here.
                         let result = (|| {
                             if file.metadata()?.len() != end {
                                 file.set_len(end)?;
@@ -256,8 +272,11 @@ impl Journal {
                             worker.stalled.store(false, Relaxed);
                             worker.writing_since.store(0, Relaxed);
                             end += line.len() as u64;
+                            progress.send_modify(|n| *n += 1);
                             break;
                         }
+                        // A restart would trust a complete line, so leave none that never synced.
+                        let _ = file.set_len(end);
                         worker.errors.fetch_add(1, Relaxed);
                         worker.degraded.store(true, Relaxed);
                         worker.writing_since.store(0, Relaxed);
@@ -281,21 +300,38 @@ impl Journal {
             counters,
             finished,
             opened,
+            queued: AtomicU64::new(0),
+            synced,
         }
     }
 
-    pub fn enqueue(&self, receipt: Value) {
-        if self
-            .sender
-            .as_ref()
-            .expect("journal open")
-            .try_send(receipt)
-            .is_err()
-        {
+    /// Queue a receipt. Returns its place in the queue, or None when it was dropped.
+    pub fn enqueue(&self, receipt: &Value) -> Option<u64> {
+        let line = format!("{receipt}\n").into_bytes();
+        let sender = self.sender.as_ref().expect("journal open");
+        // A longer line would make the whole journal unreadable at the next start.
+        if line.len() as u64 > MAX_LINE || sender.try_send(line).is_err() {
             self.counters.dropped.fetch_add(1, Relaxed);
             self.counters.lost.store(true, Relaxed);
             self.counters.stalled.store(true, Relaxed);
+            return None;
         }
+        Some(self.queued.fetch_add(1, Relaxed) + 1)
+    }
+
+    /// Wait until the receipt at this place is on disk.
+    pub fn synced(&self, place: Option<u64>) -> impl Future<Output = bool> + use<> {
+        let mut synced = self.synced.clone();
+        async move {
+            let Some(place) = place else { return false };
+            let written = synced.wait_for(|n| *n >= place);
+            matches!(tokio::time::timeout(SYNC_LIMIT, written).await, Ok(Ok(_)))
+        }
+    }
+
+    /// Whether the receipt at this place is on disk by now.
+    pub fn reached(&self, place: Option<u64>) -> bool {
+        place.is_some_and(|place| *self.synced.borrow() >= place)
     }
 
     pub fn status(&self) -> Value {
@@ -366,7 +402,7 @@ mod tests {
             hold.recv().unwrap();
             append(file, line)
         });
-        writer.enqueue(json!({"n":0}));
+        writer.enqueue(&json!({"n":0}));
         waiting.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!writer.unavailable());
         // Age the write without waiting for it.
@@ -403,6 +439,28 @@ mod tests {
             assert_eq!(end.ok(), valid.then_some(3));
             assert_eq!(seen, 1);
         }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_line_that_no_start_could_read_is_never_written() {
+        let path = std::env::temp_dir().join(format!("fabric-line-limit-{}", std::process::id()));
+        let mut options = File::options();
+        let file = options.append(true).create_new(true).open(&path).unwrap();
+        let writer = Journal::writer(file, 0);
+        // Everything around the padding, with the newline, takes eleven bytes.
+        let of = |bytes: u64| json!({"pad":"x".repeat(bytes as usize - 11)});
+        assert_eq!(writer.enqueue(&of(MAX_LINE)), Some(1));
+        assert_eq!(writer.enqueue(&of(MAX_LINE + 1)), None);
+        assert!(!writer.reached(None));
+        assert_eq!(writer.status()["dropped_receipts"], 1);
+        drop(writer);
+        let mut seen = 0;
+        let end = scan_prefix(&mut File::open(&path).unwrap(), |_| {
+            seen += 1;
+            Ok(())
+        });
+        assert_eq!((end.ok(), seen), (Some(MAX_LINE), 1));
         fs::remove_file(path).unwrap();
     }
 
@@ -462,10 +520,10 @@ mod tests {
                 }
             },
         );
-        writer.enqueue(json!({"n":0}));
+        writer.enqueue(&json!({"n":0}));
         waiting.recv_timeout(Duration::from_secs(2)).unwrap();
         for n in 1..=65 {
-            writer.enqueue(json!({"n":n}));
+            writer.enqueue(&json!({"n":n}));
         }
         assert_eq!(writer.status()["dropped_receipts"], 1);
         assert!(writer.unavailable());

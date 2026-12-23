@@ -532,10 +532,10 @@ async fn demand_during_idle_stop_survives_a_slow_cold_boot() {
     assert!(f.lock().rentals[0].phase == Phase::Stopping(Stop::Idle));
     let dev = ComputeProfile::builtin(ComputeProfileId::DevEvalCheap);
     f.press_for_profile(Some(&dev), Some("shared"), true, &HashSet::new());
-    assert!(f.lock().rentals[0].wake_pending);
+    assert!(f.lock().rentals[0].wake_pending.is_some());
     assert!(f.lock().rental_idle(0) < Duration::from_secs(5));
     f.tick(0, false).await.unwrap();
-    assert!(!f.lock().rentals[0].wake_pending);
+    assert!(f.lock().rentals[0].wake_pending.is_none());
     assert!(f.lock().rentals[0].phase == Phase::Waking);
     f.tick(0, false).await.unwrap();
     elapsed(6).await;

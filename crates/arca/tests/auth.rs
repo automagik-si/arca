@@ -1,5 +1,7 @@
 //! Consolidated in-process auth, approval, OAuth, and GitHub integration tests.
 
+#[path = "core/before.rs"]
+mod before;
 #[path = "common/chrome_pipe.rs"]
 mod chrome_pipe;
 mod common;

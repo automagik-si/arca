@@ -2,6 +2,13 @@ use super::*;
 use crate::budget::{Charge, Time};
 use chrono::{Datelike, TimeDelta};
 
+// When the current week and the current day began.
+fn boundaries(now: Time) -> [Time; 2] {
+    let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
+    let monday = midnight - TimeDelta::days(now.weekday().num_days_from_monday().into());
+    [monday, midnight]
+}
+
 impl State {
     fn record(
         &mut self,
@@ -11,7 +18,7 @@ impl State {
         charge: Charge,
         window: Option<&str>,
         saved: Option<f64>,
-    ) {
+    ) -> Option<u64> {
         let r = &self.rentals[idx];
         let m = &r.meter;
         let t = &self.budget.totals;
@@ -54,22 +61,34 @@ impl State {
             "weekly_total_micros": itemized(t.weekly.spent),
             "run_total_micros": itemized(t.run.spent)
         });
+        if r.kind == Kind::Verda {
+            m.created.describe(&mut receipt);
+            receipt["machines"] = json!(m.machines);
+            receipt["creates"] = json!(m.creates);
+            receipt["alert"] = json!(r.alert);
+        }
         if let Some(name) = window {
             receipt["window"] = json!(name);
         }
+        let place = self.publish(receipt);
         let r = &mut self.rentals[idx];
         r.recorded_unconfirmed = r.meter.unconfirmed_start;
-        self.publish(receipt);
+        if let Some(create) = r.meter.created.create.as_mut().filter(|c| c.id.is_some()) {
+            create.saved = create.saved.or(place);
+        }
+        place
     }
 
-    pub(super) fn publish(&mut self, receipt: Value) {
-        self.journal.enqueue(receipt.clone());
+    pub(super) fn publish(&mut self, receipt: Value) -> Option<u64> {
+        let place = self.journal.enqueue(&receipt);
         self.recent.push(receipt);
+        place
     }
 
-    pub(super) fn event(&mut self, idx: usize, event: &str, saved: Option<f64>) {
+    /// Record a lifecycle event. Returns its place in the journal queue.
+    pub(super) fn event(&mut self, idx: usize, event: &str, saved: Option<f64>) -> Option<u64> {
         self.flush(self.budget.now);
-        self.record(idx, event, self.budget.now, Charge::default(), None, saved);
+        self.record(idx, event, self.budget.now, Charge::default(), None, saved)
     }
 
     // Itemize the spend accrued since the previous receipt. Accounting stays exact
@@ -115,8 +134,7 @@ impl State {
     pub(super) fn account(&mut self) {
         let now = self.clock();
         self.budget.advance(now);
-        let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
-        let monday = midnight - TimeDelta::days(now.weekday().num_days_from_monday().into());
+        let [monday, midnight] = boundaries(now);
         // Only the current day, week and run need separate subtotals. This
         // bounds replay work even after a long outage.
         for until in [monday, midnight, now] {
@@ -155,6 +173,35 @@ impl State {
             }
         }
         self.resync();
+    }
+
+    /// Charge a machine that was missing and came back for the time without it. The lease may
+    /// have charged other machines during that time, so this leaves their accounting alone.
+    pub(super) fn backfill(&mut self, idx: usize, former: Option<usize>) {
+        let now = self.budget.now;
+        // Itemize earlier spend while the record still shows the machine as missing.
+        self.flush(now);
+        let second = TimeDelta::seconds(1);
+        let ends = boundaries(now).map(|end| (end, end - second));
+        for (until, at) in ends.into_iter().chain([(now, now)]) {
+            let r = &mut self.rentals[idx];
+            let Some(unbilled) = r.meter.created.unbilled(former) else {
+                return;
+            };
+            let Some(since) = *unbilled else { return };
+            if since >= until && until < now {
+                continue;
+            }
+            // Every receipt holds a charge together with the time that is still to charge,
+            // so a restart in between neither repeats nor loses any of it.
+            *unbilled = (until < now).then_some(until);
+            let charge = r.meter.backfill(since, until, r.compute);
+            r.pending.add(charge);
+            self.budget.add(at, charge);
+            if until < now {
+                self.flush(at);
+            }
+        }
     }
 
     pub(super) fn observe(&mut self, idx: usize, status: ProviderStatus) {
@@ -220,6 +267,10 @@ impl State {
     pub(super) fn enforce(&mut self, idx: usize, slot: &Slot, p: &crate::config::Policy) {
         let r = &self.rentals[idx];
         if !r.paid || matches!(r.phase,Phase::Stopping(reason) if reason.destroy()) {
+            return;
+        }
+        // Without an exact ID on record, a Verda slot may delete nothing.
+        if r.kind == Kind::Verda && r.meter.created.id().is_none() {
             return;
         }
         let expired = |start: Time, ttl: u64| {

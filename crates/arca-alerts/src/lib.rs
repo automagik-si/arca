@@ -64,6 +64,9 @@ pub trait TickStore {
 
     fn firing(&self) -> Result<Vec<AlertEvent>, StoreError>;
     fn rollup(&mut self, now_ms: u64) -> Result<RollupReport, StoreError>;
+
+    /// Changes the stored form as [`Store::run_held_steps`] does.
+    fn run_held_steps(&mut self) -> Result<(), StoreError>;
 }
 
 impl TickStore for Store {
@@ -82,6 +85,10 @@ impl TickStore for Store {
 
     fn rollup(&mut self, now_ms: u64) -> Result<RollupReport, StoreError> {
         Store::rollup(self, now_ms)
+    }
+
+    fn run_held_steps(&mut self) -> Result<(), StoreError> {
+        Store::run_held_steps(self)
     }
 }
 
@@ -222,6 +229,11 @@ impl<S: TickStore> Engine<S> {
             engine.commit(now_ms, &[], disabled);
         }
         Ok(engine)
+    }
+
+    /// Runs the migrations that a start on trial held back. The store stays usable when they fail.
+    pub fn run_held_steps(&mut self) -> Result<(), StoreError> {
+        self.store.run_held_steps()
     }
 
     /// Evaluates the rules, hands `points` to the store's ring and commits the tick's events in one transaction, runs the

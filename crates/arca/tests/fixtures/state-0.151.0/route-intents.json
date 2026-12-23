@@ -1,0 +1,1 @@
+{"app.example.com":[{"entry_id":"service-gone","service_id":"gone","route":{"port":8080,"pathPrefix":"/","reach":"public"}},{"entry_id":"service-new","service_id":"new","route":null}],"db.example.com":[{"entry_id":"service-db","service_id":"db","route":{"port":5432,"pathPrefix":"/"}}]}

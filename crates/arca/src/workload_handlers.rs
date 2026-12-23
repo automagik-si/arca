@@ -8622,6 +8622,9 @@ mod tests {
         let path = rig.cfg.state_dir.join(STATE_FILE);
         let intents = rig.cfg.state_dir.join("route-intents.json");
         let pending = fs::read(&intents).unwrap();
+        crate::before::reads_route_intents(&pending);
+        assert_ne!(pending, b"{}");
+        crate::before::reads_desired(&fs::read(&path).unwrap());
         let calls = rig.helper.commands().len();
         let seq = rig.kernel.lock().unwrap().applied_seq().unwrap();
         let id = service::entry_id(Some(TENANT_A), "workspace");
@@ -8853,6 +8856,10 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.refusal().unwrap().1.contains("unresolved"));
+        let written = fs::read(&intents).unwrap();
+        crate::before::reads_route_intents(&written);
+        let written: Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(written[host][0]["route"]["port"], 4000);
         assert_eq!(crate::desired_store::AFTER_RENAME_FAULTS.get(), 0);
         assert!(!rig.kernel.lock().unwrap().desired_disk_differs());
         let last_ports = || {

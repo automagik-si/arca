@@ -403,7 +403,7 @@ async fn unknown_status_defers_every_stop_except_lease_and_budget_deletes() {
             Some(json!({"actual_status":"exited","cur_state":"running"}));
         elapsed(1).await;
         let Ok(InspectOutcome::Observed(info)) =
-            f.providers[0].inspect(f.slot(0), None, None).await
+            f.providers[0].inspect(f.slot(0), &f.created(0)).await
         else {
             panic!("inspection deferred");
         };
@@ -823,7 +823,7 @@ async fn waking_the_fallback_never_strands_a_pending_primary_create() {
                 "/instances",
                 get(move || {
                     let records = if shown.load(SeqCst) {
-                        json!([{"id":"00000000-0000-4000-8000-000000000002","os_volume_id":"volume",
+                        json!([{"id":"00000000-0000-4000-8000-000000000002","is_spot":true,
                             "description":read.lock().unwrap()[0],"status":"running"}])
                     } else {
                         json!([])
@@ -846,7 +846,7 @@ async fn waking_the_fallback_never_strands_a_pending_primary_create() {
         // One thousand micros per second each.
         let primary = json!({"provider":"verda","instanceId":"00000000-0000-4000-8000-000000000001",
             "endpoint":large,"model":"large","dphUsd":3.6,"leaseTtlS":600,
-            "tokenFile":dir.credential(),"apiBase":api,"deployment":{"osVolumeId":"volume",
+            "tokenFile":dir.credential(),"apiBase":api,"deployment":{"image":"an-image","osVolume":{"name":"os","size":50},"spot":true,
             "instanceType":"gpu","locationCode":"zone","hostname":"burst"}});
         let fallback = json!({"provider":"mock","instanceId":"alternative","endpoint":spare,
             "model":"spare","dphUsd":3.6,"leaseTtlS":60});
@@ -873,10 +873,9 @@ async fn waking_the_fallback_never_strands_a_pending_primary_create() {
         for _ in 0..2 {
             step(&f, false).await;
             f.tick(1, false).await.unwrap();
-            assert!(matches!(
-                f.lock().rentals[0].phase,
-                Phase::CreatePending { generation: 1, .. }
-            ));
+            let created = f.created(0);
+            let create = created.create.as_ref().unwrap();
+            assert_eq!((create.generation, &create.id), (1, &None));
         }
         visible.store(true, SeqCst);
         for _ in 0..2 {
@@ -885,19 +884,20 @@ async fn waking_the_fallback_never_strands_a_pending_primary_create() {
         let marker = format!("fabric-{}-1", f.slot(0).instance_id);
         assert_eq!(*markers.lock().unwrap(), [marker]);
         assert_eq!(f.status()["generation"], 2);
-        for (idx, model) in ["large", "spare"].into_iter().enumerate() {
-            assert!(f.lock().rentals[idx].phase == Phase::Ready, "{model}");
-            assert_eq!(f.route(Some(model), false).unwrap().burst, Some(idx));
-        }
+        // The fallback serves. The primary waits for an operator, and stays charged.
+        assert!(f.lock().rentals[1].phase == Phase::Ready);
+        assert_eq!(f.route(Some("spare"), false).unwrap().burst, Some(1));
+        assert!(f.lock().rentals[0].phase == Phase::Unready);
+        assert_eq!(f.lock().rentals[0].alert, Some(verda::UNRESOLVED));
         // Only the fallback reaches its own, shorter lease limit.
         elapsed(60).await;
         f.enforce_limits(false);
-        assert!(f.lock().rentals[0].phase == Phase::Ready);
         assert!(f.lock().rentals[1].phase == Phase::Stopping(Stop::LeaseExpired));
-        // Both rentals then exhaust the budget that they share.
+        // Both rentals exhaust the budget that they share. The gateway has no ID to delete.
         elapsed(120).await;
         f.enforce_limits(false);
-        assert!(f.lock().rentals[0].phase == Phase::Stopping(Stop::BudgetExhausted));
+        assert!(f.lock().budget.blocked());
+        assert!(f.lock().rentals[0].phase == Phase::Unready);
     }
 }
 

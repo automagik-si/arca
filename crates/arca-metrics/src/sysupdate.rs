@@ -19,6 +19,10 @@ pub trait SysupdateSource: Send + Sync {
     fn installed_versions(&self) -> Option<Value>;
     fn boot_status(&self) -> Option<String>;
     fn booted_version(&self) -> Option<String>;
+    /// The update document incus-osd would serve, from an OS with its own update step. It replaces the three reads above.
+    fn update_document(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// The systemd tools and os-release of this machine.
@@ -90,7 +94,12 @@ pub(crate) fn read(
     let metadata = fs::read(metadata_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let update = source.installed_versions().and_then(|versions| {
+    let document = source.update_document().map(|document| {
+        memory.observe_document(&document);
+        osd::update_state(&document, None, at, memory)
+    });
+    let update = document.or_else(|| {
+        let versions = source.installed_versions()?;
         let booted = source.booted_version();
         let boot_status = source.boot_status();
         from_documents(

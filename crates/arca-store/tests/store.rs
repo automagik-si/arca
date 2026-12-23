@@ -117,6 +117,72 @@ mod pragmas {
     }
 }
 
+mod trial {
+    use super::*;
+
+    /// The tables and the version, as SQLite keeps them.
+    fn schema(path: &Path) -> (i32, Vec<String>) {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        let version = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("the version");
+        let mut tables = conn
+            .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+            .expect("prepare");
+        let tables = tables
+            .query_map([], |row| row.get(0))
+            .expect("the tables")
+            .collect::<Result<_, _>>()
+            .expect("read");
+        (version, tables)
+    }
+
+    /// On Arca OS 2 the Arca before this one starts again when this one fails its trial. A migration that runs at once, or
+    /// code that needs one, breaks this test: hold it back, and keep working on the schema of the release before.
+    #[test]
+    fn a_start_on_trial_leaves_the_file_as_the_version_before_made_it_and_works_with_it() {
+        for made in [true, false] {
+            let dir = StateDir::new("trial");
+            let path = dir.path().join(arca_store::DB_FILE);
+            let frozen = dir.path().join("frozen.db");
+            for file in [Some(&frozen), made.then_some(&path)].into_iter().flatten() {
+                rusqlite::Connection::open(file)
+                    .expect("open")
+                    .execute_batch(include_str!("schema-v1.sql"))
+                    .expect("the first schema");
+            }
+            for held in [true, true, false] {
+                let open = if held { Store::open_held } else { Store::open };
+                let opened = open(dir.path(), 0).expect("the store opens");
+                assert_eq!(opened.held, held);
+                let mut store = opened.store;
+                let point = Point {
+                    name: SERIES.to_string(),
+                    labels: pool("default"),
+                    kind: SeriesKind::Gauge,
+                    value: 1.0,
+                };
+                let seqs = store
+                    .commit_tick(MINUTE, &[point], &[event(EventState::Firing, MINUTE)])
+                    .expect("a tick commits");
+                assert_eq!(
+                    store
+                        .events_after(seqs[0] - 1, 10)
+                        .expect("the events are read")
+                        .len(),
+                    1
+                );
+                store.rollup(HOUR).expect("the rollup runs");
+                drop(store);
+                if held {
+                    assert_eq!(schema(&path), schema(&frozen));
+                }
+            }
+            assert_eq!(schema(&path).0, arca_store::SCHEMA_VERSION);
+        }
+    }
+}
+
 mod tick {
     use super::*;
 

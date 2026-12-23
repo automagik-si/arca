@@ -18,6 +18,7 @@ use tokio::{net::TcpListener, sync::watch};
 mod presoak;
 mod profiles;
 mod registry;
+mod verda_spot;
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -627,8 +628,10 @@ async fn scheduling_vast_slot_is_stopped_before_fallback_wakes() {
     )
     .await;
     elapsed(1).await;
-    let InspectOutcome::Observed(inspection) =
-        f.providers[0].inspect(f.slot(0), None, None).await.unwrap()
+    let InspectOutcome::Observed(inspection) = f.providers[0]
+        .inspect(f.slot(0), &f.created(0))
+        .await
+        .unwrap()
     else {
         panic!("expected observation")
     };
@@ -652,133 +655,6 @@ async fn scheduling_vast_slot_is_stopped_before_fallback_wakes() {
     assert_eq!(f.admit(false).burst, Some(1));
     assert!(f.lock().rentals[0].retired);
     assert_clean(&f.status());
-}
-
-#[tokio::test]
-async fn verda_waits_for_absence_then_reuses_os_volume_on_wake() {
-    let dir = Scratch::new();
-    let floor = ok_server().await;
-    let listings = Arc::new(Mutex::new(
-        json!([{"id":"00000000-0000-4000-8000-000000000001","os_volume_id":"volume","status":"running"}]),
-    ));
-    let actions = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let (read, delete, deploy) = (listings.clone(), actions.clone(), actions.clone());
-    let api = server(
-        Router::new().route(
-            "/v1/instances",
-            get(move || {
-                let read = read.clone();
-                async move { Json(read.lock().unwrap().clone()) }
-            })
-            .put(move |Json(body): Json<Value>| {
-                let delete = delete.clone();
-                async move {
-                    delete.lock().unwrap().push(body);
-                    StatusCode::ACCEPTED
-                }
-            })
-            .post(move |Json(body): Json<Value>| {
-                let deploy = deploy.clone();
-                async move {
-                    deploy.lock().unwrap().push(body);
-                    StatusCode::CREATED
-                }
-            }),
-        ),
-    )
-    .await;
-    let slot = json!({"provider":"verda","instanceId":"00000000-0000-4000-8000-000000000001","endpoint":floor,"dphUsd":3.0,"tokenFile":dir.credential(),"apiBase":format!("{api}/v1"),
-        "deployment":{"osVolumeId":"volume","instanceType":"gpu","locationCode":"zone","hostname":"burst"}});
-    let f = fabric(
-        &dir,
-        &floor,
-        slot,
-        json!({"dailyBudgetUsd":10,"idleStopS":3,"drainGraceS":0}),
-        None,
-    )
-    .await;
-    step(&f, true).await;
-    elapsed(4).await;
-    step(&f, false).await;
-    step(&f, false).await;
-    assert_eq!(
-        actions.lock().unwrap()[0],
-        json!({"id":"00000000-0000-4000-8000-000000000001","action":"delete","volume_ids":[],"delete_permanently":false})
-    );
-    *listings.lock().unwrap() = json!([{"id":"00000000-0000-4000-8000-000000000001","os_volume_id":"volume","status":"offline"}]);
-    step(&f, false).await;
-    assert_eq!(f.status()["tier1"]["billable"], true);
-    assert_eq!(f.status()["estimated_dph_usd"], 3.0);
-    *listings.lock().unwrap() = json!([]);
-    step(&f, false).await;
-    assert_eq!(f.status()["estimated_dph_usd"], 0.0);
-    assert_eq!(
-        events(&f.status(), "tier1_auto_stopped")[0]["instance_id"],
-        "00000000-0000-4000-8000-000000000001"
-    );
-    drop(f.admit(true));
-    step(&f, false).await;
-    assert_eq!(actions.lock().unwrap()[1]["image"], "volume");
-    *listings.lock().unwrap() =
-        json!([{"id":"opaque-token-shaped-string","os_volume_id":"volume","status":"running"}]);
-    elapsed(2).await;
-    assert!(f.providers[0].inspect(f.slot(0), None, None).await.is_err());
-    assert!(
-        !f.status()
-            .to_string()
-            .contains("opaque-token-shaped-string")
-    );
-    elapsed(3).await;
-    *listings.lock().unwrap() = json!([{"id":"00000000-0000-4000-8000-000000000002","os_volume_id":"volume","status":"running"}]);
-    step(&f, false).await;
-    assert_eq!(
-        f.lock().rentals[0].receipt_id,
-        "00000000-0000-4000-8000-000000000002"
-    );
-    assert_eq!(f.status()["tier1"]["state"], "ready");
-    elapsed(4).await;
-    step(&f, false).await;
-    step(&f, false).await;
-    assert_eq!(
-        actions.lock().unwrap()[2]["id"],
-        "00000000-0000-4000-8000-000000000002"
-    );
-    let target = "00000000-0000-4000-8000-000000000002";
-    let replacement = "00000000-0000-4000-8000-000000000003";
-    let record = |id| json!({"id":id,"os_volume_id":"volume","status":"running"});
-    *listings.lock().unwrap() = json!([record(replacement), record(target)]);
-    elapsed(11).await;
-    step(&f, false).await;
-    assert_eq!(actions.lock().unwrap()[3]["id"], target);
-    assert_eq!(events(&f.status(), "tier1_auto_stopped").len(), 1);
-    *listings.lock().unwrap() = json!([record(replacement)]);
-    step(&f, false).await;
-    assert_eq!(
-        events(&f.status(), "tier1_auto_stopped")[1]["instance_id"],
-        target
-    );
-    assert_eq!(f.status()["tier1"]["billable"], true);
-    assert_eq!(actions.lock().unwrap().len(), 4);
-    // A rotated UUID-shaped bearer matches the adopted ID. It is still usable for
-    // provider actions, but both receipt destinations use the local slot identifier.
-    fs::write(f.slot(0).token_file.as_ref().unwrap(), replacement).unwrap();
-    step(&f, true).await;
-    elapsed(4).await;
-    step(&f, false).await;
-    step(&f, false).await;
-    assert_eq!(actions.lock().unwrap()[4]["id"], replacement);
-    *listings.lock().unwrap() = json!([]);
-    step(&f, false).await;
-    assert_eq!(
-        events(&f.status(), "tier1_auto_stopped")[2]["instance_id"],
-        "burst-slot"
-    );
-    assert!(!f.status().to_string().contains(replacement));
-    drop(f);
-    wait_journal_closed(&dir.0.join("journal"));
-    let journal = fs::read_to_string(dir.0.join("journal")).unwrap();
-    assert!(journal.contains("burst-slot"));
-    assert!(!journal.contains(replacement));
 }
 
 #[tokio::test]
@@ -809,7 +685,7 @@ async fn dry_run_preserves_running_rental_and_appends_once() {
     );
     assert_eq!(status["tier1"]["billable"], true);
     assert!(matches!(
-        f.providers[0].inspect(f.slot(0), None, None).await,
+        f.providers[0].inspect(f.slot(0), &f.created(0)).await,
         Ok(InspectOutcome::Observed(Inspection {
             status: ProviderStatus::Running,
             ..
@@ -1541,10 +1417,11 @@ fn config_preflights_private_paths_identities_rates_and_control_targets() {
     cfg["tier1"]["instanceId"] = json!("0042");
     assert!(validate(&cfg).is_err());
     cfg["tier1"] = json!({"provider":"verda","instanceId":"00000000-0000-4000-8000-000000000001","endpoint":endpoint,"tokenFile":credential,"dphUsd":2.0,
-        "deployment":{"osVolumeId":"volume","instanceType":"gpu","locationCode":"zone","hostname":"test"}});
+        "deployment":{"image":"an-image","osVolume":{"name":"os","size":50},"spot":true,"instanceType":"gpu","locationCode":"zone","hostname":"test"}});
     cfg["fallback"] = cfg["tier1"].clone();
-    cfg["fallback"]["instanceId"] = json!("00000000-0000-4000-8000-000000000002");
     assert!(validate(&cfg).is_err());
+    cfg["fallback"]["instanceId"] = json!("00000000-0000-4000-8000-000000000002");
+    assert!(validate(&cfg).is_ok());
     cfg["fallback"] = Value::Null;
     assert!(validate(&cfg).is_ok());
     cfg["tier1"]["dphUsd"] = json!(0.0);
@@ -1671,7 +1548,7 @@ async fn independent_control_scopes_and_target_failures_allow_fallback_inspectio
         // Finish one here, so that the next tick must be deferred.
         elapsed(2).await;
         assert!(matches!(
-            f.providers[1].inspect(f.slot(1), None, None).await,
+            f.providers[1].inspect(f.slot(1), &f.created(1)).await,
             Ok(InspectOutcome::Observed(_))
         ));
         f.lock().rentals[1].failures = 7;
@@ -1830,7 +1707,7 @@ async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility
                     let visible = markers.len() > usize::from(reject_first)
                         && empty.fetch_add(1, SeqCst) >= invisible_polls;
                     let records = if visible {
-                        json!([{"id":"00000000-0000-4000-8000-000000000002","os_volume_id":"volume",
+                        json!([{"id":"00000000-0000-4000-8000-000000000002","is_spot":true,
                     "description":markers.last().unwrap(),"status":"running"}])
                     } else {
                         json!([])
@@ -1847,18 +1724,19 @@ async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility
                         };
                         if count == 1 {
                             match response {
-                                Some(status) => return status,
+                                Some(status) => return (status, ""),
                                 None => return std::future::pending().await,
                             }
                         }
-                        StatusCode::CREATED
+                        let id = "00000000-0000-4000-8000-000000000002";
+                        (StatusCode::CREATED, id)
                     }
                 }),
             ),
         )
         .await;
         let slot = json!({"provider":"verda","instanceId":"00000000-0000-4000-8000-000000000001","endpoint":floor,
-            "dphUsd":1.0,"tokenFile":dir.credential(),"apiBase":api,"deployment":{"osVolumeId":"volume",
+            "dphUsd":1.0,"tokenFile":dir.credential(),"apiBase":api,"deployment":{"image":"an-image","osVolume":{"name":"os","size":50},"spot":true,
             "instanceType":"gpu","locationCode":"zone","hostname":"burst"}});
         let f = fabric(
             &dir,
@@ -1871,25 +1749,37 @@ async fn verda_create_reconciles_rejection_and_lost_ack_with_eventual_visibility
         drop(f.admit(true));
         step(&f, false).await;
         if reject_first {
-            step(&f, false).await;
+            // The same demand tries again, but only a minute after the refusal.
+            for _ in 0..50 {
+                step(&f, false).await;
+            }
             assert_eq!(submitted.lock().unwrap().len(), 1);
+            elapsed(10).await;
         }
         for _ in 0..6 {
             step(&f, false).await;
         }
         let actions = submitted.lock().unwrap();
         assert_eq!(actions.len(), if reject_first { 2 } else { 1 });
-        assert!(
-            actions
-                .iter()
-                .all(|marker| *marker == format!("fabric-{}-1", f.slot(0).instance_id))
-        );
-        assert_eq!(
-            f.lock().rentals[0].receipt_id,
-            "00000000-0000-4000-8000-000000000002"
-        );
+        for (n, marker) in actions.iter().enumerate() {
+            assert_eq!(
+                *marker,
+                format!("fabric-{}-{}", f.slot(0).instance_id, n + 1)
+            );
+        }
         assert_eq!(f.status()["generation"], 1);
-        assert_eq!(f.admit(false).burst, Some(0));
+        if reject_first {
+            assert_eq!(
+                f.lock().rentals[0].receipt_id,
+                "00000000-0000-4000-8000-000000000002"
+            );
+            assert_eq!(f.admit(false).burst, Some(0));
+        } else {
+            // The machine is visible, but no answer names it.
+            assert_eq!(f.created(0).id(), None);
+            assert_eq!(f.admit(false).burst, None);
+            assert_eq!(f.status()["tier1"]["billable"], true);
+        }
     }
 }
 
@@ -2138,7 +2028,12 @@ async fn vast_null_requires_a_targeted_delete() {
     let f = fabric(&dir, &floor, slot, json!({"dailyBudgetUsd":1}), None).await;
     *api.response.lock().unwrap() = Some(json!({"instances":null}));
     elapsed(1).await;
-    assert!(f.providers[0].inspect(f.slot(0), None, None).await.is_err());
+    assert!(
+        f.providers[0]
+            .inspect(f.slot(0), &f.created(0))
+            .await
+            .is_err()
+    );
     assert_eq!(api.deletes.load(SeqCst), 0);
 }
 
@@ -2415,7 +2310,7 @@ async fn verda_offline_compute_stays_billable_until_budget_or_six_hour_deletion(
                     let listing = if read.load(SeqCst) {
                         json!([])
                     } else {
-                        json!([{"id":id,"os_volume_id":"volume","status":status}])
+                        json!([{"id":id,"is_spot":true,"status":status}])
                     };
                     async move { Json(listing) }
                 })
@@ -2430,11 +2325,19 @@ async fn verda_offline_compute_stays_billable_until_budget_or_six_hour_deletion(
         .await;
         let mut slot = json!({"provider":"verda","instanceId":id,"endpoint":floor,
             "dphUsd":0.0036,"tokenFile":dir.credential(),"apiBase":api,
-            "deployment":{"osVolumeId":"volume","instanceType":"gpu","locationCode":"zone","hostname":"burst"}});
+            "deployment":{"image":"an-image","osVolume":{"name":"os","size":50},"spot":true,"instanceType":"gpu","locationCode":"zone","hostname":"burst"}});
         if pinned {
             slot["pinned"] = json!(true);
             slot["pinReason"] = json!("keep warm");
         }
+        // The machine is on record from before a restart.
+        let at = chrono::Utc::now().to_rfc3339();
+        let receipt = json!({"event":"machine_confirmed","provider":"verda","slot_id":id,
+            "timestamp_utc":at,"lease_started_utc":at,"machine":{"generation":1,"id":id,
+            "started_utc":at,"demanded_utc":"2026-01-01T00:00:00Z"}});
+        let path = dir.0.join("journal");
+        fs::write(&path, format!("{receipt}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let mut policy = json!({"dailyBudgetUsd":1,"leaseTtlS":21600,"idleStopS":30000});
         if exhaust {
             policy["perRunBudgetUsd"] = json!(0.000002);
@@ -2500,7 +2403,10 @@ async fn pinned_budget_alert_cannot_override_a_mandatory_lease() {
     step(&f, false).await;
     assert_eq!(events(&f.status(), "lease_expired_destroyed").len(), 1);
     assert!(matches!(
-        f.providers[0].inspect(f.slot(0), None, None).await.unwrap(),
+        f.providers[0]
+            .inspect(f.slot(0), &f.created(0))
+            .await
+            .unwrap(),
         InspectOutcome::Observed(Inspection {
             status: ProviderStatus::Deleted,
             ..
