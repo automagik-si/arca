@@ -339,7 +339,7 @@ impl Lander {
             logs: state.join("logs"),
         };
         let trial = commit(&git, config, &tree, &[&tip], None, "gate")?;
-        gate.checkout(&git.dir, &trial, &main.dir)?;
+        let tags = gate.checkout(&git.dir, &trial, &main.dir)?;
         let toolchain = gate.toolchain()?;
         let checks = self.checked(
             &gate,
@@ -349,6 +349,7 @@ impl Lander {
                 &policy_sha256,
                 &toolchain,
                 &format!("{:?}", config.expose),
+                &tags,
             ],
         )?;
         if let Some(failed) = checks.iter().find(|c| !c.passed) {

@@ -30,7 +30,8 @@ pub struct Gate<'a> {
 
 impl Gate<'_> {
     /// Checks out `commit` from the repository at `from`, with the tags of the Lander's own repository at `main`.
-    pub fn checkout(&self, from: &Path, commit: &str, main: &Path) -> Result<()> {
+    /// Returns a digest of those tags: a check may read them, so a pass counts for these only.
+    pub fn checkout(&self, from: &Path, commit: &str, main: &Path) -> Result<String> {
         let unfinished = self.work.join("not-landed");
         if unfinished.exists() {
             fs::remove_dir_all(&self.work)?;
@@ -57,7 +58,12 @@ impl Gate<'_> {
         let mut clean = vec!["clean", "-ffdxq"];
         clean.extend(keep.iter().map(String::as_str));
         tree.run(&clean)?;
-        Ok(())
+        let tags = tree.run(&[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/tags",
+        ])?;
+        Ok(sha256(&tags))
     }
 
     /// The run landed: its build output may be used by the next one.

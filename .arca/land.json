@@ -12,9 +12,22 @@
     { "name": "tests", "run": "export PATH=/cache/tools/bin:$PATH && cargo nextest run --offline --workspace --no-fail-fast --status-level fail --final-status-level fail", "timeout_s": 2400 },
     { "name": "doc tests", "run": "cargo test --offline --workspace --doc" },
     { "name": "brand", "run": "export PATH=/cache/tools/bin:$PATH && node scripts/brand-sync.mjs --check && cd packages/arca-ci-analysis && node --test" },
-    { "name": "Automagik plugin", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-dsh && npm test" },
-    { "name": "UI", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-ui && node scripts/build.mjs --check && npm run build && node scripts/build.mjs --check && node --test --test-timeout=90000 --test-force-exit --test-concurrency=8 test/*.test.mjs" }
+    { "name": "Automagik plugin", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-dsh && node --test --test-timeout=30000 test/*.test.js" },
+    { "name": "UI", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-ui && node scripts/build.mjs --check && node scripts/build.mjs && node scripts/build.mjs --check && node --test --test-timeout=90000 --test-force-exit --test-concurrency=8 test/*.test.mjs" }
   ],
   "keep": ["target"],
-  "protected": [".config/nextest.toml", "rust-toolchain.toml", "scripts/ci-setup.sh", "scripts/land-tools.sh"]
+  "protected": [
+    ".cargo/",
+    ".config/nextest.toml",
+    ".clippy.toml",
+    "clippy.toml",
+    ".rustfmt.toml",
+    "rustfmt.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "scripts/brand-sync.mjs",
+    "scripts/ci-setup.sh",
+    "scripts/land-tools.sh",
+    "packages/arca-ui/scripts/"
+  ]
 }
