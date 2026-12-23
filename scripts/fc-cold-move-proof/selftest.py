@@ -167,6 +167,23 @@ def disks_differ(lab):
     node.sh(f"rm {other}")
 
 
+def something_left(lab):
+    """A machine's disk, its record or its mark that stays on a node breaks the rule that nothing of it is left there."""
+    guest, node = home(lab), lab.pair.a
+    disk, mark = f"{DISKS}/ws-{guest.id}.img", f"{ENGINE}/jails/arca-workspace-disks/{guest.id}.moved"
+    fails(f"ws-{guest.id}.img", lab.gone, guest, "a")
+    stop(guest)
+    node.sh(f"mv {disk} {disk}.kept")
+    fails("'record': 'one'", lab.gone, guest, "a")
+    node.sh(f"mv {disk}.kept {disk}")
+    lab.pair.approve(node, "service_remove", tenant=guest.tenant, name=guest.name)
+    lab.gone(guest, "a")
+    node.sh(f"touch {mark}")
+    fails(".moved", lab.gone, guest, "a")
+    node.sh(f"rm {mark}")
+    forget(lab, guest)
+
+
 def home(lab, kind="plain"):
     guest = lab.guest(kind)
     lab.check(guest, cases.HOME)
@@ -194,4 +211,5 @@ CASES = {
     "self/start-on-the-fenced-side": fenced_start,
     "self/nothing-runs": nothing_runs,
     "self/disks-differ": disks_differ,
+    "self/something-left": something_left,
 }

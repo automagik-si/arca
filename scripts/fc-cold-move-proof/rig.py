@@ -9,7 +9,8 @@ import owner
 
 ENGINE = "/var/lib/arca-engine"
 CONFIG = "/etc/arca/node.json"
-TOKEN = "/var/lib/arca/proof.token"
+# A token may propose 30 actions in ten minutes, and a round of cuts needs more. The first one is the node's only admin.
+TOKENS = [f"/var/lib/arca/proof-{number}.token" for number in range(4)]
 RANGES = {"a": "10.219.0.0/24", "b": "10.217.0.0/24"}
 TOOLS = ["tenant_create", "tenant_list", "service_create", "service_list", "service_remove", "instance_start",
          "instance_stop", "action_propose", "action_approve", "instance_move_plan", "instance_move_status"]
@@ -54,7 +55,7 @@ class Node:
     def __init__(self, name, folder: pathlib.Path, work: pathlib.Path, memory):
         self.name, self.dir = name, folder / name
         self.number = 1 if name == "a" else 2
-        self.answers, self.numbers, self.sending = {}, itertools.count(1), threading.Lock()
+        self.answers, self.numbers, self.proposals, self.sending = {}, itertools.count(1), itertools.count(), threading.Lock()
         self.boots, self.booted = 0, threading.Condition()
         self.events, self.pulled, self.pulling = [], 0, threading.Lock()
         self.dir.mkdir()
@@ -173,9 +174,10 @@ ExecStart=/bin/sh -c 'mkdir -p /payload && {{ mountpoint -q /payload || mount -o
 
     def call(self, verb, limit=120, **args):
         """One call of a verb, as any client makes it."""
-        file = f"/run/proof/args-{next(self.numbers)}"
+        number = next(self.numbers)
+        file, token = f"/run/proof/args-{number}", TOKENS[next(self.proposals) % len(TOKENS) if verb == "action_propose" else 0]
         self.put(file, json.dumps(args))
-        code, text = self.run(f"runuser -u arca -- /usr/local/bin/arca call {verb} --config {CONFIG} --token-file {TOKEN} "
+        code, text = self.run(f"runuser -u arca -- /usr/local/bin/arca call {verb} --config {CONFIG} --token-file {token} "
                               f"--args-file {file}; code=$?; rm -f {file}; exit $code", limit)
         return read_answer(verb, code, text)
 
@@ -185,7 +187,8 @@ ExecStart=/bin/sh -c 'mkdir -p /payload && {{ mountpoint -q /payload || mount -o
     def configure(self, limits, person):
         self.put(CONFIG, json.dumps(node_config(self.name, limits)), "root", "0644")
         self.put("/var/lib/arca/owner-passkeys", person.line + "\n")
-        self.arca("token", "mint", "--scope", "admin", "--tools", ",".join(TOOLS), "--id", "proof", "--out", TOKEN, "--config", CONFIG)
+        for number, token in enumerate(TOKENS):
+            self.arca("token", "mint", "--scope", "operator" if number else "admin", "--tools", ",".join(TOOLS), "--id", f"proof-{number}", "--out", token, "--config", CONFIG)
         self.sh("systemctl enable --quiet arca arca-link && systemctl start arca arca-link")
         self.wait_arca()
 

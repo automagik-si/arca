@@ -94,6 +94,8 @@ class Point(typing.NamedTuple):
     when: str
     says: str
     turn: int = 1  # Moves of a later turn start once the earlier ones are held or have arrived. They would be in their way.
+    finish: bool = False  # The move is over, and its finish is held here.
+    alone: bool = False  # Held here, the daemon lets nothing else write. So each of these is cut by itself, after the others.
 
 
 POINTS = [
@@ -109,7 +111,15 @@ POINTS = [
     Point("judged", "b", "cold-decide", "before", "B saw the guest run"),
     Point("decided", "b", "cold-decide", "after", "B keeps the guest, A does not know it yet"),
     Point("settled", "a", "hot-settle", "after", "A gave its copy up"),
-    Point("finishing", "a", "hot-finish", "after", "the owner finished the move, and A's disk is gone"),
+    Point("finishing", "a", "hot-finish", "after", "the owner finished the move, and A's disk is gone", finish=True),
+]
+# The other steps between the call of a finish and its answer. They are cut on the node that works on it.
+FINISHES = [
+    Point("finish-called", "a", "cold-status", "before", "the finish was called, and A did not look at anything yet", finish=True),
+    Point("finish-deleting", "a", "hot-finish", "before", "A is about to delete its disk", finish=True),
+    Point("finish-cleaning", "a", "clean", "before", "A's disk is gone and its record is not", finish=True, alone=True),
+    Point("finish-removing", "a", "remove", "before", "A is about to remove what is left of the machine", finish=True, alone=True),
+    Point("finish-removed", "a", "remove", "after", "only the record is left on A", finish=True, alone=True),
 ]
 # The same for a guest that will not pass its check: after a cut trial it is held, never given back.
 FIXED = Point("started-fixed", "b", "guest-answers", "before", "the guest runs on B on another address than it has inside")
@@ -136,6 +146,8 @@ def points_of(cut):
     found = [(f"cut/{cut}/{point.name}", point) for point in POINTS]
     if cut in ("daemon-b", "node-b"):
         found.append((f"cut/{cut}/{FIXED.name}", FIXED))
+    if cut in ("daemon-a", "node-a", "helper"):
+        found += [(f"cut/{cut}/{point.name}", point) for point in FINISHES]
     if cut == "helper":
         found += [(f"cut/receiver/{point.name}", point) for point in POINTS if point.when == "middle"]
     return found

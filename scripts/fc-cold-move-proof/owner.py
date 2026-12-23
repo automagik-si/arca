@@ -1,5 +1,5 @@
 """A test owner: a passkey made fresh for each run, that signs what a node asks its owner to approve."""
-import base64, datetime, hashlib, itertools, json, pathlib, secrets, subprocess
+import base64, datetime, hashlib, json, pathlib, secrets, subprocess
 
 SITE = "approve.example.test"
 ORIGIN = f"https://{SITE}"
@@ -16,7 +16,6 @@ def canonical(value):
 class Owner:
     def __init__(self, folder: pathlib.Path):
         self.file = folder / "test-owner"
-        self.count = itertools.count(1)
         self.credential = web64(secrets.token_bytes(32))
         subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", self.file], check=True)
         self.file.chmod(0o600)
@@ -33,8 +32,8 @@ class Owner:
         challenge = hashlib.sha256(f"arca-kernel-approval/v1\narca-kernel-approve\n{statement}".encode()).digest()
         client = json.dumps({"type": "webauthn.get", "challenge": web64(challenge), "origin": ORIGIN, "crossOrigin": False},
                             separators=(",", ":")).encode()
-        # User present and verified, then the counter of this passkey.
-        data = hashlib.sha256(SITE.encode()).digest() + b"\x05" + next(self.count).to_bytes(4, "big")
+        # User present and verified. A synced passkey always counts 0, so an approval may be used after a later one.
+        data = hashlib.sha256(SITE.encode()).digest() + b"\x05" + bytes(4)
         signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.file], check=True, capture_output=True,
                                    input=data + hashlib.sha256(client).digest()).stdout
         proof = canonical({"v": 1, "kind": "webauthn", "alg": "ES256", "credentialId": self.credential,

@@ -8,7 +8,7 @@ not implemented yet. README.md says what has to be in WORK.
 """
 import argparse, collections, concurrent.futures, itertools, json, os, pathlib, re, shlex, shutil, signal, sys, tempfile, threading, time, traceback
 
-import cases, checks, owner, selftest
+import cases, checks, owner, selftest, stories
 from checks import Broken
 from rig import ENGINE, Gone, Pair, Refused
 
@@ -85,7 +85,7 @@ class Lab:
     """One pair with guests in it, and what a case does to them."""
     def __init__(self, pair):
         self.pair, self.numbers, self.guests = pair, itertools.count(), []
-        self.planning, self.making = threading.Lock(), threading.Lock()
+        self.planning, self.making = threading.RLock(), threading.Lock()
 
     def tenant(self, memory=None):
         with self.making:
@@ -135,21 +135,21 @@ class Lab:
 
     # What a case does.
 
-    def plan(self, guest, step):
+    def plan(self, guest, step, others=()):
         ref = guest.ref | ({"tenant": {"label": step.into}} if getattr(step, "into", None) else {})
         more = {"lowerLimits": True} if getattr(step, "lower", False) else {}
-        return ask(self.pair.nodes[step.source], "instance_move_plan", instances=[ref], target=f"node-{step.target}", **more)
+        return ask(self.pair.nodes[step.source], "instance_move_plan", instances=[ref, *(one.ref for one in others)], target=f"node-{step.target}", **more)
 
-    def start(self, guest, step, hold=None):
-        """Plan, propose and approve the move. Answers its number."""
+    def start(self, guest, step, hold=None, others=()):
+        """Plan, propose and approve the move of a guest, and of others with it. Answers its number."""
         source = self.pair.nodes[step.source]
         # A second plan before the target took the first would count on the same room.
         with self.planning:
-            plan = self.plan(guest, step)
+            plan = self.plan(guest, step, others)
             if not plan["go"]:
                 raise Broken(f"no-go: {plan['message']}")
             try:
-                begun = self.pair.approve(source, "instance_move", plan=plan["digest"], instances=[guest.ref], target=f"node-{step.target}")
+                begun = self.pair.approve(source, "instance_move", plan=plan["digest"], instances=[one.ref for one in (guest, *others)], target=f"node-{step.target}")
             except Refused as error:
                 raise not_yet(error) from None
             if not hold or hold.name != "taken":
@@ -197,6 +197,10 @@ class Lab:
         name = f"{guest.id}.{point.command}.{point.when}"
         self.until(lambda: self.pair.nodes[point.node].run(f"test -e /run/proof/held/{name}")[0] == 0, limit, f"never came to the point: {point.says}")
 
+    def die(self, guest, point):
+        """Kill the held helper at this point."""
+        self.pair.nodes[point.node].sh(f"printf die > {HOLD}/{guest.id}.{point.command}.{point.when}")
+
     def release(self, guest, point):
         self.pair.nodes[point.node].sh(f"rm -f {HOLD}/{guest.id}.{point.command}.{point.when}")
 
@@ -214,6 +218,14 @@ class Lab:
         self.hold(guest, point)
         self.aside(name, f"until grep -qs '^BOOT' {console(guest)}; do sleep 0.05; done; rm -f {HOLD}/{guest.id}.{point.command}.{point.when}")
 
+    def stillborn(self, guest, name):
+        """Kill the guest's next Firecracker on this node when it has just begun to run. That is long before its kernel has an address."""
+        # boot-imported starts the process, the daemon starts the guest in it, and then it looks with inspect.
+        born, look = f"{guest.id}.boot-imported.after", f"{guest.id}.inspect.before"
+        self.pair.nodes[name].put(f"{HOLD}/{born}", "")
+        self.aside(name, f"cd /run/proof; until [ -e held/{born} ]; do sleep 0.02; done; touch hold/{look}; rm hold/{born}; "
+                         f"until [ -e held/{look} ]; do sleep 0.02; done; pkill -9 -f '[i]d ws-{guest.id[4:]}' && touch looks/{guest.id}.stillborn; rm hold/{look}")
+
     def doubt(self, guest, name):
         """Why nobody can say that the guest was silent on the target since its trial began. None if it was."""
         looks = [line.split(None, 2) for line in self.pair.nodes[name].sh(f"cat /run/proof/looks/{guest.id}").splitlines()]
@@ -226,14 +238,32 @@ class Lab:
         gap = max((later - before for before, later in zip(times, times[1:])), default=0.0)
         return f"the target did not look for {gap:.1f} s" if gap > cases.UNSEEN else None
 
-    def finish(self, move, **choice):
+    def finish(self, move, node="a", **choice):
         """The owner's second card: the source's copy goes, or, with a choice, one copy of a held machine."""
-        try:
-            self.pair.approve(self.pair.a, "instance_move_finish", move=move, **choice)
-        except Refused as error:
-            raise not_yet(error) from None
+        # The address that it frees changes every plan that is not taken yet.
+        with self.planning:
+            try:
+                return self.pair.approve(self.pair.nodes[node], "instance_move_finish", move=move, **choice)
+            except Refused as error:
+                raise not_yet(error) from None
 
     # What must hold after it.
+
+    def left(self, guest, name):
+        """What this node has of a machine: its disk and mark files, and its record in the list of services."""
+        node = self.pair.nodes[name]
+        # The lock file of a copy that came here once says nothing about the machine.
+        files = node.sh(f"cd {ENGINE} && stat -c '%n %i %s' store/.workspace-data/ws-{guest.id}.img store/.workspace-data/.ws-{guest.id}.cold "
+                        f"$(ls jails/arca-workspace-disks/{guest.id}* 2>/dev/null | grep -v 'transfer$') 2>/dev/null; true").splitlines()
+        known = any(tenant["id"] == guest.tenant for tenant in node.call("tenant_list")["tenants"])
+        services = node.call("service_list", tenant=guest.tenant)["services"] if known else []
+        return {"files": files, "record": next((one["name"] for one in services if one["id"] == guest.id), None)}
+
+    def gone(self, guest, name):
+        """No disk, no mark and no record of the machine is left on this node."""
+        left = self.left(guest, name)
+        if left["files"] or left["record"]:
+            raise Broken(f"node {name} still has {left}")
 
     def check(self, guest, end):
         """Every rule, from outside."""
@@ -335,8 +365,7 @@ def quiet_step(lab, guest, step, move, before, notes):
         lab.check(guest, step.end)
     elif isinstance(step, cases.Finish):
         lab.finish(move)
-        if left := guest.disks(lab.pair.a):
-            raise Broken(f"node a still has {[disk['path'] for disk in left]}")
+        lab.gone(guest, "a")
         lab.check(guest, before)
     return move
 
@@ -446,33 +475,72 @@ def cut(lab, how, held):
             node.sh(f"pkill -9 -f '{SENDS} {guest.id}'")
             lab.release(guest, point)
         else:
-            node.sh(f"printf die > {HOLD}/{guest.id}.{point.command}.{point.when}")
+            lab.die(guest, point)
 
 
 def cut_round(lab, report, how, points):
     """Many moves, each held at its own point; one cut; then each must end as the table says."""
     began, pool = time.time(), concurrent.futures.ThreadPoolExecutor(len(points))
+    finishes, answers = {}, {}  # The calls of a finish that are cut, and what came back.
 
     def prepare(guest, point):
         """Start the move of a guest and wait until it is held."""
         step = cases.Move("a", "b", cases.end_of(how, point))
-        lab.hold(guest, point)
+        if not point.finish:
+            lab.hold(guest, point)
         move = lab.start(guest, step, point)
-        if point.name == "finishing":
+        if point.finish:
             lab.result(step, move, cases.THERE)
-            threading.Thread(target=quietly, args=(lab.finish, move), daemon=True).start()
-        lab.held(guest, point)
+        if point.alone:
+            return step, move
+        if point.finish:
+            hold_finish(guest, point, move)
+        else:
+            lab.held(guest, point)
         return step, move
+
+    def hold_finish(guest, point, move):
+        def call():
+            try:
+                # Not through Lab.finish: others are held at the same time, and nobody plans any more.
+                answers[guest] = lab.pair.approve(lab.pair.a, "instance_move_finish", move=move)
+            except Exception as error:  # A cut takes the answer away. What the finish did is checked after it.
+                answers[guest] = f"{type(error).__name__}: {error}"
+
+        lab.hold(guest, point)
+        finishes[guest] = threading.Thread(target=call, daemon=True)
+        finishes[guest].start()
+        try:
+            lab.held(guest, point)
+        except Broken as error:
+            raise Broken(f"{error}; the finish answered: {answers.get(guest, 'nothing yet')}") from None
+
+    def cut_alone(guest, point, step, move, name):
+        hold_finish(guest, point, move)
+        cut(lab, how, [(guest, point, name)])
+        return follow(guest, step, point, move)
 
     def follow(guest, step, point, move):
         row = lab.result(step, move, step.end)
-        if point.name == "finishing" and guest.disks(lab.pair.a):
-            raise Broken("the finish was cut, and node a has its disk again")
+        if point.finish:
+            finish_again(guest, step, move)
         if how.startswith("node-") and step.end.owner:
             # A node that lost its power starts its guests one after the other.
             lab.until(lambda: step.end.owner in checks.now_on(guest), 90, f"node {step.end.owner} did not start the guest again")
         lab.check(guest, step.end)
         return f"{point.says}; {row.get('reason') or step.end.result}"
+
+    def finish_again(guest, step, move):
+        """After a cut finish the owner calls it again, if it is still on offer. Then A has nothing of the machine."""
+        finishes[guest].join(310)
+        if lab.status(step, move)["finish"]["available"]:
+            answer = lab.finish(move)
+            if answer["kept"]:
+                raise Broken(f"the second finish answered {answer}; node a has {lab.left(guest, 'a')}")
+        lab.gone(guest, "a")
+        there = [span for span in guest.alive() if span[0] == "b"]
+        if how != "node-b" and len(there) != 1:
+            raise Broken(f"the guest was stopped on b: {there}")
 
     def imported(point):
         return lab.guest("fixed" if point is cases.FIXED else "plain")
@@ -493,18 +561,18 @@ def cut_round(lab, report, how, points):
             report.run(name, again, lab.pair)
     if not ready:
         return
-    print(f"                cut/{how}: {len(ready)} moves are held after {time.time() - began:.0f} s; {cases.CUTS[how]}", flush=True)
-    cut(lab, how, [(guest, point, name) for name, (guest, point, _, _) in ready.items()])
-    jobs = [pool.submit(report.run, name, lambda one=one: follow(one[0], one[2], one[1], one[3]), lab.pair) for name, one in ready.items()]
+    together = {name: one for name, one in ready.items() if not one[1].alone}
+    print(f"                cut/{how}: {len(together)} moves are held after {time.time() - began:.0f} s; {cases.CUTS[how]}", flush=True)
+    cut(lab, how, [(guest, point, name) for name, (guest, point, _, _) in together.items()])
+    jobs = [pool.submit(report.run, name, lambda one=one: follow(one[0], one[2], one[1], one[3]), lab.pair) for name, one in together.items()]
     concurrent.futures.wait(jobs)
+    for name, (guest, point, step, move) in ready.items():
+        if point.alone:
+            report.run(name, lambda: cut_alone(guest, point, step, move, name), lab.pair)
     report.run(f"cut/{how}/then-restart", lambda: lab.restart_all("daemon"), lab.pair)
 
 
-def quietly(work, *args):
-    try:
-        work(*args)
-    except Exception:
-        pass  # The cut takes the answer away. What the finish did is checked after it.
+AFTER_STORIES = "stories/then-restart"
 
 
 def main():
@@ -520,10 +588,13 @@ def main():
     rounds = {how: [(name, point) for name, point in cases.points_of(how) if wanted(name)] for how in cases.CUTS}
     quiet = [case for case in cases.QUIET if wanted(case.name)]
     selves = {name: work for name, work in selftest.CASES.items() if wanted(name)}
+    told = {name: work for name, work in stories.CASES.items() if wanted(name)}
     restarts = [name for name in ("restart/daemons", "restart/power") if wanted(name) or quiet]
     if options.list:
-        for name, work in selves.items():
+        for name, work in (selves | told).items():
             print(f"{name:34} {' '.join(work.__doc__.split())}")
+        if told:
+            print(f"{AFTER_STORIES:34} every machine of the cases above is where it was, and nothing starts on the other side")
         for case in quiet:
             ends = [f"{type(step).__name__.lower()}: {getattr(step, 'end', cases.HOME).result if hasattr(step, 'end') else getattr(step, 'words', 'done')}" for step in case.steps]
             print(f"{case.name:34} {case.guest} guest; {', '.join(ends)}")
@@ -565,9 +636,7 @@ def main():
             except NotYet as error:
                 known.set_result(("NOT IMPLEMENTED", error))
             jobs = {name: (lambda work=work: work(lab)) for name, work in selves.items()}
-            jobs |= {case.name: (lambda case=case: quiet_case(lab, case)) for case in quiet}
-            with concurrent.futures.ThreadPoolExecutor(max(1, len(jobs))) as pool:
-                concurrent.futures.wait([pool.submit(report.run, name, work, lab.pair) for name, work in jobs.items()])
+            side_by_side(lab, jobs | {case.name: (lambda case=case: quiet_case(lab, case)) for case in quiet})
             for name in restarts:
                 report.run(name, lambda: lab.restart_all(name.split("/")[1]), lab.pair)
         finally:
@@ -575,6 +644,23 @@ def main():
                 known.set_result(None)
             if lab:
                 lab.pair.stop()
+
+    def side_by_side(lab, jobs):
+        with concurrent.futures.ThreadPoolExecutor(max(1, len(jobs))) as pool:
+            concurrent.futures.wait([pool.submit(report.run, name, work, lab.pair) for name, work in jobs.items()])
+
+    def story_pair():
+        """A node takes 30 tenants, and 30 proposals in ten minutes. So the stories have a pair of their own."""
+        if never := known.result():
+            for name in told:
+                report.add(name, never[0], 0, never[1])
+            return
+        lab = pair("stories", "14G")
+        try:
+            side_by_side(lab, {name: (lambda work=work: work(lab)) for name, work in told.items()})
+            report.run(AFTER_STORIES, lambda: lab.restart_all("daemons"), lab.pair)
+        finally:
+            lab.pair.stop()
 
     def cut_pair(how, points):
         if never := known.result():
@@ -600,6 +686,8 @@ def main():
     try:
         with concurrent.futures.ThreadPoolExecutor(options.pairs) as pool:
             jobs = [pool.submit(guarded, "quiet", [*selves, *(case.name for case in quiet), *restarts], quiet_pair)]
+            if told:
+                jobs.append(pool.submit(guarded, "stories", [*told, AFTER_STORIES], story_pair))
             jobs += [pool.submit(guarded, how, [name for name, _ in points], cut_pair, how, points) for how, points in rounds.items() if points]
             concurrent.futures.wait(jobs)
     finally:
