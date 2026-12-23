@@ -27,6 +27,8 @@ enum Create {
     NoCapacity,
     // Create the machine, but lose the reply and hide the machine from some reads.
     Lose { hidden: usize },
+    // Create the machine at once, but acknowledge it only after this many seconds.
+    Slow(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,9 +180,15 @@ async fn create(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> (StatusCode, String) {
-    let mut api = api.lock().unwrap();
-    let empty = |status| (status, String::new());
-    if !api.authorize(&Method::POST, &headers) {
+    let (reply, delay) = answer_create(&mut api.lock().unwrap(), &headers, &body);
+    tokio::time::sleep(Duration::from_secs(delay)).await;
+    reply
+}
+
+/// The reply to a create, and the seconds until it is sent.
+fn answer_create(api: &mut Fake, headers: &HeaderMap, body: &Value) -> ((StatusCode, String), u64) {
+    let empty = |status| ((status, String::new()), 0);
+    if !api.authorize(&Method::POST, headers) {
         return empty(StatusCode::UNAUTHORIZED);
     }
     if let Some(journal) = &api.journal {
@@ -208,7 +216,10 @@ async fn create(
         api.hidden = hidden;
         return empty(StatusCode::BAD_GATEWAY);
     }
-    (StatusCode::CREATED, id)
+    match api.create {
+        Create::Slow(seconds) => ((StatusCode::ACCEPTED, id), seconds),
+        _ => ((StatusCode::CREATED, id), 0),
+    }
 }
 
 async fn act(Shared(api): Shared<Api>, headers: HeaderMap, Json(body): Json<Value>) -> StatusCode {
@@ -2334,6 +2345,64 @@ async fn a_late_record_of_an_old_machine_never_answers_for_a_newer_create() {
     let api = api.lock().unwrap();
     assert_eq!((api.posts.len(), api.puts.len()), (1, 0));
     api.assert_safe();
+}
+
+/// Run one tick that sends a create, for this many seconds after Verda got it.
+async fn create_for(f: &Fabric, api: &Api, seconds: &[u64], check: impl Fn(u64)) {
+    // Verda allows another read of the list only after a second.
+    elapsed(1).await;
+    let clock = async {
+        let sent = async {
+            while api.lock().unwrap().posts.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let sent = tokio::time::timeout(Duration::from_secs(5), sent).await;
+        assert!(sent.is_ok(), "no create");
+        for &s in seconds {
+            elapsed(s).await;
+            // Let a reply or a timeout that is now due arrive.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            check(s);
+        }
+    };
+    let (ticked, ()) = tokio::join!(f.tick(0, false), clock);
+    ticked.unwrap();
+}
+
+#[tokio::test]
+async fn a_create_may_take_a_minute_to_answer() {
+    for (delay, seconds) in [(6, [5, 2]), (90, [50, 11])] {
+        let dir = Scratch::new();
+        let (url, api) = verda(vec![]).await;
+        api.lock().unwrap().create = Create::Slow(delay);
+        let f = single(&dir, &url, json!({"dailyBudgetUsd":50})).await;
+        drop(f.route(Some("burst"), false));
+        create_for(&f, &api, &seconds, |s| {
+            if s == seconds[0] {
+                assert_eq!(alert(&f), Value::Null, "{delay}");
+                assert_eq!(events_of(&f, "machine_confirmed"), 0);
+            }
+        })
+        .await;
+        let answered = delay < 60;
+        assert_eq!(uncertain(&f), !answered);
+        assert_eq!(events_of(&f, "machine_confirmed"), usize::from(answered));
+        assert_eq!(f.created(0).id(), answered.then_some(CREATED));
+        if answered {
+            assert_eq!(alert(&f), Value::Null);
+            until(&f, "ready", 5).await;
+        } else {
+            assert_eq!(alert(&f), verda::UNRESOLVED);
+            for _ in 0..5 {
+                step(&f, true).await;
+            }
+            assert_eq!(state(&f), "unready");
+        }
+        let api = api.lock().unwrap();
+        assert_eq!((api.posts.len(), api.puts.len()), (1, 0));
+        api.assert_safe();
+    }
 }
 
 #[tokio::test]

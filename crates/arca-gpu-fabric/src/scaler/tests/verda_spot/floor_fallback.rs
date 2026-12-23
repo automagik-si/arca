@@ -593,6 +593,159 @@ async fn a_boot_hint_shortens_the_promise_but_never_the_boot() {
     assert!(b.floor.take().is_empty());
 }
 
+/// Occupy one slot of the floor with a stream that no rental could serve.
+fn hold(f: &Arc<Fabric>) -> Lease {
+    let mut held = f.route(Some(SMALL), false).unwrap();
+    assert!(held.floor() && !held.burst_eligible);
+    held.permit = Some(f.slots.clone().try_acquire_owned().unwrap());
+    held
+}
+
+/// Wait until this many streams count on the floor.
+async fn floor_streams(f: &Fabric, wanted: usize) {
+    let settled = async {
+        while f.lock().floor_streams != wanted {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let settled = tokio::time::timeout(Duration::from_secs(5), settled).await;
+    assert!(settled.is_ok(), "{}", f.lock().floor_streams);
+}
+
+fn assert_floor_busy(reply: &Reply) {
+    let body = json!({"error":"floor busy, try again shortly"}).to_string();
+    let busy = (StatusCode::SERVICE_UNAVAILABLE, Some(1), body);
+    assert_eq!(*reply, busy);
+}
+
+#[tokio::test]
+async fn a_request_refused_before_the_wake_time_rents_nothing() {
+    let (mut seen, mut expected) = (vec![], vec![]);
+    // An explicit request for the rental still wakes it. A profile listener ignores that.
+    for (wake_ms, explicit, wakes) in [
+        (5000, false, [0, 0]),
+        (5000, true, [1, 0]),
+        (1000, false, [1, 1]),
+        (500, false, [1, 1]),
+    ] {
+        for (listener, wakes) in wakes.into_iter().enumerate() {
+            // Two streams are too few to wake the rental at admission.
+            let policy = json!({"dailyBudgetUsd":50,"tier0Slots":1,"wakeConcurrency":3,
+                "wakeQueueMs":wake_ms,"tier0QueueTimeoutS":1});
+            let b = bench(policy, shared()).await;
+            let held = hold(&b.f);
+            let body = text(LARGE);
+            let gateway = &b.gateways[listener];
+            let queued = async {
+                floor_streams(&b.f, 2).await;
+                assert_eq!(b.f.status()["generation"], u64::from(explicit && wakes > 0));
+                elapsed(1).await;
+            };
+            let request = async {
+                if explicit {
+                    send(&b.f, gateway, CHAT, &body).await
+                } else {
+                    send_plain(&b.f, gateway, CHAT, &body).await
+                }
+            };
+            assert_floor_busy(&tokio::join!(request, queued).0);
+            for _ in 0..2 {
+                step(&b.f, false).await;
+            }
+            let case = (wake_ms, explicit, listener);
+            let generation = b.f.lock().generation;
+            seen.push((case, generation, posts(&b.api)));
+            expected.push((case, wakes, wakes as usize));
+            assert!(b.floor.take().is_empty());
+            drop(held);
+            floor_streams(&b.f, 0).await;
+            assert_eq!(b.f.slots.available_permits(), 1);
+        }
+    }
+    assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn only_a_request_that_reaches_the_floor_keeps_the_rental() {
+    let mut seen = vec![];
+    for case in ["none", "refused", "disconnected", "served"] {
+        let policy = json!({"dailyBudgetUsd":50,"bootGraceS":4,"idleStopS":10,"drainGraceS":0,
+            "tier0Slots":1,"wakeQueueMs":50,"tier0QueueTimeoutS":1});
+        let b = bench(policy, shared()).await;
+        // The machine boots, but never lists its models.
+        b.burst.list(&[]);
+        send_plain(&b.f, &b.gateways[0], SPEECH, &speech()).await;
+        until(&b.f, "unready", 10).await;
+        assert_eq!(b.f.status()["tier1"]["billable"], true);
+        elapsed(12).await;
+        let mut held = hold(&b.f);
+        let activity = b.f.lock().rentals[0].activity;
+        let request = b.f.upstream.post(format!("{}{CHAT}", b.gateways[0]));
+        let request = tokio::spawn(reply(request.json(&text(LARGE))));
+        if case == "none" {
+            request.abort();
+            floor_streams(&b.f, 1).await;
+        } else {
+            floor_streams(&b.f, 2).await;
+        }
+        match case {
+            "refused" => {
+                elapsed(1).await;
+                assert_floor_busy(&request.await.unwrap());
+            }
+            "disconnected" => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                request.abort();
+            }
+            "served" => {
+                held.permit = None;
+                assert_eq!(request.await.unwrap(), served("floor"));
+            }
+            _ => {}
+        }
+        floor_streams(&b.f, 1).await;
+        assert_eq!(b.f.lock().rentals[0].floor_streams, 0);
+        let kept = b.f.lock().rentals[0].activity == activity;
+        step(&b.f, true).await;
+        seen.push((case, kept, state(&b.f)));
+        assert_eq!(posts(&b.api), 1);
+    }
+    let expected = [
+        ("none", true, "draining"),
+        ("refused", true, "draining"),
+        ("disconnected", true, "draining"),
+        ("served", false, "unready"),
+    ];
+    assert_eq!(
+        seen,
+        expected.map(|(case, kept, state)| (case, kept, state.to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn a_request_that_the_rental_failed_also_waits_for_a_floor_slot() {
+    let policy = json!({"dailyBudgetUsd":50,"tier0Slots":1,"tier0QueueTimeoutS":1});
+    let b = bench(policy, json!({})).await;
+    send(&b.f, &b.gateways[0], SPEECH, &speech()).await;
+    until(&b.f, "ready", 5).await;
+    b.burst.answer(503);
+    let held = hold(&b.f);
+    for gateway in &b.gateways {
+        let body = text(LARGE);
+        let queued = async {
+            floor_streams(&b.f, 2).await;
+            elapsed(1).await;
+        };
+        let reply = tokio::join!(send_plain(&b.f, gateway, CHAT, &body), queued).0;
+        assert_floor_busy(&reply);
+        assert_eq!(b.burst.take().len(), 1);
+        assert!(b.floor.take().is_empty());
+        floor_streams(&b.f, 1).await;
+    }
+    drop(held);
+    assert_eq!(b.f.slots.available_permits(), 1);
+}
+
 #[tokio::test]
 async fn the_arguments_of_a_tool_call_are_no_image() {
     for (path, body) in tool_calls() {

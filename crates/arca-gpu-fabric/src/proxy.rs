@@ -380,12 +380,13 @@ async fn gateway(
         if lease.floor() {
             let limit = policy.tier0_queue_timeout_s.map(Duration::from_secs);
             let wake_wait = Duration::from_millis(policy.wake_queue_ms);
-            let wake_wait = limit.map_or(wake_wait, |limit| wake_wait.min(limit));
+            let first_wait = limit.map_or(wake_wait, |limit| wake_wait.min(limit));
             let queued = Instant::now();
             // Both waits share one place in the queue.
             let mut slot = pin!(f.slots.clone().acquire_owned());
-            let mut permit = tokio::time::timeout(wake_wait, &mut slot).await;
-            if permit.is_err() {
+            let mut permit = tokio::time::timeout(first_wait, &mut slot).await;
+            // A request that is refused before the wake time must not start paid work.
+            if permit.is_err() && first_wait == wake_wait {
                 if lease.burst_eligible {
                     f.press_for_profile(profile, requested.as_deref(), heavy, &excluded);
                 }
@@ -396,8 +397,8 @@ async fn gateway(
             }
             if let Ok(Ok(permit)) = permit {
                 lease.permit = Some(permit);
+                lease.activate_floor();
             } else if let Some(seconds) = policy.tier0_queue_timeout_s {
-                lease.rejected = true;
                 return unavailable("floor busy, try again shortly", seconds.clamp(1, 30));
             }
         }

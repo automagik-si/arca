@@ -282,6 +282,11 @@ impl Rental {
         self.wake_retry = None;
         self.wake_failures = 0;
     }
+    /// Count a floor stream that keeps this rental awake.
+    fn warm(&mut self) {
+        self.floor_streams += 1;
+        self.activity = Instant::now();
+    }
     fn drain(&mut self) {
         self.before_drain = self.phase;
         self.phase = Phase::Draining(Instant::now());
@@ -516,13 +521,13 @@ pub(crate) struct Lease {
     pub burst_eligible: bool,
     // Seconds until a waking rental can serve this request, when the floor cannot.
     pub starting: Option<u64>,
-    // Whether the floor had no slot in time. Such a request is no activity on a rental.
-    pub rejected: bool,
     // The floor model that answers instead of the requested one.
     pub rewrite_model: Option<String>,
     profile_listener: bool,
-    // The rental that this legacy floor stream keeps warm, chosen at admission.
+    // The rental that this legacy floor stream keeps warm.
     warms: Option<usize>,
+    // The rental to keep warm once this request gets its slot in a bounded floor queue.
+    pending_warms: Option<usize>,
     pub permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -536,6 +541,13 @@ impl Lease {
     }
     pub fn floor(&self) -> bool {
         self.dynamic.is_none() && self.burst.is_none()
+    }
+    /// The request has its floor slot. Only now does it count as activity on a rental.
+    pub fn activate_floor(&mut self) {
+        if let Some(idx) = self.pending_warms.take() {
+            self.fabric.lock().rentals[idx].warm();
+            self.warms = Some(idx);
+        }
     }
 }
 
@@ -560,7 +572,7 @@ impl Drop for Lease {
             }
             self.warms
         };
-        if let Some(idx) = warmed.filter(|_| !self.rejected) {
+        if let Some(idx) = warmed {
             s.rentals[idx].activity = Instant::now();
         }
     }
@@ -828,10 +840,10 @@ impl Fabric {
             dynamic,
             burst_eligible: eligible.is_some(),
             starting: None,
-            rejected: false,
             rewrite_model: None,
             profile_listener: true,
             warms: None,
+            pending_warms: None,
             permit: None,
         };
         if !prefer_burst || burst.is_none() {
@@ -983,10 +995,10 @@ impl Fabric {
             dynamic,
             burst_eligible,
             starting: None,
-            rejected: false,
             rewrite_model: None,
             profile_listener: false,
             warms: None,
+            pending_warms: None,
             permit: None,
         };
         let (floor_owns, burst_owns) = self.owners(model);
@@ -1059,11 +1071,14 @@ impl Fabric {
             s.legacy_floor_streams += 1;
             // Demand for another model must not keep a paid rental awake. A rewritten
             // request already woke it, and the next one moves there once it is ready.
-            lease.warms = Some(s.selected)
+            let warms = Some(s.selected)
                 .filter(|&idx| lease.rewrite_model.is_none() && self.serves(idx, model));
-            if let Some(idx) = lease.warms {
-                s.rentals[idx].floor_streams += 1;
-                s.rentals[idx].activity = Instant::now();
+            if self.cfg.policy.tier0_queue_timeout_s.is_some() {
+                // The floor may still refuse this request.
+                lease.pending_warms = warms;
+            } else if let Some(idx) = warms {
+                s.rentals[idx].warm();
+                lease.warms = warms;
             }
         }
         Some(lease)

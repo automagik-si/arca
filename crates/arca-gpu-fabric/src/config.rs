@@ -913,6 +913,9 @@ mod tests {
             assert_eq!(check(policy), expected, "{seconds}");
         }
         assert_eq!(check(serde_json::json!({"bootGraceS":0})), Ok(()));
+        // Without a boot time, no hint fits in it.
+        let policy = serde_json::json!({"bootGraceS":0,"bootHintS":1});
+        assert_eq!(check(policy), invalid);
     }
 
     #[test]
