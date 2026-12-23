@@ -22414,7 +22414,7 @@
               "type": "string"
             },
             "certificateNote": {
-              "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+              "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
               "type": "string"
             },
             "certificateState": {
@@ -22543,7 +22543,7 @@
               "type": "string"
             },
             "certificateNote": {
-              "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+              "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
               "type": "string"
             },
             "certificateState": {
@@ -22699,6 +22699,10 @@
                     "null"
                   ]
                 },
+                "configNote": {
+                  "description": "Caddy refused the newest config, so the edge serves the last one it took.",
+                  "type": "string"
+                },
                 "ipv4": {
                   "type": "string"
                 },
@@ -22733,7 +22737,7 @@
                     "type": "string"
                   },
                   "certificateNote": {
-                    "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+                    "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
                     "type": "string"
                   },
                   "certificateState": {
@@ -23329,7 +23333,7 @@
                             "type": "string"
                           },
                           "certificateNote": {
-                            "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
                             "type": "string"
                           },
                           "certificateState": {
@@ -23408,7 +23412,7 @@
                             "type": "string"
                           },
                           "certificateNote": {
-                            "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
                             "type": "string"
                           },
                           "certificateState": {
@@ -23487,7 +23491,7 @@
                             "type": "string"
                           },
                           "certificateNote": {
-                            "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
                             "type": "string"
                           },
                           "certificateState": {
@@ -23566,7 +23570,7 @@
                             "type": "string"
                           },
                           "certificateNote": {
-                            "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
                             "type": "string"
                           },
                           "certificateState": {

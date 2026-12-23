@@ -44,7 +44,8 @@ application links as migration warnings. The standalone `templates/tailscale.jso
 
 `ingress_sync` refreshes backend addresses before the reconciler applies the edge's route policy and Caddyfile.
 A running Caddy loads a configuration from `Caddyfile.next`; only one it accepts becomes the file the edge starts from, and
-Arca keeps a copy of it on the edge's data volume. Cloudflare tunnel ingress and managed
+Arca keeps a copy of it on the edge's data volume. What a stop or a failed write leaves open in between is kept in
+`edge-certificates/config.json` of the state folder, and the minute look finishes it (`crates/arca/src/edge_config.rs`). Cloudflare tunnel ingress and managed
 DNS are derived from public routes only. Pending DNS removals stay in the edge record until reconciliation succeeds.
 A public route may carry a certificate of its own (`route::PortCertificate`), for a domain whose DNS is not at
 Cloudflare: Caddy gets it by TLS-ALPN-01 on port 443, and the route stays out of tunnel and DNS. The record holds where

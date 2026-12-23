@@ -12,6 +12,7 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - **One bad route no longer takes the other sites down at the next start of the edge.** The edge starts only from a config
   that its Caddy took. `route_add` now refuses a route that needs Cloudflare's DNS challenge while the edge has no
   `CLOUDFLARE_API_TOKEN`, and a name with an `xn--` label that is no punycode: Caddy refused the whole config for either.
+  A config that Caddy runs and that could not be saved is saved within a minute, and one it refused is said in `route_list`.
   For a config written while the edge was stopped, an existing edge gets the check with the template's new entrypoint
   (`service_reconfigure`).
 

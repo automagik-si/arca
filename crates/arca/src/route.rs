@@ -108,13 +108,19 @@ pub enum PortCertificate {
         /// Whether the last look did not see the certificate.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unseen: bool,
+        /// Whether the last look saw a certificate that ends in less than two weeks, so its renewal does not work.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ending: bool,
     },
     /// Asked for at `since` (ms) and not given. Only a person's `route_add` starts over.
     Failed { since: u64 },
 }
 
 impl PortCertificate {
-    pub(crate) const ISSUED: Self = Self::Issued { unseen: false };
+    pub(crate) const ISSUED: Self = Self::Issued {
+        unseen: false,
+        ending: false,
+    };
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -262,10 +268,18 @@ impl Route {
         if let Some(certificate) = self.port_certificate() {
             view["certificate"] = json!(TLS_ALPN);
             view["certificateState"] = json!(certificate.as_str());
-            if certificate == (PortCertificate::Issued { unseen: true }) {
-                view["certificateNote"] = json!(
-                    "The node's last look at this certificate failed: the edge did not answer or finish the handshake, or showed a certificate this node does not trust, such as one that has run out. The edge keeps the certificate it has, and the node looks again every minute."
-                );
+            match certificate {
+                PortCertificate::Issued { unseen: true, .. } => {
+                    view["certificateNote"] = json!(
+                        "The node's last look at this certificate failed: the edge did not answer or finish the handshake, or showed a certificate this node does not trust, such as one that has run out or one of its own. The node looks again every minute, and has the edge load its config again when it shows one of its own."
+                    );
+                }
+                PortCertificate::Issued { ending: true, .. } => {
+                    view["certificateNote"] = json!(
+                        "This certificate ends in less than two weeks, and Caddy should have renewed it by now. Check that the name still leads straight to this edge, with no proxy or CDN in front, and that no CAA record of the domain excludes letsencrypt.org."
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -520,7 +534,7 @@ impl EdgeRecord {
     /// [`Self::count_load`]. A name that was not asked for in an earlier load waits again.
     pub(crate) fn uncount_load(&mut self, uncounted: &Self) {
         for route in &mut self.routes {
-            if route.certificate == Some(PortCertificate::ISSUED) {
+            if matches!(route.certificate, Some(PortCertificate::Issued { .. })) {
                 continue;
             }
             if let Some(before) = uncounted.find(&route.hostname) {

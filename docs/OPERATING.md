@@ -7217,6 +7217,12 @@ same call again, or the next route change, writes it once more. Two kinds of rou
 before anything is recorded: one that needs the Cloudflare DNS challenge on an edge without `CLOUDFLARE_API_TOKEN`, and a
 name with an `xn--` label that is no punycode.
 
+Caddy runs a new config a moment before Arca saves it. When the save fails, or Arca stops in between, the node finishes it
+within a minute: it saves what Caddy runs without loading it again, and loads again, at most three times an hour, only when
+it cannot know whether Caddy took it or when the edge shows its own certificate for a name that was issued one. A config
+that Caddy refused, also one that was written while the edge was stopped, is said in the log of `arca serve` and as
+`configNote` on the edge in `route_list`, until Caddy takes one.
+
 Once Caddy takes a config, the edge keeps a copy on its data volume (`/data/Caddyfile`), and the edge copies an Arca
 config on its root there each time it starts. An update of the edge rebuilds its root from the new image, and the update
 writes the config of the edge's routes onto the new root before it starts it (its journal shows the step `edge
@@ -7345,7 +7351,11 @@ domain and per account are not followed.
 The node looks at issued certificates every hour. A look that fails, because the edge is slow, closed, or shows a
 certificate this node does not trust, never switches the site back to the edge's own certificate. `route_list` then has a
 `certificateNote` that says so, and the node looks every minute until it sees the certificate again. So a certificate that
-ran out also shows as `issued` with that note: look at the domain's DNS, and remove the route if the name has left.
+ran out also shows as `issued` with that note: look at the domain's DNS, and remove the route if the name has left. Two weeks
+before a certificate ends, when Caddy should have renewed it long ago, `certificateNote` says that too.
+
+What was asked for in the last hour is in `edge-certificates/asked.json` of the state folder. If that file cannot be read, no
+new name is asked for, and other changes of the edge go on. Removing the file is safe: it only forgets that hour.
 
 A name with such a certificate does not pass from one tenant's route to another's, or to or from a route of the node
 itself, by adding it again: `route_remove` it first. The rule is for the exact name. Arca sees that a name leads here, not

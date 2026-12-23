@@ -3082,7 +3082,7 @@ fn route_view_schema() -> Value {
                 "type": "string"
             },
             "certificateNote": {
-                "description": "What the certificate still needs, or that the node's last look at an issued one failed.",
+                "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
                 "type": "string"
             }
         },
@@ -3132,6 +3132,10 @@ fn route_list_result() -> Value {
                     "name": { "type": "string" },
                     "address": { "type": "string" },
                     "ipv4": { "type": "string" },
+                    "configNote": {
+                        "description": "Caddy refused the newest config, so the edge serves the last one it took.",
+                        "type": "string"
+                    },
                     "cloudflare": cloudflare_view_schema()
                 },
                 "required": ["name", "address", "ipv4"],

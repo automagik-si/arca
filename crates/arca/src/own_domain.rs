@@ -36,6 +36,9 @@ const HOLD: u64 = 60 * 60_000;
 /// How many names may be asked for and not given in one [`HOLD`]. Others wait, so [`Asked`] stays small.
 const MAX_ASKED: usize = 100;
 
+/// How long before its end Caddy has renewed a certificate, when it can: it starts with a third of the time left.
+const RENEWED_BEFORE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
 const LOOKUP: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(3);
 /// For all the addresses of one name together.
@@ -55,6 +58,8 @@ enum Answer {
         leaf: CertificateDer<'static>,
         /// Whether a browser would take it: a public authority's, for this name, valid now.
         trusted: bool,
+        /// Whether a browser would still take it [`RENEWED_BEFORE`] its end.
+        lasts: bool,
     },
 }
 
@@ -76,8 +81,19 @@ pub(crate) fn step(
             Some(false) if now >= since.saturating_add(WINDOW) => PortCertificate::Failed { since },
             _ => held,
         },
-        PortCertificate::Issued { .. } => PortCertificate::Issued {
-            unseen: issued(host, edge) != Some(true),
+        PortCertificate::Issued { .. } => match answer(edge, host, CONNECT) {
+            Answer::Certificate {
+                trusted: true,
+                lasts,
+                ..
+            } => PortCertificate::Issued {
+                unseen: false,
+                ending: !lasts,
+            },
+            _ => PortCertificate::Issued {
+                unseen: true,
+                ending: false,
+            },
         },
         _ => held,
     }
@@ -92,6 +108,12 @@ pub(crate) fn issued(host: &str, edge: SocketAddr) -> Option<bool> {
         Answer::Refused => Some(false),
         _ => None,
     }
+}
+
+/// Whether the edge serves `host` with the certificate of its own CA. For a name that was issued one, this means that it
+/// runs an old config: with the right one it has the authority's, or none.
+pub(crate) fn runs_old_config(host: &str, edge: SocketAddr) -> bool {
+    matches!(answer(edge, host, CONNECT), Answer::Certificate { leaf, .. } if by_edges_own_ca(&leaf))
 }
 
 /// Whether Caddy's own CA signed `leaf`, by the name that CA has in every Caddy.
@@ -118,7 +140,7 @@ impl Asked {
             }
             .map_err(|why| {
                 format!(
-                    "this node cannot read which certificates it asked for ({}: {why})",
+                    "this node cannot read which certificates it asked for ({}: {why}). Remove that file to go on: it holds only the names asked for in the last hour",
                     Self::FILE
                 )
             })?;
@@ -140,7 +162,15 @@ impl Asked {
         if states.is_empty() {
             return Ok(());
         }
-        let mut asked = Self::read(state_dir, now)?;
+        // The routes hold where they stand too, and no other name is asked for while the file cannot be read. So it
+        // stops no change of the edge.
+        let mut asked = match Self::read(state_dir, now) {
+            Ok(asked) => asked,
+            Err(why) => {
+                eprintln!("arca: {why}");
+                return Ok(());
+            }
+        };
         let before = asked.0.clone();
         for (host, held) in states {
             if open(held, now) {
@@ -347,7 +377,11 @@ fn answer(to: SocketAddr, host: &str, within: Duration) -> Answer {
     };
     let mut refused = false;
     match handshake(&mut stream, host, end, &mut refused) {
-        Some((leaf, trusted)) => Answer::Certificate { leaf, trusted },
+        Some((leaf, trusted, lasts)) => Answer::Certificate {
+            leaf,
+            trusted,
+            lasts,
+        },
         None if refused => Answer::Refused,
         None => Answer::Bare,
     }
@@ -360,13 +394,14 @@ fn handshake(
     host: &str,
     end: Instant,
     refused: &mut bool,
-) -> Option<(CertificateDer<'static>, bool)> {
+) -> Option<(CertificateDer<'static>, bool, bool)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let seen = Arc::new(Seen {
         browser: WebPkiServerVerifier::builder_with_provider(Arc::new(roots()), provider.clone())
             .build()
             .ok()?,
         trusted: AtomicBool::new(false),
+        lasts: AtomicBool::new(false),
     });
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -395,7 +430,11 @@ fn handshake(
         }
     }
     let leaf = tls.peer_certificates()?.first()?.clone().into_owned();
-    Some((leaf, seen.trusted.load(Ordering::Relaxed)))
+    Some((
+        leaf,
+        seen.trusted.load(Ordering::Relaxed),
+        seen.lasts.load(Ordering::Relaxed),
+    ))
 }
 
 /// Takes any certificate and notes whether a browser would. The signature of the handshake is still checked, so a
@@ -404,6 +443,7 @@ fn handshake(
 struct Seen {
     browser: Arc<WebPkiServerVerifier>,
     trusted: AtomicBool,
+    lasts: AtomicBool,
 }
 
 impl ServerCertVerifier for Seen {
@@ -415,11 +455,15 @@ impl ServerCertVerifier for Seen {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let trusted = self
-            .browser
-            .verify_server_cert(leaf, chain, name, ocsp, now)
-            .is_ok();
-        self.trusted.store(trusted, Ordering::Relaxed);
+        let valid = |at| {
+            self.browser
+                .verify_server_cert(leaf, chain, name, ocsp, at)
+                .is_ok()
+        };
+        let later = Duration::from_secs(now.as_secs()) + RENEWED_BEFORE;
+        self.trusted.store(valid(now), Ordering::Relaxed);
+        self.lasts
+            .store(valid(UnixTime::since_unix_epoch(later)), Ordering::Relaxed);
         Ok(ServerCertVerified::assertion())
     }
 

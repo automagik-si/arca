@@ -178,6 +178,7 @@ impl Authority {
         authority.root = authority
             .make(
                 "ca",
+                "60",
                 &[
                     "-subj",
                     &subject,
@@ -199,6 +200,7 @@ impl Authority {
     pub(crate) fn local_server(&self) {
         self.make(
             "leaf",
+            "60",
             &[
                 "-CA",
                 "ca.pem",
@@ -228,6 +230,7 @@ impl Authority {
     fn make(
         &self,
         name: &str,
+        days: &str,
         extra: &[&str],
     ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
         let file = |ending: &str| format!("{name}.{ending}");
@@ -243,7 +246,7 @@ impl Authority {
             "ec_paramgen_curve:prime256v1",
             "-nodes",
             "-days",
-            "2",
+            days,
             "-keyout",
             &key,
             "-out",
@@ -267,8 +270,13 @@ impl Authority {
     }
 
     pub(crate) fn certificate(&self, host: &str) -> Arc<CertifiedKey> {
+        self.certificate_for(host, "60")
+    }
+
+    fn certificate_for(&self, host: &str, days: &str) -> Arc<CertifiedKey> {
         let (leaf, key) = self.make(
             "leaf",
+            days,
             &[
                 "-CA",
                 "ca.pem",
@@ -590,7 +598,10 @@ fn failed_looks(site: &Site, look: impl Fn(&str)) {
 fn no_look_takes_an_issued_certificate_back() {
     let site = site();
     let at = |held| step(held, HOST, edge(), NOW);
-    let unseen = PortCertificate::Issued { unseen: true };
+    let unseen = PortCertificate::Issued {
+        unseen: true,
+        ending: false,
+    };
     let stays = |what: &str| {
         assert_eq!(at(PortCertificate::ISSUED), unseen, "{what}");
         assert_eq!(at(unseen), unseen, "{what}");
@@ -603,6 +614,25 @@ fn no_look_takes_an_issued_certificate_back() {
     site.server.show(Some(site.public.certificate(HOST)));
     assert_eq!(at(PortCertificate::ISSUED), PortCertificate::ISSUED);
     assert_eq!(at(unseen), PortCertificate::ISSUED);
+}
+
+#[test]
+fn a_certificate_that_should_have_been_renewed_is_said_before_it_ends() {
+    let site = site();
+    let look = |days: &str| {
+        site.server
+            .show(Some(site.public.certificate_for(HOST, days)));
+        let held = step(PortCertificate::ISSUED, HOST, edge(), NOW);
+        let view = record(&[(HOST, held)]).routes[0].view();
+        assert_eq!(view["certificateState"], "issued");
+        view["certificateNote"].clone()
+    };
+    assert_eq!(look("15"), serde_json::Value::Null);
+    let note = look("13");
+    assert!(
+        note.as_str().unwrap().contains("less than two weeks"),
+        "{note}"
+    );
 }
 
 #[test]

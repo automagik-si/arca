@@ -2469,6 +2469,138 @@ mod tests {
             assert_eq!(site.certificate(), Some(PortCertificate::ISSUED));
         }
 
+        /// The file the edge starts from.
+        fn starts_from(rig: &Rig) -> String {
+            let path = format!("{PROJECT}/edge:{}", arca_incus::exec::EDGE_CONFIG);
+            String::from_utf8(rig.fake.service_files()[&path].clone()).unwrap()
+        }
+
+        #[test]
+        fn a_config_that_caddy_runs_and_that_was_not_saved_is_saved_later_without_a_load() {
+            let site = site(plain());
+            site.rig.reload();
+            site.rig.call("route_add", own_route(HOST));
+            site.points_here();
+            site.rig
+                .fake
+                .refuse_file_writes(arca_incus::exec::EDGE_CONFIG, 2);
+            site.rig.reload();
+            // No more reload is scripted, so one would fail the looks below.
+            for _ in 0..2 {
+                let why = site.rig.watcher.look_at_certificates(false).unwrap_err();
+                assert!(words(&why).contains("could not be saved"));
+                assert!(starts_from(&site.rig).contains(WAITS));
+            }
+            for _ in 0..2 {
+                site.rig.watcher.look_at_certificates(false).unwrap();
+                assert!(starts_from(&site.rig).contains(ASKS));
+                assert_eq!(site.certificate(), Some(requested(1)));
+            }
+        }
+
+        #[test]
+        fn a_load_that_ended_unclearly_is_done_again_and_counts() {
+            let site = site(plain());
+            site.rig.reload();
+            site.rig.call("route_add", own_route(HOST));
+            site.points_here();
+            reload_exits(&site.rig, 124);
+            site.rig.watcher.look_at_certificates(false).unwrap_err();
+            assert!(starts_from(&site.rig).contains(WAITS));
+            site.rig.reload();
+            for _ in 0..2 {
+                site.rig.watcher.look_at_certificates(false).unwrap();
+                assert!(starts_from(&site.rig).contains(ASKS));
+                assert_eq!(site.certificate(), Some(requested(2)));
+            }
+        }
+
+        #[test]
+        fn an_edge_that_started_from_an_old_config_loads_the_right_one_a_few_times_an_hour_at_most()
+        {
+            let site = site(plain());
+            site.issued();
+            let right = starts_from(&site.rig);
+            site.server
+                .show(Some(Authority::of_caddy().certificate(HOST)));
+            let look = || {
+                site.rig.fake.set_service_file(
+                    PROJECT,
+                    "edge",
+                    arca_incus::exec::EDGE_CONFIG,
+                    b"old",
+                );
+                site.look();
+                starts_from(&site.rig)
+            };
+            for hour in 0..2 {
+                let now = NOW + hour * 60 * 60_000;
+                site.rig.clock.store(now, Ordering::Relaxed);
+                for _ in 0..3 {
+                    site.rig.reload();
+                    assert_eq!(look(), right);
+                }
+                // No reload is scripted, so one would fail the look.
+                assert_eq!(look(), "old");
+            }
+            assert_eq!(
+                site.rig.call("route_list", json!({}))["routes"][0]["certificateState"],
+                "issued"
+            );
+
+            // It serves the certificate again.
+            site.server.show(Some(site.public.certificate(HOST)));
+            site.rig.clock.store(NOW + 120 * 60_000, Ordering::Relaxed);
+            site.look();
+            assert_eq!(site.certificate(), Some(PortCertificate::ISSUED));
+        }
+
+        #[test]
+        fn a_config_refused_when_the_edge_starts_is_said() {
+            let site = site(plain());
+            let edge = |status: &str| {
+                site.rig.fake.set_instance_status(PROJECT, "edge", status);
+            };
+            edge("Stopped");
+            let added = site.rig.call("route_add", own_route(HOST));
+            assert_eq!(added["reloaded"], false);
+            let look = || site.rig.watcher.look_at_certificates(false);
+            let note = || site.rig.call("route_list", json!({}))["edge"]["configNote"].clone();
+            // Nothing to try while it is stopped.
+            look().unwrap();
+            assert_eq!(note(), Value::Null);
+
+            edge("Running");
+            reload_exits(&site.rig, 1);
+            let why = words(&look().unwrap_err());
+            assert!(why.contains("Caddy refused the reload"), "{why}");
+            let said = note();
+            assert!(said.as_str().unwrap().contains("refused the newest config"));
+
+            site.rig.reload();
+            look().unwrap();
+            assert_eq!(note(), Value::Null);
+            look().unwrap();
+        }
+
+        #[test]
+        fn a_list_of_requests_that_cannot_be_read_stops_no_other_change() {
+            let site = site(plain_with_token());
+            site.asked();
+            let file = site.rig.dir.0.join("edge-certificates/asked.json");
+            fs::write(&file, "{").unwrap();
+            site.rig.reload();
+            let added = site.rig.call("route_add", private_route("app.example.com"));
+            assert_eq!(added["applied"], true);
+            // A name that the file may hold is not asked for.
+            let why = site.refused(own_route("shop.example.com"));
+            assert!(why.contains("Remove that file"), "{why}");
+            fs::remove_file(&file).unwrap();
+            site.rig.reload();
+            let added = site.rig.call("route_add", own_route("shop.example.com"));
+            assert_eq!(added["certificateState"], "waiting");
+        }
+
         #[test]
         fn an_issued_certificate_is_looked_at_only_in_the_hourly_pass() {
             let site = site(plain());
