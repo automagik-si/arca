@@ -64,6 +64,7 @@ impl State {
         if r.kind == Kind::Verda {
             m.created.describe(&mut receipt);
             receipt["machines"] = json!(m.machines);
+            receipt["rate_micros"] = json!(m.rate_micros);
             receipt["creates"] = json!(m.creates);
             receipt["alert"] = json!(r.alert);
         }

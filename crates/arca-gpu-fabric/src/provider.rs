@@ -2,8 +2,8 @@ use crate::{
     Result,
     budget::{Create, Created},
     config::{
-        Deployment, Kind, OauthCredentials, Slot, instance_id_valid, oauth_credentials, token,
-        valid_secret,
+        Deployment, Kind, OauthCredentials, Slot, instance_id_valid, micros, oauth_credentials,
+        token, valid_secret,
     },
 };
 use reqwest::{
@@ -147,6 +147,17 @@ pub(crate) struct Fleet {
     pub formers: Vec<String>,
     /// The latest generation in any marker of this slot.
     pub generation: u64,
+    /// The active machines in this list that count for the slot, its own included.
+    pub listed_counted: u64,
+    /// The highest hourly rate among them. None if the list has none of them.
+    pub live_compute_micros: Option<u64>,
+}
+
+impl Fleet {
+    fn count(&mut self, rate: u64) {
+        self.listed_counted += 1;
+        self.live_compute_micros = self.live_compute_micros.max(Some(rate));
+    }
 }
 
 pub(crate) enum InspectOutcome {
@@ -511,9 +522,35 @@ struct VerdaRecord {
     description: Option<String>,
     is_spot: Option<bool>,
     contract: Option<String>,
+    // Any JSON value, so that a strange price never hides the machines in the list.
+    price_per_hour: Option<Value>,
 }
 
 impl VerdaRecord {
+    /// The price that Verda reports, unless it is unusable or rounds to nothing.
+    fn price_micros(&self) -> Option<u64> {
+        let price = match self.price_per_hour.as_ref()? {
+            Value::Number(price) => price.as_f64()?,
+            Value::String(price) => price.parse().ok()?,
+            _ => return None,
+        };
+        if !price.is_finite() || price <= 0.0 {
+            return None;
+        }
+        // An out-of-range price must exhaust credit rather than drop the charge.
+        Some(micros(price).unwrap_or(u64::MAX)).filter(|rate| *rate > 0)
+    }
+
+    /// What this machine costs per hour. The configured rate already includes the disk.
+    fn hourly_micros(&self, slot: &Slot) -> u64 {
+        let (rate, disk) = match self.price_micros() {
+            Some(price) => (Ok(price), slot.storage_micros()),
+            None => (slot.compute_micros(), Ok(0)),
+        };
+        let [rate, disk] = [rate, disk].map(|r| r.unwrap_or(u64::MAX));
+        rate.saturating_add(disk)
+    }
+
     fn ended(&self) -> bool {
         verda_ended(&self.status, self.is_spot, self.contract.as_deref())
     }
@@ -664,6 +701,9 @@ impl Provider {
                     if created.id() == Some(&r.id) {
                         fleet.ended = r.ended();
                         machine = Some(r).filter(|r| !r.ended());
+                        if machine.is_some() {
+                            fleet.count(r.hourly_micros(slot));
+                        }
                     } else if !r.ended() {
                         let former = created.formers.iter().any(|f| f.id == r.id);
                         let quarantined = created.quarantined.as_ref() == Some(&r.id);
@@ -672,8 +712,10 @@ impl Provider {
                             fleet.formers.push(r.id.clone());
                         }
                         fleet.claimed |= claims;
-                        let counts = former || quarantined || claims || r.names(slot);
-                        fleet.strangers += u64::from(counts);
+                        if former || quarantined || claims || r.names(slot) {
+                            fleet.strangers += 1;
+                            fleet.count(r.hourly_micros(slot));
+                        }
                     }
                 }
                 fleet.generation = records

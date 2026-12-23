@@ -5,6 +5,7 @@ use axum::{Extension, extract::State as Shared, http::HeaderMap, response::IntoR
 use std::collections::BTreeMap;
 
 mod floor_fallback;
+mod live_price;
 mod restarts;
 mod watchdog;
 
