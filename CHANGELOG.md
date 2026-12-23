@@ -6,8 +6,16 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 - **You can approve from another page of yours, such as your Void, with the passkey you already have.** Name the page in
   `approval.pages`. It works for actions only: passkeys, apps, GitHub connections, OS updates and signing in stay on the node's own
-  page. See "Approving from
-  another page of yours" in `docs/OPERATING.md`.
+  page. See "Approving from another page of yours" in `docs/OPERATING.md`.
+- Repeating a large copy with `arca import apply` no longer needs `--max-silence 600`, which 0.152.0 told you to add. Reading on
+  the source now counts as moving data, also when the source compares files for hours and sends nothing. A source that hangs is
+  still stopped after 60 minutes.
+- When Arca ends during an import, all processes of that copy on this machine end at once. If one is still there, the next apply
+  says that an earlier copy is still ending and when to run it again. Arca ends no process on the source: after a lost
+  connection rsync there can read on until it next has something to send, for hours with a large database folder. A retry
+  meanwhile is safe, only slower.
+- A repeated copy no longer joins two equal files that were one hard-linked file in the first attempt.
+- Install the new `arca-import-ssh-linux` and its manifest with this release.
 
 ## 0.158.0 (2026-12-22)
 

@@ -2,13 +2,16 @@ use arca_import::{self as wire, staging};
 use arca_import_plugins::{Active, Adapter, Block, Exit, Runner, Ssh, System};
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct Scratch(PathBuf);
@@ -368,6 +371,12 @@ fn ssh_follows_overlay_folders_and_binds_through_other_mounts() {
 fn ssh() -> Ssh {
     serde_json::from_value(ssh_source()).unwrap()
 }
+fn script(path: &Path, text: &str) {
+    fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+/// More signs of progress than a copy of an empty folder gives by itself.
+const ENOUGH: u32 = 20;
 /// Runs the plugin's own rsync command against a folder on this machine.
 struct Local {
     source: PathBuf,
@@ -375,6 +384,30 @@ struct Local {
     passes: RefCell<Vec<Vec<String>>>,
     /// This pass ends as if the connection was lost.
     lost: usize,
+    beats: Cell<u32>,
+}
+impl Local {
+    /// Programs in `bin` replace those of the source.
+    fn new(scratch: &Scratch, lost: usize) -> Self {
+        let shell = scratch.0.join("ssh");
+        let bin = scratch.0.join("bin");
+        // Like ssh, it hands one line of text to a shell. The name matters: what runs below ssh
+        // is the source, and none of its work is seen from here.
+        script(
+            &shell,
+            &format!(
+                "shift\nPATH='{}':$PATH sh -c \"$*\"\nexit $?",
+                bin.display()
+            ),
+        );
+        Self {
+            source: scratch.0.join("source"),
+            shell,
+            passes: RefCell::default(),
+            lost,
+            beats: Cell::new(0),
+        }
+    }
 }
 impl Runner for Local {
     fn run(&self, program: &str, args: &[String]) -> io::Result<Vec<u8>> {
@@ -393,7 +426,13 @@ impl Runner for Local {
                         *arg = format!("fixture:{}/", self.source.display());
                     }
                 }
-                System.run(program, &args)
+                Active::new(Duration::from_millis(100), || {
+                    self.beats.set(self.beats.get() + 1);
+                    if self.beats.get() == ENOUGH {
+                        File::create(self.shell.with_file_name("enough")).unwrap();
+                    }
+                })
+                .run(program, &args)
             }
             _ => System.run(program, args),
         }
@@ -407,9 +446,6 @@ fn ssh_brings_the_files_of_a_lost_copy_up_to_date() {
     fs::create_dir_all(source.join("folder")).unwrap();
     fs::create_dir(source.join("run")).unwrap();
     fs::create_dir(&work).unwrap();
-    let shell = scratch.0.join("shell");
-    fs::write(&shell, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
-    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
     for (name, text) in [
         ("deleted", "old"),
         ("same-size", "old"),
@@ -419,13 +455,7 @@ fn ssh_brings_the_files_of_a_lost_copy_up_to_date() {
     ] {
         fs::write(source.join(name), text).unwrap();
     }
-    let runner = |lost| Local {
-        source: source.clone(),
-        shell: shell.clone(),
-        passes: RefCell::default(),
-        lost,
-    };
-    let first = runner(2);
+    let first = Local::new(&scratch, 2);
     ssh().materialize(&first, &work, false).unwrap_err();
     let tree = work.join("tree");
     assert_eq!(fs::read_to_string(tree.join("same-size")).unwrap(), "old");
@@ -451,7 +481,7 @@ fn ssh_brings_the_files_of_a_lost_copy_up_to_date() {
     // What a killed rsync leaves behind.
     fs::write(tree.join(".unchanged.Ab12Cd"), "part").unwrap();
 
-    let second = runner(0);
+    let second = Local::new(&scratch, 0);
     let image = ssh().materialize(&second, &work, false).unwrap();
     let ls = |folder: &str| {
         let out = System
@@ -593,14 +623,265 @@ fn ssh_does_not_share_its_files_with_a_copy_that_still_runs() {
         .run_locked(
             &lock,
             "sh",
-            &["-c".into(), "exec 3<&0; sleep 5 <&3 >/dev/null &".into()],
+            &["-c".into(), "exec 3<&0; sleep 15 <&3 >/dev/null &".into()],
         )
         .unwrap();
     drop(lock);
     let err = ssh()
         .materialize(&Mock::default(), &work.0, false)
         .unwrap_err();
-    assert_eq!(err.to_string(), "an earlier copy is still running");
+    let text = err.to_string();
+    assert!(
+        text.contains("earlier copy") && text.contains("5 minutes") && text.contains("again"),
+        "{text}"
+    );
+}
+#[test]
+fn ssh_waits_for_an_earlier_copy_that_ends_soon() {
+    let work = Scratch::new("ends");
+    let tree = work.0.join("tree");
+    fs::create_dir(&tree).unwrap();
+    let lock = File::open(&tree).unwrap();
+    lock.try_lock().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            drop(lock);
+        });
+        ssh().materialize(&Mock::default(), &work.0, false).unwrap();
+    });
+}
+/// The command that the plugin gives to a shell of the source, in a process group of its own as
+/// OpenSSH's server starts it. `before` runs in the same shell first.
+fn on_source(scratch: &Scratch, shell: &str, before: &str, rsync: &str) -> Command {
+    let work = scratch.0.join("work");
+    let bin = scratch.0.join("bin");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let mock = Mock::default();
+    ssh().materialize(&mock, &work, false).unwrap();
+    let calls = mock.calls.borrow();
+    let path = calls
+        .iter()
+        .flat_map(|(_, args)| args)
+        .find_map(|arg| arg.strip_prefix("--rsync-path="))
+        .unwrap();
+    std::os::unix::fs::symlink(shell, bin.join("sh")).unwrap();
+    script(&bin.join("rsync"), rsync);
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(format!("{before}{path} --server 'a b' '$x'"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+/// dash, bash and busybox, as far as this machine has them.
+fn shells() -> Vec<&'static str> {
+    let mut shells = vec!["/bin/sh", "/bin/dash", "/bin/bash", "/bin/busybox"];
+    shells.retain(|shell| Path::new(shell).exists());
+    shells
+}
+#[test]
+fn the_source_passes_on_data_and_exit_code_and_ends_with_rsync() {
+    for shell in shells() {
+        for code in [0, 23, 255] {
+            let scratch = Scratch::new("exit");
+            let rsync = format!("printf '[%s]' \"$@\"\ncat\nexit {code}");
+            let started = Instant::now();
+            let mut source = on_source(&scratch, shell, "", &rsync).spawn().unwrap();
+            source.stdin.take().unwrap().write_all(b"data").unwrap();
+            // Like ssh, this waits until nothing holds the output any more.
+            let output = source.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(code), "{shell}");
+            assert_eq!(output.stdout, b"[--server][a b][$x]data", "{shell}");
+            assert!(started.elapsed() < Duration::from_secs(9), "{shell}");
+        }
+    }
+}
+#[test]
+fn a_lost_connection_ends_no_process_on_the_source() {
+    // Alone, beside a process that the login started in the same group, or in a foreign group.
+    let other = "sleep 60 & echo $! >other; ";
+    let mut sources = vec![];
+    for before in ["", other, &format!("{other}true | ")] {
+        for shell in shells() {
+            let scratch = Scratch::new(&format!("cut-{}", sources.len()));
+            // It reads for 90 seconds or more and never writes, so it does not notice a lost
+            // connection by itself.
+            let rsync = "echo $$ >pid\ni=0; while [ $i -lt 900 ]; do read -r x </etc/os-release; /bin/sleep 0.1; i=$((i+1)); done";
+            let mut command = on_source(&scratch, shell, before, rsync);
+            assert!(!format!("{command:?}").contains("kill"));
+            let source = command.current_dir(&scratch.0).spawn().unwrap();
+            sources.push((scratch, source, format!("{shell} {before}")));
+        }
+    }
+    let alive = |scratch: &Scratch, file: &str| {
+        let pid = fs::read_to_string(scratch.0.join(file)).unwrap_or_default();
+        fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    for (scratch, source, case) in &mut sources {
+        let started = Instant::now();
+        while !alive(scratch, "pid") {
+            assert!(started.elapsed() < Duration::from_secs(60), "{case}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop((
+            source.stdin.take(),
+            source.stdout.take(),
+            source.stderr.take(),
+        ));
+    }
+    // The next report comes after 10 seconds and finds the connection gone.
+    std::thread::sleep(Duration::from_secs(13));
+    let mut ended = vec![];
+    for (scratch, source, case) in &mut sources {
+        for file in ["pid", "other"] {
+            if scratch.0.join(file).exists() && !alive(scratch, file) {
+                ended.push(format!("{file}: {case}"));
+            }
+        }
+        // The first shell is not collected yet, so its group is still this test's own.
+        let group = rustix::process::Pid::from_child(source);
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        source.wait().unwrap();
+    }
+    assert!(ended.is_empty(), "{ended:?}");
+}
+#[test]
+fn a_source_that_reads_without_sending_is_progress() {
+    // With --checksum the source reads up to 1,900 files before it sends anything about them.
+    let beats = |silent: &str| {
+        let scratch = Scratch::new("reads");
+        let (work, bin) = (scratch.0.join("work"), scratch.0.join("bin"));
+        for dir in [&scratch.0.join("source"), &work, &bin] {
+            fs::create_dir(dir).unwrap();
+        }
+        script(
+            &bin.join("rsync"),
+            &format!(
+                "PATH=${{PATH#*:}}\nenough='{}'\n{silent}\nexec rsync \"$@\"",
+                scratch.0.join("enough").display()
+            ),
+        );
+        // The source reports every few seconds. The test has no time for that.
+        script(&bin.join("sleep"), "exec /bin/sleep 0.01");
+        let runner = Local::new(&scratch, 0);
+        ssh().materialize(&runner, &work, false).unwrap();
+        runner.beats.get()
+    };
+    assert!(beats("/bin/sleep 2") < ENOUGH);
+    // It reads until the reports have arrived, for at least 20 seconds on a busy machine.
+    let reads = "i=0; while [ ! -e \"$enough\" ] && [ $i -lt 200 ]; do read -r x </etc/os-release; /bin/sleep 0.1; i=$((i+1)); done";
+    assert!(beats(reads) >= ENOUGH);
+}
+#[test]
+fn ssh_separates_files_that_an_earlier_copy_had_as_one() {
+    let scratch = Scratch::new("links");
+    let source = scratch.0.join("source");
+    let work = scratch.0.join("work");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&work).unwrap();
+    for (name, twin) in [("one", "two"), ("left", "right")] {
+        fs::write(source.join(name), "same").unwrap();
+        fs::hard_link(source.join(name), source.join(twin)).unwrap();
+    }
+    ssh()
+        .materialize(&Local::new(&scratch, 2), &work, false)
+        .unwrap_err();
+    // The same content, size and time as before, in a file of its own.
+    let time = fs::metadata(source.join("two"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    fs::remove_file(source.join("two")).unwrap();
+    fs::write(source.join("two"), "same").unwrap();
+    let two = File::options()
+        .write(true)
+        .open(source.join("two"))
+        .unwrap();
+    two.set_modified(time).unwrap();
+    two.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    fs::set_permissions(source.join("one"), fs::Permissions::from_mode(0o644)).unwrap();
+    ssh()
+        .materialize(&Local::new(&scratch, 0), &work, false)
+        .unwrap();
+    let at = |name: &str| fs::metadata(work.join("tree").join(name)).unwrap();
+    assert_ne!(at("one").ino(), at("two").ino());
+    assert_eq!(at("one").mode() & 0o777, 0o644);
+    assert_eq!(at("two").mode() & 0o777, 0o600);
+    assert_eq!(at("left").ino(), at("right").ino());
+}
+#[test]
+fn nothing_keeps_the_files_locked_when_the_host_is_gone() {
+    let scratch = Scratch::new("orphans");
+    let source = scratch.0.join("source.json");
+    fs::write(&source, ssh_source().to_string()).unwrap();
+    fs::write(scratch.0.join("probe"), probe("")).unwrap();
+    script(&scratch.0.join("ssh"), "exec cat probe");
+    // Like rsync, whose receiver is a child that waits for the network.
+    script(
+        &scratch.0.join("rsync"),
+        "exec 3<&0\nsleep 15 <&3 >/dev/null 2>&1 &\n: >started\nwait",
+    );
+    // The host starts the plugin in a process group of its own and is then killed.
+    let mut host = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "exec 3<&0; setsid '{}' <&3 & wait",
+            env!("CARGO_BIN_EXE_arca-import-ssh-linux")
+        ))
+        .current_dir(&scratch.0)
+        .env("PATH", format!("{}:/usr/bin:/bin", scratch.0.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = host.stdin.take().unwrap();
+    let mut output = BufReader::new(host.stdout.take().unwrap());
+    let mut ask = |method: &str, params: Value| {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        writeln!(input, "{request}").unwrap();
+    };
+    let mut answer = || {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"].take()
+    };
+    ask("inspect", json!({"sourceRef":source}));
+    let inventory = answer();
+    ask(
+        "plan",
+        json!({"inventory":inventory,"options":{"rehearsal":true}}),
+    );
+    let plan: wire::ImportPlan = serde_json::from_value(answer()).unwrap();
+    ask(
+        "extract",
+        json!({"planDigest":plan.digest().unwrap(),"artifactId":"root-disk","cursor":0}),
+    );
+    let within = |limit, done: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !done() && started.elapsed() < Duration::from_secs(limit) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    };
+    assert!(within(10, &|| scratch.0.join("started").exists()));
+    let free = || {
+        File::open(scratch.0.join("snapshot/tree"))
+            .unwrap()
+            .try_lock()
+            .is_ok()
+    };
+    assert!(!free());
+    host.kill().unwrap();
+    host.wait().unwrap();
+    assert!(within(5, &free), "a process of the killed copy goes on");
 }
 #[test]
 fn a_long_command_beats_only_while_data_moves() {
