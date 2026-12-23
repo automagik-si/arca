@@ -103,8 +103,13 @@ without `--resume`. `copy` in the result says when the copy was begun
 apply that fails prints its folder.
 
 A copy may take as long as it needs. It is stopped after 60 minutes in which no
-data moves. A source that reads one very large file for its checksum can be
-silent that long: allow more with `--max-silence <minutes>`.
+data moves. Reading on the source counts too, also when the source sends
+nothing yet: rsync there reads up to about 1,900 files for their checksums
+before it reports them, which takes hours for a large database folder. The
+source reports this reading over the same SSH connection. For that it needs
+only `sh` and `/proc/<pid>/io`, which depends on a kernel option. If the source
+lacks that file, such reading looks like silence: allow more with
+`--max-silence <minutes>`.
 
 After a copy that was stopped or failed, the SSH adapter keeps the files it
 already has, and the next apply transfers only what is missing or different.
@@ -112,6 +117,15 @@ To be sure that no old content stays, its second pass then compares the
 checksum of every file, so the source and this machine each read all their
 files once more. At 200 MB/s that is about 9 minutes for 100 GB. If a mount on
 the source now hides files that the earlier copy has, it starts from nothing.
+When Arca ends, the processes of its copy on this machine end too. If one of
+them is still there after 10 seconds, the next apply says that an earlier copy
+is still ending. On a dead connection that takes about 5 minutes. Then run it
+again. Arca ends no process on the source. After a lost connection rsync there
+reads on until it next has something to send, which can take hours for a large
+database folder, or until the SSH server there notices the loss, if that is
+later. The next apply does not have to wait for it: the old rsync only reads
+and cannot reach the new copy. Both read the source's disk, so the retry is
+slower.
 The kept files need as much disk space as the source uses, until the VM is
 created on the peer or you remove the import directory.
 
@@ -140,6 +154,8 @@ protocol data on stdout. Diagnostics and raw error payloads are discarded. One
 error detail is shown to the operator: `"data":{"uncopied_mounts":["/data (ext4)"]}`
 lists the filesystems that the import would miss, and
 `"data":{"source_changed":true}` says that files disappeared during a last copy.
+`"data":{"earlier_copy":true}` says that processes of an earlier copy still hold
+its files.
 
 While `extract` works, a plugin may send `{"jsonrpc":"2.0","method":"progress"}`
 when data has moved. Each one starts the limit on silence again. The other

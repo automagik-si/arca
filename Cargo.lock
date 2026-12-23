@@ -317,6 +317,7 @@ dependencies = [
  "arca-import",
  "arca-import-normalize",
  "base64 0.23.1",
+ "rustix",
  "serde",
  "serde_json",
 ]
