@@ -113,10 +113,12 @@ struct Rental {
     canary: Canary,
     // Reads without the rental, or without the machine on record of a Verda slot.
     absent: verda::Absence,
-    // Active Verda machines that carry the name of this slot, but are not on record as its
-    // own, and reads that found fewer of them.
+    // Verda machines besides its own that count and block the slot: the earlier machines
+    // that may still run, and others that carry its name.
     strangers: u64,
-    fewer: verda::Absence,
+    // The others alone, and reads that found fewer of them.
+    others: u64,
+    fewer: verda::Decrease,
     // Whether the last read of a Verda slot found exactly its own spot machine.
     trusted: bool,
     // Whether that read failed.
@@ -176,7 +178,8 @@ impl Rental {
             canary: Canary::default(),
             absent: None,
             strangers: 0,
-            fewer: None,
+            others: 0,
+            fewer: verda::Decrease::default(),
             trusted: slot.provider != Kind::Verda,
             unread: false,
             reported: None,
@@ -655,9 +658,16 @@ impl Fabric {
     }
     /// The rental that demand for this model may wake. Prefer the selected one.
     fn eligible(&self, s: &State, model: Option<&str>) -> Option<usize> {
-        std::iter::once(s.selected)
+        let mut serving = std::iter::once(s.selected)
             .chain(0..s.rentals.len())
-            .find(|idx| self.serves(*idx, model))
+            .filter(|&idx| self.serves(idx, model));
+        let first = serving.next()?;
+        // A blocked slot must not hide a ready one for the same model. It passes on no
+        // demand, because its own create may still be under way.
+        if model.is_some() && s.barred(first) {
+            return serving.find(|&idx| s.burst_available(idx)).or(Some(first));
+        }
+        Some(first)
     }
     fn wake(&self, s: &mut State, idx: usize, model: Option<&str>) {
         let spills = idx == 0 && self.cfg.fallback.is_some() && self.serves(1, model);
@@ -1080,6 +1090,9 @@ impl Fabric {
     }
 
     pub async fn initialize(&self) {
+        for idx in 0..self.providers.len() {
+            self.lock().restore_alarm(idx);
+        }
         let healthy = self.health(&self.cfg.tier0).await;
         self.lock().floor_healthy = healthy;
         for (idx, provider) in self.providers.iter().enumerate() {
@@ -1786,10 +1799,13 @@ impl Fabric {
             r.phase = Phase::Unready;
         }
         let moves = reason == Stop::Unschedulable && idx == 0 && self.cfg.fallback.is_some();
-        if moves {
+        let barred = moves && s.barred(1);
+        // Requests follow the slot that takes the demand. A blocked one takes none, unless
+        // the first slot can never wake again.
+        if moves && (!barred || s.rentals[0].retired) {
             s.selected = 1;
         }
-        if moves && spills && !s.barred(1) {
+        if moves && spills && !barred {
             // One demand never creates two Verda machines, not even in two slots. Demand
             // that arrived during the stop has created none yet.
             let both = [slot, self.slot(1)].map(|s| s.provider == Kind::Verda) == [true; 2];

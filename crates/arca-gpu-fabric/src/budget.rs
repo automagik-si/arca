@@ -97,8 +97,12 @@ pub(crate) const FORMERS: usize = 4;
 #[derive(Clone)]
 pub(crate) struct Former {
     pub id: String,
-    /// Since when it is certainly missing: several readings in a row did not list it.
+    /// Since when it is certainly missing: several readings in a row did not list it. Only
+    /// then may it give up its place.
     pub unseen: Option<Time>,
+    /// Since when nothing charges it. An acknowledged deletion ends the charge before the
+    /// machine is certainly missing. If it returns, the charge resumes from here.
+    pub unbilled: Option<Time>,
     /// The readings without it so far, and when they began.
     pub absent: Option<(Instant, u32)>,
     pub delete_sent: Option<Instant>,
@@ -107,18 +111,26 @@ pub(crate) struct Former {
 }
 
 impl Former {
-    fn new(id: String, unseen: Option<Time>) -> Self {
+    fn new(id: String, unseen: Option<Time>, unbilled: Option<Time>) -> Self {
         Self {
             id,
             unseen,
+            unbilled,
             absent: None,
             delete_sent: None,
             delete_acked: false,
         }
     }
-    fn restore(v: &Value, now: Time) -> Result<Self> {
+    // Earlier drafts did not record when the charge ended. `idle` is the time of the receipt
+    // if it charged no earlier machine.
+    fn restore(v: &Value, idle: Option<Time>, now: Time) -> Result<Self> {
         let id = machine_id(&v["id"]).ok_or("invalid earlier Verda machine in journal")?;
-        Ok(Self::new(id, timestamp(v, "unseen_since_utc", now)?))
+        let unseen = timestamp(v, "unseen_since_utc", now)?;
+        let unbilled = match v.get("unbilled_since_utc") {
+            Some(_) => timestamp(v, "unbilled_since_utc", now)?,
+            None => unseen.or(idle),
+        };
+        Ok(Self::new(id, unseen, unbilled))
     }
 }
 
@@ -141,11 +153,20 @@ impl Created {
     fn restore(v: &Value, now: Time) -> Result<Self> {
         let pending = Create::restore(&v["pending_create"], v, now)?;
         let machine = Create::restore(&v["machine"], v, now)?;
+        let create = machine.or(pending);
+        let own = u64::from(create.as_ref().is_some_and(|c| c.unseen.is_none()));
+        let charged = !v["lease_started_utc"].is_null()
+            && v["machines"].as_u64().unwrap_or_default().max(1) > own;
+        let idle = if charged {
+            None
+        } else {
+            timestamp(v, "timestamp_utc", now)?
+        };
         let formers = match &v["former_machines"] {
             Value::Null => vec![],
             list => {
                 let list = list.as_array().ok_or("invalid journal record")?;
-                let formers = list.iter().map(|f| Former::restore(f, now));
+                let formers = list.iter().map(|f| Former::restore(f, idle, now));
                 formers.collect::<Result<_>>()?
             }
         };
@@ -154,25 +175,32 @@ impl Created {
             .iter()
             .find_map(|field| machine_id(&v[field]));
         Ok(Self {
-            create: machine.or(pending),
+            create,
             formers,
             quarantined,
         })
     }
-    /// Since when the current or this earlier machine is certainly missing.
-    pub fn unseen(&mut self, former: Option<usize>) -> Option<&mut Option<Time>> {
+    /// Since when nothing charges the current or this earlier machine.
+    pub fn unbilled(&mut self, former: Option<usize>) -> Option<&mut Option<Time>> {
         match former {
-            Some(n) => self.formers.get_mut(n).map(|f| &mut f.unseen),
+            Some(n) => self.formers.get_mut(n).map(|f| &mut f.unbilled),
             None => self.create.as_mut().map(|c| &mut c.unseen),
         }
     }
     pub fn former(&mut self, id: &str) -> Option<&mut Former> {
         self.formers.iter_mut().find(|f| f.id == id)
     }
-    /// Remember a machine that may return.
-    pub fn remember(&mut self, id: String, unseen: Option<Time>) {
+    /// Remember a machine that may return. Its charge ended when it was certainly missing,
+    /// or ends now.
+    pub fn remember(&mut self, id: String, unseen: Option<Time>, now: Time) {
         self.formers.retain(|f| f.id != id);
-        self.formers.push(Former::new(id, unseen));
+        self.formers
+            .push(Former::new(id, unseen, unseen.or(Some(now))));
+    }
+    /// The earlier machines that may still run, so that each counts and blocks the slot.
+    pub fn held(&self) -> u64 {
+        let held = self.formers.iter().filter(|f| f.unbilled.is_none());
+        held.count() as u64
     }
     /// Keep a place for the next machine. Only a machine that is certainly missing gives
     /// up its own. See `crowded`.
@@ -194,10 +222,10 @@ impl Created {
         let create = self.create.as_ref().map(Create::describe);
         receipt["pending_create"] = json!(create.as_ref().filter(|_| !confirmed));
         receipt["machine"] = json!(create.as_ref().filter(|_| confirmed));
-        let formers = self
-            .formers
-            .iter()
-            .map(|f| json!({"id":f.id,"unseen_since_utc":f.unseen.map(|t| t.to_rfc3339())}));
+        let formers = self.formers.iter().map(|f| {
+            json!({"id":f.id,"unseen_since_utc":f.unseen.map(|t| t.to_rfc3339()),
+                "unbilled_since_utc":f.unbilled.map(|t| t.to_rfc3339())})
+        });
         receipt["former_machines"] = formers.collect();
         receipt["quarantined_machine"] = json!(self.quarantined);
     }

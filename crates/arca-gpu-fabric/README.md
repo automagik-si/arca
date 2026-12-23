@@ -139,17 +139,19 @@ Before each create, the gateway reads the instance list. It accepts only a compl
 
 An active machine with such a description that is not on record blocks the slot. The gateway never uses it, never deletes it, and counts it against the budget at `dphUsd`. Requests for the slot's model get a 503 or the floor. The slot works again after you delete or rename that machine. Its own machine still ends at the idle stop, the lease limit or the budget limit.
 
-If a recorded machine returns after it went missing, it also blocks the slot and counts, whatever its description says by then. The gateway charges it for the time without it, even if another machine ran meanwhile, and deletes it by its recorded ID.
+If a recorded machine returns after it went missing, it also blocks the slot and counts, whatever its description says by then. The gateway deletes it by its recorded ID. It also charges the machine for the whole time that it left uncharged, even if another machine ran meanwhile. After an acknowledged deletion, that time starts at the first read without the machine.
 
-The slot remembers up to four earlier machines, across restarts. Each stays on record until at least three reads in a row without it span `policy.createReconcileS`, whatever happens to the others. After that it only gives up its place to a newer one. While four may still run, the slot creates nothing and raises an alert.
+The slot remembers up to four earlier machines, across restarts. Each stays on record until at least three reads in a row without it span `policy.createReconcileS`, whatever happens to the others. Until then it also blocks the slot and counts, unless Verda acknowledged its deletion. After that it only gives up its place to a newer one. While four may still run, the slot creates nothing and raises an alert.
+
+Other machines with the name of the slot have no record. When the list shows fewer of them, their count falls only after reads that satisfy the same rule, and only to the most that any of these reads found.
 
 The slot also stops serving when the list cannot be read, when its machine is missing from the list, and when Verda does not report the machine as spot. It serves again after a clean read and a readiness check. If Verda limits the rate of reads, that holds for every slot at the same `apiBase`. Due deletions of recorded machines still go out.
 
 #### When a machine ends
 
-One request leads to at most one machine. If Verda evicts the machine, has no capacity for it, or keeps it in scheduling past `policy.schedulingTimeoutS`, the slot returns to `stopped`. The next request creates another. After a create that brought up no machine, that waits for a delay that grows to about a minute. If Verda refuses the create itself, the slot sends no other for at least 60 seconds. The same request may try again after that, until `policy.bootGraceS` is over.
+One request leads to at most one machine. If Verda evicts the machine, has no capacity for it, or keeps it in scheduling past `policy.schedulingTimeoutS`, the slot returns to `stopped`. The next request creates another. After a create that brought up no machine, that waits for a delay that grows to about a minute. If Verda refuses the create itself, the slot sends no other for at least 60 seconds. The same request may try again after that, until `policy.bootGraceS` is over. The 60 seconds are only in memory, so after a restart a new request can create at once.
 
-If two Verda slots serve the same model and the first gives up on a machine in scheduling, the request behind that machine ends. A request that arrives while the machine is being deleted moves to the second slot and keeps its own deadline.
+If two Verda slots serve the same model and the first gives up on a machine in scheduling, the request behind that machine ends. A request that arrives while the machine is being deleted moves to the second slot and keeps its own deadline. If the second slot is blocked, the first one tries again and keeps serving the model.
 
 A machine that is missing from the list is not gone yet. The gateway keeps charging it until Verda lists it as ended, Verda acknowledged its deletion, or three reads in a row span `policy.createReconcileS` (default 60 seconds).
 
@@ -158,8 +160,8 @@ A machine that is missing from the list is not gone yet. The gateway keeps charg
 | Answer of Verda | What the gateway does |
 |---|---|
 | 200, 201 or 202 that names exactly one valid machine ID | Writes the ID to the journal, then uses the machine. |
-| 401 | Verda created nothing. With `oauthCredentialsFile`, the gateway renews the token, reads a fresh list and tries again. A second 401 in a row, or one with `tokenFile`, counts as a refusal. |
-| 400, 403, 422 or 429 | Verda created nothing. Records `create_refused` and waits at least 60 seconds. |
+| 401 | Verda created nothing. With `oauthCredentialsFile`, the gateway records `create_unauthorized`, renews the token once, reads a fresh list and tries again. A second 401 in a row, or one with `tokenFile`, counts as a refusal, as below, and renews nothing. |
+| 400, 403, 422 or 429 | Verda created nothing. Records `create_refused` and waits at least 60 seconds. A restart ends this wait, because it is only in memory. |
 | Any other status, including 408, 409, 499, 203 to 207, every 3xx and every 5xx | Unknown. The slot stays blocked, as below. |
 | No answer, two IDs, an invalid ID, or an ID that contains a credential | Unknown. The slot stays blocked, as below. |
 
@@ -170,7 +172,7 @@ After an unknown answer, nobody can tell from the instance list which machine it
 - It serves nothing and creates nothing. Requests get a 503 or the floor.
 - It never uses or deletes a machine that it finds, even if exactly one matches.
 - It charges every active machine that carries its name. If it finds none, it charges one machine until `policy.createReconcileS` is over.
-- Its alert stays until an operator resolves it.
+- Its alert stays until an operator resolves it. It shows from the start of the gateway, and a failed read does not replace it.
 
 To resolve it, look for machines of the slot in the Verda console and delete them there. Then give the slot a new `instanceId`.
 

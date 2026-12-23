@@ -185,16 +185,16 @@ impl State {
         let ends = boundaries(now).map(|end| (end, end - second));
         for (until, at) in ends.into_iter().chain([(now, now)]) {
             let r = &mut self.rentals[idx];
-            let Some(unseen) = r.meter.created.unseen(former) else {
+            let Some(unbilled) = r.meter.created.unbilled(former) else {
                 return;
             };
-            let Some(since) = *unseen else { return };
+            let Some(since) = *unbilled else { return };
             if since >= until && until < now {
                 continue;
             }
             // Every receipt holds a charge together with the time that is still to charge,
             // so a restart in between neither repeats nor loses any of it.
-            *unseen = (until < now).then_some(until);
+            *unbilled = (until < now).then_some(until);
             let charge = r.meter.backfill(since, until, r.compute);
             r.pending.add(charge);
             self.budget.add(at, charge);

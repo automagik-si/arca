@@ -155,7 +155,7 @@ pub(crate) enum CreateOutcome {
     Created(String),
     /// Verda created nothing.
     Refused,
-    /// Verda refused an OAuth2 token that has been renewed since. It created nothing.
+    /// Verda refused an OAuth2 token for the first time in a row. It created nothing.
     Expired,
     /// Verda may have created a machine, without a usable answer.
     Unresolved,
@@ -389,15 +389,15 @@ impl Provider {
 
     /// Submit a request. A 401 means that the provider did not act on it, so an OAuth2
     /// slot renews its token and repeats the request once. It never repeats a create,
-    /// because that needs a fresh list first.
+    /// because that needs a fresh list first. See `create` for its renewal.
     async fn execute(&self, slot: &Slot, call: Authorized) -> (reqwest::Result<Response>, Access) {
         let Authorized { request, access } = call;
-        let repeat = access.client.as_ref().and_then(|_| request.try_clone());
+        let repeats = access.client.is_some() && request.method() != Method::POST;
+        let repeat = repeats.then(|| request.try_clone()).flatten();
         let response = self.http.execute(request).await;
         if let Some(mut repeat) = repeat
             && matches!(&response, Ok(r) if r.status() == StatusCode::UNAUTHORIZED)
             && let Ok(renewed) = self.access(slot, Some(&access.bearer)).await
-            && repeat.method() != Method::POST
             && set_bearer(&mut repeat, &renewed.bearer).is_ok()
         {
             return (self.http.execute(repeat).await, renewed);
@@ -754,6 +754,8 @@ impl Provider {
                     .map_or(CreateOutcome::Unresolved, CreateOutcome::Created)
             }
             StatusCode::UNAUTHORIZED if access.client.is_some() && !repeated => {
+                // If this fails, the next read tries again and reports it.
+                let _ = self.access(slot, Some(&access.bearer)).await;
                 CreateOutcome::Expired
             }
             StatusCode::UNAUTHORIZED
