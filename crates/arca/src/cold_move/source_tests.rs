@@ -1357,10 +1357,10 @@ fn a_new_plan_holds_although_the_guest_wrote_since() {
     assert_eq!(pair.wait(id)["phase"], "moved");
 }
 
-/// The files of the target's batches.
+/// The files of the target's batches. There is no folder before the first one.
 fn batch_files(pair: &Pair) -> Vec<PathBuf> {
-    std::fs::read_dir(pair.world.dirs[1].join("vm-moves"))
-        .unwrap()
+    (std::fs::read_dir(pair.world.dirs[1].join("vm-moves")).into_iter())
+        .flatten()
         .map(|file| file.unwrap().path())
         .collect()
 }
@@ -1372,11 +1372,19 @@ fn a_batch_that_this_release_cannot_read_still_holds_its_machines() {
     let whole = std::fs::read(&path).unwrap();
     let mut later: Value = serde_json::from_slice(&whole).unwrap();
     later["fieldOfALaterRelease"] = json!(1);
+    let held = || {
+        for verb in ["service_remove", "tenant_remove"] {
+            let why = pair.removal(1, verb);
+            assert!(why.contains("does not read"), "{verb}: {why}");
+        }
+    };
+    // A file that the disk does not give back is no missing file. A folder in its place stands for that.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    held();
+    std::fs::remove_dir(&path).unwrap();
     std::fs::write(&path, later.to_string()).unwrap();
-    for verb in ["service_remove", "tenant_remove"] {
-        let why = pair.removal(1, verb);
-        assert!(why.contains("does not read"), "{verb}: {why}");
-    }
+    held();
     assert_eq!(pair.records(1).len(), 1);
     // A service that no move can bring is not held up by it.
     let mut other = pair.records(1).remove(0);
@@ -1443,6 +1451,17 @@ fn the_owner_ends_a_move_whose_source_is_gone_for_good() {
     unsigned["approval"] = json!("0".repeat(64));
     assert!(there.call("instance_move_finish", unsigned).is_err());
     assert_eq!(pair.records(1).len(), 1);
+    // The last round came in after the card was made. That refuses it, and the approval is not spent on it.
+    let arrival = |arrival| {
+        pair.world
+            .change(1, &pair.ids[0], |copy| copy.arrival = arrival);
+    };
+    arrival(Some(Arrival::Trying));
+    let why = there
+        .call("instance_move_finish", args.clone())
+        .unwrap_err();
+    assert!(why.contains("was handed over"), "{why}");
+    arrival(None);
     let done = there.call("instance_move_finish", args).unwrap();
     assert_eq!(
         (done["deleted"].as_array().unwrap().len(), &done["kept"]),
@@ -1512,6 +1531,11 @@ fn a_move_that_the_target_ends_at_any_step_leaves_one_running_copy() {
             assert_eq!(pair.wait(&id)["phase"], "moved");
             break;
         }
+        // Once the target heard that the stop comes, it cannot keep the source from it any more.
+        let told = (batch_files(&pair).iter()).any(|path| {
+            let batch: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            !batch["machines"][&pair.ids[0]]["saw"].is_null()
+        });
         // The source goes on, and the owner of the target takes it for gone.
         let ended = end_there(&pair.there(), &id);
         pair.world.state().pause = None;
@@ -1523,6 +1547,7 @@ fn a_move_that_the_target_ends_at_any_step_leaves_one_running_copy() {
         let side = usize::from(!forgotten);
         assert!(pair.runs(side, 0) && !pair.runs(1 - side, 0), "{step}");
         if forgotten {
+            assert!(told || pair.world.calls(0, "stop") == 0, "{step}");
             assert!(
                 pair.kernels[1].lock().unwrap().entries().is_empty(),
                 "{step}"
@@ -1532,4 +1557,42 @@ fn a_move_that_the_target_ends_at_any_step_leaves_one_running_copy() {
     }
     println!("ended there, or refused: {ends:?}");
     assert!(ends[&true] >= 5 && ends[&false] >= 5, "{ends:?}");
+}
+
+#[test]
+fn a_machine_that_an_older_release_was_asked_to_remove_comes_back_whole() {
+    for running in [true, false] {
+        let pair = Pair::new(1);
+        if !running {
+            pair.world
+                .change(0, &pair.ids[0], |copy| copy.up_since = None);
+        }
+        // It answered there and died, so it is held, also if it was stopped here.
+        let dies = Guest {
+            dies_ms: 20_000,
+            ..GOOD
+        };
+        pair.guest_there(0, dies);
+        let id = pair.begin(pair.refs());
+        assert_eq!(pair.wait(&id)["phase"], "needs_owner");
+        // What 0.163.0 writes before its helper refuses to remove the fenced disk.
+        let before = pair.records(0).remove(0);
+        let mut asked = before.clone();
+        (asked.start, asked.removing) = (false, true);
+        put(
+            &pair.kernels[0],
+            vec![service_wiring::change(&asked).unwrap()],
+        );
+
+        let args = json!({"move": id, "keep": "source"});
+        let (_, args) = pair.card(ActionKind::InstanceMoveFinish, &args).unwrap();
+        pair.call("instance_move_finish", args).unwrap();
+        let status = pair.wait(&id);
+        assert_eq!(status["instances"][0]["result"], "rolled_back", "{status}");
+        assert_eq!(pair.runs(0, 0), running);
+        assert_eq!(json!(pair.records(0)[0]), json!(before));
+        pair.guest_there(0, GOOD);
+        let again = pair.begin(pair.refs());
+        assert_eq!(pair.wait(&again)["phase"], "moved");
+    }
 }
