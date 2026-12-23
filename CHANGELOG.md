@@ -10,7 +10,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   copy ever runs, and the old one stays until you finish the move. A guest that may have worked on the other node and
   failed its check is held until you choose a copy.
 - One machine can leave a shared tenant on the way and get a new one of its own.
-- While a move uses a machine, both nodes refuse to remove it or its tenant, and say which move it is.
+- While a move uses a machine, both nodes refuse to remove it or its tenant, and say which move it is. What a failed move left on
+  the other node goes by itself once the two nodes reach each other. If the source is gone for good, you end the move there.
+- After a step back to an older release, a machine that was handed over stays stopped on its old node, so it never runs twice.
 - Both nodes need this release. A moved machine gets a new address when the two nodes use different ranges. Machines with
   secrets, routes, links, published ports or extra volumes do not move yet; the plan names each. See "Moving imported virtual
   machines to a paired node" in `docs/OPERATING.md`.

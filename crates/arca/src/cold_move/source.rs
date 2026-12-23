@@ -18,6 +18,8 @@ const COPY_PATIENCE: u64 = 30 * MINUTE;
 const LAST_PATIENCE: u64 = 10 * MINUTE;
 /// How long the target may take to answer a request that nothing runs without.
 const ASK_PATIENCE: u64 = 10 * MINUTE;
+/// The longest time between two tries to tell a target what did not stay there.
+const DROP_WAIT: u64 = 5 * 60;
 
 /// The paired node that takes the machines, as the plan names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +89,8 @@ enum Failed {
 pub(crate) struct Source {
     pub host: Arc<dyn Host>,
     pub wire: Arc<dyn Wire>,
+    /// Whether a thread of [`Source::tidy`] is at work.
+    tidying: Mutex<bool>,
 }
 
 fn known<T>(what: &str, value: Result<T, String>) -> Result<T, String> {
@@ -94,6 +98,14 @@ fn known<T>(what: &str, value: Result<T, String>) -> Result<T, String> {
 }
 
 impl Source {
+    pub(crate) fn new(host: Arc<dyn Host>, wire: Arc<dyn Wire>) -> Self {
+        Self {
+            host,
+            wire,
+            tidying: Mutex::default(),
+        }
+    }
+
     /// Look at everything, here and on the target, and change nothing but what an earlier move left there.
     fn look(&self, moves: &Moves, asked: &Asked) -> Result<Found, CallError> {
         let mut found = Found {
@@ -331,9 +343,7 @@ impl Source {
 
     /// Let the target forget machines that never stayed there.
     fn clean(&self, moves: &Moves, peer: &Peer, record: &MoveRecord, vms: &[Moved]) {
-        for one in record.instances.iter().filter(|one| {
-            record.link && one.result.as_deref() == Some("rolled_back") && !one.dropped
-        }) {
+        for one in record.instances.iter().filter(|one| owes_drop(record, one)) {
             if vms.iter().any(|vm| one.uuid.as_deref() == Some(vm.id())) {
                 self.drop_there(moves, peer, record, one);
             }
@@ -345,6 +355,41 @@ impl Source {
         if self.wire.ask(peer, &ask).is_ok() {
             note(moves, &record.id, one, "dropped", json!({}));
         }
+    }
+
+    /// Ask the targets again and again to forget the machines that never stayed there, until each one has done it. Until
+    /// then a target must take the move for open, and refuses to remove what it has of them.
+    fn tidy(self: &Arc<Self>, moves: &Arc<Moves>) {
+        let mut tidying = self.tidying.lock().unwrap_or_else(PoisonError::into_inner);
+        if *tidying || untold(moves).is_empty() {
+            return;
+        }
+        let (source, moves) = (self.clone(), moves.clone());
+        let spawned = thread::Builder::new()
+            .name("arca-vm-drops".into())
+            .spawn(move || {
+                let mut wait = 5;
+                loop {
+                    for record in untold(&moves) {
+                        let Ok(plan) = plan_of(&moves, &record) else {
+                            continue;
+                        };
+                        if let Ok(vms) = machines(&plan) {
+                            source.clean(&moves, &peer_of(&record, &plan), &record, &vms);
+                        }
+                    }
+                    source.host.sleep(Duration::from_secs(wait));
+                    wait = (wait * 2).min(DROP_WAIT);
+                    // A move that ends from here on sees that no thread is at work.
+                    let mut tidying =
+                        (source.tidying.lock()).unwrap_or_else(PoisonError::into_inner);
+                    if untold(&moves).is_empty() {
+                        *tidying = false;
+                        return;
+                    }
+                }
+            });
+        *tidying = spawned.is_ok();
     }
 
     /// The answer of `instance_move_plan`.
@@ -455,6 +500,8 @@ impl Source {
         // A guest that runs writes, so its disk may use more by now.
         let steady = |plan: &Value| {
             let mut plan = plan.clone();
+            // Only what the disk used then says whether a plan is the same as one that ran.
+            plan["after"] = Value::Null;
             for list in ["vms", "instances"] {
                 for one in plan[list].as_array_mut().into_iter().flatten() {
                     one["usedBytes"] = Value::Null;
@@ -565,6 +612,7 @@ impl Source {
                 if let Ok(mut running) = moves.running.lock() {
                     running.retain(|one| *one != id);
                 }
+                source.tidy(&moves);
             })
             .map(|_| ())
             .map_err(|_| internal())
@@ -580,6 +628,7 @@ impl Source {
                 eprintln!("arca: move {} could not go on", record.id);
             }
         }
+        self.tidy(moves);
     }
 
     /// The whole move, one machine after the other, from wherever it stands.
@@ -595,13 +644,7 @@ impl Source {
             return;
         };
         let Ok(vms) = machines(&plan) else { return };
-        let peer = Peer {
-            name: record.target.clone(),
-            key: plan["target"]["linkKey"]
-                .as_str()
-                .unwrap_or_default()
-                .into(),
-        };
+        let peer = peer_of(&record, &plan);
         let opened = record.opened || {
             let open = signed.as_ref().map(|signed| {
                 let ask = json!({"op": "open", "plan": plan, "args": signed.args,
@@ -1118,13 +1161,7 @@ impl Source {
         );
         let record = &record;
         let plan = plan_of(moves, record)?;
-        let peer = Peer {
-            name: record.target.clone(),
-            key: plan["target"]["linkKey"]
-                .as_str()
-                .unwrap_or_default()
-                .into(),
-        };
+        let peer = peer_of(record, &plan);
         let vms = machines(&plan)?;
         let state = |id: &str| {
             let ask = json!({"op": "trial", "digest": record.plan, "id": id});
@@ -1181,13 +1218,16 @@ impl Source {
                 super::moving(&moves.cfg.state_dir, vm.id()),
                 self.host.disk(vm.id()),
             ) {
-                (Some(other), _) => Err(format!("it is in move {other}, which has not ended")),
-                (None, Err(why)) => Err(format!("what is left of it here is not known: {why}")),
+                (Err(why), _) => Err(said(why)),
+                (Ok(Some(other)), _) => {
+                    Err(format!("it is in move {}, which has not ended", other.id))
+                }
+                (_, Err(why)) => Err(format!("what is left of it here is not known: {why}")),
                 // An earlier finish was cut, or a way home that failed here used up the old disk.
-                (None, Ok(disk)) if (disk.mark, disk.arrival, disk.bytes) == (None, None, None) => {
+                (_, Ok(disk)) if (disk.mark, disk.arrival, disk.bytes) == (None, None, None) => {
                     self.forget(moves, vm)
                 }
-                (None, Ok(_)) => match state(vm.id()) {
+                (_, Ok(_)) => match state(vm.id()) {
                     Ok(state) if state == "runs" => self.delete(moves, vm),
                     Ok(_) => Err(format!("its copy was not read back on {}", record.target)),
                     Err(why) => Err(format!(
@@ -1215,6 +1255,29 @@ impl Source {
             "move": id, "deleted": deleted, "kept": kept, "snapshotsDeleted": [], "at": at,
             "phase": crate::instance_move::finish_phase(!kept.is_empty()), "message": message,
         }))
+    }
+}
+
+/// Whether the target of this move still has to forget the machine, which is this node's as before.
+fn owes_drop(record: &MoveRecord, one: &InstanceRecord) -> bool {
+    record.link && one.result.as_deref() == Some("rolled_back") && !one.dropped
+}
+
+/// The moves that ended, and whose target was not told so yet.
+fn untold(moves: &Moves) -> Vec<MoveRecord> {
+    fold(&moves.journal.lines())
+        .into_values()
+        .filter(|record| record.ended_at.is_some())
+        .filter(|record| record.instances.iter().any(|one| owes_drop(record, one)))
+        .collect()
+}
+
+/// The target as the plan names it.
+fn peer_of(record: &MoveRecord, plan: &Value) -> Peer {
+    let key = plan["target"]["linkKey"].as_str().unwrap_or_default();
+    Peer {
+        name: record.target.clone(),
+        key: key.into(),
     }
 }
 
@@ -1327,7 +1390,7 @@ fn twins(entries: &[Entry], vms: &[Moved]) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-fn not_approved() -> CallError {
+pub(super) fn not_approved() -> CallError {
     refused(
         "NotApproved",
         "this action runs only from an approved proposal: propose it with action_propose, and it runs once the owner approves it",
@@ -1437,12 +1500,15 @@ pub(crate) fn note_later(
     if !record.link {
         return;
     }
-    let (since, arrived) = (record.started_at, target::batches(state));
+    // If they do not read, the finish itself says so and deletes nothing.
+    let arrived = target::batches(state).unwrap_or_default();
+    let since = record.started_at;
     let moved = |one: &&mut InstanceRecord| one.result.as_deref() == Some("moved");
     for one in record.instances.iter_mut().filter(moved) {
         let id = one.uuid.as_deref().unwrap_or_default();
         one.came_home = target::came(&arrived, id, since);
-        one.later = leaving(records, id).or_else(|| target::arriving(&arrived, id));
+        one.later = leaving(records, id)
+            .or_else(|| target::arriving(&arrived, id).map(target::Saved::move_id));
     }
 }
 
@@ -1680,9 +1746,9 @@ pub(crate) fn proposal(
     let lines = crate::instance_move::Journal::at(&cfg.state_dir).lines();
     let id = args["move"].as_str().unwrap_or_default();
     let records = fold(&lines);
-    let mut record = (records.get(id).cloned())
-        .filter(|record| record.link)
-        .ok_or_else(|| refused("NoSuchMove", format!("no move {id} on this node")))?;
+    let Some(mut record) = (records.get(id).cloned()).filter(|record| record.link) else {
+        return target::proposal(&cfg.state_dir, id, args);
+    };
     note_later(&cfg.state_dir, &records, &mut record);
     if let Some(keep) = args["keep"].as_str() {
         let target = &record.target;

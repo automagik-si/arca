@@ -73,6 +73,14 @@ impl Pair {
         Self::between(&self.world, &self.kernels, self.line.to, self.ids.clone())
     }
 
+    /// The target of these moves, whose owner works there.
+    fn there(&self) -> Self {
+        let there = self.back();
+        let target = self.line.target.lock().unwrap().clone();
+        assert!(there.moves.arrivals.set(target).is_ok());
+        there
+    }
+
     fn between(
         world: &Arc<World>,
         kernels: &[Arc<Mutex<Kernel>>; 2],
@@ -247,13 +255,11 @@ fn moves(world: &Arc<World>, kernel: &Arc<Mutex<Kernel>>, line: &Arc<Line>) -> A
         kernel.clone(),
         Arc::new(move || clock.now()),
     );
-    let source = source::Source {
-        host: Arc::new(Side {
-            world: world.clone(),
-            side: line.from,
-        }),
-        wire: line.clone(),
+    let host = Side {
+        world: world.clone(),
+        side: line.from,
     };
+    let source = source::Source::new(Arc::new(host), line.clone());
     assert!(moves.link.set(Arc::new(source)).is_ok());
     Arc::new(moves)
 }
@@ -1232,4 +1238,298 @@ fn a_machine_that_was_home_again_can_move_away_and_be_finished() {
     assert_eq!((pair.records(0).len(), pair.records(1).len()), (0, 1));
     assert!(pair.runs(1, 0));
     assert!(!back.status(&home)["finish"]["available"].as_bool().unwrap());
+}
+
+/// A move that ended before the stop, while the target could not be told to forget the machine.
+fn left_there(by: &str) -> (Pair, String) {
+    let pair = Pair::new(1);
+    pair.world.state().hold = Some("send");
+    let id = pair.begin(pair.refs());
+    wait_for(|| pair.world.state().waits.then_some(()));
+    if by == "line" {
+        pair.line.down.store(true, Ordering::SeqCst);
+        pair.world.state().fail = Some(("send", u32::MAX));
+    } else {
+        // Its settings change, so it is not stopped, and the target's helper is busy when it has to forget it.
+        let mut record = pair.records(0).remove(0);
+        let Some(crate::service::ServiceBackend::Imported { mem_mib, .. }) = &mut record.backend
+        else {
+            panic!("an imported machine")
+        };
+        *mem_mib += 1024;
+        put(
+            &pair.kernels[0],
+            vec![service_wiring::change(&record).unwrap()],
+        );
+        pair.world.state().fail = Some(("discard", u32::MAX));
+    }
+    pair.world.state().hold = None;
+    let status = pair.wait(&id);
+    assert_eq!(status["phase"], "rolled_back", "{status}");
+    pair.world.hold_time(true);
+    assert!(pair.runs(0, 0));
+    assert_eq!(pair.world.calls(0, "stop"), 0);
+    (pair, id)
+}
+
+/// The two nodes reach each other again, and their helpers work.
+fn mend(pair: &Pair) {
+    pair.world.state().fail = None;
+    pair.line.down.store(false, Ordering::SeqCst);
+    pair.world.hold_time(false);
+}
+
+/// The source starts again, and nothing that ran there before reaches the target any more.
+fn restart_source(pair: &mut Pair) {
+    let old = pair.line.clone();
+    let line = Line {
+        world: old.world.clone(),
+        from: old.from,
+        to: old.to,
+        own: old.own.clone(),
+        target: Mutex::new(old.target.lock().unwrap().clone()),
+        key: old.key.clone(),
+        down: true.into(),
+    };
+    old.down.store(true, Ordering::SeqCst);
+    pair.line = Arc::new(line);
+    pair.restart();
+}
+
+fn restart_target(pair: &Pair) {
+    let target = target_on(&pair.world, 1);
+    *pair.line.target.lock().unwrap() = target.clone();
+    target.resume();
+}
+
+#[test]
+fn what_a_failed_move_left_on_the_target_goes_by_itself() {
+    for by in ["line", "helper"] {
+        for restarted in ["none", "source", "target"] {
+            let (mut pair, id) = left_there(by);
+            let case = format!("{by}, restart: {restarted}");
+            // Nothing can start the machine there, and still the move may go on for all that the target knows.
+            for verb in ["service_remove", "tenant_remove"] {
+                let why = pair.removal(1, verb);
+                assert!(
+                    why.contains(&format!("vm1 is in move {id}")),
+                    "{case}: {why}"
+                );
+            }
+            // The machine leaves its old node for good. Nobody will ever plan its move to the target again.
+            lose_record(&pair, 0);
+            match restarted {
+                "source" => restart_source(&mut pair),
+                "target" => restart_target(&pair),
+                _ => {}
+            }
+            mend(&pair);
+            wait_for(|| pair.records(1).is_empty().then_some(()));
+            let there = pair.world.copy(1, &pair.ids[0]);
+            assert!(!there.staged && !there.admitted && !there.disk, "{case}");
+            // The tenant that the move made is gone too, so its ID and limits are free again.
+            wait_for(|| {
+                let kernel = pair.kernels[1].lock().unwrap();
+                kernel.entries().is_empty().then_some(())
+            });
+        }
+    }
+}
+
+#[test]
+fn a_new_plan_holds_although_the_guest_wrote_since() {
+    let (pair, first) = left_there("line");
+    mend(&pair);
+    let answer = wait_for(|| {
+        let answer = pair.plan_of(pair.refs());
+        (answer["go"] == true).then_some(answer)
+    });
+    let plan = &answer["plan"];
+    // With the same bytes in use this is the plan that ran, so it names that move.
+    assert_eq!(plan["after"], first.as_str());
+    pair.world
+        .change(0, &pair.ids[0], |copy| copy.used = Some(USED + 4096));
+    let args =
+        json!({"plan": plan["digest"], "target": NODES[1], "instances": Moves::refs_of(plan)});
+    let (_, args) = pair.card(ActionKind::InstanceMove, &args).unwrap();
+    let started = pair.call("instance_move", args).unwrap();
+    let id = started["move"].as_str().unwrap();
+    assert_eq!(pair.wait(id)["phase"], "moved");
+}
+
+/// The files of the target's batches.
+fn batch_files(pair: &Pair) -> Vec<PathBuf> {
+    std::fs::read_dir(pair.world.dirs[1].join("vm-moves"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect()
+}
+
+#[test]
+fn a_batch_that_this_release_cannot_read_still_holds_its_machines() {
+    let (pair, _) = left_there("line");
+    let path = batch_files(&pair).remove(0);
+    let whole = std::fs::read(&path).unwrap();
+    let mut later: Value = serde_json::from_slice(&whole).unwrap();
+    later["fieldOfALaterRelease"] = json!(1);
+    std::fs::write(&path, later.to_string()).unwrap();
+    for verb in ["service_remove", "tenant_remove"] {
+        let why = pair.removal(1, verb);
+        assert!(why.contains("does not read"), "{verb}: {why}");
+    }
+    assert_eq!(pair.records(1).len(), 1);
+    // A service that no move can bring is not held up by it.
+    let mut other = pair.records(1).remove(0);
+    other.backend = None;
+    assert!(refuse_moving(&config(&pair.world, 1).state_dir, &other).is_ok());
+    // Nor does it take the machine from anyone, or tell the source that nothing is left.
+    let source = pair.moves.link.get().unwrap();
+    let vms = pair.moves.journal().lines();
+    let vms = vms.iter().find(|line| line["event"] == "plan").unwrap()["plan"]["vms"].clone();
+    pair.line.down.store(false, Ordering::SeqCst);
+    let ask = |ask: Value| {
+        let peer = source.wire.peer(NODES[1]).unwrap();
+        format!("{:?}", source.wire.ask(&peer, &ask))
+    };
+    let fit = ask(json!({"op": "fit", "vms": vms, "lower": false, "passkeys": []}));
+    assert!(fit.contains("does not read"), "{fit}");
+    let digest = later["digest"].clone();
+    let dropped = ask(json!({"op": "drop", "digest": digest, "id": pair.ids[0]}));
+    assert!(dropped.contains("does not read"), "{dropped}");
+
+    // The release that wrote it is back.
+    std::fs::write(&path, whole).unwrap();
+    mend(&pair);
+    wait_for(|| pair.records(1).is_empty().then_some(()));
+}
+
+/// End a move on its target, as the owner does who takes the source for gone.
+fn end_there(there: &Pair, id: &str) -> Result<Value, String> {
+    let args = json!({"move": id, "keep": "source"});
+    let (_, args) = there.card(ActionKind::InstanceMoveFinish, &args)?;
+    there.call("instance_move_finish", args)
+}
+
+#[test]
+fn the_owner_ends_a_move_whose_source_is_gone_for_good() {
+    let (pair, id) = left_there("line");
+    let there = pair.there();
+    // The refusal says where the move is listed and what to do, and the target itself says so too.
+    let why = pair.removal(1, "service_remove");
+    assert!(
+        why.contains(NODES[0]) && why.contains("keep source"),
+        "{why}"
+    );
+    let why = there.call("instance_move_status", json!({"move": id}));
+    assert!(why.as_ref().unwrap_err().contains(NODES[0]), "{why:?}");
+    for args in [json!({"move": id}), json!({"move": id, "keep": "target"})] {
+        let why = there
+            .card(ActionKind::InstanceMoveFinish, &args)
+            .unwrap_err();
+        assert!(why.contains("keep source"), "{why}");
+    }
+    let other = json!([reference(2)]);
+    let args = json!({"move": id, "keep": "source", "instances": other});
+    assert!(there.card(ActionKind::InstanceMoveFinish, &args).is_err());
+
+    let args = json!({"move": id, "keep": "source", "instances": pair.refs()});
+    assert!(ActionKind::InstanceMoveFinish.needs_passkey(&args));
+    let (rows, args) = there.card(ActionKind::InstanceMoveFinish, &args).unwrap();
+    assert!(
+        text(&rows).contains("vm1") && text(&rows).contains(NODES[0]),
+        "{rows}"
+    );
+    let mut unsigned = args.clone();
+    unsigned["approval"] = json!("0".repeat(64));
+    assert!(there.call("instance_move_finish", unsigned).is_err());
+    assert_eq!(pair.records(1).len(), 1);
+    let done = there.call("instance_move_finish", args).unwrap();
+    assert_eq!(
+        (done["deleted"].as_array().unwrap().len(), &done["kept"]),
+        (1, &json!([])),
+        "{done}"
+    );
+    assert!(pair.kernels[1].lock().unwrap().entries().is_empty());
+    let left = pair.world.copy(1, &pair.ids[0]);
+    assert!(!left.staged && !left.admitted);
+    assert!(
+        end_there(&there, &id)
+            .unwrap_err()
+            .contains("no such machine")
+    );
+
+    // The source was not gone after all: it hears that nothing is left there, and the machine can move again.
+    assert!(pair.runs(0, 0));
+    mend(&pair);
+    wait_for(|| {
+        let lines = pair.moves.journal().lines();
+        lines
+            .iter()
+            .any(|line| line["event"] == "dropped")
+            .then_some(())
+    });
+    let again = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&again)["phase"], "moved");
+}
+
+#[test]
+fn a_machine_that_was_handed_over_is_not_forgotten_on_the_target() {
+    let (pair, id) = held_pair();
+    let there = pair.there();
+    for instances in [None, Some(pair.refs())] {
+        let mut args = json!({"move": id, "keep": "source"});
+        if let Some(named) = instances {
+            args["instances"] = named;
+        }
+        let why = there
+            .card(ActionKind::InstanceMoveFinish, &args)
+            .unwrap_err();
+        assert!(
+            why.contains("was handed over") && why.contains(NODES[0]),
+            "{why}"
+        );
+    }
+    let why = pair.removal(1, "service_remove");
+    assert!(
+        why.contains("which sent it") && !why.contains("keep source"),
+        "{why}"
+    );
+    assert!(pair.world.copy(1, &pair.ids[0]).disk);
+}
+
+#[test]
+fn a_move_that_the_target_ends_at_any_step_leaves_one_running_copy() {
+    let mut ends = BTreeMap::<bool, u32>::new();
+    for step in 1.. {
+        let pair = Pair::new(1);
+        pair.world.state().pause = Some(step);
+        let id = pair.begin(pair.refs());
+        let paused = wait_for(|| {
+            let waits = pair.world.state().waits;
+            (waits || !pair.status(&id)["endedAt"].is_null()).then_some(waits)
+        });
+        if !paused {
+            assert_eq!(pair.wait(&id)["phase"], "moved");
+            break;
+        }
+        // The source goes on, and the owner of the target takes it for gone.
+        let ended = end_there(&pair.there(), &id);
+        pair.world.state().pause = None;
+        let status = pair.wait(&id);
+        let forgotten = ended.is_ok_and(|done| done["kept"] == json!([]));
+        *ends.entry(forgotten).or_default() += 1;
+        let phase = if forgotten { "rolled_back" } else { "moved" };
+        assert_eq!(status["phase"], phase, "{step}: {status}");
+        let side = usize::from(!forgotten);
+        assert!(pair.runs(side, 0) && !pair.runs(1 - side, 0), "{step}");
+        if forgotten {
+            assert!(
+                pair.kernels[1].lock().unwrap().entries().is_empty(),
+                "{step}"
+            );
+            assert!(!pair.world.copy(1, &pair.ids[0]).staged, "{step}");
+        }
+    }
+    println!("ended there, or refused: {ends:?}");
+    assert!(ends[&true] >= 5 && ends[&false] >= 5, "{ends:?}");
 }

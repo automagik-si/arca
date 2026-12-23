@@ -50,6 +50,8 @@ pub(super) struct Copy {
     pub up_since: Option<u64>,
     pub boots: u32,
     pub guest: Option<Guest>,
+    /// How much of its disk is in use, if not [`USED`].
+    pub used: Option<u64>,
 }
 
 #[derive(Default)]
@@ -64,6 +66,8 @@ pub(super) struct State {
     /// Every call whose name starts so waits for the test, and the model's time with it.
     pub hold: Option<&'static str>,
     pub waits: bool,
+    /// After this many of its steps on the first host, the source's thread waits for the test in the same way.
+    pub pause: Option<u32>,
     /// After this many looks at the first host's records the next three looks fail.
     pub busy_after: Option<u32>,
     /// While a machine runs on the second host: after this many calls with this name the next one takes so many
@@ -81,6 +85,7 @@ pub(super) struct State {
 #[derive(Default)]
 struct Clock {
     time: AtomicU64,
+    still: std::sync::atomic::AtomicBool,
     sleeps: Mutex<Sleeps>,
     woken: Condvar,
 }
@@ -147,7 +152,8 @@ impl Clock {
             // otherwise wait for ever.
             let quiet = sleeps.awake == 0 && began.elapsed() >= Duration::from_micros(300);
             let stuck = began.elapsed() >= Duration::from_secs(1);
-            if (quiet || stuck) && sleeps.ends.iter().min() == Some(&end) {
+            let still = self.still.load(Ordering::SeqCst);
+            if (quiet || stuck) && !still && sleeps.ends.iter().min() == Some(&end) {
                 self.time.store(end, Ordering::SeqCst);
                 self.woken.notify_all();
                 break;
@@ -210,6 +216,11 @@ impl World {
         self.clock.now()
     }
 
+    /// Let no sleep end, so that the owner's cards do not expire while a node waits for the other one.
+    pub fn hold_time(&self, still: bool) {
+        self.clock.still.store(still, Ordering::SeqCst);
+    }
+
     pub fn calls(&self, side: usize, name: &str) -> usize {
         let start = format!("{side} {name}");
         let state = self.state();
@@ -228,14 +239,20 @@ impl World {
         id: &str,
         act: impl FnOnce(&mut State, u64) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.clock.counts();
-        let held = |state: &State| state.hold.is_some_and(|what| name.starts_with(what));
+        let daemon = self.clock.counts();
+        let held = |state: &State| {
+            state.hold.is_some_and(|what| name.starts_with(what))
+                || (daemon && side == 0 && state.pause == Some(0))
+        };
         let mut state = self.state();
         while held(&state) {
             state.waits = true;
             drop(state);
             thread::sleep(Duration::from_millis(1));
             state = self.state();
+        }
+        if daemon && side == 0 {
+            state.pause = state.pause.map(|left| left - 1);
         }
         let now = self.now();
         for copy in state.copies.values_mut() {
@@ -409,7 +426,7 @@ impl Host for Side {
                 arrival: one.arrival,
                 admitted: one.admitted,
                 bytes: one.disk.then_some(20 << 30),
-                used_bytes: one.disk.then_some(USED),
+                used_bytes: one.disk.then_some(one.used.unwrap_or(USED)),
                 staged_bytes: one.staged.then_some(USED),
                 free_bytes: 100 << 30,
             })
@@ -575,8 +592,8 @@ impl source::Wire for Line {
             compared: 10 << 30,
             sent: USED / 2,
         };
-        // A source that is fenced sends nothing.
-        if self.world.copy(self.from, id).mark.is_none() {
+        // A source that is fenced sends nothing, and a target that does not expect the disk takes nothing.
+        if self.world.copy(self.from, id).mark.is_none() && self.world.copy(self.to, id).admitted {
             self.world.clock.pass(10_000);
             watch(half);
         }

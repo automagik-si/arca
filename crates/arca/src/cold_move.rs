@@ -46,20 +46,39 @@ pub(crate) fn is_ours(plan: &Value) -> bool {
     plan["mode"] == MODE
 }
 
-/// The move that still needs what this node has of a machine: it comes, it goes, or it waits for the owner's choice.
-fn moving(state: &Path, id: &str) -> Option<String> {
+/// An open move that still needs what this node has of a machine: it comes, it goes, or it waits for the owner's choice.
+struct Open {
+    id: String,
+    /// How it ends.
+    way: String,
+}
+
+fn moving(state: &Path, id: &str) -> Result<Option<Open>, CallError> {
     let records = crate::instance_move::fold(&crate::instance_move::Journal::at(state).lines());
-    source::leaving(&records, id).or_else(|| target::arriving(&target::batches(state), id))
+    if let Some(id) = source::leaving(&records, id) {
+        let way = "see instance_move_status".into();
+        return Ok(Some(Open { id, way }));
+    }
+    let batches = target::batches(state)?;
+    Ok(target::arriving(&batches, id).map(|saved| Open {
+        id: saved.move_id(),
+        way: saved.way(id),
+    }))
 }
 
 /// Refuse to remove a machine that an open move uses. Without its record a machine can start on neither node.
 pub(crate) fn refuse_moving(state: &Path, record: &ServiceConfig) -> Result<(), CallError> {
-    match record.id.as_deref().and_then(|id| moving(state, id)) {
-        Some(id) => Err(crate::instance_move::refused(
+    let (Some(id), Some(crate::service::ServiceBackend::Imported { .. })) =
+        (&record.id, &record.backend)
+    else {
+        return Ok(());
+    };
+    match moving(state, id)? {
+        Some(open) => Err(crate::instance_move::refused(
             "InstanceMoving",
             format!(
-                "{} is in move {id}, which has not ended; see instance_move_status",
-                record.name
+                "{} is in move {}, which has not ended; {}",
+                record.name, open.id, open.way
             ),
         )),
         None => Ok(()),
@@ -106,13 +125,11 @@ pub(crate) fn serve(moves: &Arc<crate::instance_move::Moves>) -> io::Result<()> 
         cfg: cfg.clone(),
         kernel: kernel.clone(),
     });
-    let source = Arc::new(source::Source {
-        host: node.clone(),
-        wire: node.clone(),
-    });
+    let source = Arc::new(source::Source::new(node.clone(), node.clone()));
     let _ = moves.link.set(source.clone());
     let state = cfg.state_dir.clone();
     let target = target::Target::new(cfg, kernel, node);
+    let _ = moves.arrivals.set(target.clone());
     let answers = target.clone();
     link::serve(
         &state,

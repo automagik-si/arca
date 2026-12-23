@@ -4389,7 +4389,16 @@ other:
 4. The target boots it. It must stay up for a minute and answer on its address as it did on the source, on the network and on
    the SSH port, within 3 minutes. Arca does not look inside the guest.
 
-While a move uses a machine, both nodes refuse `service_remove` and `tenant_remove` for it (`InstanceMoving`, with the move's ID).
+While a move uses a machine, both nodes refuse `service_remove` and `tenant_remove` for it (`InstanceMoving`, with the move's ID
+and the node that has its status). When a move ends without the machine, the source tells the target to clear what it has of it:
+the record, the part of the disk that came, and the tenant if the move made it. If the two nodes cannot reach each other then,
+the source asks again until it is done, also after a restart. Until then the target goes on refusing, because it cannot know
+that the move is over.
+
+If the source is gone for good, or no longer paired, propose `instance_move_finish` with `{"move": "mv-...", "keep": "source"}`
+on the target, with the ID that the refusal names. It takes the owner's passkey and clears the same things there. This works
+only for a machine that was not handed over to the target yet. If the source is there after all, its move ends and the machine
+stays on it.
 
 A machine that was stopped is started on the target for the check and stopped again. The card names other services from the
 same image, because a twin that wakes up may do their work a second time.
@@ -4413,7 +4422,14 @@ another.
 **After a restart** of either node the move goes on where it was. A move whose target did not have the approval yet ends
 instead, with nothing stopped; plan it again. If the target is away after the handover, the machine waits stopped until the
 target is back, because only the target knows whether it ran. Arca has no command yet for a target that never comes back: the
-source's disk is whole, but it stays fenced. Do not delete it.
+source's disk is whole, but it stays fenced. Do not delete it. The same is true the other way round for a machine that is `held`
+when its source is lost for good: the choice is made on the source, and the target keeps its copy stopped.
+
+**Before you go back to a release without this move**, on either node, let every move end, and finish it or bring the machines home.
+An older release cannot go on with a move. On the source it keeps every machine stopped that was handed over, also if you start it
+by hand, and it does not remove its disk: it says `invalid workspace disk ownership marker`. So no machine runs twice, but one
+that waited for the target's answer stays stopped on the source until this release is back there. Install it again, and the move
+goes on.
 
 ## Snapshot storage and snapshots
 
@@ -10683,6 +10699,8 @@ what it says. At most one of them says that it may start the guest.
 
 The helper keeps its records in `arca-workspace-disks`, in the folder of the jails:
 `<id>.moved` on the source, and `moves/` and `<id>.arriving` on the target.
+While `<id>.moved` is there, the file `<id>` holds the word `moved`. Releases that do
+not know the other files read only this one, and then refuse to use the disk.
 `moves/key` signs this host's answers and `moves/peer-*` holds the keys of its
 peers. Never delete or copy these files: they are what stops a guest from running
 twice. The key of a peer is trusted at first use, and it travels through the

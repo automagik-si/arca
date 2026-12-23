@@ -66,6 +66,27 @@ pub(super) struct Saved {
 }
 
 impl Saved {
+    pub(super) fn move_id(&self) -> String {
+        crate::instance_move::Moves::move_id(&self.digest)
+    }
+
+    /// The node that sends the machines, by its own name.
+    fn source(&self) -> &str {
+        self.plan["source"]["node"].as_str().unwrap_or("its source")
+    }
+
+    /// How the move of this machine ends for this node.
+    pub(super) fn way(&self, id: &str) -> String {
+        let from = self.source();
+        if self.awaits(id) {
+            format!(
+                "it was to come from {from}, whose instance_move_status shows the move. When the move ends without the machine, {from} clears what is here as soon as the two nodes reach each other. If {from} is gone for good, end the move here: propose instance_move_finish with this move and keep source"
+            )
+        } else {
+            format!("see instance_move_status on {from}, which sent it")
+        }
+    }
+
     fn moved(&self) -> Result<Vec<Moved>, CallError> {
         parse(&self.plan["vms"], "the plan's machines do not read")
     }
@@ -100,26 +121,49 @@ fn path(state: &Path, digest: &str) -> PathBuf {
     state.join(BATCHES).join(format!("{digest}.json"))
 }
 
-pub(super) fn batches(state: &Path) -> Vec<Saved> {
+fn read(state: &Path) -> impl Iterator<Item = Result<Saved, CallError>> {
     std::fs::read_dir(state.join(BATCHES))
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|file| {
+        .filter_map(move |file| {
             let name = file.file_name().into_string().ok()?;
-            load(state, name.strip_suffix(".json")?).ok()
+            find(state, name.strip_suffix(".json")?).transpose()
         })
-        .collect()
+}
+
+/// Every batch that this node took. One that does not read, as after a step back from a later release, may hold any
+/// machine, so without it nothing is known of any.
+pub(super) fn batches(state: &Path) -> Result<Vec<Saved>, CallError> {
+    read(state).collect()
+}
+
+fn find(state: &Path, digest: &str) -> Result<Option<Saved>, CallError> {
+    if !crate::instance_move::digest_ok(digest) {
+        return Ok(None);
+    }
+    let path = path(state, digest);
+    let unread = |why: String| {
+        workspace::refused(format!(
+            "a move to this node does not read here, so what it still needs is not known ({}: {why}). If a later release of Arca wrote it, update this node again",
+            path.display()
+        ))
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            (serde_json::from_slice(&bytes).map(Some)).map_err(|why| unread(why.to_string()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unread(error.to_string())),
+    }
+}
+
+fn unknown() -> CallError {
+    workspace::refused("this node knows no such move")
 }
 
 fn load(state: &Path, digest: &str) -> Result<Saved, CallError> {
-    let unknown = || workspace::refused("this node knows no such move");
-    if !crate::instance_move::digest_ok(digest) {
-        return Err(unknown());
-    }
-    let bytes = std::fs::read(path(state, digest)).map_err(|_| unknown())?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| workspace::refused("this node's record of the move does not read"))
+    find(state, digest)?.ok_or_else(unknown)
 }
 
 pub(crate) struct Target {
@@ -219,7 +263,7 @@ impl Target {
 
     /// Go on with every trial that a restart cut. The source may ask about them too.
     pub(crate) fn resume(self: &Arc<Self>) {
-        for saved in batches(&self.cfg.state_dir) {
+        for saved in read(&self.cfg.state_dir).flatten() {
             for (id, machine) in &saved.machines {
                 if machine.end.is_none()
                     && !machine.dropped
@@ -281,7 +325,7 @@ impl Target {
         let (digest, id) = (word(request, "digest")?, word(request, "id")?);
         let saved = self.load(digest)?;
         if saved.peer != peer || !saved.machines.contains_key(id) {
-            return Err(workspace::refused("this node knows no such move"));
+            return Err(unknown());
         }
         Ok((digest.into(), id.into()))
     }
@@ -304,7 +348,7 @@ impl Target {
         if ids.is_empty() || ids.len() > MAX_MACHINES {
             return Err(workspace::refused("a move takes 1 to 50 machines"));
         }
-        let others: Vec<Saved> = batches(&self.cfg.state_dir)
+        let others: Vec<Saved> = batches(&self.cfg.state_dir)?
             .into_iter()
             .filter(|other| Some(&*other.digest) != own)
             .collect();
@@ -313,14 +357,21 @@ impl Target {
         for id in ids {
             let disk = self.host.disk(id).map_err(workspace::refused)?;
             free_disk = free_disk.min(disk.free_bytes);
-            let open = disk.arrival.is_some() || others.iter().any(|other| other.waits_for(id));
+            let open = arriving(&others, id)
+                .map(|other| format!(" ({}, from {})", other.move_id(), other.source()));
             match (disk.mark, disk.bytes) {
-                _ if open => busy.push((id, "an earlier move of it to the target is not over")),
+                _ if open.is_some() || disk.arrival.is_some() => busy.push((
+                    id,
+                    format!(
+                        "an earlier move of it to the target is not over{}",
+                        open.unwrap_or_default()
+                    ),
+                )),
                 // It moved away. Its old disk may be gone, when a finish or a way home ended early.
                 (Some(Mark::Retired), _) | (None, None) => {
                     gone.insert(id.to_string());
                 }
-                _ => busy.push((id, "the target already has a disk of this machine")),
+                _ => busy.push((id, "the target already has a disk of this machine".into())),
             }
         }
         // What other batches may still take.
@@ -346,7 +397,7 @@ impl Target {
         let mut fit = fit::fit(&host, batch);
         for (id, why) in busy {
             let whys = fit.refusals.entry(id.to_string()).or_default();
-            whys.push(why.into());
+            whys.push(why);
         }
         Ok(fit)
     }
@@ -369,10 +420,10 @@ impl Target {
         }
         let writes = lock(&self.kernel)?.write_gate();
         let _write = writes.lock().map_err(|_| internal())?;
-        let saved = match self.load(digest) {
-            Ok(saved) if saved.peer == peer => saved,
-            Ok(_) => return Err(changed()),
-            Err(_) => self.admit(peer, digest, request)?,
+        let saved = match find(&self.cfg.state_dir, digest)? {
+            Some(saved) if saved.peer == peer => saved,
+            Some(_) => return Err(changed()),
+            None => self.admit(peer, digest, request)?,
         };
         self.make(&saved)?;
         Ok(json!({}))
@@ -838,8 +889,8 @@ impl Target {
         };
         let digest = word(request, "digest")?;
         let mut saved = self.load(digest)?;
-        if saved.peer != peer || args["move"] != crate::instance_move::Moves::move_id(digest) {
-            return Err(workspace::refused("this node knows no such move"));
+        if saved.peer != peer || args["move"] != saved.move_id() {
+            return Err(unknown());
         }
         let mut chosen = Vec::new();
         for one in saved.moved()? {
@@ -896,43 +947,51 @@ impl Target {
         Ok(json!({}))
     }
 
-    /// Forget a machine that never came here, or that was given back.
     fn discard(&self, peer: &str, request: &Value) -> Result<Value, CallError> {
-        let (digest, id) = match self.load(word(request, "digest")?) {
-            // An `open` that never arrived left nothing.
-            Err(_) => return Ok(json!({})),
-            Ok(_) => self.named(peer, request)?,
-        };
+        // An `open` that never arrived left nothing.
+        if find(&self.cfg.state_dir, word(request, "digest")?)?.is_some() {
+            let (digest, id) = self.named(peer, request)?;
+            self.forget(&digest, &id)?;
+        }
+        Ok(json!({}))
+    }
+
+    /// Forget a machine that never came here, or that was given back.
+    fn forget(&self, digest: &str, id: &str) -> Result<(), CallError> {
         let writes = lock(&self.kernel)?.write_gate();
         let _write = writes.lock().map_err(|_| internal())?;
-        let saved = self.load(&digest)?;
-        let machine = saved.machines.get(&id).ok_or_else(internal)?;
+        let saved = self.load(digest)?;
+        let machine = saved.machines.get(id).ok_or_else(internal)?;
         if machine.dropped {
-            return Ok(json!({}));
+            return Ok(());
         }
         let moved = saved.moved()?;
-        let one = moved
-            .iter()
-            .find(|one| one.record.id.as_ref() == Some(&id))
+        let one = (moved.iter())
+            .find(|one| one.id() == id)
             .ok_or_else(internal)?;
-        let mut arrival = self.host.disk(&id).map_err(workspace::refused)?.arrival;
-        if arrival == Some(Arrival::Admitted) {
-            // A last round that was cut before the source gave the machine away. Preparing again clears it.
-            let _ = self.host.run(self.prepare(&saved, one)?);
-            arrival = self.host.disk(&id).map_err(workspace::refused)?.arrival;
+        // This may come late. Then what the helper has here is what a later move of the machine brought.
+        let later = batches(&self.cfg.state_dir)?.iter().any(|other| {
+            other.opened_at > saved.opened_at
+                && (other.machines.get(id)).is_some_and(|one| !one.dropped)
+        });
+        if !later {
+            let mut arrival = self.host.disk(id).map_err(workspace::refused)?.arrival;
+            if arrival == Some(Arrival::Admitted) {
+                // A last round that was cut before the source gave the machine away. Preparing again clears it.
+                let _ = self.host.run(self.prepare(&saved, one)?);
+                arrival = self.host.disk(id).map_err(workspace::refused)?.arrival;
+            }
+            let back = machine.end == Some(End::GivenBack);
+            let fenced = arrival.is_some();
+            if !back && (fenced || machine.tried || machine.end.is_some()) {
+                return Err(workspace::refused(HANDED));
+            }
+            if !fenced {
+                let command = WorkspaceCommand::ColdDiscard(id.into());
+                self.host.run(command).map_err(workspace::refused)?;
+            }
         }
-        let back = machine.end == Some(End::GivenBack);
-        let fenced = arrival.is_some();
-        if !back && (fenced || machine.tried || machine.end.is_some()) {
-            return Err(workspace::refused(
-                "the machine was already handed over to the target, so its copy there stays",
-            ));
-        }
-        if !fenced {
-            let command = WorkspaceCommand::ColdDiscard(id.clone());
-            self.host.run(command).map_err(workspace::refused)?;
-        }
-        let old_disk = self.host.disk(&id).map_err(workspace::refused)?.bytes;
+        let old_disk = self.host.disk(id).map_err(workspace::refused)?.bytes;
         let entries = lock(&self.kernel)?.entries().to_vec();
         let entry = crate::service::entry_id(Some(one.goal()), &one.record.name);
         let mut changes = Vec::new();
@@ -958,17 +1017,139 @@ impl Target {
         let made = (saved.fit()?.tenants.iter())
             .any(|step| step.id == one.goal() && step.step == Step::Create);
         let empty = !entries.iter().any(|held| {
-            held.id.0 != entry && held.id.0 != tenant && held.config["project"] == project
+            held.config["project"] == project && held.id.0 != tenant && !ours(held, &entry, &saved)
         });
         if made && empty && entries.iter().any(|held| held.id.0 == tenant) {
             changes.push(EntryChange::Remove(EntryId(tenant)));
         }
         self.propose(changes)?;
-        self.change(&digest, &id, |machine| machine.dropped = true)?;
-        Ok(json!({}))
+        self.change(digest, id, |machine| machine.dropped = true)
+    }
+
+    /// The owner ends a move whose source is gone for good, for machines that were not handed over. A source that is
+    /// there after all hears it before it stops a guest, or gets no last round through and starts its guest again.
+    pub(crate) fn end(&self, id: &str, args: Value, grant: &str) -> Result<Value, CallError> {
+        let saved = with_id(&self.cfg.state_dir, id)?;
+        let ending = ending(&saved, &args)?;
+        for one in &ending {
+            // While a round comes in this fails, so what still comes is not thrown away under it.
+            let disk = self.host.disk(one.id()).map_err(workspace::refused)?;
+            if disk.arrival.is_some_and(|word| word != Arrival::Admitted) {
+                return Err(handed(&saved, one));
+            }
+        }
+        let action = ActionKind::InstanceMoveFinish.as_str();
+        if !lock(&self.kernel)?.consume_action_grant(action, &args, grant) {
+            return Err(source::not_approved());
+        }
+        let (mut deleted, mut kept) = (Vec::new(), Vec::new());
+        for one in &ending {
+            let label = format!("{}/{}", one.record.project, one.record.name);
+            match self.forget(&saved.digest, one.id()) {
+                Ok(()) => deleted.push(label),
+                Err(why) => kept.push(format!("{label}: {}, so it was kept", said(why))),
+            }
+        }
+        Ok(json!({
+            "move": id, "deleted": deleted, "kept": kept, "snapshotsDeleted": [], "at": self.host.now(),
+            "phase": crate::instance_move::finish_phase(!kept.is_empty()),
+            "message": format!(
+                "move {id} from {}: this node forgot {} machine(s) that had not come, {} kept",
+                saved.source(), deleted.len(), kept.len()
+            ),
+        }))
     }
 }
 
+/// The batch of a move to this node.
+fn with_id(state: &Path, id: &str) -> Result<Saved, CallError> {
+    (batches(state)?.into_iter())
+        .find(|saved| saved.move_id() == id)
+        .ok_or_else(|| {
+            crate::instance_move::refused("NoSuchMove", format!("no move {id} on this node"))
+        })
+}
+
+/// Why this node has no status of a move: it has none, or the move is one that another node sends here.
+pub(crate) fn no_such_move(state: &Path, id: &str) -> CallError {
+    match with_id(state, id) {
+        Ok(saved) => crate::instance_move::refused(
+            "NoSuchMove",
+            format!(
+                "move {id} comes to this node from {}, which has its status; ask there",
+                saved.source()
+            ),
+        ),
+        Err(why) => why,
+    }
+}
+
+fn handed(saved: &Saved, one: &Moved) -> CallError {
+    workspace::refused(format!(
+        "{} was handed over to this node, so only {} can settle its move; finish the move there",
+        one.record.name,
+        saved.source()
+    ))
+}
+
+/// The machines whose move the owner may end on this node: all that were not handed over, or those that `args` names.
+fn ending(saved: &Saved, args: &Value) -> Result<Vec<Moved>, CallError> {
+    if args["keep"] != "source" {
+        return Err(workspace::refused(format!(
+            "move {} comes to this node from {}, so it is finished there. If that node is gone for good, end the move here with keep source",
+            saved.move_id(),
+            saved.source()
+        )));
+    }
+    let named = args["instances"].as_array();
+    let (mut ending, mut over) = (Vec::new(), None);
+    for one in saved.moved()? {
+        let chosen = named.is_none_or(|list| {
+            (list.iter()).any(|item| one.is_called(&item["project"], &item["name"]))
+        });
+        if chosen && saved.awaits(one.id()) {
+            ending.push(one);
+        } else if chosen && saved.waits_for(one.id()) {
+            over = Some(one);
+        }
+    }
+    if let Some(one) = over.filter(|_| named.is_some() || ending.is_empty()) {
+        return Err(handed(saved, &one));
+    }
+    if ending.is_empty() || named.is_some_and(|list| list.len() != ending.len()) {
+        return Err(workspace::refused(format!(
+            "move {} brings no such machine to this node any more",
+            saved.move_id()
+        )));
+    }
+    Ok(ending)
+}
+
+/// The rows of the card that ends a move on the node that the machines were to go to.
+pub(super) fn proposal(
+    state: &Path,
+    id: &str,
+    args: &Value,
+) -> Result<Vec<(String, String)>, CallError> {
+    let saved = with_id(state, id)?;
+    let from = saved.source();
+    let mut rows: Vec<_> = ending(&saved, args)?
+        .into_iter()
+        .map(|one| {
+            (
+                format!("Forget {}/{}", one.record.project, one.record.name),
+                "its record on this node and the part of its disk that came are removed, and its tenant if the move made it and nothing else is in it. It was not handed over, so it cannot start here anyway".to_string(),
+            )
+        })
+        .collect();
+    rows.push((
+        "Only if the source is gone".into(),
+        format!("{from} clears this by itself once the two nodes reach each other, so approve it only if {from} is gone for good or no longer paired. Nothing changes on {from}: if it is there after all, the move ends and the machine stays there"),
+    ));
+    Ok(rows)
+}
+
+const HANDED: &str = "the machine was already handed over to the target, so its copy there stays";
 const LOST: &str = "the target no longer has the record that it made for this machine, or no longer expects its disk, so the machine cannot start there";
 const HELD: &str = "the machine did not pass its check on the target, where it may already have done work. It is stopped on both nodes and both disks are kept until you choose one";
 
@@ -978,10 +1159,8 @@ fn old_entry(record: &Value) -> Result<String, CallError> {
 }
 
 /// The open move that brings a machine here, or whose copy here waits for the owner's choice.
-pub(super) fn arriving(batches: &[Saved], id: &str) -> Option<String> {
-    (batches.iter())
-        .find(|saved| saved.waits_for(id))
-        .map(|saved| crate::instance_move::Moves::move_id(&saved.digest))
+pub(super) fn arriving<'a>(batches: &'a [Saved], id: &str) -> Option<&'a Saved> {
+    batches.iter().find(|saved| saved.waits_for(id))
 }
 
 /// Whether a machine came to this node and stayed after `since`.
@@ -994,7 +1173,7 @@ pub(super) fn came(batches: &[Saved], id: &str, since: u64) -> bool {
 
 /// The tenant that a machine left on the node `peer` when it came here, if it is in another one here.
 pub(super) fn origin(state: &Path, id: &str, peer: &str) -> Option<String> {
-    batches(state)
+    (batches(state).ok()?)
         .into_iter()
         .filter(|saved| saved.peer == peer)
         .filter(|saved| (saved.machines.get(id)).is_some_and(|one| one.end == Some(End::Runs)))
