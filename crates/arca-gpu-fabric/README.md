@@ -306,7 +306,7 @@ The watchdog only touches a machine whose description is exactly `markerPrefix` 
 - `statePath` keeps the time of the last answer between runs, in a file with mode `0600`. Give each watchdog its own. Time in which the watchdog did not run counts as silence, so run it at least once a minute. If the gateway never answered, the silence starts at the first pass.
 - Every deletion is permanent and includes the OS volume of the machine, because a Verda slot never keeps a disk. `deletePermanently` accepts only `true`, the default.
 - It trusts only a complete instance list with status 200, as the gateway does. After any other answer, or if a machine in the list has two values for its ID, description or status, the pass deletes nothing and reports a problem.
-- If Verda gives no usable creation time for a machine, the pass reports a problem. `maxAgeS` then counts from the first pass that listed the machine, which `statePath` keeps too.
+- `maxAgeS` counts from the creation time of a machine or from the first pass that listed it, whichever is earlier. `statePath` keeps that time for every live machine with the marker, up to 64, so the count goes on if Verda stops giving a creation time. A pass without a usable creation time reports a problem.
 - `duplicate` keeps the newest machine, even if the gateway uses an older one.
 - It cannot tell that a [create got no usable answer](#when-a-create-gets-no-usable-answer). The machine of such a create goes at `maxAgeS`, or when the gateway falls silent. The slot still waits for an operator.
 - Set `maxAgeS` above the `leaseTtlS` of the slot. Otherwise the watchdog deletes machines that the gateway still uses.

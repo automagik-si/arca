@@ -667,21 +667,35 @@ async fn damaged_state_cannot_postpone_the_age_limit_without_end() {
 
 #[tokio::test]
 async fn the_state_remembers_a_bounded_number_of_machines() {
-    let b = Bench::new().await;
-    for i in 0..80 {
-        b.add(&format!("{}{i:02}", &OURS[..34]), marker(1), 0);
+    // The state file may already name more machines than the watchdog would write.
+    for padded in [false, true] {
+        let b = Bench::new().await;
+        let start = b.now.timestamp();
+        let mut text = format!("{start}\n");
+        for i in 0..80 {
+            let id = format!("{}{i:02}", &OURS[..34]);
+            b.add(&id, marker(1), 0);
+            text += &format!("{id} {start}\n");
+        }
+        if padded {
+            let path = b.dir.0.join("state");
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for m in &mut b.api.lock().unwrap().machines {
+            m["created_at"] = Value::Null;
+        }
+        // All but one go as duplicates, and that one still has a limit.
+        let first = b.once(0).await;
+        assert_eq!(first["deleted"].as_array().unwrap().len(), 79);
+        assert_eq!(first["problems"].as_array().unwrap().len(), 80);
+        assert_eq!(b.state().lines().count(), 1 + 64);
+        b.once(60).await;
+        assert_eq!(b.state().lines().count(), 2);
+        let last = b.once(60 + 14_400).await;
+        assert_eq!(last["deleted"].as_array().unwrap().len(), 1);
+        assert!(b.api.lock().unwrap().live_volumes().is_empty());
     }
-    for m in &mut b.api.lock().unwrap().machines {
-        m["created_at"] = Value::Null;
-    }
-    // All but one go as duplicates, and that one still has a limit.
-    assert_eq!(b.once(0).await["deleted"].as_array().unwrap().len(), 79);
-    assert_eq!(b.state().lines().count(), 1 + 64);
-    b.once(60).await;
-    assert_eq!(b.state().lines().count(), 2);
-    let last = b.once(60 + 14_400).await;
-    assert_eq!(last["deleted"].as_array().unwrap().len(), 1);
-    assert!(b.api.lock().unwrap().live_volumes().is_empty());
 }
 
 #[tokio::test]
@@ -823,10 +837,8 @@ async fn the_state_file_is_private_and_never_postpones_the_silence() {
         fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
         0o600
     );
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        format!("{}\n", b.now.timestamp())
-    );
+    let start = b.now.timestamp();
+    assert_eq!(b.state(), format!("{start}\n{OURS} {start}\n"));
     assert_eq!(fs::read_dir(&b.dir.0).unwrap().count(), 2); // It and the credential.
 
     // A damaged or future timestamp starts a new count instead of an endless one.
@@ -953,6 +965,39 @@ async fn an_unanswered_create_without_a_date_goes_at_the_age_limit_too() {
     assert_eq!(summary["deleted"], json!([deleted(CREATED, "max_age")]));
     let api = b.api.lock().unwrap();
     assert_eq!((api.posts.len(), api.puts.len()), (1, 1));
+    assert!(api.machines.is_empty() && api.live_volumes().is_empty());
+}
+
+#[tokio::test]
+async fn age_when_a_known_date_disappears() {
+    let mut b = Bench::new().await;
+    b.api.lock().unwrap().create = Create::Lose { hidden: 0 };
+    let f = gateway(&mut b, json!({"dailyBudgetUsd":5})).await;
+    drop(f.route(Some(LARGE), false));
+    step(&f, true).await;
+    b.set("created_at", json!(b.now.to_rfc3339()));
+    let mut first = None;
+    for at in (0..=15_000).step_by(60) {
+        if at == 10_800 {
+            let mut api = b.api.lock().unwrap();
+            let machine = api.machines[0].as_object_mut().unwrap();
+            assert!(machine.remove("created_at").is_some());
+        }
+        let summary = b.once(at).await;
+        assert_eq!(summary["fabric_healthy"], true, "{at}");
+        assert_eq!(summary["checked"], usize::from(first.is_none()), "{at}");
+        if summary["deleted"] != json!([]) {
+            assert_eq!(summary["deleted"], json!([deleted(CREATED, "max_age")]));
+            assert_eq!(first.replace(at), None);
+        }
+    }
+    assert_eq!(first, Some(14_400));
+    let api = b.api.lock().unwrap();
+    assert_eq!(api.posts.len(), 1);
+    assert_eq!(
+        api.puts,
+        [json!({"action":"delete","id":CREATED,"delete_permanently":true})]
+    );
     assert!(api.machines.is_empty() && api.live_volumes().is_empty());
 }
 

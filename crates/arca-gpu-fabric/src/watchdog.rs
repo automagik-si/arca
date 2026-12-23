@@ -58,8 +58,8 @@ fn default_poll() -> u64 {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WatchdogConfig {
     fabric_status_url: String,
-    // When the fabric last answered and since when an undated machine is listed, so that
-    // separate runs share one silence and one age.
+    // When the fabric last answered and since when each machine is known, so that separate
+    // runs share one silence and one age.
     state_path: PathBuf,
     api_base: Option<String>,
     token_file: Option<PathBuf>,
@@ -299,8 +299,7 @@ impl Watchdog {
         if let Some((seen, first_seen)) = recorded {
             self.seen = self.seen.max(Some(seen));
             for (id, at) in first_seen {
-                let known = self.first_seen.entry(id).or_insert(at);
-                *known = at.min(*known);
+                self.remember(&id, at);
             }
         }
         // A time in the future would postpone a deletion without end.
@@ -327,15 +326,23 @@ impl Watchdog {
         u64::try_from(now - seen).unwrap_or(0)
     }
 
-    /// Remember when a machine without a readable age was first listed, until it is gone.
+    /// Keep the earliest time at which this machine is known to have existed.
+    fn remember(&mut self, id: &str, at: i64) {
+        if let Some(known) = self.first_seen.get_mut(id) {
+            *known = at.min(*known);
+        } else if self.first_seen.len() < MAX_SEEN {
+            self.first_seen.insert(id.to_owned(), at);
+        }
+    }
+
+    /// Remember since when each listed machine is known, until it is gone. Verda may
+    /// stop reporting a creation time that it reported before.
     fn observe(&mut self, machines: &[Marked], now: i64, problems: &mut Vec<String>) {
         let before = self.first_seen.clone();
         self.first_seen
             .retain(|id, _| machines.iter().any(|m| m.id == *id));
-        for m in machines.iter().filter(|m| m.created.is_none()) {
-            if self.first_seen.len() < MAX_SEEN {
-                self.first_seen.entry(m.id.clone()).or_insert(now);
-            }
+        for m in machines {
+            self.remember(&m.id, m.created.map_or(now, |at| at.min(now)));
         }
         if self.first_seen != before {
             self.record(self.seen.unwrap_or(now), problems);
@@ -439,7 +446,7 @@ impl Watchdog {
     }
 }
 
-/// When each machine without a readable age was first listed, in Unix seconds.
+/// When each machine was created or first listed, whichever is earlier, in Unix seconds.
 type FirstSeen = BTreeMap<String, i64>;
 
 // Reading and writing the state file can fail for the same reason.
@@ -450,7 +457,7 @@ fn note(problems: &mut Vec<String>, msg: &str) {
 }
 
 /// The first line holds when the fabric last answered. Each other line holds a machine ID
-/// and when it was first listed.
+/// and since when it is known. An older version wrote no line for a dated machine.
 fn read_state(path: &Path) -> Result<Option<(i64, FirstSeen)>> {
     let Some(file) = private_file(path, FileUse::JournalCheck)? else {
         return Ok(None);
