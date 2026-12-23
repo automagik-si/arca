@@ -254,7 +254,11 @@ pub(crate) fn set_intended_running(
     save().map_err(refused)
 }
 
-/// Take this workspace's lock without waiting under the node's write gate.
+/// How long a lock that was let go can still look taken: a helper that is just being started has a copy of every open file
+/// until it runs.
+const COPIED_LOCK: Duration = Duration::from_millis(200);
+
+/// Take this workspace's lock without waiting for a start under the node's write gate.
 pub(crate) fn start_lock(node: &NodeConfig, config: &ServiceConfig) -> Result<File, CallError> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -267,13 +271,21 @@ pub(crate) fn start_lock(node: &NodeConfig, config: &ServiceConfig) -> Result<Fi
         .mode(0o600)
         .open(dir.join("start.lock"))
         .map_err(refused)?;
-    file.try_lock().map_err(|error| match error {
-        TryLockError::WouldBlock => {
-            refused("the workspace is still starting; retry after it finishes")
+    let until = Instant::now() + COPIED_LOCK;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(refused(
+                    "the workspace is still starting; retry after it finishes",
+                ));
+            }
+            Err(TryLockError::Error(error)) => return Err(refused(error)),
         }
-        TryLockError::Error(error) => refused(error),
-    })?;
-    Ok(file)
+    }
 }
 
 /// The workspace's lock, waited for until `until`.

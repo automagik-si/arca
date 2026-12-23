@@ -2247,6 +2247,27 @@ mod tests {
         }
     }
 
+    /// Another guest's helper, just being started, has a copy of the lock until it runs.
+    #[test]
+    fn a_lock_that_was_let_go_is_free_while_a_new_helper_still_has_a_copy() {
+        let dir = std::env::temp_dir().join(format!("arca-ws-lock-{}", std::process::id()));
+        let (incus, node, _, record) = workspace_fixture(&dir, "exit 1");
+        let lock = crate::workspace::start_lock(&node, &record).unwrap();
+        let copy = lock.try_clone().unwrap();
+        drop(lock);
+        let helper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(copy);
+        });
+        let next = crate::workspace::start_lock(&node, &record);
+        helper.join().unwrap();
+        // One that an action really holds is refused.
+        let held = crate::workspace::start_lock(&node, &record).is_err();
+        drop(incus);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(next.is_ok() && held);
+    }
+
     /// Checking the images can take a while, and the host may stop meanwhile.
     #[test]
     fn no_workspace_boots_once_the_host_stops() {
