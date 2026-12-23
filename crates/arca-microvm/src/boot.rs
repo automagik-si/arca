@@ -13,8 +13,8 @@ use crate::snapshot::{FirecrackerApi, UnixFirecracker, boot_vm};
 /// The shared Firecracker kernel enables `CONFIG_BLK_DEV_WRITE_MOUNTED=y` for disposable CI runners,
 /// so persistent workspaces explicitly pass `bdev_allow_write_mounted=0` to preserve strict write
 /// protection on mounted block devices such as the durable `/dev/vdb` data volume.
-const BOOT_ARGS: &str = "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule root=/dev/vda ro quiet \
-    bdev_allow_write_mounted=0 arca.role=workspace";
+const BOOT_ARGS: &str = "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule i8042.noaux i8042.nomux \
+    i8042.dumbkbd root=/dev/vda ro quiet bdev_allow_write_mounted=0 arca.role=workspace";
 const VCPU: u32 = 2;
 const MEM_MIB: u64 = 4096;
 

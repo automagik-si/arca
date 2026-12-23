@@ -4,6 +4,14 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **An imported Linux VM is now shut down properly.** Stop and Restart asked the guest to shut down, but its kernel had no keyboard
+  driver to hear it, so after 35 seconds Arca killed it, which is a power cut for the guest. The guest kernel now has the driver,
+  the guest has 70 seconds, and the answer says whether it was a clean shutdown or a forced one.
+- **When the host stops or restarts, also into a new Arca OS version, Arca first shuts down all workspaces and imported VMs,** all at
+  once and within about 85 seconds. They start again with Arca, as before. An update or a restart of Arca alone leaves them running.
+- A VM keeps the kernel it started with. After this update, put the new `vmlinux` in place and start each imported VM once more. That
+  one stop is still forced, unless you shut the VM down from inside.
+
 ## 0.162.0 (2026-12-23)
 
 - feat(gpu-fabric): add a watchdog, model lists and a floor fallback (#638)

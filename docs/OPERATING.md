@@ -3566,8 +3566,9 @@ Arca OS 2 has no incus-osd. `serve` there builds the same document from the imag
   only the slot that is not running. It refuses a release that the TPM of this machine would not open the data volumes
   for. Data partitions are not touched. Nothing restarts, and the staged version does not start before the restart is
   approved, not even after a power cut.
-- **Approving `reboot`** starts the staged version. **Every microVM, VM and container stops at each restart**, and a
-  version that fails means up to four restarts, which can take an hour. The version has three tries. It is confirmed only
+- **Approving `reboot`** starts the staged version. **Every microVM, VM and container stops at each restart** (see
+  "When the host stops or restarts"), and a version that fails means up to four restarts, which can take an hour. The
+  version has three tries. It is confirmed only
   when Arca answers and the machine is as reachable as it was right before the restart: the gateway answers, the default
   route is there, the ports that were open in the perimeter are open, and one of the paired machines has connected over
   Arca Link. What did not work before is not asked for, except that Arca has to answer in any case. The check waits three
@@ -4660,7 +4661,7 @@ A call sends `initialize` and then `tools/call`, each on its own connection. Its
 | `desired.lock` | the lock held while `serve` runs. A second process over the same directory is refused |
 | `journal.jsonl` | the journal of every effect the reconciler sent, as intents and outcomes |
 | `action-proposals.jsonl` | the action proposals and their `proposed`, `approved`, `declined` and `result` events. Opening re-checks every proposed record against its action's validation and `kernel.postgresImage`, then compacts it to the waiting, unexpired proposals; an unreadable, invalid or oversized file is renamed `*.bad-<ts>` and the kernel starts empty. An append that takes it past about 1 MiB compacts it too, and a stale compaction temporary file is removed at open |
-| `instance-actions.jsonl` | every `instance_start`, `instance_stop` and `instance_restart` that passed its gate: a `begin` line before anything is sent to Incus and an `end` line with what happened. Mode 0600, created on the first action |
+| `instance-actions.jsonl` | every `instance_start`, `instance_stop` and `instance_restart` that passed its gate: a `begin` line before anything is sent to Incus and an `end` line with what happened. Also a `host_stop` line for each Firecracker workspace and imported VM that the host's own stop ended. Mode 0600, created on the first action |
 | `approval-nonces.jsonl` | the approval nonces that were spent |
 | `passkey-counts.jsonl` | the last sign count kept for each passkey. Mode 0600 |
 | `secrets/` | the secret files the writer reads, if any |
@@ -7728,6 +7729,38 @@ to the verified Firecracker process for that workspace. A helper failure while w
 ends Stop with an error, with no SIGKILL. The response identifies the fallback and says when SIGKILL was used.
 Stop succeeds after the VM has exited, the jail is removed and the data disk is unmapped. Restart uses the
 same shutdown before starting the workspace again.
+
+An imported VM has no agent of Arca's. Arca presses Ctrl+Alt+Del on the keyboard that Firecracker emulates, which systemd in
+the guest takes as a restart, and Firecracker ends when the guest restarts. The guest has 70 seconds. After that Arca sends
+SIGKILL, which is a power cut for the guest. The answer says which of the two it was: `after a clean shutdown` or
+`after a forced shutdown (Firecracker received SIGKILL)`. A guest whose init program does not handle Ctrl+Alt+Del restarts at
+once, without stopping its services.
+
+The guest sees the keys only if its kernel has the keyboard drivers. The changelog says which release added them to the
+kernel that Arca builds ("An imported Linux VM is now shut down properly"). A VM keeps the kernel it started with. So one
+that still runs on an older kernel gets a forced shutdown one last time, at its next stop or restart, unless you shut it
+down from inside. From its next start with the new `vmlinux` in the image folder on, it shuts down cleanly. A workspace is
+stopped by its agent, with any kernel.
+
+### When the host stops or restarts
+
+Workspaces and imported VMs run outside Arca's service, so an update or a restart of Arca leaves them running. When systemd stops
+the whole host (a power off, a restart, or the restart into a staged Arca OS version), Arca first shuts all of them down, the same
+way as Stop and all at once. What still runs after 75 seconds is killed. Arca is then done within about 85 seconds, which fits
+the 90 seconds that systemd gives a service by default. Do not set a shorter `TimeoutStopSec` for the unit that runs Arca.
+
+This is not a Stop by the owner: the guests start again when Arca starts. Arca's log and `instance-actions.jsonl` say for each
+guest how it ended, in a line without an `id`:
+
+```
+{"kind":"host_stop","at_ms":<ms>,"project":"<project>","instance":"<instance>","workspace_id":"<id>","outcome":"clean"}
+```
+
+`outcome` is `clean`, `forced` (killed) or `failed`. Arca asks `systemctl is-system-running` whether the host stops. Without an
+answer it stops no guest. That question goes over D-Bus, so a system unit that runs Arca needs `After=dbus.service`: without it
+some systems, such as Debian 13, end D-Bus at the same moment as Arca. Arca cannot help when it does not run itself while
+the host stops, or when the host stops without systemd's shutdown (a power cut, `reboot -f`). Machines of runner pools are
+not shut down: each is made for one job.
 
 `arca-fc-helper` is installed separately from Arca: root replaces it with the release's own, as
 [RUNNERS.md](RUNNERS.md#install-or-update-the-root-helper) says. The Arca self-updater leaves the helper in place, and the

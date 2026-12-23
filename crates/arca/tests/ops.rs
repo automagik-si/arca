@@ -23,6 +23,8 @@ mod console_token;
 mod e2e_mcp;
 #[path = "ops/group_status.rs"]
 mod group_status;
+#[path = "ops/host_stop.rs"]
+mod host_stop;
 #[path = "ops/init.rs"]
 mod init;
 #[path = "ops/link.rs"]

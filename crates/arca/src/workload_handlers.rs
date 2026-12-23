@@ -9023,7 +9023,7 @@ mod tests {
         assert_eq!(
             request("/boot-source")["boot_args"],
             format!(
-                "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={address}:::255.255.255.255::eth0:off"
+                "console=ttyS0 reboot=k panic=1 pci=off nomodule i8042.noaux i8042.nomux i8042.dumbkbd root=/dev/vda rw bdev_allow_write_mounted=0 ip={address}:::255.255.255.255::eth0:off"
             )
         );
         let entry = service::entry_id(Some(TENANT_A), "linux");
@@ -9040,10 +9040,10 @@ mod tests {
             rig.result("instance_restart", power.clone(), &who)["status"],
             "Running"
         );
-        assert_eq!(
-            rig.result("instance_stop", power, &who)["status"],
-            "Stopped"
-        );
+        let stopped = rig.result("instance_stop", power, &who);
+        assert_eq!(stopped["status"], "Stopped");
+        let how = stopped["message"].as_str().unwrap();
+        assert!(how.ends_with(" after a clean shutdown"), "{how}");
         assert_eq!(fs::read(&disk).unwrap(), bytes);
         assert!(rig.helper.workspace_starts().is_empty());
         assert!(rig.helper.identities().is_empty());

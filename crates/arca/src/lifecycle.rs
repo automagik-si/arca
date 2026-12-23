@@ -47,6 +47,8 @@ use crate::gpu::RetainedEntries;
 use crate::handlers::Clock;
 use crate::kernel::Kernel;
 
+mod host_stop;
+
 /// The instance action journal's file name in the state directory.
 pub const INSTANCE_ACTIONS_FILE: &str = "instance-actions.jsonl";
 /// The code of a restart whose end Arca does not know: Incus may still be running it, so nothing more was sent.
@@ -575,14 +577,25 @@ impl InstanceLifecycle {
             record.name,
             state.status.to_ascii_lowercase()
         );
+        // An imported VM has no agent of Arca's, so the request through Firecracker is the way it is asked.
+        let imported = crate::workspace::imported(record);
         match shutdown {
-            Some(StopOutcome::Firecracker) => {
+            Some(StopOutcome::Firecracker) if !imported => {
                 message.push_str(" after using the Firecracker shutdown fallback");
+            }
+            Some(StopOutcome::Guest | StopOutcome::Firecracker) => {
+                message.push_str(" after a clean shutdown");
             }
             Some(StopOutcome::Killed) => {
                 message.push_str(" after a forced shutdown (Firecracker received SIGKILL)");
+                if imported {
+                    message.push_str(&format!(
+                        ": the guest did not shut down within {} seconds. A guest kernel without a keyboard driver never sees the request; the next start uses the node's current kernel",
+                        arca_microvm::stop::IMPORTED_STOP_SECONDS
+                    ));
+                }
             }
-            _ => {}
+            Some(StopOutcome::AlreadyStopped) | None => {}
         }
         if let Some(note) = note {
             message.push_str("; ");
@@ -1583,7 +1596,7 @@ mod tests {
     use std::io::Read as _;
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    fn workspace_fixture(
+    pub(super) fn workspace_fixture(
         dir: &Path,
         helper: &str,
     ) -> (FakeIncus, NodeConfig, Kernel, ServiceConfig) {
@@ -2806,7 +2819,7 @@ mod tests {
         }
     }
 
-    fn answer_firecracker(request: &str, mut stream: BufReader<UnixStream>) {
+    pub(super) fn answer_firecracker(request: &str, mut stream: BufReader<UnixStream>) {
         assert!(request.starts_with("PUT "));
         let mut length = 0;
         loop {
