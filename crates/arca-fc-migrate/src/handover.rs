@@ -13,7 +13,7 @@ use std::time::Duration;
 /// Long enough to start the target's process and load the snapshot, and
 /// shorter than what the core accepts, so a small clock difference fits.
 const WINDOW_S: u64 = MAX_ACTIVATE_WINDOW_S - 2 * crate::host::MAX_CLOCK_SKEW_S;
-const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A guest whose process this host controls.
@@ -264,15 +264,14 @@ fn withdraw(
     }
 }
 
-/// The target's half, once it holds a verified copy. `expected` is what this
-/// host checked itself. Only the deadline is the source's to choose.
-pub(crate) async fn take<A: ProofAuthority, C: Clock>(
+/// Admit the attempt that the source names. `expected` is what this host
+/// checked itself. Only the deadline is the source's to choose.
+async fn admit_attempt<A: ProofAuthority, C: Clock>(
     stream: &mut impl MigrationStream,
-    arrival: &mut impl Arrival,
     ledger: &mut impl TargetLedger,
     signer: &Signer<'_, A, C>,
     expected: AttemptTuple,
-) -> Result<(), String> {
+) -> Result<Certificate, String> {
     let admitted = async {
         let MigrateFrame::Attempt { tuple } = next(stream, REPLY_TIMEOUT).await? else {
             return Err("missing the attempt to admit".into());
@@ -289,31 +288,84 @@ pub(crate) async fn take<A: ProofAuthority, C: Clock>(
             .map_err(|error| format!("the target cannot admit the guest: {error}"))
     }
     .await;
-    let ready = match admitted {
-        Ok(ready) => ready,
-        Err(message) => {
-            refuse(stream, &message).await;
-            return Err(message);
-        }
-    };
-    let tuple = ready.tuple;
-    let accepted = async {
-        arrival.prepare()?;
-        send(
-            stream,
-            REPLY_TIMEOUT,
-            MigrateFrame::Proof {
-                cert: ready,
-                note: None,
-            },
-        )
-        .await?;
-        let left = tuple
-            .not_after_unix_s
-            .saturating_sub(signer.clock.now_unix_s());
-        proof(stream, Duration::from_secs(left.max(1)), CertKind::Activate).await
+    if let Err(message) = &admitted {
+        refuse(stream, message).await;
     }
-    .await;
+    admitted
+}
+
+/// Offer the admission and wait, inside its window, for the source to use it.
+async fn await_activate(
+    stream: &mut impl MigrationStream,
+    ready: Certificate,
+    clock: &impl Clock,
+) -> Result<Certificate, String> {
+    let offer = MigrateFrame::Proof {
+        cert: ready,
+        note: None,
+    };
+    send(stream, REPLY_TIMEOUT, offer).await?;
+    let left = ready
+        .tuple
+        .not_after_unix_s
+        .saturating_sub(clock.now_unix_s());
+    proof(stream, Duration::from_secs(left.max(1)), CertKind::Activate).await
+}
+
+/// The target's half of a cold move. After `Ok` the source is fenced and the
+/// guest may boot here on trial.
+pub(crate) async fn take_trial<A: ProofAuthority, C: Clock>(
+    stream: &mut impl MigrationStream,
+    guest: &mut impl VmControl,
+    ledger: &mut impl TargetLedger,
+    signer: &Signer<'_, A, C>,
+    expected: AttemptTuple,
+) -> Result<(), String> {
+    let ready = admit_attempt(stream, ledger, signer, expected).await?;
+    let id = ready.tuple.migration_id;
+    let begun = await_activate(stream, ready, signer.clock)
+        .await
+        .and_then(|cert| {
+            begin_trial(ledger, signer.auth, signer.clock, &cert).map_err(|e| e.to_string())
+        });
+    let Err(cause) = begun else {
+        // A lost answer changes nothing: the source asks again.
+        let reason = NoProof::Trying;
+        let _ = send(stream, ACK_TIMEOUT, MigrateFrame::NoProof { reason }).await;
+        return Ok(());
+    };
+    let (cert, cause) = withdraw(ledger, guest, signer.auth, &id, cause);
+    let frame = match cert {
+        Some(cert) => MigrateFrame::Proof {
+            cert,
+            note: Some(short(&cause)),
+        },
+        None => MigrateFrame::NoProof {
+            reason: NoProof::Busy,
+        },
+    };
+    if send(stream, REPLY_TIMEOUT, frame).await.is_ok()
+        && let Ok(MigrateFrame::Proof { cert, .. }) = next(stream, ACK_TIMEOUT).await
+    {
+        let _ = acknowledged(ledger, signer.auth, &cert);
+    }
+    Err(cause)
+}
+
+/// The target's half, once it holds a verified copy.
+pub(crate) async fn take<A: ProofAuthority, C: Clock>(
+    stream: &mut impl MigrationStream,
+    arrival: &mut impl Arrival,
+    ledger: &mut impl TargetLedger,
+    signer: &Signer<'_, A, C>,
+    expected: AttemptTuple,
+) -> Result<(), String> {
+    let ready = admit_attempt(stream, ledger, signer, expected).await?;
+    let tuple = ready.tuple;
+    let accepted = match arrival.prepare() {
+        Ok(()) => await_activate(stream, ready, signer.clock).await,
+        Err(cause) => Err(cause),
+    };
     let id = tuple.migration_id;
     let (cert, note) = match accepted {
         Err(cause) => withdraw(ledger, arrival, signer.auth, &id, cause),
@@ -402,6 +454,12 @@ pub async fn answer(
         },
         QueryReply::Unknown => MigrateFrame::NoProof {
             reason: NoProof::Unknown,
+        },
+        QueryReply::Trying => MigrateFrame::NoProof {
+            reason: NoProof::Trying,
+        },
+        QueryReply::Held => MigrateFrame::NoProof {
+            reason: NoProof::Held,
         },
     };
     let decided = matches!(frame, MigrateFrame::Proof { .. });

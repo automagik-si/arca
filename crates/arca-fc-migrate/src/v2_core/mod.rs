@@ -9,10 +9,12 @@
 pub mod cert;
 pub mod source;
 pub mod target;
+pub mod trial;
 
 pub use cert::*;
 pub use source::*;
 pub use target::*;
+pub use trial::*;
 
 /// Maximum lifetime of an activation issued by either peer, in seconds.
 pub const MAX_ACTIVATE_WINDOW_S: u64 = 300;

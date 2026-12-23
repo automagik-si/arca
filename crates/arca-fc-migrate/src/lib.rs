@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cluster_move;
+pub mod cold;
 pub mod delta;
 pub mod handover;
 pub mod host;

@@ -16,6 +16,10 @@ pub enum LedgerEntry {
     Aborted(AttemptTuple),
     RollbackAcknowledged(AttemptTuple),
     Uncertain(AttemptTuple),
+    /// A cold move: the source is fenced and the guest may boot here on trial.
+    Trying(AttemptTuple),
+    /// The guest may have done work here and is stopped. Only the owner decides.
+    Held(AttemptTuple),
 }
 
 impl LedgerEntry {
@@ -26,7 +30,9 @@ impl LedgerEntry {
             | Self::Resumed(tuple)
             | Self::Aborted(tuple)
             | Self::RollbackAcknowledged(tuple)
-            | Self::Uncertain(tuple) => tuple,
+            | Self::Uncertain(tuple)
+            | Self::Trying(tuple)
+            | Self::Held(tuple) => tuple,
         }
     }
 }
@@ -80,6 +86,8 @@ pub enum QueryReply {
     Uncertain,
     Busy,
     Unknown,
+    Trying,
+    Held,
 }
 
 struct WorkspaceLock<'a, L: TargetLedger> {
@@ -93,7 +101,7 @@ impl<L: TargetLedger> Drop for WorkspaceLock<'_, L> {
     }
 }
 
-fn locked<L: TargetLedger, T>(
+pub(super) fn locked<L: TargetLedger, T>(
     ledger: &mut L,
     ws: WorkspaceId,
     work: impl FnOnce(&mut L) -> Result<T, CoreError>,
@@ -105,7 +113,7 @@ fn locked<L: TargetLedger, T>(
     work(guard.ledger)
 }
 
-fn check_window(
+pub(super) fn check_window(
     ledger: &impl TargetLedger,
     now: u64,
     tuple: &AttemptTuple,
@@ -116,7 +124,7 @@ fn check_window(
     Ok(())
 }
 
-fn matching(
+pub(super) fn matching(
     ledger: &impl TargetLedger,
     tuple: &AttemptTuple,
 ) -> Result<Option<LedgerEntry>, CoreError> {
@@ -127,7 +135,10 @@ fn matching(
     Ok(entry)
 }
 
-fn require_fence(ledger: &impl TargetLedger, tuple: &AttemptTuple) -> Result<(), CoreError> {
+pub(super) fn require_fence(
+    ledger: &impl TargetLedger,
+    tuple: &AttemptTuple,
+) -> Result<(), CoreError> {
     if ledger.dest_fence(&tuple.workspace_id)? != Some(DestFence::from(tuple)) {
         return Err(CoreError::Fenced);
     }
@@ -230,7 +241,7 @@ pub fn admit(
     })
 }
 
-fn finish_aborted(
+pub(super) fn finish_aborted(
     ledger: &mut impl TargetLedger,
     vm: &mut impl VmControl,
     auth: &impl ProofAuthority,
@@ -306,7 +317,7 @@ pub fn release_orphan_fence(
     })
 }
 
-fn finish_resumed(
+pub(super) fn finish_resumed(
     ledger: &mut impl TargetLedger,
     auth: &impl ProofAuthority,
     tuple: AttemptTuple,
@@ -418,6 +429,8 @@ pub fn handle_query_outcome(
                 QueryReply::Aborted(abort_admitted(ledger, vm, auth, tuple)?)
             }
             Some(LedgerEntry::Committed(_) | LedgerEntry::Uncertain(_)) => QueryReply::Uncertain,
+            Some(LedgerEntry::Trying(_)) => QueryReply::Trying,
+            Some(LedgerEntry::Held(_)) => QueryReply::Held,
             None => QueryReply::Unknown,
         })
     });

@@ -3,6 +3,7 @@ use fakes::*;
 
 mod fakes;
 mod outcomes;
+mod trial;
 
 /// The start of the tests' clock: the first second a fresh ledger accepts.
 const T0: u64 = EARLIEST_UNIX_S;
@@ -262,7 +263,9 @@ impl Scenario {
                 LedgerEntry::Uncertain(_) => assert!(committed),
                 LedgerEntry::RollbackAcknowledged(_)
                 | LedgerEntry::Aborted(_)
-                | LedgerEntry::Admitted(_) => assert!(!committed),
+                | LedgerEntry::Admitted(_)
+                | LedgerEntry::Trying(_)
+                | LedgerEntry::Held(_) => assert!(!committed),
             }
         }
         let source_eligible = self.origin.state == VmState::Running

@@ -89,6 +89,10 @@ pub enum NoProof {
     Uncertain,
     Busy,
     Unknown,
+    /// A cold move: the guest boots there on trial.
+    Trying,
+    /// A cold move: the guest may have done work there. The owner decides.
+    Held,
 }
 
 impl fmt::Display for NoProof {
@@ -99,6 +103,10 @@ impl fmt::Display for NoProof {
             }
             Self::Busy => "the target is still working on this move; settle it again in a moment",
             Self::Unknown => "the target has no record of this move",
+            Self::Trying => "the target is still checking the guest; settle it again in a moment",
+            Self::Held => {
+                "the guest ran on the target, may have done work there and is stopped on both hosts; the owner chooses which disk to keep"
+            }
         })
     }
 }
@@ -116,6 +124,19 @@ pub enum MigrateFrame {
     /// The target may take the guest and names its key.
     Accepted {
         key: crate::v2_core::KeyId,
+    },
+    /// One round of a cold move, see [`crate::cold`].
+    ColdStart {
+        request: crate::cold::Request,
+    },
+    /// The hashes of the blocks that the target holds, from block `first` on.
+    BlockHashes {
+        first: u64,
+        chunk: Chunk,
+    },
+    // Used between the source helper and its caller.
+    ColdResult {
+        result: Result<crate::cold::Round, String>,
     },
     Attempt {
         tuple: crate::v2_core::AttemptTuple,
@@ -195,6 +216,7 @@ impl MigrateFrame {
             | Self::DiffPage { chunk, .. }
             | Self::VmState { chunk }
             | Self::FetchPageResponse { chunk, .. }
+            | Self::BlockHashes { chunk, .. }
             | Self::ExtentChunk { chunk, .. } => Some(chunk),
             _ => None,
         }

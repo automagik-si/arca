@@ -737,7 +737,7 @@ async fn receive_disk(
     }
 }
 
-fn zero(file: &File, offset: u64, len: u64) -> Result<(), String> {
+pub(crate) fn zero(file: &File, offset: u64, len: u64) -> Result<(), String> {
     match fallocate(
         file,
         FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
@@ -834,7 +834,12 @@ async fn receive_memory(
     }
 }
 
-fn next_data(file: &File, offset: u64, bytes: u64, require_sparse: bool) -> Result<u64, String> {
+pub(crate) fn next_data(
+    file: &File,
+    offset: u64,
+    bytes: u64,
+    require_sparse: bool,
+) -> Result<u64, String> {
     if offset == bytes {
         return Ok(bytes);
     }
