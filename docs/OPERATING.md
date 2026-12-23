@@ -7731,8 +7731,9 @@ Stop succeeds after the VM has exited, the jail is removed and the data disk is 
 same shutdown before starting the workspace again.
 
 An imported VM has no agent of Arca's. Arca presses Ctrl+Alt+Del on the keyboard that Firecracker emulates, which systemd in
-the guest takes as a restart, and Firecracker ends when the guest restarts. The guest has 70 seconds. After that Arca sends
-SIGKILL, which is a power cut for the guest. The answer says which of the two it was: `after a clean shutdown` or
+the guest takes as a restart, and Firecracker ends when the guest restarts. The guest has 70 seconds. After half of them Arca
+presses the keys once more, for a guest that was still booting. At the end Arca sends SIGKILL, which is a power cut for the
+guest. The answer says which of the two it was: `after a clean shutdown` or
 `after a forced shutdown (Firecracker received SIGKILL)`. A guest whose init program does not handle Ctrl+Alt+Del restarts at
 once, without stopping its services.
 
@@ -7749,8 +7750,8 @@ a guest that has halted already this does no harm.
 
 Workspaces and imported VMs run outside Arca's service, so an update or a restart of Arca leaves them running. When systemd stops
 the whole host (a power off, a restart, or the restart into a staged Arca OS version), Arca first shuts all of them down, the same
-way as Stop and all at once. What still runs after 75 seconds is killed. Arca is then done within about 85 seconds, which fits
-the 90 seconds that systemd gives a service by default. Do not set a shorter `TimeoutStopSec` for the unit that runs Arca.
+way as Stop and all at once. From that moment on it starts none: a Start or Restart that is under way ends with an error, and
+Arca does it when it starts again. What still runs after 75 seconds is killed. Arca is then done within about 85 seconds.
 
 This is not a Stop by the owner: the guests start again when Arca starts. Arca's log and `instance-actions.jsonl` say for each
 guest how it ended, in a line without an `id`:
@@ -7759,11 +7760,34 @@ guest how it ended, in a line without an `id`:
 {"kind":"host_stop","at_ms":<ms>,"project":"<project>","instance":"<instance>","workspace_id":"<id>","outcome":"clean"}
 ```
 
-`outcome` is `clean`, `forced` (killed) or `failed`. Arca asks `systemctl is-system-running` whether the host stops. Without an
-answer it stops no guest. That question goes over D-Bus, so a system unit that runs Arca needs `After=dbus.service`: without it
-some systems, such as Debian 13, end D-Bus at the same moment as Arca. Arca cannot help when it does not run itself while
-the host stops, or when the host stops without systemd's shutdown (a power cut, `reboot -f`). Machines of runner pools are
-not shut down: each is made for one job.
+`outcome` is `clean`, `forced` (killed) or `failed`. Arca cannot help when it does not run itself while the host stops, or when
+the host stops without systemd's shutdown (a power cut, `reboot -f`). Machines of runner pools are not shut down: each is made
+for one job.
+
+The unit that runs Arca has to allow this:
+
+- **`After=dbus.service`** in a system unit. Arca asks `systemctl is-system-running` whether the host stops, and that goes over
+  D-Bus. Some systems, such as Debian 13, otherwise end D-Bus at the same moment as Arca. Without an answer Arca stops no guest,
+  and says so in its log.
+- **At least 90 seconds to stop.** That is systemd's default, so do not set a shorter `TimeoutStopSec`. `After=network.target` keeps
+  the network up for the guests meanwhile.
+
+The service that `install.sh` writes is a user unit. It has D-Bus, but its time ends with that of the user's whole session, and
+Ubuntu gives the session 5 seconds (`/usr/lib/systemd/system/user@.service.d/timeout.conf`). That is enough for Arca to ask the
+guests. They go on shutting down without it, until systemd kills all that is left, by default 90 seconds later. What is missing then:
+
+- the lines in the log and the journal, and the kill after 75 seconds;
+- a guest that is being started is not asked, because Arca waits up to 10 seconds for its start. If Arca was starting it by itself,
+  it stays off until you start it.
+
+To give Arca its time on such a machine, write this as root to `/etc/systemd/system/user@.service.d/timeout.conf`, which replaces
+Ubuntu's file of that name, and run `systemctl daemon-reload`. It holds for every user of the machine: a program that hangs can then
+delay a shutdown by two minutes.
+
+```
+[Service]
+TimeoutStopSec=2min
+```
 
 `arca-fc-helper` is installed separately from Arca: root replaces it with the release's own, as
 [RUNNERS.md](RUNNERS.md#install-or-update-the-root-helper) says. The Arca self-updater leaves the helper in place, and the
@@ -7792,7 +7816,9 @@ path to complete the interrupted action.
 
 Arca records the outcome in the instance action journal. If Arca was interrupted during the repair itself
 and the guest still cannot report ready, the next pass records `recovery_aborted` and suppresses automatic
-retries until a later action settles the power state.
+retries until a later action settles the power state. A repair that a stop of the host cut short ends with `host_stopped`
+instead, and the next pass does it again. So does the next pass with a Start or Restart of yours that the host cut short, which
+has no `end` row.
 
 ### On a tailnet instead
 
