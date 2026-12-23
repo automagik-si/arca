@@ -1089,6 +1089,7 @@ impl DiskOwnership {
         }
         let marker = dir.join(id);
         migration::check_transfer(&marker)?;
+        records::lift_stale(&marker)?;
         Ok(Self {
             marker,
             _lock: FileLock(lock),
@@ -1100,6 +1101,8 @@ impl DiskOwnership {
             Ok(value) if value == b"rbd" => Ok(Some(DiskOwner::Rbd)),
             Ok(value) if value == b"helper" => Ok(Some(DiskOwner::Helper)),
             Ok(value) if value == b"backend" => Ok(Some(DiskOwner::Backend)),
+            // Only older releases need the word. This one reads the mark beside it.
+            Ok(value) if value == records::MOVED => Ok(None),
             Ok(_) => Err("invalid workspace disk ownership marker".into()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.to_string()),
