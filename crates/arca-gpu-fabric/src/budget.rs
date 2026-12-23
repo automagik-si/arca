@@ -214,6 +214,14 @@ impl Created {
         let held = self.formers.iter().filter(|f| f.unbilled.is_none());
         held.count() as u64
     }
+    /// Whether there are machines on record, but nothing charges any of them.
+    fn all_missing(&self) -> bool {
+        let own = self.create.iter().map(|c| c.unseen);
+        let mut since = own
+            .chain(self.formers.iter().map(|f| f.unbilled))
+            .peekable();
+        since.peek().is_some() && since.all(|t| t.is_some())
+    }
     /// Keep a place for the next machine. Only a machine that is certainly missing gives
     /// up its own. See `crowded`.
     pub fn make_room(&mut self) {
@@ -253,7 +261,7 @@ pub(crate) struct Meter {
     // The provider may have accepted a start that opened this lease without
     // acknowledging it. Persisted so that a restart keeps distrusting stopped reads.
     pub unconfirmed_start: bool,
-    /// Paid machines behind this lease. Zero counts as one.
+    /// Paid machines behind this lease. Zero counts as one, once `through` is set.
     pub machines: u64,
     /// The hourly rate of each of these machines at Verda, once a reading listed one. None
     /// means the configured rate.
@@ -289,6 +297,11 @@ impl Meter {
             self.machines = v["machines"].as_u64().unwrap_or_default();
             self.rate_micros = rate;
             self.created = Created::restore(v, now)?;
+            if self.lease.is_some() && v["machines"] == 0 && self.created.all_missing() {
+                // The last run stopped while it charged a machine that had come back. The
+                // record of that machine holds the rest, so the lease charges nothing yet.
+                self.through = None;
+            }
         }
         // A later create must not reuse the marker of an earlier machine.
         let latest = self.created.create.as_ref().map(|c| c.generation);

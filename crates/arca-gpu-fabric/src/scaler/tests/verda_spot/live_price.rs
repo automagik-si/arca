@@ -1,5 +1,6 @@
 //! A Verda slot is metered at the live price of its machines, plus their disk.
 use super::*;
+use crate::budget::Time;
 
 /// The hourly rates in micros: the configured one, and live prices with 0.03 for the disk.
 const FALLBACK: u64 = 1_700_000;
@@ -50,12 +51,39 @@ fn assert_charge(charged: u64, rate: u64, seconds: u64) {
     assert!(charged.abs_diff(exact) <= 1, "{charged} is not {exact}");
 }
 
+/// The spend until now, and the second until which it is charged.
+fn accounted(f: &Fabric) -> (u64, Time) {
+    let mut s = f.lock();
+    s.account();
+    let through = s.rentals[0].meter.through.unwrap();
+    (s.budget.totals.run.spent, through)
+}
+
+/// The time between two accounts must cost exactly this rate. The clock of the test also
+/// runs in real time, so that time can be longer than the test asked for.
+fn assert_between(from: (u64, Time), to: (u64, Time), rate: u64, least: u64) {
+    let seconds = (to.1 - from.1).num_seconds() as u64;
+    assert!(seconds >= least, "{seconds}");
+    assert_charge(to.0 - from.0, rate, seconds);
+}
+
 /// Let this time pass without a reading. It must cost exactly this rate.
 async fn assert_metered(f: &Fabric, rate: u64, seconds: u64) {
-    let before = spent(f);
+    let before = accounted(f);
     elapsed(seconds).await;
-    f.lock().account();
-    assert_charge(spent(f) - before, rate, seconds);
+    assert_between(before, accounted(f), rate, seconds);
+}
+
+fn time(v: &Value) -> Time {
+    v.as_str().unwrap().parse().unwrap()
+}
+
+/// The account in the receipt of the latest change of the rate.
+fn updated(f: &Fabric) -> (u64, Time) {
+    let status = f.status();
+    let last = *events(&status, "rate_updated").last().unwrap();
+    let total = last["run_total_micros"].as_u64().unwrap();
+    (total, time(&last["accounted_utc"]))
 }
 
 /// The status shows this rate for one machine.
@@ -189,19 +217,19 @@ async fn a_new_price_applies_only_from_the_reading_that_shows_it() {
     // Before the first reading of the machine, nobody knows its price.
     assert_shown(&f, 1.70);
     price(&api, 0, Some(json!(1.284)));
-    let first = spent(&f);
+    let first = accounted(&f);
     elapsed(100).await;
     step(&f, true).await;
-    assert_charge(spent(&f) - first, FALLBACK, 101);
+    let second = updated(&f);
+    assert_between(first, second, FALLBACK, 101);
     assert_shown(&f, 1.314);
 
     price(&api, 0, Some(json!(3.211)));
-    let second = spent(&f);
     elapsed(100).await;
     step(&f, true).await;
-    assert_charge(spent(&f) - second, LOW, 101);
+    let third = updated(&f);
+    assert_between(second, third, LOW, 101);
     assert_shown(&f, 3.241);
-    let third = spent(&f);
     assert_metered(&f, HIGH, 100).await;
 
     // Every receipt names the rate that produced its charge, and none is lost.
@@ -212,9 +240,9 @@ async fn a_new_price_applies_only_from_the_reading_that_shows_it() {
         let same = receipts.iter().filter(|r| r["rate_micros"] == rate);
         itemized(&same.cloned().collect::<Vec<_>>())
     };
-    assert_eq!(at(Value::Null), second);
-    assert_eq!(at(json!(LOW)), third - second);
-    assert_eq!(at(json!(HIGH)), total - third);
+    assert_eq!(at(Value::Null), second.0);
+    assert_eq!(at(json!(LOW)), third.0 - second.0);
+    assert_eq!(at(json!(HIGH)), total - third.0);
     let updated = named(&receipts, "rate_updated");
     let rates: Vec<_> = updated.iter().map(|r| r["rate_micros"].clone()).collect();
     assert_eq!(rates, [json!(LOW), json!(HIGH)]);
@@ -370,7 +398,7 @@ async fn a_machine_that_returns_is_charged_at_its_price_for_all_of_its_time() {
     let (url, api) = verda(vec![]).await;
     let f = metered(&dir, &url, 1.70, patient()).await;
     rent(&f, &api, json!(1.284)).await;
-    let before = spent(&f);
+    let before = accounted(&f);
     let machine = api.lock().unwrap().machines.pop().unwrap();
     for _ in 0..10 {
         step(&f, true).await;
@@ -381,7 +409,255 @@ async fn a_machine_that_returns_is_charged_at_its_price_for_all_of_its_time() {
     step(&f, true).await;
     assert_eq!(events_of(&f, "machine_returned"), 1);
     assert_eq!(rate(&f), LOW);
-    assert_charge(spent(&f) - before, LOW, 11);
+    assert_between(before, accounted(&f), LOW, 11);
     let total = spent(&f);
     assert_eq!(itemized(&close(f, &dir)), total);
+}
+
+/// The price as Verda sends it, before any parser has touched it.
+#[tokio::test]
+async fn a_raw_price_never_hides_the_list() {
+    for (raw, expected) in [
+        // Too large for a 64-bit float, or for the micros.
+        ("1e999", u64::MAX),
+        (r#""1e999""#, u64::MAX),
+        ("1e30", u64::MAX),
+        ("1.284", LOW),
+        (r#""1.284""#, LOW),
+        ("0.0000005", 30_001),
+        ("0.000000499999", FALLBACK),
+        ("1e-999", FALLBACK),
+        ("0e999", FALLBACK),
+        ("-1e999", FALLBACK),
+        (r#""-1e999""#, FALLBACK),
+        (r#""Infinity""#, FALLBACK),
+        (r#""inf""#, FALLBACK),
+        (r#""NaN""#, FALLBACK),
+        (r#""1e""#, FALLBACK),
+        (r#""\ud800""#, FALLBACK),
+        (r#""\"1.284\"""#, FALLBACK),
+        (r#"{"metadata": 1e999}"#, FALLBACK),
+        ("[1e999]", FALLBACK),
+        ("true", FALLBACK),
+        ("null", FALLBACK),
+    ] {
+        const HOLE: &str = "raw price";
+        let dir = Scratch::new();
+        let (_, api) = verda(vec![]).await;
+        let answer = move |api: Shared<Api>, headers: HeaderMap| async move {
+            let body = list(api, headers).await.into_body();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            let body = body.replace(&format!("\"{HOLE}\""), raw);
+            ([(header::CONTENT_TYPE, "application/json")], body)
+        };
+        let routes = get(answer).post(create).put(act);
+        let router = Router::new().route("/v1/instances", routes);
+        let url = format!("{}/v1", server(router.with_state(api.clone())).await);
+        let f = metered(&dir, &url, 1.70, patient()).await;
+        rent(&f, &api, json!(3.211)).await;
+        assert_eq!(rate(&f), HIGH, "{raw}");
+        price(&api, 0, Some(json!(HOLE)));
+        step(&f, true).await;
+        assert_eq!(rate(&f), expected, "{raw}");
+        assert_eq!(alert(&f), Value::Null, "{raw}");
+        assert_eq!(events_of(&f, "verda_alarm"), 0, "{raw}");
+        assert_eq!(f.lock().rentals[0].meter.machines, 1, "{raw}");
+    }
+}
+
+/// Restart from this part of a journal, with all of its times moved back by `shift` seconds.
+/// Returns the last receipt, the spend of the run, and the second until which it is charged.
+async fn replay(dir: &Scratch, url: &str, kept: &[Value], shift: i64) -> (Value, u64, Time) {
+    let path = dir.0.join("journal");
+    let lines: String = kept.iter().map(|r| format!("{r}\n")).collect();
+    fs::write(&path, lines).unwrap();
+    rewind(dir, shift);
+    let journal = fs::read_to_string(&path).unwrap();
+    let last: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    let policy = json!({"dailyBudgetUsd":500,"idleStopS":7000,"createReconcileS":3});
+    let f = metered(dir, url, 1.70, policy).await;
+    let (total, now) = accounted(&f);
+    drop(f);
+    wait_journal_closed(&path);
+    (last, total, now)
+}
+
+// Times in a journal have fractions of a second, which each charge leaves out.
+fn assert_near(charged: u64, exact: u64, case: &str) {
+    let slack = 3 * 2 * HIGH / 3600;
+    assert!(charged.abs_diff(exact) <= slack, "{charged} {exact} {case}");
+}
+
+/// A crash after any receipt leaves a journal that prices the outage for every machine.
+#[tokio::test]
+async fn a_crash_while_a_machine_returns_beside_a_stranger_loses_no_charge() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let started = tokio::time::Instant::now();
+    let f = metered(&dir, &url, 1.70, patient()).await;
+    rent(&f, &api, json!(1.284)).await;
+    let own = {
+        let mut api = api.lock().unwrap();
+        api.add(FOREIGN, &marker(7));
+        api.machines.remove(0)
+    };
+    price(&api, 0, Some(json!(1.284)));
+    for _ in 0..10 {
+        step(&f, true).await;
+    }
+    assert_eq!(events_of(&f, "machine_missing"), 1);
+    assert_eq!((rate(&f), f.lock().rentals[0].meter.machines), (LOW, 1));
+    api.lock().unwrap().machines.push(own);
+    price(&api, 1, Some(json!(3.211)));
+    step(&f, true).await;
+    assert_eq!(events_of(&f, "machine_returned"), 1);
+    assert_eq!((rate(&f), f.lock().rentals[0].meter.machines), (HIGH, 2));
+    let receipts = close(f, &dir);
+
+    let missing = receipts
+        .iter()
+        .position(|r| r["event"] == "machine_missing");
+    let new = |r: &Value| r["rate_micros"] == HIGH;
+    let first = receipts.iter().position(new).unwrap();
+    // The charge for the gap comes with everything that the next outage needs.
+    let backfill = &receipts[first];
+    assert_eq!(backfill["event"], "spend_tick");
+    assert!(backfill["compute_micros"].as_u64() > Some(0));
+    assert_eq!(backfill["machines"], 2);
+    assert!(backfill["lease_started_utc"].is_string());
+    assert_eq!(backfill["machine"]["unseen_since_utc"], Value::Null);
+    assert_eq!(backfill["run_total_micros"], itemized(&receipts[..=first]));
+    // Everything before it still has the old count, the old rate and the gap.
+    let before = &receipts[first - 1];
+    assert_eq!(
+        (&before["machines"], &before["rate_micros"]),
+        (&json!(1), &json!(LOW))
+    );
+    assert!(before["machine"]["unseen_since_utc"].is_string());
+
+    let shift = started.elapsed().as_secs() as i64 + 600;
+    for cut in missing.unwrap()..receipts.len() {
+        let (last, total, now) = replay(&dir, &url, &receipts[..=cut], shift).await;
+        let outage = (now - time(&last["accounted_utc"])).num_seconds() as u64;
+        assert!(outage >= 600, "{outage}");
+        let case = format!("{cut} {last}");
+        let old = last["run_total_micros"].as_u64().unwrap();
+        let exact = if cut >= first {
+            2 * HIGH * outage / 3600
+        } else {
+            // The machine is back in the first reading, which charges its whole gap.
+            let gap = time(&last["accounted_utc"]) - time(&last["machine"]["unseen_since_utc"]);
+            let gap = outage + gap.num_seconds() as u64;
+            (last["rate_micros"].as_u64().unwrap() * outage + HIGH * gap) / 3600
+        };
+        assert_near(total - old, exact, &case);
+    }
+}
+
+/// An earlier machine returns while the slot has no lease. A crash after any receipt keeps
+/// its whole charge in the run, even if the gap spans a day.
+#[tokio::test]
+async fn a_crash_while_an_earlier_machine_returns_keeps_the_run() {
+    for gap in [600, 26 * 3600] {
+        let dir = Scratch::new();
+        let gone = at(gap);
+        write_journal(
+            &dir,
+            &json!({"event":"create_settled","provider":"verda","slot_id":FIRST,"generation":4,
+                "timestamp_utc":gone,"lease_started_utc":null,"machine":null,
+                "pending_create":null,"former_machines":[
+                {"id":CREATED,"unseen_since_utc":gone,"unbilled_since_utc":gone}]}),
+        );
+        let mut former = machine(CREATED, "running");
+        former["price_per_hour"] = json!(3.211);
+        let (url, api) = verda(vec![former]).await;
+        let policy = json!({"dailyBudgetUsd":500});
+        let f = metered(&dir, &url, 1.70, policy).await;
+        assert_eq!(events_of(&f, "former_returned"), 1);
+        assert_eq!(events_of(&f, "lease_started"), 1);
+        let receipts = close(f, &dir);
+
+        // The last part of the charge comes with the lease and the count.
+        let counted = receipts.iter().position(|r| r["machines"] == 1).unwrap();
+        let backfill = &receipts[counted];
+        assert_eq!(backfill["event"], "spend_tick");
+        assert!(backfill["lease_started_utc"].is_string());
+        assert_eq!(backfill["rate_micros"], HIGH);
+        let former = &backfill["former_machines"][0];
+        assert_eq!(former["unbilled_since_utc"], Value::Null);
+        assert_eq!(backfill["run_total_micros"], itemized(&receipts));
+        assert_near(itemized(&receipts), HIGH * gap as u64 / 3600, "full charge");
+        // A gap of more than a day is charged in parts.
+        assert!(gap == 600 || counted > 1);
+
+        for cut in 0..receipts.len() {
+            let (last, total, now) = replay(&dir, &url, &receipts[..=cut], 600).await;
+            let seconds = (now - time(&json!(gone))).num_seconds() as u64 + 600;
+            assert_near(total, HIGH * seconds / 3600, &format!("{gap} {cut} {last}"));
+        }
+        assert!(api.lock().unwrap().puts.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_empty_list_charges_several_machines_at_least_the_configured_rate() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let f = metered(&dir, &url, 1.70, patient()).await;
+    rent(&f, &api, json!(1.284)).await;
+    api.lock().unwrap().add(FOREIGN, &marker(7));
+    price(&api, 1, Some(json!(1.0)));
+    step(&f, true).await;
+    assert_eq!((rate(&f), f.lock().rentals[0].meter.machines), (LOW, 2));
+
+    api.lock().unwrap().machines.clear();
+    step(&f, true).await;
+    assert_eq!(
+        (rate(&f), f.lock().rentals[0].meter.machines),
+        (FALLBACK, 2)
+    );
+    assert_eq!(f.status()["slots"][1]["estimated_dph_usd"], 3.4);
+    assert_metered(&f, 2 * FALLBACK, 60).await;
+    let receipts = close(f, &dir);
+    let updated = named(&receipts, "rate_updated");
+    let rates: Vec<_> = updated.iter().map(|r| r["rate_micros"].clone()).collect();
+    assert_eq!(rates, [json!(LOW), json!(FALLBACK)]);
+}
+
+/// One machine that a reading misses keeps its last price.
+#[tokio::test]
+async fn an_empty_list_keeps_the_rate_of_a_single_machine() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let f = metered(&dir, &url, 1.70, patient()).await;
+    rent(&f, &api, json!(1.284)).await;
+    api.lock().unwrap().hidden = 1;
+    step(&f, true).await;
+    assert_eq!(api.lock().unwrap().hidden, 0);
+    assert_metered(&f, LOW, 60).await;
+    assert_eq!(events_of(&f, "rate_updated"), 1);
+}
+
+#[tokio::test]
+async fn a_live_price_equal_to_the_configured_rate_survives_a_new_configuration() {
+    let dir = Scratch::new();
+    let (url, api) = verda(vec![]).await;
+    let started = tokio::time::Instant::now();
+    let f = metered(&dir, &url, 1.70, patient()).await;
+    drop(f.route(Some("burst"), false));
+    step(&f, false).await;
+    price(&api, 0, Some(json!(1.67)));
+    step(&f, true).await;
+    let (total, _) = updated(&f);
+    assert_eq!(events_of(&f, "rate_updated"), 1);
+    assert_eq!(f.lock().rentals[0].meter.rate_micros, Some(FALLBACK));
+    drop(f);
+    wait_journal_closed(&dir.0.join("journal"));
+    rewind(&dir, started.elapsed().as_secs() as i64 + 600);
+
+    let f = metered(&dir, &url, 1.0, patient()).await;
+    let outage = spent(&f) - total;
+    let range = FALLBACK * 598 / 3600..=FALLBACK * 605 / 3600;
+    assert!(range.contains(&outage), "{outage}");
 }

@@ -176,27 +176,49 @@ impl State {
         self.resync();
     }
 
-    /// Charge a machine that was missing and came back for the time without it. The lease may
+    /// Charge machines that were missing and came back for the time without them. The lease may
     /// have charged other machines during that time, so this leaves their accounting alone.
-    pub(super) fn backfill(&mut self, idx: usize, former: Option<usize>) {
+    /// From now on the lease counts `machines`. Without a lease, one opens at `start`.
+    pub(super) fn backfill(
+        &mut self,
+        idx: usize,
+        returned: &[Option<usize>],
+        machines: u64,
+        start: Time,
+    ) {
         let now = self.budget.now;
-        // Itemize earlier spend while the record still shows the machine as missing.
+        // Itemize earlier spend while the record still shows the machines as missing.
         self.flush(now);
+        let r = &mut self.rentals[idx];
+        if r.meter.lease.is_none() {
+            // Without a lease, a restart would start a new run and drop this charge from it.
+            r.meter.lease = Some(start);
+            r.meter.machines = 0;
+            r.reported = None;
+        }
+        // Whatever the lease counts is charged until now.
+        r.meter.through = Some(now);
         let second = TimeDelta::seconds(1);
         let ends = boundaries(now).map(|end| (end, end - second));
         for (until, at) in ends.into_iter().chain([(now, now)]) {
             let r = &mut self.rentals[idx];
-            let Some(unbilled) = r.meter.created.unbilled(former) else {
-                return;
-            };
-            let Some(since) = *unbilled else { return };
-            if since >= until && until < now {
-                continue;
+            let mut charge = Charge::default();
+            for &machine in returned {
+                let Some(unbilled) = r.meter.created.unbilled(machine) else {
+                    continue;
+                };
+                let Some(since) = unbilled.filter(|since| *since < until || until == now) else {
+                    continue;
+                };
+                // Every receipt holds a charge together with the time that is still to charge,
+                // so a restart in between neither repeats nor loses any of it.
+                *unbilled = (until < now).then_some(until);
+                charge.add(r.meter.backfill(since, until, r.compute));
             }
-            // Every receipt holds a charge together with the time that is still to charge,
-            // so a restart in between neither repeats nor loses any of it.
-            *unbilled = (until < now).then_some(until);
-            let charge = r.meter.backfill(since, until, r.compute);
+            if until == now {
+                // The lease counts a machine only once its record no longer shows a gap.
+                r.meter.machines = machines;
+            }
             r.pending.add(charge);
             self.budget.add(at, charge);
             if until < now {

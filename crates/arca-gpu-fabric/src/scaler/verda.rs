@@ -40,7 +40,9 @@ pub(super) struct Decrease {
 impl Rental {
     /// Continue from the journal. A create on record keeps the deadline of its demand.
     pub(super) fn restore_verda(&mut self, now: Time, boot_grace: Duration) {
-        let machines = self.meter.lease.map_or(0, |_| self.meter.machines.max(1));
+        // See `Meter::restore` for a lease that charges nothing yet.
+        let charged = self.meter.lease.and(self.meter.through);
+        let machines = charged.map_or(0, |_| self.meter.machines.max(1));
         let create = self.meter.created.create.as_ref();
         let own = u64::from(create.is_some_and(|c| c.unseen.is_none()));
         let held = self.meter.created.held();
@@ -209,14 +211,14 @@ impl State {
         }
 
         // Each earlier machine needs readings of its own, whatever happened to the others.
-        let mut formers_back = vec![];
+        let mut back = vec![];
         for (n, former) in r.meter.created.formers.iter_mut().enumerate() {
             if fleet.formers.contains(&former.id) {
                 former.absent = None;
                 former.unseen = None;
                 if former.unbilled.is_some() {
                     former.delete_acked = false;
-                    formers_back.push(n);
+                    back.push(Some(n));
                 }
                 continue;
             }
@@ -238,7 +240,7 @@ impl State {
         r.recount(listed, window);
 
         // Every machine that may be running, with those that this reading brought back.
-        r.strangers = r.meter.created.held() + formers_back.len() as u64 + r.others;
+        r.strangers = r.meter.created.held() + back.len() as u64 + r.others;
         let create = r.meter.created.create.as_ref();
         let own = create.is_some_and(|c| returned || c.unseen.is_none()) && !fleet.claimed;
         let own = u64::from(own);
@@ -247,18 +249,22 @@ impl State {
         let repriced = self.reprice(idx, machines, fleet);
 
         // A machine that comes back may have run all along, so charge the time without it.
+        notes.extend(returned.then_some("machine_returned"));
+        notes.extend(back.iter().map(|_| "former_returned"));
         if returned {
-            notes.push("machine_returned");
-            self.backfill(idx, None);
-            let meter = &mut self.rentals[idx].meter;
-            if meter.lease.is_none() {
-                meter.lease = meter.created.create.as_ref().map(|c| c.started);
-                meter.through = Some(now);
-            }
+            back.push(None);
         }
-        for n in formers_back {
-            notes.push("former_returned");
-            self.backfill(idx, Some(n));
+        if !back.is_empty() {
+            let meter = &self.rentals[idx].meter;
+            let create = meter.created.create.as_ref().filter(|_| returned);
+            let start = create.map_or(now, |c| c.started);
+            let (opens, counted) = (meter.lease.is_none(), meter.machines);
+            self.backfill(idx, &back, machines, start);
+            if opens {
+                self.event(idx, "lease_started", None);
+            } else if counted != machines {
+                self.event(idx, "machines_counted", None);
+            }
         }
 
         self.expose(idx, machines);
@@ -316,29 +322,28 @@ impl State {
     }
 
     /// Charge each machine at the highest rate in this reading from now on. The time until
-    /// now is charged already. Returns whether the rate changed.
+    /// now is charged already. Returns whether the rate or its record changed.
     fn reprice(&mut self, idx: usize, machines: u64, fleet: &Fleet) -> bool {
         let r = &self.rentals[idx];
-        let rate = match fleet.live_compute_micros {
-            _ if machines == 0 => r.base_compute,
+        let (rate, recorded) = match fleet.live_compute_micros {
+            _ if machines == 0 => (r.base_compute, None),
             // This reading does not show the price of every machine that still counts.
-            Some(live) if machines > fleet.listed_counted => {
-                live.max(r.base_compute).max(r.compute)
+            live if machines > 1 && machines > fleet.listed_counted => {
+                let least = r.compute.max(r.base_compute);
+                let rate = live.map_or(least, |live| live.max(least));
+                (rate, Some(rate))
             }
-            Some(live) => live,
-            None => r.compute,
+            Some(live) => (live, Some(live)),
+            None => (r.compute, r.meter.rate_micros),
         };
-        let changed = r.compute != rate;
+        // The record matters even if it equals the configured rate, which can change later.
+        let changed = (rate, recorded) != (r.compute, r.meter.rate_micros);
         if changed {
             // Itemize earlier spend under the rate that produced it.
             self.flush(self.budget.now);
-            self.rentals[idx].set_rate(rate);
-        }
-        let recorded = &mut self.rentals[idx].meter.rate_micros;
-        if machines == 0 {
-            *recorded = None;
-        } else if fleet.live_compute_micros.is_some() {
-            *recorded = Some(rate);
+            let r = &mut self.rentals[idx];
+            r.set_rate(rate);
+            r.meter.rate_micros = recorded;
         }
         changed
     }
@@ -372,6 +377,9 @@ impl State {
             }
         }
         if machines > 0 {
+            // See `Meter::restore` for a lease that charges nothing yet.
+            let now = self.budget.now;
+            self.rentals[idx].meter.through.get_or_insert(now);
             self.observe(idx, ProviderStatus::Loading);
         }
     }

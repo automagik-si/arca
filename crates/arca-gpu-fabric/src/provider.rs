@@ -14,7 +14,7 @@ use serde::{
     Deserialize, Deserializer,
     de::{self, IgnoredAny, MapAccess, Visitor},
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::HashSet,
     fmt,
@@ -515,6 +515,16 @@ pub(crate) fn verda_ended(status: &str, is_spot: Option<bool>, contract: Option<
     is("discontinued") || is("notfound") || (maybe_spot && is("no_capacity"))
 }
 
+/// The value of a positive JSON number, or infinity if it is too large for an f64. Rust also
+/// parses words like "inf", but JSON has no such number.
+fn positive_number(text: &str) -> Option<f64> {
+    let number = serde_json::from_str::<&RawValue>(text).ok()?.get();
+    let value: f64 = number
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then(|| number.parse().ok())??;
+    (value > 0.0).then_some(value)
+}
+
 #[derive(Deserialize)]
 struct VerdaRecord {
     id: String,
@@ -522,21 +532,20 @@ struct VerdaRecord {
     description: Option<String>,
     is_spot: Option<bool>,
     contract: Option<String>,
-    // Any JSON value, so that a strange price never hides the machines in the list.
-    price_per_hour: Option<Value>,
+    // Any JSON text, so that a strange price never hides the machines in the list. A parsed
+    // value could not hold a number like 1e999.
+    price_per_hour: Option<Box<RawValue>>,
 }
 
 impl VerdaRecord {
     /// The price that Verda reports, unless it is unusable or rounds to nothing.
     fn price_micros(&self) -> Option<u64> {
-        let price = match self.price_per_hour.as_ref()? {
-            Value::Number(price) => price.as_f64()?,
-            Value::String(price) => price.parse().ok()?,
-            _ => return None,
+        let raw = self.price_per_hour.as_ref()?.get();
+        let price = if raw.starts_with('"') {
+            positive_number(&serde_json::from_str::<String>(raw).ok()?)?
+        } else {
+            positive_number(raw)?
         };
-        if !price.is_finite() || price <= 0.0 {
-            return None;
-        }
         // An out-of-range price must exhaust credit rather than drop the charge.
         Some(micros(price).unwrap_or(u64::MAX)).filter(|rate| *rate > 0)
     }
