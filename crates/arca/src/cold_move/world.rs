@@ -62,8 +62,13 @@ pub(super) struct State {
     pub fail: Option<(&'static str, u32)>,
     /// After this many looks at the first host's records the next three looks fail.
     pub busy_after: Option<u32>,
+    /// While a machine runs on the second host: after this many calls with this name the next one takes so many
+    /// milliseconds.
+    pub slow: Option<(&'static str, u32, u64)>,
     /// The next call with this name acts, but its answer is lost.
     pub lost: Option<&'static str>,
+    /// Then so many steps whose names start so fail as well.
+    pub lost_with: Option<(&'static str, u32)>,
     count: u64,
 }
 
@@ -253,6 +258,19 @@ impl World {
             return Err(format!("{name} failed"));
         }
         let result = act(&mut state, now);
+        let runs = |copy: &Copy| copy.up_since.is_some();
+        if side == 1
+            && state.copies.get(&(1, id.to_string())).is_some_and(runs)
+            && let Some((what, before, ms)) = &mut state.slow
+            && name == *what
+        {
+            if *before == 0 {
+                self.clock.pass(*ms);
+                state.slow = None;
+            } else {
+                *before -= 1;
+            }
+        }
         let both: Vec<&Copy> = (0..2)
             .filter_map(|side| state.copies.get(&(side, id.to_string())))
             .collect();
@@ -269,6 +287,7 @@ impl World {
         }
         if state.lost == Some(name) {
             state.lost = None;
+            state.fail = state.lost_with.take().or(state.fail);
             return Err(format!("the answer of {name} is lost"));
         }
         result
@@ -394,7 +413,9 @@ impl Host for Side {
 
     fn lock(&self, record: &ServiceConfig) -> Result<File, String> {
         let id = record.id.as_deref().unwrap();
-        workspace::lock_lifecycle(&self.world.dirs[self.side], id).map_err(said)
+        self.world.step(self.side, "lock", id, |_, _| {
+            workspace::lock_lifecycle(&self.world.dirs[self.side], id).map_err(said)
+        })
     }
 
     fn start(&self, record: &ServiceConfig, _lock: File) -> Result<(), String> {
@@ -511,8 +532,11 @@ impl source::Wire for Line {
             compared: 10 << 30,
             sent: USED / 2,
         };
-        self.world.clock.pass(10_000);
-        watch(half);
+        // A source that is fenced sends nothing.
+        if self.world.copy(0, id).mark.is_none() {
+            self.world.clock.pass(10_000);
+            watch(half);
+        }
         let name = if last { "send last" } else { "send" };
         self.world.step(0, name, id, |state, _| {
             let here = copy(state, 0, id);

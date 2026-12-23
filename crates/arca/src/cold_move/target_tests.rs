@@ -315,6 +315,26 @@ fn a_step_that_failed_before_the_start_is_no_trial() {
 }
 
 #[test]
+fn one_slow_step_leaves_time_in_which_nobody_looked() {
+    for (what, before) in [("status", 6), ("answers", 6), ("lock", 0)] {
+        for (ms, end) in [(2_000, "given-back"), (8_000, "held")] {
+            let bench = Bench::new(1);
+            let silent = Guest {
+                answers: Answers::default(),
+                ..GOOD
+            };
+            bench
+                .world
+                .change(1, &bench.ids[0], |copy| copy.guest = Some(silent));
+            bench.arrive(GOOD.answers, true);
+            bench.world.state().slow = Some((what, before, ms));
+            assert_eq!(bench.trial().0, end, "{what} took {ms} ms");
+            assert!(bench.world.state().slow.is_none());
+        }
+    }
+}
+
+#[test]
 fn silence_proves_nothing_of_a_guest_that_was_silent_on_its_source() {
     let bench = Bench::new(1);
     let guest = Guest {
@@ -360,8 +380,8 @@ fn after_a_restart_a_guest_that_died_is_held_and_not_given_back() {
     // The node stops right after the guest started.
     let count = |bench: &Bench| bench.world.calls(1, "");
     let before = count(&bench) as u64;
-    // status, status, begin, status, start.
-    bench.world.state().crash = Some((before + 5, true));
+    // status, status, lock, begin, status, start.
+    bench.world.state().crash = Some((before + 6, true));
     bench.ask("trial", json!({})).unwrap();
     wait_for(|| (bench.here().boots == 1).then_some(()));
     bench.restart();
@@ -386,7 +406,7 @@ fn a_restart_anywhere_in_a_trial_ends_the_same() {
         steps(&bench) - before
     };
     // All looks at the running guest are the same step, so one of them is enough.
-    for at in (1..12).chain(whole - 7..=whole) {
+    for at in (1..13).chain(whole - 8..=whole) {
         for after in [false, true] {
             let mut bench = Bench::new(1);
             bench.arrive(GOOD.answers, true);
