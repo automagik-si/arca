@@ -358,6 +358,10 @@ pub struct ApprovalConfig {
     /// The page origins a passkey from those files may answer from. Required when `trustOwnerKeysFrom` names a file.
     #[serde(default)]
     pub origins: Vec<String>,
+    /// The owner's other pages, such as their Void: this kernel's own passkeys also approve actions from these origins. The
+    /// approval page lists them for browsers at `/.well-known/webauthn`. Needs an https `approvalOrigin` with no port.
+    #[serde(default)]
+    pub pages: Vec<String>,
     /// The kernels whose waiting cards this kernel's approval page lists and relays approvals to: on this machine, or on
     /// another machine whose MCP socket is forwarded to a path here.
     #[serde(default)]
@@ -1173,6 +1177,18 @@ pub fn check(config: &NodeConfig) -> Result<(), ConfigError> {
     }
     if let Some(approval) = &config.approval {
         check_approval(approval)?;
+        // A browser reads the list of pages at the rp id's own https address, on port 443 alone.
+        if !approval.pages.is_empty()
+            && !config
+                .approval_origin
+                .as_deref()
+                .and_then(|origin| origin.strip_prefix("https://"))
+                .is_some_and(|host| !host.contains(':'))
+        {
+            return Err(ConfigError::Approval(
+                "pages needs an https:// approvalOrigin with no port: browsers read the list of pages there",
+            ));
+        }
     }
     Ok(())
 }
@@ -1209,6 +1225,7 @@ fn check_approval(approval: &ApprovalConfig) -> Result<(), ConfigError> {
     if !approval
         .origins
         .iter()
+        .chain(&approval.pages)
         .all(|origin| approval_origin_ok(origin))
     {
         return Err(ConfigError::Approval(
@@ -2253,6 +2270,14 @@ mod tests {
                 "each origin must be https://",
             ),
             (
+                serde_json::json!({ "pages": ["http://void.localhost:7743"] }),
+                "each origin must be https://",
+            ),
+            (
+                serde_json::json!({ "pages": ["https://void.localhost:7743"] }),
+                "pages needs an https:// approvalOrigin",
+            ),
+            (
                 serde_json::json!({ "linkedHosts": [
                     { "name": "beta", "socket": "/run/b.sock", "tokenFile": "/etc/b" },
                     { "name": "beta", "socket": "/run/c.sock", "tokenFile": "/etc/c" }
@@ -2382,6 +2407,16 @@ mod tests {
         let unknown: Result<ApprovalConfig, _> =
             serde_json::from_value(serde_json::json!({ "trustOwnerKeys": [] }));
         assert!(unknown.is_err(), "an unknown key is refused");
+
+        let pages = parse(serde_json::json!({ "pages": ["https://void.localhost:7743"] }));
+        config.approval = Some(pages);
+        for (origin, ok) in [
+            ("https://alpha.example.com", true),
+            ("https://alpha.example.com:8443", false),
+        ] {
+            config.approval_origin = Some(origin.to_string());
+            assert_eq!(check(&config).is_ok(), ok, "{origin}");
+        }
     }
 
     #[test]

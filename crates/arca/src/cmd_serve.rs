@@ -391,7 +391,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     let reader = Arc::new(Mutex::new(reader));
     let mode = if kernel_mode { "kernel" } else { "watch-only" };
     // action_approve is served only to a kernel set up to accept relayed approvals: an `approval` key that trusts another
-    // kernel's passkeys file. Without one it is not in the served table, so tools/list never lists it and a call answers
+    // page host's passkeys or names another page of the owner's. Without one it is not in the served table, so tools/list never lists it and a call answers
     // not_found, exactly as before the verb existed.
     let relayed = accepts_relayed_approvals(&cfg);
     // The loopback door's state: the listener reports each bind it tries, and arca_status says what the last one found.
@@ -1640,7 +1640,13 @@ fn owner_keys(
         Ok(lines)
     })();
     let passkeys = match loaded {
-        Ok(lines) => PasskeyVerifier::new(lines, counts).with_foreign(foreign),
+        Ok(lines) => PasskeyVerifier::new(lines, counts)
+            .with_foreign(foreign)
+            .with_pages(
+                cfg.approval
+                    .as_ref()
+                    .map_or_else(Vec::new, |approval| approval.pages.clone()),
+            ),
         Err(refusal) => {
             eprintln!("arca: every passkey approval is refused: {refusal}");
             PasskeyVerifier::refusing(refusal)
@@ -1736,9 +1742,19 @@ pub fn github_link_origins(cfg: &NodeConfig) -> Vec<String> {
     origins
 }
 
-/// Whether this kernel accepts approvals relayed from another kernel's page: its config has an `approval` key that names at
-/// least one passkeys file to trust, or keeps another machine's page host's passkeys. Only then is `action_approve` served.
+/// Whether this kernel accepts approvals another page hands it: it trusts another page host's passkeys, or its config names
+/// another page of the owner's (`approval.pages`). Only then is `action_approve` served.
 pub fn accepts_relayed_approvals(cfg: &NodeConfig) -> bool {
+    trusts_another_page_host(cfg)
+        || cfg
+            .approval
+            .as_ref()
+            .is_some_and(|approval| !approval.pages.is_empty())
+}
+
+/// Whether this kernel trusts another page host's passkeys: its `approval` key names at least one passkeys file to trust, or
+/// keeps another machine's page host's passkeys. Then its cards can be approved with no passkey of its own.
+pub fn trusts_another_page_host(cfg: &NodeConfig) -> bool {
     cfg.approval.as_ref().is_some_and(|approval| {
         !approval.trust_owner_keys_from.is_empty() || approval.peer_keys.is_some()
     })

@@ -2635,7 +2635,7 @@ impl ToolHandler for ActionPropose {
         let relayed = self
             .node
             .as_ref()
-            .is_some_and(|node| crate::cmd_serve::accepts_relayed_approvals(node));
+            .is_some_and(|node| crate::cmd_serve::trusts_another_page_host(node));
         let page = self
             .node
             .as_ref()

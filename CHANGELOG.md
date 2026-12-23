@@ -4,6 +4,10 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **You can approve from another page of yours, such as your Void, with the passkey you already have.** Name the page in
+  `approval.pages`. It works for actions only: passkeys, apps, GitHub connections, OS updates and signing in stay on the node's own
+  page. See "Approving from another page of yours" in `docs/OPERATING.md`.
+
 ## 0.159.0 (2026-12-23)
 
 - Repeating a large copy with `arca import apply` no longer needs `--max-silence 600`, which 0.152.0 told you to add. Reading on

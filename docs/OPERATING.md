@@ -190,6 +190,7 @@ refused without the value being echoed back.
 | `canvasOrigin` | no | Accepted for compatibility with existing node configuration. It must be an HTTP literal loopback address with a port and no path. |
 | `approval.trustOwnerKeysFrom` | no | Absolute paths of other kernels' owner passkeys files on this machine, which this kernel also trusts, read-only, for action approvals only (never to change its own passkeys). See "Approving on another kernel of this machine". |
 | `approval.origins` | with `trustOwnerKeysFrom` | The page origins (`approvalOrigin` form) a passkey from those files may answer from. A line for any other origin is not trusted. |
+| `approval.pages` | no | The owner's other pages (`https://` origins), such as their Void: this kernel's own passkeys also approve actions from them. Needs an `https://` `approvalOrigin` with no port. See "Approving from another page of yours". |
 | `approval.linkedHosts` | no | `[{ "name": "<host>", "socket": "<path>", "tokenFile": "<path>", "incusSocket": "<path>" }]`: the kernels on this machine whose proposals this kernel's approval page lists and relays approvals to. The optional `incusSocket` is that host's Incus socket on this machine (local, or forwarded to a path here); `instance_move_preflight` reads the host through it, with GETs only, and an approved `instance_move` writes through it (the copy it receives, its start, and its removal on a rollback). The optional `ceph` (`{ "cluster": "<name>", "client": "<name>", "readClient": "<name>" }`) names that host's Ceph cluster as this machine reaches it; a stopped virtual machine on Ceph then moves there by `rbd` from this machine (see [Stopped virtual machines](#moving-containers-and-stopped-virtual-machines-to-a-linked-host-instance_move)). |
 
 Omit `incus` from `node.json`, or set it to `null`, to run an Incus-free Firecracker node.
@@ -221,7 +222,8 @@ The config is refused, with exit 2, when:
 - `kernel.projects` is not empty and `kernel.droiddProjects` is empty;
 - `kernel.scratch` is `true` and a kernel project does not start with `arcak-scratch-`.
 - `approval.trustOwnerKeysFrom` names a relative path, or names a file while `approval.origins` is empty; an
-  `approval.origins` entry is not an `approvalOrigin`; or a linked host's name is not a host name or is listed twice, or its
+  `approval.origins` or `approval.pages` entry is not an `https://` origin; `approval.pages` is set and
+  `approvalOrigin` is not `https://` with no port; or a linked host's name is not a host name or is listed twice, or its
   `socket` or `tokenFile` is a relative path.
 - an adopted instance is not a plain name (`^[a-z][a-z0-9-]{0,56}$`), its `to` does not start with `arcak-adopt-` or is
   not in `kernel.projects`, an instance or a `to` is listed twice, an attach network is not a plain name, or
@@ -3052,7 +3054,7 @@ them would change nothing a user sees. They move to `2026-07-28` before `2025-11
   with this kernel's own verifier, nonce store and sign counts, and when it holds runs the action once, exactly as the
   approval page does, answering `{plan, id, action, result}`. It is a doctor verb that writes. Another kernel's approval
   page on the same machine relays a linked host's approvals here; see "Approving on another kernel of this machine". It is
-  served only by a kernel whose `approval` key names at least one `trustOwnerKeysFrom` file or sets `peerKeys`; any other
+  served only by a kernel whose `approval` key names at least one `trustOwnerKeysFrom` file or page, or sets `peerKeys`; any other
   kernel neither lists it nor answers it (`not_found`).
 - `peer_keys_sync` takes `{lines, statement?, approval?, from?}`: the page host's whole owner passkey list, and, for a
   changed list, the statement this kernel issued with the owner's passkey proof over it (its JSON) in `approval`. `from`
@@ -5231,6 +5233,28 @@ In the canvas, the Doctor proposes on the page host and on any machine the page 
 `approval.linkedHosts`; any other machine is refused with "this machine is not linked for approvals yet" before a proposal
 is recorded. Every card shows the host its statement names, and a linked machine's card approves and declines through the
 page host with that machine's name.
+
+#### Approving from another page of yours
+
+A passkey belongs to one host, so a browser does not let another page use it. `approval.pages` names the pages that may, such
+as your Void:
+
+```json
+"approval": { "pages": ["https://void.localhost:7743"] }
+```
+
+- The node answers `GET /.well-known/webauthn` on `approvalOrigin` with `{"origins": [...]}`, those pages. The browser reads it
+  before it asks for your passkey (WebAuthn's related origins). It
+  reads it at the host's own address on port 443 only, so `approvalOrigin` has no port here, and a reverse proxy in front of
+  the node must pass that path. Anyone who reaches the page can read the list. With no pages the answer is 404.
+- The page asks for the passkey with the node's own host as the rp id, and its server hands the approval to `action_approve`
+  (`approval_submit` for a delete plan) with a token of its own: scope `doctor`, `--tools
+  plan_list,action_approve,plan_decline,approval_submit`. The node's page still refuses every POST from another origin.
+- It is for waiting action proposals and delete plans. The node's own page alone takes the rest: adding or removing a passkey,
+  keeping another machine's passkeys, letting an app in, a GitHub connection, an Arca OS update, an owner approval request, a
+  sign-in link, and signing in.
+- It adds no passkey: a passkey trusted from another kernel does not answer from these pages.
+- Name only pages you run. Such a page words what you are asked to sign.
 
 #### Approving on another machine
 

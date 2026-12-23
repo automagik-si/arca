@@ -1418,6 +1418,13 @@ impl Kernel {
             .preview(action, target, args, approval, now_ms)
     }
 
+    /// Whether a passkey proof answers from one of the owner's other pages (`approval.pages`).
+    pub fn approval_from_page(&self, statement: &str, proof: &[u8]) -> bool {
+        self.verifier
+            .verifier()
+            .from_page(statement.as_bytes(), proof)
+    }
+
     /// Why every passkey approval is refused, when the owner's passkeys file could not be trusted or read.
     pub fn owner_passkey_refusal(&self) -> Option<ApprovalRefusal> {
         self.verifier.verifier().passkey_refusal().cloned()
