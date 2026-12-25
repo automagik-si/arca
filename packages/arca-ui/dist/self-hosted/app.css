@@ -105,7 +105,7 @@ h1[tabindex="-1"]:focus { outline: none; }
   overflow: hidden;
   text-align: left;
 }
-.choice-group + .choice-group {
+.choice-group:not([hidden]) + .choice-group {
   margin-top: 12px;
   box-shadow: none;
   background: color-mix(in srgb, var(--st-paper) 72%, var(--st-raised));
@@ -126,7 +126,7 @@ h1[tabindex="-1"]:focus { outline: none; }
   transition: background-color 140ms ease;
 }
 .choice:focus-visible { outline-offset: -4px; border-radius: 10px; }
-.choice + .choice { border-top: 1px solid var(--st-line); }
+.choice:not([hidden]) + .choice { border-top: 1px solid var(--st-line); }
 .choice:enabled:hover, a.choice:hover, .choice[aria-expanded="true"] { background: var(--bt-hover); }
 .choice:enabled:active { background: var(--bt-active); }
 .choice:disabled { cursor: default; }
@@ -142,6 +142,9 @@ h1[tabindex="-1"]:focus { outline: none; }
   background: var(--st-raised);
   font: var(--weight-title) 0.9rem/1 var(--font-head);
 }
+#owner-initials { background: var(--bt-user); color: var(--bt-user-ink); }
+#identity-title, #owner-label { overflow-wrap: anywhere; }
+#owner-label { min-width: 0; }
 .choice-cyan { background: var(--arca-tile-cyan); box-shadow: var(--st-clay); }
 .choice-copy { display: grid; gap: 2px; flex: 1; min-width: 0; }
 .choice-copy strong {

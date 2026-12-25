@@ -47,8 +47,18 @@
         </section>
 
         <section id="identity-step" class="wizard-step" hidden>
-          <h1 class="arca-title" tabindex="-1">Seu Arca está pronto pra começar</h1>
+          <h1 id="identity-title" class="arca-title" tabindex="-1">Seu Arca está pronto pra começar</h1>
           <p id="identity-description" class="step-description"></p>
+          <div id="identity-owner" class="choice-group" hidden>
+            <button id="continue-owner" class="choice" type="button">
+              <span id="owner-initials" class="choice-icon" aria-hidden="true"></span>
+              <span class="choice-copy">
+                <strong><bdi id="owner-label"></bdi> <span class="detected">ID reconhecido</span></strong>
+                <span id="owner-detail"></span>
+              </span>
+              <span class="choice-arrow" aria-hidden="true">›</span>
+            </button>
+          </div>
           <div id="identity-connect" class="choice-group" hidden>
             <a id="identity-link" class="choice" target="_blank" rel="noreferrer">
               <span class="choice-icon" aria-hidden="true">
@@ -60,10 +70,36 @@
               </span>
               <span class="choice-arrow" aria-hidden="true">↗</span>
             </a>
+            <button id="identity-start" class="choice" type="button" hidden>
+              <span class="choice-icon choice-cyan" aria-hidden="true">
+                <img src="/shared/logos/triskle-three-colours.svg" width="26" height="26" alt="">
+              </span>
+              <span class="choice-copy">
+                <strong>Entrar com Automagik ID</strong>
+                <span>Confirme sua identidade no Automagik e volte ao Arca.</span>
+              </span>
+              <span class="choice-arrow" aria-hidden="true">›</span>
+            </button>
           </div>
-          <button id="continue-identity" class="arca-button arca-button-primary step-action" type="button">
-            Continuar neste nó <span aria-hidden="true">→</span>
-          </button>
+          <div id="identity-local" class="choice-group">
+            <button id="continue-identity" class="choice" type="button">
+              <span class="choice-icon choice-cyan" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                  stroke-width="1.7" stroke-linecap="round">
+                  <rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v3M8 20h8"/>
+                </svg>
+              </span>
+              <span class="choice-copy">
+                <strong>Continuar neste nó</strong>
+                <span>Configurar o Doctor só nesta máquina.</span>
+              </span>
+              <span class="choice-arrow" aria-hidden="true">›</span>
+            </button>
+          </div>
+          <button id="refresh-identity" type="button" class="arca-button arca-button-quiet arca-button-small step-action"
+            hidden>Atualizar status do ID</button>
+          <p id="identity-error" class="arca-error step-feedback" role="alert"></p>
+          <p id="identity-feedback" class="step-feedback arca-muted" role="status"></p>
         </section>
 
         <section id="provider-step" class="wizard-step" hidden>

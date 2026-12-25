@@ -46,6 +46,8 @@ async function createFixture(t, { reducedMotion = 'reduce', colorScheme = 'light
     },
     cluster: { linked: false, peerCount: 0, peers: [] },
   };
+  const authorizeUrl = 'https://id.automagik.si/authorize';
+  const signIn = { authorizeUrl };
   const requests = [];
   const expectedFailures = [];
   const failures = [];
@@ -61,6 +63,7 @@ async function createFixture(t, { reducedMotion = 'reduce', colorScheme = 'light
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString());
       requests.push({ url, contentType: request.headers['content-type'], body });
+      if (url === '/api/local/identity/start') return writeJson(response, 200, signIn);
       if (url === '/api/local/provider') {
         const { kind, apiKey } = body;
         if (kind === 'deepseek-key' && apiKey === 'recusada') {
@@ -141,12 +144,13 @@ async function createFixture(t, { reducedMotion = 'reduce', colorScheme = 'light
     }
   });
   page.on('request', (request) => {
+    if (request.isNavigationRequest() && request.url() === authorizeUrl) return;
     if (new URL(request.url()).origin !== origin) failures.push([request.url(), 'cross-origin']);
   });
   page.on('requestfailed', (request) => failures.push([request.url(), request.failure()?.errorText]));
 
   return {
-    page, origin, bootstrap, requests, loaded, expectedFailures,
+    page, origin, bootstrap, requests, loaded, expectedFailures, signIn,
     open: () => page.goto(origin + '/onboard'),
     assertClean() {
       assert.deepEqual(consoleErrors, []);
@@ -261,23 +265,166 @@ test('uses a reduced-motion welcome, follows the system theme, and loads all ass
 
 test('uses the ready identity hook and updates recognition from bootstrap', { timeout: 15000 }, async (t) => {
   const fixture = await createFixture(t);
-  const { page, bootstrap, origin } = fixture;
-  const identity = new URL('/identity', origin);
-  identity.protocol = 'https:';
-  Object.assign(bootstrap.idStatus, { mode: 'ready', providerUrl: identity.href });
+  const { page, bootstrap } = fixture;
+  Object.assign(bootstrap.idStatus, { mode: 'ready', providerUrl: 'https://id.automagik.si' });
   await fixture.open();
   const link = page.getByRole('link', { name: /Conectar ou criar seu Automagik ID/ });
   await waitVisible(link);
   await link.locator('img').evaluate((img) => img.decode());
   assert.ok(fixture.loaded.has('/shared/logos/triskle-three-colours.svg'));
-  assert.equal(await link.getAttribute('href'), identity.href);
+  assert.equal(await link.getAttribute('href'), 'https://id.automagik.si/');
   assert.equal(await page.locator('#identity-step form').count(), 0);
-  bootstrap.idStatus.connected = true;
-  bootstrap.idStatus.userName = 'Account display name';
-  await waitVisible(page.getByText(/Automagik ID conectado como Account display name/));
+  const refresh = button(page, 'Atualizar status do ID');
+  await refresh.click();
+  await waitVisible(page.getByText('Aguardando a confirmação do Automagik ID.'));
+  Object.assign(bootstrap.idStatus, { connected: true, userName: '  Ana Maria Silva  ' });
+  await refresh.click();
+  await waitVisible(heading(page, 'Bem-vindo de volta, Ana'));
   await waitHidden(link);
+  assert.equal(await page.locator('#identity-link').getAttribute('href'), null);
+  assert.equal(await page.locator('#owner-initials').textContent(), 'AS');
+  await waitHidden(refresh);
+  await waitHidden(button(page, 'Continuar neste nó'));
+  await button(page, 'Continuar como Ana Maria Silva').click();
+  await waitVisible(heading(page, 'Qual IA o Doctor deve usar?'));
+  assert.deepEqual(fixture.requests, []);
+  fixture.assertClean();
+});
+
+test('recognizes a cached account only for connected status and forgets the name on disconnect', async (t) => {
+  const fixture = await createFixture(t, { viewport: { width: 320, height: 690 }, colorScheme: 'dark' });
+  const { page, bootstrap } = fixture;
+  Object.assign(bootstrap.idStatus, { mode: 'ready', connected: true, userName: 'João', offline: true });
+  await fixture.open();
+  await waitVisible(heading(page, 'Bem-vindo de volta, João'));
+  await waitVisible(page.getByText(/Sem internet/));
+  assert.equal(await page.locator('#owner-initials').textContent(), 'J');
+  bootstrap.idStatus.userName = 'Á'.repeat(100);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await waitVisible(heading(page, 'Bem-vindo de volta, ' + bootstrap.idStatus.userName));
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  bootstrap.idStatus.userName = null;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await waitVisible(button(page, 'Continuar com meu ID'));
+  Object.assign(bootstrap.idStatus, { mode: 'deferred', userName: 'João' });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await waitVisible(button(page, 'Continuar neste nó'));
+  assert.doesNotMatch(await page.locator('#identity-step').textContent(), /João|Sem internet/);
+  assert.deepEqual(fixture.requests, []);
+  fixture.assertClean();
+});
+
+test('drops a stale name when the node stops reporting identity and recovers on refresh', async (t) => {
+  const fixture = await createFixture(t);
+  const { page, bootstrap } = fixture;
+  Object.assign(bootstrap.idStatus, { mode: 'ready', connected: true, userName: 'Ana Silva' });
+  await fixture.open();
+  await waitVisible(button(page, 'Continuar como Ana Silva'));
+  await page.route('**/api/local/bootstrap', route => route.fulfill({ json: {} }));
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await waitVisible(page.getByText(/Não foi possível consultar o nó/));
+  assert.doesNotMatch(await page.locator('#identity-step').textContent(), /Ana Silva/);
+  await page.unroute('**/api/local/bootstrap');
+  Object.assign(bootstrap.idStatus, { connected: false, providerUrl: 'https://id.automagik.si/' });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await waitVisible(button(page, 'Atualizar status do ID'));
+  assert.equal(await page.locator('#identity-error').textContent(), '');
+  fixture.assertClean();
+});
+
+test('keeps local setup available when the identity destination is unavailable', async (t) => {
+  const fixture = await createFixture(t);
+  const { page, bootstrap } = fixture;
+  Object.assign(bootstrap.idStatus, { mode: 'ready', providerUrl: 'https://unrelated.invalid/', userName: 'Ana' });
+  await fixture.open();
+  await waitVisible(button(page, 'Continuar neste nó'));
+  assert.equal(await page.locator('#identity-link').getAttribute('href'), null);
+  assert.doesNotMatch(await page.locator('#identity-step').textContent(), /Ana/);
   await button(page, 'Continuar neste nó').click();
   await waitVisible(heading(page, 'Qual IA o Doctor deve usar?'));
+  fixture.assertClean();
+});
+
+test('starts sign-in at the local node only on demand and returns to the recognized owner', async (t) => {
+  const fixture = await createFixture(t);
+  const { page, bootstrap, signIn, requests } = fixture;
+  Object.assign(bootstrap.idStatus, { mode: 'ready', startPath: '/api/local/identity/start' });
+  await page.route(signIn.authorizeUrl, route => route.fulfill({ body: '<title>Test ID</title>', contentType: 'text/html' }));
+  await fixture.open();
+  const start = button(page, 'Entrar com Automagik ID');
+  await waitVisible(start);
+  assert.deepEqual(requests, []);
+  await start.click();
+  await page.waitForURL(signIn.authorizeUrl);
+  assert.deepEqual(requests, [{ url: '/api/local/identity/start', contentType: 'application/json', body: {} }]);
+  Object.assign(bootstrap.idStatus, { connected: true, userName: 'Ana Silva' });
+  await fixture.open();
+  await waitVisible(button(page, 'Continuar como Ana Silva'));
+  await waitHidden(start);
+  assert.equal(requests.length, 1);
+  fixture.assertClean();
+});
+
+test('keeps one login active across a late bootstrap failure and restores the form on Back', { timeout: 15000 }, async (t) => {
+  const fixture = await createFixture(t);
+  const { page, bootstrap, signIn, requests } = fixture;
+  Object.assign(bootstrap.idStatus, { mode: 'ready', startPath: '/api/local/identity/start' });
+  await fixture.open();
+  const start = button(page, 'Entrar com Automagik ID');
+  await waitVisible(start);
+  const poll = Promise.withResolvers();
+  const login = Promise.withResolvers();
+  const go = Promise.withResolvers();
+  await page.route('**/api/local/bootstrap', route => poll.resolve(route));
+  await page.route('**/api/local/identity/start', async route => {
+    login.resolve();
+    await go.promise;
+    await route.continue();
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const pending = await poll.promise;
+  await start.click();
+  await login.promise;
+  await pending.fulfill({ json: {} });
+  await page.unroute('**/api/local/bootstrap');
+  await waitVisible(start);
+  assert.ok(await start.isDisabled());
+  // Check the outgoing document at pagehide. Playwright locators wait for the new page.
+  await page.evaluate(() => window.addEventListener('pagehide', () => {
+    sessionStorage.setItem('disabled-on-leave', String(document.querySelector('#identity-start').disabled));
+  }, { once: true }));
+  await page.route(signIn.authorizeUrl, route => route.fulfill({ body: '<title>Test ID</title>', contentType: 'text/html' }));
+  go.resolve();
+  await page.waitForURL(signIn.authorizeUrl);
+  assert.equal(requests.length, 1);
+  await page.goBack();
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('disabled-on-leave')), 'true');
+  await waitVisible(start);
+  // Chromium automation may reload the page instead of using its back-forward cache.
+  await page.evaluate(() => {
+    document.querySelector('#identity-start').disabled = true;
+    document.querySelector('#identity-feedback').textContent = 'Abrindo o Automagik ID…';
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  assert.ok(await start.isEnabled());
+  assert.equal(await page.locator('#identity-feedback').textContent(), '');
+  assert.equal(requests.length, 1);
+  fixture.assertClean();
+});
+
+test('an unavailable sign-in destination leaves local setup usable', async (t) => {
+  const fixture = await createFixture(t);
+  const { page, bootstrap, signIn } = fixture;
+  Object.assign(bootstrap.idStatus, { mode: 'ready', startPath: '/api/local/identity/start' });
+  signIn.authorizeUrl = 'https://unrelated.invalid/';
+  await fixture.open();
+  await button(page, 'Entrar com Automagik ID').click();
+  await waitVisible(page.getByRole('alert').filter({ hasText: /Não foi possível abrir o Automagik ID/ }));
+  await button(page, 'Continuar neste nó').click();
+  await waitVisible(heading(page, 'Qual IA o Doctor deve usar?'));
+  await button(page, 'Voltar').click();
+  await waitVisible(button(page, 'Entrar com Automagik ID'));
+  assert.equal(await page.locator('#identity-error').textContent(), '');
   fixture.assertClean();
 });
 
