@@ -277,11 +277,10 @@ pub(crate) async fn join(
             let host_name = response
                 .name
                 .ok_or(Error::Runtime("invalid pairing reply"))?;
-            state.add(
-                connection.remote_id().to_string(),
-                host_name,
-                Some(link.ticket.to_string()),
-            )
+            let (id, ticket) = (connection.remote_id().to_string(), link.ticket.to_string());
+            state
+                .blocking(move |state| state.add(id, host_name, Some(ticket)))
+                .await
         }
         .await;
         connection.close(0u32.into(), b"done");

@@ -65,6 +65,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - `arca call action_approve` waits ten minutes instead of one. When a wait runs out, `arca call` says whether the node got the
   call and may still be working on it, or nothing was started.
 - The guide has the set-up steps of GPU services for a Linux machine with a shell, and what has run on a real card.
+- **A machine whose disk hangs for a while no longer drops out of the fleet view for that reason.** Arca waited for the small
+  files of its link to the other machines on the same threads that send its heartbeats. On a machine with one or two cores,
+  and at times on a larger one, the others then showed it as suspect or silent although it ran. Nothing was stopped or moved.
 
 - feat(os2): update a machine with Arca OS 2 remotely (#614)
 - fix(gpu): say in the status why a GPU service did not start or go (#624)

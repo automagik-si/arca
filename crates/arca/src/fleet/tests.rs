@@ -786,7 +786,7 @@ impl TestNode {
             .directory
             .lock()
             .unwrap()
-            .liveness(other.id, Instant::now())
+            .liveness(other.id, clock())
     }
 
     fn has_classes(&self, other: &Self) -> bool {
@@ -794,7 +794,7 @@ impl TestNode {
             .directory
             .lock()
             .unwrap()
-            .observe(Instant::now())
+            .observe(clock())
             .any(|row| row.heartbeat.node_id == other.id.to_string() && row.overflow.is_some())
     }
 }
@@ -824,7 +824,9 @@ fn ten_paired_nodes() -> Vec<TestNode> {
     nodes
 }
 
-#[tokio::test]
+/// The clock is stopped: it moves on only when no machine has work left. All ten share one thread here, so on a busy
+/// computer a heartbeat waits for its turn for longer than the short test limits, and that says nothing about a fleet.
+#[tokio::test(start_paused = true)]
 async fn ten_live_gossip_nodes_settle_without_join_or_broadcast_storms() {
     let nodes = ten_paired_nodes();
     let running = futures_util::future::join_all(nodes.iter().map(TestNode::start)).await;
@@ -834,7 +836,7 @@ async fn ten_live_gossip_nodes_settle_without_join_or_broadcast_storms() {
                 .directory
                 .lock()
                 .unwrap()
-                .observe(Instant::now())
+                .observe(clock())
                 .filter(|row| row.liveness == Liveness::Fresh)
                 .count()
                 == nodes.len()
@@ -910,7 +912,8 @@ async fn a_restarted_peer_gets_classes_through_another_neighbor() {
     tokio::join!(la.shutdown(), lb.shutdown(), lc.shutdown());
 }
 
-#[tokio::test]
+/// The clock is stopped, as in the test above that counts joins and broadcasts.
+#[tokio::test(start_paused = true)]
 async fn ten_live_gossip_nodes_heal_a_four_six_partition_after_teardown() {
     let mut nodes = ten_paired_nodes();
     let mut membership = iroh_gossip::MembershipConfig::default();
@@ -1146,7 +1149,7 @@ async fn gossip_admission_refuses_unknown_endpoints_in_both_directions() {
             .directory
             .lock()
             .unwrap()
-            .observe(Instant::now())
+            .observe(clock())
             .all(|row| row.heartbeat.node_id != hb.node_id)
     );
     drop(task);

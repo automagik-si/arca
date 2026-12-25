@@ -24,8 +24,11 @@ pub(crate) async fn receive(
     let snapshot: Snapshot = runtime(serde_json::from_slice(
         &read_line_bounded(recv, LINE_LIMIT).await?,
     ))?;
-    let changed = state.merge(snapshot, own_id)?;
-    write_line_bounded(send, &state.snapshot()?, LINE_LIMIT).await?;
+    let own_id = own_id.to_string();
+    let (changed, snapshot) = state
+        .blocking(move |state| Ok((state.merge(snapshot, &own_id)?, state.snapshot()?)))
+        .await?;
+    write_line_bounded(send, &snapshot, LINE_LIMIT).await?;
     runtime(send.finish())?;
     Ok(changed)
 }
@@ -48,12 +51,16 @@ async fn exchange(
         named.track(&connection);
         let result = async {
             let (mut send, mut recv) = runtime(connection.open_bi().await)?;
-            write_line_bounded(&mut send, &state.snapshot()?, LINE_LIMIT).await?;
+            let snapshot = state.blocking(State::snapshot).await?;
+            write_line_bounded(&mut send, &snapshot, LINE_LIMIT).await?;
             runtime(send.finish())?;
             let snapshot: Snapshot = runtime(serde_json::from_slice(
                 &read_line_bounded(&mut recv, LINE_LIMIT).await?,
             ))?;
-            state.merge(snapshot, &endpoint.id().to_string())
+            let own_id = endpoint.id().to_string();
+            state
+                .blocking(move |state| state.merge(snapshot, &own_id))
+                .await
         }
         .await;
         connection.close(0u32.into(), b"done");
