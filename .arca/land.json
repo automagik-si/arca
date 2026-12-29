@@ -1,0 +1,33 @@
+{
+  "toolchain": "rustc --version && git --version",
+  "prepare": [
+    { "name": "fetch tools", "run": "bash scripts/land-tools.sh" },
+    { "name": "fetch crates", "run": "cargo fetch --locked" },
+    { "name": "fetch plugin packages", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-dsh && npm ci --ignore-scripts --no-audit --no-fund" },
+    { "name": "fetch UI packages", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-ui && npm ci --ignore-scripts --no-audit --no-fund && npx playwright install chromium" }
+  ],
+  "checks": [
+    { "name": "fmt", "run": "cargo fmt --all --check" },
+    { "name": "clippy", "run": "cargo clippy --offline --workspace --all-targets -- -D warnings" },
+    { "name": "tests", "run": "export PATH=/cache/tools/bin:$PATH && cargo nextest run --offline --workspace --no-fail-fast --status-level fail --final-status-level fail", "timeout_s": 2400 },
+    { "name": "doc tests", "run": "cargo test --offline --workspace --doc" },
+    { "name": "brand", "run": "export PATH=/cache/tools/bin:$PATH && node scripts/brand-sync.mjs --check && cd packages/arca-ci-analysis && node --test" },
+    { "name": "Automagik plugin", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-dsh && node --test --test-timeout=30000 test/*.test.js" },
+    { "name": "UI", "run": "export PATH=/cache/tools/bin:$PATH && cd packages/arca-ui && node scripts/build.mjs --check && node scripts/build.mjs && node scripts/build.mjs --check && node --test --test-timeout=90000 --test-force-exit --test-concurrency=8 test/*.test.mjs" }
+  ],
+  "keep": ["target"],
+  "protected": [
+    ".cargo/",
+    ".config/nextest.toml",
+    ".clippy.toml",
+    "clippy.toml",
+    ".rustfmt.toml",
+    "rustfmt.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "scripts/brand-sync.mjs",
+    "scripts/ci-setup.sh",
+    "scripts/land-tools.sh",
+    "packages/arca-ui/scripts/"
+  ]
+}
