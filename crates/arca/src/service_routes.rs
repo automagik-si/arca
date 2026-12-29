@@ -834,7 +834,7 @@ pub(super) fn route_add_fact(entries: &[Entry], args: &Value) -> String {
     };
     let Some(existing) = record
         .find(&host)
-        .filter(|route| route.certificate.is_none() && route.workload_id.is_none())
+        .filter(|route| route.certificate.is_none())
     else {
         return edge;
     };

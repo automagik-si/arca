@@ -3143,6 +3143,85 @@ mod tests {
             assert_eq!(card_row(&rows, "Existing route"), None, "{rows:?}");
         }
 
+        #[tokio::test]
+        async fn switching_a_firecracker_app_route_to_tls_alpn_warns_on_the_approval_card() {
+            let card_row = |rows: &[(String, String)], label: &str| {
+                rows.iter()
+                    .find(|(key, _)| key == label)
+                    .map(|(_, value)| value.clone())
+            };
+            let workit_route = |hostname: &str, own: bool| {
+                let mut args = json!({
+                    "hostname": hostname,
+                    "instance": "workit",
+                    "port": 8080,
+                    "reach": "public",
+                });
+                if own {
+                    args["certificate"] = json!("tls-alpn");
+                }
+                args
+            };
+
+            // Directly served Firecracker app route switched to tls-alpn.
+            let direct = rig().with_dns_token();
+            setup_workit_edge(&direct);
+            seed_workit(&direct, "workit", "1", 8080);
+            direct.reload();
+            direct.call("route_add", workit_route(HOST, false));
+            assert!(
+                edge_of(direct.kernel.lock().unwrap().entries())
+                    .unwrap()
+                    .1
+                    .edge
+                    .unwrap()
+                    .find(HOST)
+                    .unwrap()
+                    .workload_id
+                    .is_some()
+            );
+            let (_, _, _, rows) = direct.propose("route_add", workit_route(HOST, true));
+            let note = card_row(&rows, "Existing route").expect("direct Firecracker warning");
+            assert!(note.contains("untrusted"), "{note}");
+            assert!(!note.contains("CNAME"), "{note}");
+
+            // Tunneled Firecracker app route switched to tls-alpn.
+            let tunneled = rig();
+            setup_workit_edge(&tunneled);
+            let setup = tunneled.call(
+                "ingress_setup",
+                json!({
+                    "tailnet_hostname": "edge",
+                    "cloudflare": { "account_id": ACCOUNT, "tunnel_id": TUNNEL }
+                }),
+            );
+            assert_eq!(setup["cloudflare"]["linked"], true);
+            seed_workit(&tunneled, "workit", "1", 8080);
+            tunneled.reload();
+            tunneled.call("route_add", workit_route(HOST, false));
+            assert!(
+                edge_of(tunneled.kernel.lock().unwrap().entries())
+                    .unwrap()
+                    .1
+                    .edge
+                    .unwrap()
+                    .find(HOST)
+                    .unwrap()
+                    .workload_id
+                    .is_some()
+            );
+            let (_, _, _, rows) = tunneled.propose("route_add", workit_route(HOST, true));
+            let note = card_row(&rows, "Existing route").expect("tunneled Firecracker warning");
+            assert!(note.contains("Cloudflare tunnel"), "{note}");
+            assert!(note.contains("CNAME"), "{note}");
+            assert!(note.contains("unreachable"), "{note}");
+
+            // New Firecracker app route with tls-alpn: no switch warning.
+            let (_, _, _, rows) =
+                tunneled.propose("route_add", workit_route("new-app.example.com", true));
+            assert_eq!(card_row(&rows, "Existing route"), None, "{rows:?}");
+        }
+
         fn site_direct() -> Site {
             site(plain_with_token())
         }
