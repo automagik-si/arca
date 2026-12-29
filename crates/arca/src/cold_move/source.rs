@@ -1720,8 +1720,10 @@ pub(crate) fn card_rows(plan: &Value) -> Result<Vec<(String, String)>, CallError
     if vms.iter().any(|vm| vm.running) {
         rows.push((
             "Stop".into(),
-            "each running guest is asked to shut down; after 35 s without an end its power is cut. Then both nodes read its whole disk once more for the last round, so the bigger the disk, the longer it is away"
-                .into(),
+            format!(
+                "each running guest is asked to shut down; after {} s without an end its power is cut. Then both nodes read its whole disk once more for the last round, so the bigger the disk, the longer it is away",
+                arca_microvm::stop::IMPORTED_STOP_SECONDS
+            ),
         ));
     }
     rows.push((

@@ -4342,8 +4342,9 @@ sign each handover, and their records, not this node's journal, say which copy m
 
 **What it needs.** Both nodes run this release, have tenants and virtual machine workspaces switched on, are paired over Arca
 Link, and trust one owner passkey in common: the target checks your approval of the source's card itself. The target needs
-the used size of each disk plus 1 GiB, and the memory of every machine. Installing a release on the source stops
-its guests, at present without asking them to shut down first. Plan that stop as well.
+the used size of each disk plus 1 GiB, and the memory of every machine. An Arca binary update leaves running guests up; an
+Arca OS restart on v0.166.0 or newer asks them to shut down cleanly first (an upgrade from an older release, or a guest still
+running a kernel from before v0.166.0, still cuts power). Plan that stop as well.
 
 A plan needs no approval on the target. A paired node that asks for one learns the target's free capacity, and for each tenant
 that it names the limits and the names of its services. So pair only nodes that have the same owner.
@@ -4383,7 +4384,7 @@ other:
 1. The disk is copied while the guest runs, `rounds` times. Only blocks that differ go over, and empty ones not at all.
    `instance_move_status` shows the bytes, the rate and the time left. A cut copy goes on by itself. After 30 minutes
    without progress the machine's move ends, and the guest never stopped.
-2. The guest is asked to shut down. After 35 seconds its power is cut. The status says which it was (`stop`).
+2. The guest is asked to shut down. After 70 seconds its power is cut. The status says which it was (`stop`).
 3. A last round sends what changed since. To find it, both nodes read all that is in use on the disk once more while the guest
    is stopped. So the downtime grows with the size of the disk, also when little changed. The time of the round before is a good
    guess. Then the source signs the machine over and can no longer boot its copy.

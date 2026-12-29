@@ -781,3 +781,92 @@ fn a_drop_that_comes_late_leaves_the_next_move_of_the_machine_alone() {
         }
     }
 }
+
+#[test]
+fn a_target_host_shutdown_during_trial_neither_gives_back_nor_holds_the_machine() {
+    use std::sync::atomic::Ordering;
+
+    // Case 1: first trial (first == true) hits host shutdown during start -> stays trying, not given-back.
+    let mut bench = Bench::new(1);
+    bench.world.change(1, &bench.ids[0], |copy| {
+        copy.guest = Some(Guest {
+            starts: false,
+            ..GOOD
+        });
+    });
+    bench
+        .kernel
+        .lock()
+        .unwrap()
+        .host_stops
+        .store(true, Ordering::SeqCst);
+    bench.arrive(GOOD.answers, true);
+    wait_for(|| {
+        let told = bench.ask("trial", json!({})).unwrap();
+        assert_eq!(told["state"], "trying", "{told}");
+        told["reason"]
+            .as_str()?
+            .contains("shutting down")
+            .then_some(())
+    });
+    assert_eq!(bench.here().outcome, None);
+    // Target boots back up and resumes the trial cleanly.
+    bench
+        .kernel
+        .lock()
+        .unwrap()
+        .host_stops
+        .store(false, Ordering::SeqCst);
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(GOOD));
+    bench.restart();
+    assert_eq!(bench.trial().0, "runs");
+
+    // Case 2: mid-trial host shutdown on retry after Keep::Target (first == false) -> stays trying, not held again.
+    let (mut bench, mut args) = held();
+    args["keep"] = json!("target");
+    let approval = approve(
+        &bench.world,
+        0,
+        ActionKind::InstanceMoveFinish,
+        "card-2",
+        &args,
+    );
+    bench.world.change(1, &bench.ids[0], |copy| {
+        copy.guest = Some(Guest {
+            dies_ms: 20_000,
+            ..GOOD
+        });
+    });
+    bench.world.state().hold = Some("answers");
+    let ask = json!({"args": args, "proposal": "card-2", "approval": approval});
+    bench.ask("keep", ask).unwrap();
+    wait_for(|| bench.here().up_since.is_some().then_some(()));
+    bench
+        .kernel
+        .lock()
+        .unwrap()
+        .host_stops
+        .store(true, Ordering::SeqCst);
+    bench.world.state().hold = None;
+    wait_for(|| {
+        let told = bench.ask("trial", json!({})).unwrap();
+        assert_eq!(told["state"], "trying", "{told}");
+        told["reason"]
+            .as_str()?
+            .contains("shutting down")
+            .then_some(())
+    });
+    bench
+        .kernel
+        .lock()
+        .unwrap()
+        .host_stops
+        .store(false, Ordering::SeqCst);
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(GOOD));
+    bench.restart();
+    assert_eq!(bench.trial().0, "runs");
+}

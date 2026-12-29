@@ -107,8 +107,7 @@ async fn relay_target(
     }
     .to_string();
     validate_id(&id).map_err(io::Error::other)?;
-    let _lock = crate::workspace::lock_lifecycle(state, &id)
-        .map_err(|error| io::Error::other(refusal(&error)))?;
+    let _lock = lock_lifecycle_async(state, &id).await?;
     let mut child =
         raw_import::image_helper(helper, WorkspaceCommand::HotReceive { id, peer })?.spawn()?;
     let mut input = child.stdin.take().expect("helper stdin");
@@ -383,5 +382,69 @@ async fn relay_source(
     tokio::select! {
         outcome = &mut transmit => outcome,
         () = receive => transmit.await,
+    }
+}
+
+async fn lock_lifecycle_async(state: &Path, id: &str) -> io::Result<std::fs::File> {
+    let state = state.to_path_buf();
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || crate::workspace::lock_lifecycle(&state, &id))
+        .await
+        .map_err(io::Error::other)?
+        .map_err(|error| io::Error::other(refusal(&error)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn lock_lifecycle_async_does_not_block_a_single_threaded_tokio_runtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "arca-fc-migrate-lock-{}-{}",
+            std::process::id(),
+            getrandom::u64().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "svc_11111111111111111111111111111111";
+        let held = crate::workspace::lock_lifecycle(&dir, id).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(held);
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticked = ticks.clone();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = done.clone();
+
+        rt.block_on(async {
+            let ticker = tokio::spawn(async move {
+                while !finished.load(Ordering::Relaxed) {
+                    ticked.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            // Yield once so ticker starts, then acquire the contended lifecycle lock.
+            tokio::task::yield_now().await;
+            let lock = lock_lifecycle_async(&dir, id).await.unwrap();
+            done.store(true, Ordering::Relaxed);
+            drop(lock);
+            ticker.await.unwrap();
+        });
+
+        release.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            ticks.load(Ordering::Relaxed) >= 5,
+            "current_thread runtime stalled during contended lock_lifecycle: only {} ticks",
+            ticks.load(Ordering::Relaxed)
+        );
     }
 }

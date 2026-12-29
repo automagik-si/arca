@@ -761,6 +761,9 @@ impl Target {
 
         let record = self.record(id)?;
         let lock = lock_patiently(host, &record)?;
+        if self.host_stopping() {
+            return Err("the host is shutting down".into());
+        }
         let first = !machine.tried;
         host.run(WorkspaceCommand::ColdBegin(id.into()))?;
         let running = host.disk(id)?.guest == GuestState::Running;
@@ -773,6 +776,9 @@ impl Target {
         } else {
             host.start(&record, lock)
         };
+        if started.is_err() && self.host_stopping() {
+            return Err("the host is shutting down".into());
+        }
         // After the owner chose this copy, the guest only has to stay up.
         let saw = match kept {
             Some(Keep::Target) => Answers::default(),
@@ -825,6 +831,9 @@ impl Target {
             decide("runs")?;
             return self.settled(digest, id, machine);
         }
+        if self.host_stopping() {
+            return Err("the host is shutting down".into());
+        }
         let lock = lock_patiently(host, &record)?;
         let late = || !gone && host.now().saturating_sub(looked) > UNSEEN_MS;
         unsure |= late();
@@ -856,6 +865,12 @@ impl Target {
         }
         decide("undecided")?;
         end(End::Held, HELD)
+    }
+
+    fn host_stopping(&self) -> bool {
+        lock(&self.kernel)
+            .ok()
+            .is_some_and(|kernel| kernel.host_stops.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// The machine is this node's own. One that was stopped on its source is stopped again.

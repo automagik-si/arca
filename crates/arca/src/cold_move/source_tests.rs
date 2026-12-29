@@ -1596,3 +1596,23 @@ fn a_machine_that_an_older_release_was_asked_to_remove_comes_back_whole() {
         assert_eq!(pair.wait(&again)["phase"], "moved");
     }
 }
+
+#[test]
+fn a_move_card_names_the_actual_imported_stop_timeout() {
+    let pair = Pair::new(1);
+    let answer = pair.plan_of(pair.refs());
+    assert_eq!(answer["go"], true, "{answer}");
+    let plan = &answer["plan"];
+    let args = json!({"plan": plan["digest"], "target": NODES[pair.line.to],
+        "instances": Moves::refs_of(plan)});
+    let (rows, _) = pair.card(ActionKind::InstanceMove, &args).unwrap();
+    let stop = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|row| (row[0] == "Stop").then(|| row[1].as_str().unwrap()))
+        .expect("Stop row on instance_move card");
+    let expected = format!("after {} s", arca_microvm::stop::IMPORTED_STOP_SECONDS);
+    assert!(stop.contains(&expected), "Stop row drifted: {stop}");
+    assert!(!stop.contains("35 s"), "stale 35 s in Stop row: {stop}");
+}
