@@ -16,6 +16,30 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   For a config written while the edge was stopped, an existing edge gets the check with the template's new entrypoint
   (`service_reconfigure`).
 
+## 0.166.0 (2026-12-29)
+
+- **An imported Linux VM is now shut down properly.** Stop and Restart asked the guest to shut down, but its kernel had no keyboard
+  driver to hear it, so after 35 seconds Arca killed it, which is a power cut for the guest. The guest kernel now has the driver,
+  the guest has 70 seconds, and the answer says whether it was a clean shutdown or a forced one.
+- **When the host stops or restarts, also into a new Arca OS version, Arca first shuts down all workspaces and imported VMs,** all at
+  once and within about 85 seconds. They start again with Arca, as before. An update or a restart of Arca alone leaves them running.
+  **The unit that runs Arca has to allow it:** a system unit needs `After=dbus.service` and at least 90 seconds to stop. The unit in
+  an Arca OS 2 image has the first only once that image brings it. With the installer's own service on Ubuntu, Arca gets 5 seconds,
+  which is enough to ask the guests but not to wait for them. See "When the host stops or restarts" in `docs/OPERATING.md`.
+- **`arca call` waits for a removal as long as for a Stop,** and a call that names a linked node waits as long as one to this node. They
+  gave up after 60 and 30 seconds, while the node went on.
+- A VM keeps the kernel it started with. After this update, put the new `vmlinux` in place and start each imported VM once more. That
+  one stop is still forced, unless you run `reboot` inside the VM first, which ends it cleanly.
+
+- fix(microvm): shut Firecracker guests down cleanly (#641)
+
+## 0.165.0 (2026-12-29)
+
+- **`arca git`: the checks' own `/tmp` is private**, whatever the Lander's umask, and they can see that the host has cgroup v2.
+- **`arca git init` imports the tags too**, and the checks see them. A pass counts only while the tags are the same.
+
+- feat(git): let Arca's own Lander check Arca (#648)
+
 ## 0.164.0 (2026-12-23)
 
 - fix(gpu-fabric): meter Verda spot slots from live price_per_hour plus disk (#646)
