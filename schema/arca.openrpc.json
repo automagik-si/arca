@@ -4822,7 +4822,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of route_add: Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval. Example: {\"hostname\":\"app.example.com\",\"instance\":\"web\",\"port\":8080}",
+                "description": "The args of route_add: Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With certificate tls-alpn a public route serves a domain whose DNS is not at Cloudflare, once its owner points one DNS record at this node. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval. Example: {\"hostname\":\"app.example.com\",\"instance\":\"web\",\"port\":8080}",
                 "examples": [
                   {
                     "hostname": "app.example.com",
@@ -4835,6 +4835,14 @@
                     "default": false,
                     "description": "With public reach and a configured Cloudflare tunnel, adopt an unmanaged CNAME for this exact hostname once.",
                     "type": "boolean"
+                  },
+                  "certificate": {
+                    "description": "tls-alpn is for a public route whose domain does not have its DNS at Cloudflare: its owner points one DNS record at this node, and the edge gets and renews the certificate over its own port 443, also when a Cloudflare tunnel is configured. Nothing is asked of the certificate authority until the name reaches this edge. cloudflare uses the edge's Cloudflare token or tunnel, or Tailscale under .ts.net. When left out, a route that exists keeps what it has and a new one is cloudflare.",
+                    "enum": [
+                      "cloudflare",
+                      "tls-alpn"
+                    ],
+                    "type": "string"
                   },
                   "hostname": {
                     "description": "A DNS name such as app.example.com: lowercase letters, digits and -, at least two labels, no wildcard.",
@@ -22334,6 +22342,18 @@
           }
         },
         {
+          "name": "certificate",
+          "required": false,
+          "schema": {
+            "description": "tls-alpn is for a public route whose domain does not have its DNS at Cloudflare: its owner points one DNS record at this node, and the edge gets and renews the certificate over its own port 443, also when a Cloudflare tunnel is configured. Nothing is asked of the certificate authority until the name reaches this edge. cloudflare uses the edge's Cloudflare token or tunnel, or Tailscale under .ts.net. When left out, a route that exists keeps what it has and a new one is cloudflare.",
+            "enum": [
+              "cloudflare",
+              "tls-alpn"
+            ],
+            "type": "string"
+          }
+        },
+        {
           "name": "pathPrefix",
           "required": false,
           "schema": {
@@ -22386,6 +22406,26 @@
             },
             "applied": {
               "type": "boolean"
+            },
+            "certificate": {
+              "enum": [
+                "tls-alpn"
+              ],
+              "type": "string"
+            },
+            "certificateNote": {
+              "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+              "type": "string"
+            },
+            "certificateState": {
+              "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+              "enum": [
+                "waiting",
+                "requested",
+                "issued",
+                "failed"
+              ],
+              "type": "string"
             },
             "cloudflareNote": {
               "type": "string"
@@ -22456,7 +22496,7 @@
           "type": "object"
         }
       },
-      "summary": "Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval.",
+      "summary": "Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With certificate tls-alpn a public route serves a domain whose DNS is not at Cloudflare, once its owner points one DNS record at this node. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -22495,6 +22535,26 @@
             },
             "applied": {
               "type": "boolean"
+            },
+            "certificate": {
+              "enum": [
+                "tls-alpn"
+              ],
+              "type": "string"
+            },
+            "certificateNote": {
+              "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+              "type": "string"
+            },
+            "certificateState": {
+              "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+              "enum": [
+                "waiting",
+                "requested",
+                "issued",
+                "failed"
+              ],
+              "type": "string"
             },
             "cloudflareNote": {
               "type": "string"
@@ -22639,6 +22699,10 @@
                     "null"
                   ]
                 },
+                "configNote": {
+                  "description": "Caddy refused the newest config, so the edge serves the last one it took.",
+                  "type": "string"
+                },
                 "ipv4": {
                   "type": "string"
                 },
@@ -22664,6 +22728,26 @@
               "items": {
                 "properties": {
                   "address": {
+                    "type": "string"
+                  },
+                  "certificate": {
+                    "enum": [
+                      "tls-alpn"
+                    ],
+                    "type": "string"
+                  },
+                  "certificateNote": {
+                    "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                    "type": "string"
+                  },
+                  "certificateState": {
+                    "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                    "enum": [
+                      "waiting",
+                      "requested",
+                      "issued",
+                      "failed"
+                    ],
                     "type": "string"
                   },
                   "hostname": {
@@ -23242,6 +23326,26 @@
                           "address": {
                             "type": "string"
                           },
+                          "certificate": {
+                            "enum": [
+                              "tls-alpn"
+                            ],
+                            "type": "string"
+                          },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                            "type": "string"
+                          },
+                          "certificateState": {
+                            "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                            "enum": [
+                              "waiting",
+                              "requested",
+                              "issued",
+                              "failed"
+                            ],
+                            "type": "string"
+                          },
                           "hostname": {
                             "type": "string"
                           },
@@ -23299,6 +23403,26 @@
                       "items": {
                         "properties": {
                           "address": {
+                            "type": "string"
+                          },
+                          "certificate": {
+                            "enum": [
+                              "tls-alpn"
+                            ],
+                            "type": "string"
+                          },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                            "type": "string"
+                          },
+                          "certificateState": {
+                            "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                            "enum": [
+                              "waiting",
+                              "requested",
+                              "issued",
+                              "failed"
+                            ],
                             "type": "string"
                           },
                           "hostname": {
@@ -23360,6 +23484,26 @@
                           "address": {
                             "type": "string"
                           },
+                          "certificate": {
+                            "enum": [
+                              "tls-alpn"
+                            ],
+                            "type": "string"
+                          },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                            "type": "string"
+                          },
+                          "certificateState": {
+                            "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                            "enum": [
+                              "waiting",
+                              "requested",
+                              "issued",
+                              "failed"
+                            ],
+                            "type": "string"
+                          },
                           "hostname": {
                             "type": "string"
                           },
@@ -23417,6 +23561,26 @@
                       "items": {
                         "properties": {
                           "address": {
+                            "type": "string"
+                          },
+                          "certificate": {
+                            "enum": [
+                              "tls-alpn"
+                            ],
+                            "type": "string"
+                          },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                            "type": "string"
+                          },
+                          "certificateState": {
+                            "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                            "enum": [
+                              "waiting",
+                              "requested",
+                              "issued",
+                              "failed"
+                            ],
                             "type": "string"
                           },
                           "hostname": {

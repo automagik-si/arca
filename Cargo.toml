@@ -63,6 +63,8 @@ libc = "=0.2.191"
 # behavior verified against this exact pin.
 iroh = { version = "=1.6.0", features = ["unstable-custom-transports"] }
 iroh-base = { version = "=1.6.0", features = ["key"] }
+# Whether Caddy can read a route's punycode. In the lock already through url (reqwest).
+idna = "=1.1.0"
 iroh-gossip = { version = "=0.103.0", default-features = false, features = ["net"] }
 # Endpoint tickets carry peer addresses for pairing and mesh sync.
 iroh-tickets = "=1.0.0"

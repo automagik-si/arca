@@ -5427,6 +5427,8 @@ struct ServiceFake {
     agent_unready: u32,
     /// The type, mode, uid and gid each file was written with, as the request's headers gave them.
     file_meta: BTreeMap<String, [String; 4]>,
+    /// The paths whose next writes fail, with how many still do.
+    refused_writes: BTreeMap<String, u32>,
     /// Whether a directory request for a path that exists is refused. Incus 7.6 answers it with success.
     refuse_existing_directory: bool,
     /// Whether the answer to the exec just started is cut half way ([`ExecScript::cut_answer`]).
@@ -5489,6 +5491,12 @@ impl FakeIncus {
         lock(&self.shared.service)
             .files
             .insert(format!("{project}/{instance}:{path}"), bytes.to_vec());
+    }
+    /// Makes the next `times` writes of a file at `path` fail, in any instance.
+    pub fn refuse_file_writes(&self, path: &str, times: u32) {
+        lock(&self.shared.service)
+            .refused_writes
+            .insert(path.to_string(), times);
     }
     /// Makes the next `times` file requests to a virtual machine fail, as Incus fails them while the guest agent has
     /// not started yet.
@@ -5721,6 +5729,12 @@ fn service_response(shared: &Shared, request: &Request) -> Option<(u16, Vec<u8>)
             "POST" => {
                 let header = |name: &str| request.header(name).unwrap_or("").to_string();
                 let directory = header("x-incus-type") == "directory";
+                if let Some(left) = service.refused_writes.get_mut(&path)
+                    && *left > 0
+                {
+                    *left -= 1;
+                    return Some(encoded(500, "no space left on device"));
+                }
                 if directory && service.files.contains_key(&key) {
                     // Incus leaves a directory that exists as it is and answers with success.
                     return Some(if service.refuse_existing_directory {
