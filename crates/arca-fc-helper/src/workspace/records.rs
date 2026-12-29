@@ -88,13 +88,17 @@ fn erase(path: &Path) -> Result<(), StoreError> {
 /// The word in the ownership marker of a disk that a move has fenced on its source.
 pub(super) const MOVED: &[u8] = b"moved";
 
-fn has_word(marker: &Path) -> bool {
-    fs::read(marker).is_ok_and(|word| word == MOVED)
+fn has_word(marker: &Path) -> Result<bool, StoreError> {
+    match fs::read(marker) {
+        Ok(word) => Ok(word == MOVED),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(StoreError::Unavailable),
+    }
 }
 
 /// Keep older releases from the disk. Only a disk without a block-device owner moves, so no owner's word is lost.
 fn bar(marker: &Path) -> Result<(), StoreError> {
-    if has_word(marker) {
+    if has_word(marker)? {
         return Ok(());
     }
     match absent(marker) {
@@ -104,7 +108,7 @@ fn bar(marker: &Path) -> Result<(), StoreError> {
 }
 
 fn lift(marker: &Path) -> Result<(), StoreError> {
-    if has_word(marker) {
+    if has_word(marker)? {
         erase(marker)
     } else {
         Ok(())
@@ -668,5 +672,15 @@ mod tests {
         assert!(
             Certificate::sign(&source, &target.id(), CertKind::Aborted, tuple(1, 100)).is_err()
         );
+    }
+
+    #[test]
+    fn an_unreadable_marker_is_not_treated_as_absent() {
+        let dir = Dir::new();
+        // A directory in place of the marker file causes fs::read to fail with EISDIR even as root.
+        fs::create_dir(dir.marker()).unwrap();
+        assert_eq!(bar(&dir.marker()), Err(StoreError::Unavailable));
+        assert_eq!(lift(&dir.marker()), Err(StoreError::Unavailable));
+        assert!(lift_stale(&dir.marker()).is_err());
     }
 }

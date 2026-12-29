@@ -1413,6 +1413,70 @@ fn a_batch_that_this_release_cannot_read_still_holds_its_machines() {
     wait_for(|| pair.records(1).is_empty().then_some(()));
 }
 
+#[test]
+fn an_unreadable_move_folder_still_holds_its_machines() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (pair, _) = left_there("line");
+    let folder = pair.world.dirs[1].join("vm-moves");
+    let saved_copy = pair.world.dirs[1].join("vm-moves.saved");
+    let path = batch_files(&pair).remove(0);
+    let batch: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let digest = batch["digest"].clone();
+
+    let source = pair.moves.link.get().unwrap();
+    let vms = pair.moves.journal().lines();
+    let vms = vms.iter().find(|line| line["event"] == "plan").unwrap()["plan"]["vms"].clone();
+    pair.line.down.store(false, Ordering::SeqCst);
+    let ask = |ask: Value| {
+        let peer = source.wire.peer(NODES[1]).unwrap();
+        format!("{:?}", source.wire.ask(&peer, &ask))
+    };
+    let assert_refused = || {
+        for verb in ["service_remove", "tenant_remove"] {
+            let why = pair.removal(1, verb);
+            assert!(why.contains("does not read"), "{verb}: {why}");
+        }
+        let fit = ask(json!({"op": "fit", "vms": vms, "lower": false, "passkeys": []}));
+        assert!(fit.contains("does not read"), "{fit}");
+        let dropped = ask(json!({"op": "drop", "digest": digest, "id": pair.ids[0]}));
+        assert!(dropped.contains("does not read"), "{dropped}");
+    };
+
+    // Non-directory in place of vm-moves fails read_dir with ENOTDIR even when running as root.
+    std::fs::rename(&folder, &saved_copy).unwrap();
+    std::fs::write(&folder, b"not a directory").unwrap();
+    assert_refused();
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&saved_copy, &folder).unwrap();
+
+    // Directory retaining search/write (0o100) without read permission fails read_dir with EACCES.
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o100)).unwrap();
+    let restore = RestoreMode(folder.clone());
+    if std::fs::read_dir(&folder).is_err() {
+        assert_refused();
+    }
+    drop(restore);
+
+    // Only a missing vm-moves directory counts as empty.
+    let fresh = Pair::new(1);
+    assert!(
+        target::batches(&config(&fresh.world, 1).state_dir)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Once readable again, normal cleanup succeeds.
+    mend(&pair);
+    wait_for(|| pair.records(1).is_empty().then_some(()));
+}
+
 /// End a move on its target, as the owner does who takes the source for gone.
 fn end_there(there: &Pair, id: &str) -> Result<Value, String> {
     let args = json!({"move": id, "keep": "source"});

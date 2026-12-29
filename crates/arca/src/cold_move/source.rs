@@ -282,19 +282,22 @@ impl Source {
         }
         let folder = moves.cfg.state_dir.join("secrets").join(record.entry_id());
         match std::fs::read_dir(folder) {
-            Ok(files) => {
-                let names: Vec<String> = files
-                    .flatten()
-                    .map(|file| file.file_name().to_string_lossy().into_owned())
-                    .filter(|name| !record.secret_refs.contains_key(name))
-                    .collect();
-                if !names.is_empty() {
-                    whys.push(format!(
-                        "it has secrets in Arca ({}), which does not move yet",
-                        names.join(", ")
-                    ));
+            Ok(files) => match files.collect::<Result<Vec<_>, _>>() {
+                Ok(files) => {
+                    let names: Vec<String> = files
+                        .into_iter()
+                        .map(|file| file.file_name().to_string_lossy().into_owned())
+                        .filter(|name| !record.secret_refs.contains_key(name))
+                        .collect();
+                    if !names.is_empty() {
+                        whys.push(format!(
+                            "it has secrets in Arca ({}), which does not move yet",
+                            names.join(", ")
+                        ));
+                    }
                 }
-            }
+                Err(error) => whys.push(format!("whether it has secrets is not known ({error})")),
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => whys.push(format!("whether it has secrets is not known ({error})")),
         }
