@@ -86,8 +86,9 @@ memory, which is how Arca starts a verified plugin. The plugin tests fail there 
 A change to a file that only decides how these checks run, such as `.cargo/`, waits for a person. A change to a test does not: the
 checks prove what the tests ask, so read those changes yourself.
 
-Where the box cannot open another box, `arca-git`'s own sandbox tests skip themselves in it and still count as passed. So run
-them outside the box too, on the machine that will do the landing; there a sandbox that does not work is a failure:
+Run `arca-git`'s own sandbox tests outside the box too, on the machine that will do the landing. Inside it they prove less: where
+the box cannot open another box, they skip themselves and still count as passed, and where it can, the outer box already hides
+some of what they look for. Outside, a sandbox that does not work is a failure:
 `ARCA_REQUIRE_BWRAP=1 cargo nextest run -p arca-git`.
 
 ## Check it
