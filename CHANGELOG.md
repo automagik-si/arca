@@ -4,6 +4,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.167.0 (2026-12-29)
+
 - **A public route can serve a customer's own domain, wherever its DNS is.** Add the route with
   `"certificate": "tls-alpn"`, and the customer points one DNS record at the node. The edge then gets and renews the
   certificate over its own port 443, without Cloudflare. Nothing is asked of the certificate authority until the name really
@@ -15,6 +17,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   A config that Caddy runs and that could not be saved is saved within a minute, and one it refused is said in `route_list`.
   For a config written while the edge was stopped, an existing edge gets the check with the template's new entrypoint
   (`service_reconfigure`).
+
+- feat(routes): certificates for domains whose DNS is not at Cloudflare (#647)
 
 ## 0.166.0 (2026-12-29)
 
