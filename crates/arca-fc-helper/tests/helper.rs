@@ -1270,17 +1270,15 @@ fn the_pools_rules_drop_what_a_tap_was_not_given() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("nft");
-        nft.stdin
-            .take()
-            .expect("stdin")
-            .write_all(rules.as_bytes())
-            .expect("rules");
+        // Without nft this write may fail too. What stderr says tells why, so that is what the test reports.
+        let written = nft.stdin.take().expect("stdin").write_all(rules.as_bytes());
         let output = nft.wait_with_output().expect("nft");
         assert!(
             output.status.success(),
             "nft -c: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        written.expect("rules");
     }
 }
 

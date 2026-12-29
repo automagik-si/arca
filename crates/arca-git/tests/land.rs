@@ -485,16 +485,35 @@ fn a_bundle_that_is_not_what_it_says_is_refused() {
     assert_eq!(w.tip(), start);
 }
 
+/// A file in the home folder of whoever runs these tests, so that it is not empty. It goes when this does, also after a
+/// failure.
+struct HomeMark(PathBuf);
+
+impl HomeMark {
+    fn new(home: &str) -> Self {
+        let path = Path::new(home).join(format!(".arca-git-test-{}", std::process::id()));
+        fs::write(&path, "home").expect("this test puts a file into HOME");
+        Self(path)
+    }
+}
+
+impl Drop for HomeMark {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 #[test]
 fn a_check_is_shut_in() {
     let secret = std::env::temp_dir().join(format!("arca-git-secret-{}", std::process::id()));
     fs::write(&secret, "secret").unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    // Nothing of it, not that it is missing: in the Lander's own box HOME is `/cache`, and every box has an empty one.
     let home = std::env::var("HOME").unwrap();
     let checks = [
         ("secret", format!("! test -e {}", secret.display())),
-        ("home", format!("! ls {home}")),
+        ("home", format!("test -z \"$(ls -A '{home}')\"")),
         ("run", "! ls /run/user".to_owned()),
         ("usr", "! touch /usr/x".to_owned()),
         (
@@ -534,6 +553,7 @@ fn a_check_is_shut_in() {
     let Some(w) = world("shut", &serde_json::json!({ "checks": checks }).to_string()) else {
         return;
     };
+    let _mark = HomeMark::new(&home);
     w.commit(&[("a", "two\n")], "Change a");
     let open = w.lander.config("app").unwrap();
     for path in [w.dir.clone(), w.dir.join("root/state")] {
