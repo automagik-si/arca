@@ -76,7 +76,7 @@ Arca's `.arca/land.json` runs what its CI runs, except two release builds: the a
 helper of Firecracker microVMs. The host needs:
 
 - the Rust toolchain that `rust-toolchain.toml` names, in `expose` and first in `path`, followed by `/usr/sbin`;
-- the packages `busybox-static`, `e2fsprogs`, `fdisk`, `attr`, `jq`, `rsync`, `python3`, `openssl` and a C compiler;
+- the packages `busybox-static`, `e2fsprogs`, `fdisk`, `attr`, `jq`, `rsync`, `python3`, `openssl`, `nftables` and a C compiler;
 - the libraries of Playwright's Chromium: `npx playwright install-deps chromium` in `packages/arca-ui` installs them;
 - a `work_dir` on ext4 or tmpfs. On ZFS, tests that count a sparse file's empty parts fail.
 
@@ -86,7 +86,8 @@ memory, which is how Arca starts a verified plugin. The plugin tests fail there 
 A change to a file that only decides how these checks run, such as `.cargo/`, waits for a person. A change to a test does not: the
 checks prove what the tests ask, so read those changes yourself.
 
-The box cannot open another box, so `arca-git`'s own sandbox tests skip themselves in it. Run them outside:
+Where the box cannot open another box, `arca-git`'s own sandbox tests skip themselves in it and still count as passed. So run
+them outside the box too, on the machine that will do the landing; there a sandbox that does not work is a failure:
 `ARCA_REQUIRE_BWRAP=1 cargo nextest run -p arca-git`.
 
 ## Check it

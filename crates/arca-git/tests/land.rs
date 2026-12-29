@@ -485,16 +485,35 @@ fn a_bundle_that_is_not_what_it_says_is_refused() {
     assert_eq!(w.tip(), start);
 }
 
+/// A file in the home folder of whoever runs these tests. It goes when this does, also after a failure.
+struct HomeMark(PathBuf);
+
+impl HomeMark {
+    fn new() -> Self {
+        let name = format!(".arca-git-test-{}", std::process::id());
+        let path = PathBuf::from(std::env::var("HOME").unwrap()).join(name);
+        fs::write(&path, "home").expect("this test puts a file into HOME");
+        Self(path)
+    }
+}
+
+impl Drop for HomeMark {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 #[test]
 fn a_check_is_shut_in() {
     let secret = std::env::temp_dir().join(format!("arca-git-secret-{}", std::process::id()));
     fs::write(&secret, "secret").unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let home = std::env::var("HOME").unwrap();
+    // Not the folder itself: in the Lander's own box HOME is `/cache`, and every box has a `/cache` of its own.
+    let home = HomeMark::new();
     let checks = [
         ("secret", format!("! test -e {}", secret.display())),
-        ("home", format!("! ls {home}")),
+        ("home", format!("! test -e {}", home.0.display())),
         ("run", "! ls /run/user".to_owned()),
         ("usr", "! touch /usr/x".to_owned()),
         (
