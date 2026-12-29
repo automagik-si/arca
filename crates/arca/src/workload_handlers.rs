@@ -1013,6 +1013,7 @@ pub(crate) fn power(
         node.stop_app(&cfg.entry_id()).map_err(service_refused)?;
     }
     if action != ActionKind::InstanceStop {
+        let _hold = (action == ActionKind::InstanceStart).then(|| node.hold(&cfg.entry_id()));
         node.start_app(cfg.clone()).map_err(service_refused)?;
         cfg.start = true;
         put_recovered(&mut *lock(kernel)?, &node, &cfg, verb, now)?;
@@ -3498,6 +3499,45 @@ mod tests {
         assert!(!rig.record("workit").start);
         rig.execute("instance_restart", instance).unwrap();
         assert!(rig.record("workit").start && runs());
+        keeper.abort();
+        rig.node.shutdown().await;
+    }
+
+    /// Reproduces the race between `stop_app` and `start_app` during `instance_restart`:
+    /// while `Workloads::restart` is live, the keeper must stay off so the restart's own start
+    /// runs first, and the keeper only takes over once the failed restart drops its guard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restart_holds_the_keeper_until_its_own_start_finishes() {
+        let rig = update_rig();
+        let mut app = rig.add_app(true);
+        app.autostart = true;
+        put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+        let id = app.entry_id();
+        let runs = || rig.node.app_address(&id).is_some();
+        let keeper = rig.keep();
+        until("the app runs", runs).await;
+        assert_eq!(rig.helper.app_starts().len(), 1);
+
+        let restart = rig.node.restart(&id);
+        tokio::task::block_in_place(|| rig.node.stop_app(&id)).unwrap();
+        rig.helper.fail_app_starts(1);
+        // Let several keeper ticks pass while the restart is between stop_app and start_app.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            rig.helper.app_starts().len(),
+            1,
+            "the keeper must not start the app while a restart is under way"
+        );
+        assert!(
+            tokio::task::block_in_place(|| rig.node.start_app(app.clone())).is_err(),
+            "the restart's own start must hit the armed start failure"
+        );
+        assert!(!runs());
+        drop(restart);
+        until("the keeper starts it after the failed restart", runs).await;
+        assert_eq!(rig.helper.app_starts().len(), 2);
+        assert!(rig.pinned(&app));
+        assert!(rig.routed());
         keeper.abort();
         rig.node.shutdown().await;
     }

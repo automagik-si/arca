@@ -423,6 +423,7 @@ impl Drop for Hold {
 pub(crate) struct Restart {
     node: Arc<Workloads>,
     id: String,
+    _hold: Hold,
 }
 
 impl Drop for Restart {
@@ -1075,15 +1076,17 @@ impl Workloads {
         *self.keeper.free_memory.lock().expect("test memory lock") = mib;
     }
 
-    /// While the answer lives, a call restarts the app: its routes are off, so its streams can end. The record goes on
-    /// saying that it runs, so a restart that fails, or that Arca ends in, leaves the app to the keeper or to its next
-    /// request.
+    /// While the answer lives, a call restarts the app: its routes are off, so its streams can end, and the keeper
+    /// leaves the app to the call. The record goes on saying that it runs, so a restart that fails, or that Arca ends
+    /// in, leaves the app to the keeper or to its next request.
     pub(crate) fn restart(self: &Arc<Self>, id: &str) -> Restart {
+        let _hold = self.hold(id);
         self.keeper.mark_restarting(id, true);
         self.sync();
         Restart {
             node: self.clone(),
             id: id.into(),
+            _hold,
         }
     }
 
