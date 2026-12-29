@@ -43,6 +43,8 @@ const LOOKUP: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(3);
 /// For all the addresses of one name together.
 const PROBE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// For all the requested names checked together before one reload of the edge's config.
+pub(crate) const LOAD_CHECK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 6 });
 /// How long the edge has for the certificate of its own CA after the reload that names the site.
 const OWN_CERTIFICATE: Duration = Duration::from_secs(3);
 
@@ -102,7 +104,15 @@ pub(crate) fn step(
 /// Whether the edge serves `host` with a certificate a browser takes. `Some(false)` only when the edge itself shows it
 /// has none: `None` when it did not say, or shows one that only this node may not trust.
 pub(crate) fn issued(host: &str, edge: SocketAddr) -> Option<bool> {
-    match answer(edge, host, CONNECT) {
+    issued_within(host, edge, CONNECT)
+}
+
+/// [`issued`] within a caller's shared time budget.
+pub(crate) fn issued_within(host: &str, edge: SocketAddr, within: Duration) -> Option<bool> {
+    if within.is_zero() {
+        return None;
+    }
+    match answer(edge, host, within.min(CONNECT)) {
         Answer::Certificate { trusted: true, .. } => Some(true),
         Answer::Certificate { leaf, .. } if by_edges_own_ca(&leaf) => Some(false),
         Answer::Refused => Some(false),

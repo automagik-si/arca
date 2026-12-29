@@ -744,9 +744,17 @@ pub(super) fn edge_socket(cfg: &ServiceConfig) -> Option<SocketAddr> {
 }
 
 /// Before each write of the edge's config, which always loads it ([`ExecCommand::EdgeReload`]).
+/// All requested names share one time limit so a silent edge cannot multiply the wait under the write gate.
 fn count_load(edge: &ServiceConfig, record: &mut EdgeRecord) {
     let address = edge_socket(edge);
-    record.count_load(|host| own_domain::issued(host, address?));
+    let end = Instant::now() + own_domain::LOAD_CHECK;
+    record.count_load(|host| {
+        own_domain::issued_within(
+            host,
+            address?,
+            end.saturating_duration_since(Instant::now()),
+        )
+    });
 }
 
 const NOT_SAVED: &str = "Caddy runs the edge's config, but it could not be saved in the edge, which would start from an older one. The node tries again in a minute";
@@ -806,6 +814,46 @@ pub(super) fn edge_fact(entries: &[Entry]) -> String {
                 .into()
         }
     }
+}
+
+/// What a `route_add` approval card says of the edge and, when switching an existing route to `tls-alpn`, of what
+/// happens to the live site during the switch.
+pub(super) fn route_add_fact(entries: &[Entry], args: &Value) -> String {
+    let edge = edge_fact(entries);
+    if args["certificate"].as_str() != Some(route::TLS_ALPN) {
+        return edge;
+    }
+    let Some(host) = args["hostname"].as_str().map(str::to_ascii_lowercase) else {
+        return edge;
+    };
+    let Some((_, cfg)) = edge_of(entries) else {
+        return edge;
+    };
+    let Some(record) = cfg.edge.as_ref() else {
+        return edge;
+    };
+    let Some(existing) = record
+        .find(&host)
+        .filter(|route| route.certificate.is_none() && route.workload_id.is_none())
+    else {
+        return edge;
+    };
+    let group_tunnel = existing
+        .cloudflare_public()
+        .then(|| record.group_tunnel(existing))
+        .flatten();
+    let tunneled =
+        existing.cloudflare_public() && (group_tunnel.is_some() || record.cloudflare.is_some());
+    let note = if tunneled {
+        if group_tunnel.is_some_and(|tunnel| !tunnel.owner) {
+            "This name is served through a group Cloudflare tunnel now. Switching to tls-alpn takes it off this node's tunnel and serves an untrusted certificate on port 443 until its DNS points at this node and the new certificate arrives."
+        } else {
+            "This name is served through the Cloudflare tunnel now. Switching to tls-alpn takes it off the tunnel and deletes Arca's CNAME in Cloudflare DNS, so the site is unreachable until its owner sets the new DNS record pointing at this node and the new certificate arrives."
+        }
+    } else {
+        "This name is served directly by this edge now. Switching to tls-alpn makes the edge serve an untrusted certificate of its own until the name reaches port 443 here and the new certificate arrives."
+    };
+    format!("{edge}\n{note}")
 }
 
 /// What writing an edge's config did: Caddy took it (or the edge does not run, so it reads it when it starts), and
@@ -1327,7 +1375,9 @@ impl ServiceHandler {
         if state["status"] != "Running" {
             return Ok(false);
         }
-        if config.start == Start::Loaded && !old {
+        let same_start =
+            config.loaded_at.is_some() && config.loaded_at == crate::service::started_at(&state);
+        if config.start == Start::Loaded && same_start && !old {
             let rendered = edge
                 .edge
                 .as_ref()
@@ -1337,6 +1387,7 @@ impl ServiceHandler {
                 return Err(service_refused(NOT_SAVED));
             }
             config.start = Start::Saved;
+            config.loaded_at = None;
             config.keep(&self.cfg.state_dir).map_err(service_refused)?;
             return Ok(false);
         }
@@ -1761,6 +1812,7 @@ impl ServiceHandler {
         // The new image's Caddy has not seen it.
         let mut config = EdgeConfig::read(&self.cfg.state_dir);
         config.start = Start::Untried;
+        config.loaded_at = None;
         self.keep_config(&config);
         Ok(())
     }
@@ -1849,6 +1901,7 @@ impl ServiceHandler {
         let not_written = |_| "Incus did not take the edge's config file".to_string();
         let mut config = EdgeConfig::read(&self.cfg.state_dir);
         let before = std::mem::replace(&mut config.start, Start::Untried);
+        config.loaded_at = None;
         if state["status"] != "Running" {
             write(ServiceFile::EdgeConfig).map_err(not_written)?;
             config.refused = None;
@@ -1898,7 +1951,13 @@ impl ServiceHandler {
                 },
             })?;
         let kept = save_config(&writer, &owned, rendered);
-        config.start = if kept { Start::Saved } else { Start::Loaded };
+        if kept {
+            config.start = Start::Saved;
+            config.loaded_at = None;
+        } else {
+            config.start = Start::Loaded;
+            config.loaded_at = crate::service::started_at(&state);
+        }
         config.refused = None;
         self.keep_config(&config);
         Ok(Applied {

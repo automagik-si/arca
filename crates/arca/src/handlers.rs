@@ -2571,7 +2571,12 @@ impl ToolHandler for ActionPropose {
                 tenants::tenant_held(&entries, &payload, now)
             }
             // The card of a route names the edge that serves it and where a person reaches that edge, as it is now.
-            ActionKind::RouteAdd | ActionKind::RouteRemove => {
+            // A `route_add` that switches an existing route to `tls-alpn` also notes what happens during the switch.
+            ActionKind::RouteAdd => {
+                let entries = lock(&self.kernel)?.entries().to_vec();
+                Some(service_routes::route_add_fact(&entries, &payload))
+            }
+            ActionKind::RouteRemove => {
                 let entries = lock(&self.kernel)?.entries().to_vec();
                 Some(service_routes::edge_fact(&entries))
             }

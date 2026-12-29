@@ -28,6 +28,10 @@ pub(crate) enum Start {
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct EdgeConfig {
     pub(crate) start: Start,
+    /// When the edge last started (`last_used_at`) when [`Start::Loaded`] was recorded: if the edge restarted since,
+    /// it runs the older file from disk rather than what Caddy loaded, so the minute look must load again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) loaded_at: Option<String>,
     /// Why Caddy refused the newest config, until it takes one.
     pub(crate) refused: Option<String>,
     /// The loads of the look since `since` (ms).

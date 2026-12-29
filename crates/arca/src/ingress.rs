@@ -1176,17 +1176,40 @@ mod tests {
         .unwrap();
         let kernel = Arc::new(Mutex::new(kernel));
         let clock = Arc::new(AtomicU64::new(NOW));
-        let time = clock.clone();
-        let handlers = service_handlers(
-            kernel.clone(),
-            Arc::new(move || time.load(Ordering::Relaxed)),
-            node,
+        let functions = Arc::new(
+            crate::function_run::FunctionRunner::new(kernel.clone(), node.clone(), {
+                let time = clock.clone();
+                Arc::new(move || time.load(Ordering::Relaxed))
+            })
+            .unwrap(),
         );
-        let watcher = service_routes::certificate_watcher(&handlers);
+        let service_list = service_handlers_with(
+            kernel.clone(),
+            {
+                let time = clock.clone();
+                Arc::new(move || time.load(Ordering::Relaxed))
+            },
+            node.clone(),
+            Some(functions),
+        );
+        let watcher = service_routes::certificate_watcher(&service_list);
+        let plan_list = plan_handlers_served(
+            kernel.clone(),
+            {
+                let time = clock.clone();
+                Arc::new(move || time.load(Ordering::Relaxed))
+            },
+            None,
+            None,
+            None,
+            None,
+            ActionSlot::default(),
+            Some(node),
+        );
         Rig {
             fake,
             kernel,
-            handlers: handlers.into_iter().collect(),
+            handlers: service_list.into_iter().chain(plan_list).collect(),
             watcher,
             clock,
             dir: scratch,
@@ -1202,6 +1225,48 @@ mod tests {
                 limits: Default::default(),
             };
             self.handlers[verb].call(args, &caller).unwrap()
+        }
+
+        fn propose(
+            &self,
+            action: &str,
+            args: Value,
+        ) -> (String, u64, Value, Vec<(String, String)>) {
+            let caller = Caller {
+                token_id: "viewer".into(),
+                scope: Scope::Viewer,
+                tools: None,
+                limits: Default::default(),
+            };
+            let proposed = self.handlers["action_propose"]
+                .call(json!({ "action": action, "args": args }), &caller)
+                .unwrap();
+            let id = proposed["id"].as_str().unwrap().to_string();
+            let kernel = self.kernel.lock().unwrap();
+            let record = kernel
+                .action_proposals()
+                .iter()
+                .find(|proposal| proposal.id == id)
+                .unwrap();
+            let rows = record
+                .details
+                .iter()
+                .map(|row| (row.label.clone(), row.value.clone()))
+                .collect();
+            (id, record.created_ms, record.args.clone(), rows)
+        }
+
+        fn approve_args(&self, action: &str, args: Value) -> Value {
+            let (id, created_ms, mut prepared, _) = self.propose(action, args);
+            let now = self.clock.load(Ordering::Relaxed);
+            let approved = self
+                .kernel
+                .lock()
+                .unwrap()
+                .approve_action_in_terminal(&id, "admin", created_ms, now)
+                .unwrap();
+            prepared["approval"] = json!(approved.grant);
+            prepared
         }
 
         fn tag(&self) -> String {
@@ -2233,6 +2298,8 @@ mod tests {
 
         fn site(rig: Rig) -> Site {
             rig.fake.set_instance_status(PROJECT, "edge", "Running");
+            rig.fake
+                .set_last_used(PROJECT, "edge", "2026-10-30T12:00:00Z");
             let (net, public) = (Net::new(), Authority::new());
             let server = Server::new(Some(Authority::of_caddy().certificate(HOST)));
             let edge = edge_of(rig.kernel.lock().unwrap().entries()).unwrap().1;
@@ -3012,6 +3079,235 @@ mod tests {
             let last = received.last().unwrap();
             assert_eq!(last.0, Method::DELETE);
             assert!(last.1.ends_with(DNS), "{}", last.1);
+        }
+
+        #[test]
+        fn switching_an_existing_route_to_tls_alpn_warns_on_the_approval_card_only_when_it_applies()
+        {
+            // Node with a Cloudflare tunnel.
+            let rig = rig();
+            rig.configure();
+            let site = site(rig);
+            let card_row = |rows: &[(String, String)], label: &str| {
+                rows.iter()
+                    .find(|(key, _)| key == label)
+                    .map(|(_, value)| value.clone())
+            };
+
+            // New tls-alpn route: no switch warning.
+            let (_, _, _, rows) = site.rig.propose("route_add", own_route("new.example.com"));
+            assert!(!card_row(&rows, "Edge").unwrap().contains('\n'), "{rows:?}");
+            assert_eq!(card_row(&rows, "Existing route"), None, "{rows:?}");
+
+            // Existing tunneled public route switched to tls-alpn: warns of tunnel removal, CNAME deletion, and downtime.
+            site.rig.reload();
+            site.rig.call("route_add", public_route(HOST));
+            let mut upper = own_route("WWW.EXAMPLE.COM");
+            upper["port"] = json!(8080);
+            let (_, _, _, rows) = site.rig.propose("route_add", upper);
+            assert!(!card_row(&rows, "Edge").unwrap().contains('\n'), "{rows:?}");
+            let note = card_row(&rows, "Existing route").expect("switch warning on card");
+            assert!(note.contains("Cloudflare tunnel"), "{note}");
+            assert!(note.contains("CNAME"), "{note}");
+            assert!(note.contains("unreachable"), "{note}");
+
+            // Same existing route without switching to tls-alpn: no switch warning.
+            let (_, _, _, rows) = site.rig.propose("route_add", public_route(HOST));
+            assert_eq!(card_row(&rows, "Existing route"), None, "{rows:?}");
+            let mut cloudflare = public_route(HOST);
+            cloudflare["certificate"] = json!("cloudflare");
+            let (_, _, _, rows) = site.rig.propose("route_add", cloudflare);
+            assert_eq!(card_row(&rows, "Existing route"), None, "{rows:?}");
+
+            // Node serving routes directly (no tunnel).
+            let direct = site_direct();
+            for (name, args) in [
+                (HOST, public_route(HOST)),
+                ("priv.example.com", private_route("priv.example.com")),
+            ] {
+                direct.rig.reload();
+                direct.rig.call("route_add", args);
+                let (_, _, _, rows) = direct.rig.propose("route_add", own_route(name));
+                assert!(!card_row(&rows, "Edge").unwrap().contains('\n'), "{rows:?}");
+                let note = card_row(&rows, "Existing route").expect("direct switch warning");
+                assert!(note.contains("untrusted"), "{note}");
+                assert!(!note.contains("CNAME"), "{note}");
+            }
+
+            // Re-adding a route that already uses tls-alpn: no switch warning (advance past the prior proposal's TTL
+            // so action_propose makes a fresh card instead of returning the earlier waiting one).
+            direct.rig.reload();
+            direct.rig.call("route_add", own_route(HOST));
+            direct.rig.clock.store(NOW + 20 * 60_000, Ordering::Relaxed);
+            let (_, _, _, rows) = direct.rig.propose("route_add", own_route(HOST));
+            assert_eq!(card_row(&rows, "Existing route"), None, "{rows:?}");
+        }
+
+        fn site_direct() -> Site {
+            site(plain_with_token())
+        }
+
+        #[test]
+        fn a_config_that_was_not_saved_is_loaded_again_after_the_edge_restarts() {
+            let site = site(plain());
+            site.rig.reload();
+            site.rig.call("route_add", own_route(HOST));
+            site.points_here();
+            site.rig
+                .fake
+                .refuse_file_writes(arca_incus::exec::EDGE_CONFIG, 1);
+            site.rig.reload();
+            let why = site.rig.watcher.look_at_certificates(false).unwrap_err();
+            assert!(words(&why).contains("could not be saved"));
+            assert!(starts_from(&site.rig).contains(WAITS));
+            assert_eq!(site.certificate(), Some(requested(1)));
+
+            // The edge restarts from its older saved file before the minute look runs again.
+            site.rig
+                .fake
+                .set_last_used(PROJECT, "edge", "2026-10-30T12:01:00Z");
+            site.rig.reload();
+            site.rig.watcher.look_at_certificates(false).unwrap();
+            assert!(starts_from(&site.rig).contains(ASKS));
+            assert_eq!(site.certificate(), Some(requested(2)));
+
+            // Once saved, the next look needs no reload.
+            site.rig.watcher.look_at_certificates(false).unwrap();
+        }
+
+        #[test]
+        fn function_remove_holds_the_write_gate_while_relinking_the_edge() {
+            let site = site(plain_with_token());
+            let create_args = site.rig.approve_args(
+                "function_create",
+                json!({
+                    "name": "relay",
+                    "image": "registry.example/acme/relay",
+                    "digest": format!("sha256:{}", "a".repeat(64)),
+                    "command": ["/relay", "--once"],
+                    "links": [{ "to": "edge", "port": 443 }],
+                    "triggers": [{ "timer": { "everySeconds": 30 } }],
+                }),
+            );
+            site.rig.reload();
+            site.rig.call("function_create", create_args);
+            site.asked();
+
+            let remove_args = site
+                .rig
+                .approve_args("function_remove", json!({ "name": "relay" }));
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let blocker_port = listener.local_addr().unwrap().port();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let pause = std::thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    drop(stream);
+                }
+            });
+
+            // Two reloads: one for function_remove's edge_relinked, one for route_add.
+            site.rig.reload();
+            site.rig.reload();
+
+            let edge_sock = site.edge_socket();
+            let remove_handler = Arc::clone(&site.rig.handlers["function_remove"]);
+            let remover = std::thread::spawn(move || {
+                let net = Net::new();
+                net.put(edge_sock, &Server::at(blocker_port));
+                let caller = Caller {
+                    token_id: "doctor".into(),
+                    scope: Scope::Doctor,
+                    tools: None,
+                    limits: Default::default(),
+                };
+                remove_handler.call(remove_args, &caller).unwrap()
+            });
+
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("function_remove reached count_load inside edge_relinked");
+
+            let add_handler = Arc::clone(&site.rig.handlers["route_add"]);
+            let server = site.server.clone();
+            let adder = std::thread::spawn(move || {
+                let net = Net::new();
+                net.put(edge_sock, &server);
+                let caller = Caller {
+                    token_id: "doctor".into(),
+                    scope: Scope::Doctor,
+                    tools: None,
+                    limits: Default::default(),
+                };
+                add_handler
+                    .call(private_route("app.example.com"), &caller)
+                    .unwrap()
+            });
+
+            // Give an unblocked route_add plenty of time to sneak in and finish before edge_relinked writes back.
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = release_tx.send(());
+
+            let removed = remover.join().unwrap();
+            let added = adder.join().unwrap();
+            let _ = pause.join();
+            assert_eq!(removed["removed"], true);
+            assert_eq!(added["applied"], true);
+
+            let listed = site.rig.call("route_list", json!({}));
+            let hosts: Vec<&str> = listed["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|route| route["hostname"].as_str())
+                .collect();
+            assert!(
+                hosts.contains(&"app.example.com"),
+                "concurrent route_add vanished after function_remove: {hosts:?}"
+            );
+            assert!(site.rig.caddyfile().contains("app.example.com"));
+        }
+
+        #[test]
+        fn all_requested_names_share_one_deadline_before_a_reload() {
+            let site = site(plain_with_token());
+            let names = [
+                "a.example.com",
+                "b.example.com",
+                "c.example.com",
+                "d.example.com",
+            ];
+            for host in names {
+                site.rig.reload();
+                site.rig.call("route_add", own_route(host));
+                site.net.point(host, &[NODE.into()]);
+            }
+            site.rig.reload();
+            site.look();
+            site.net.put(site.edge_socket(), &Server::silent());
+            site.rig.reload();
+            let start = Instant::now();
+            let added = site.rig.call("route_add", private_route("app.example.com"));
+            let elapsed = start.elapsed();
+            assert_eq!(added["applied"], true);
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "count_load took {elapsed:?} for {} silent requested names",
+                names.len()
+            );
+            let edge = edge_of(site.rig.kernel.lock().unwrap().entries())
+                .unwrap()
+                .1;
+            let record = edge.edge.unwrap();
+            for host in names {
+                assert_eq!(
+                    record.find(host).unwrap().certificate,
+                    Some(requested(2)),
+                    "{host} should stay requested when the edge is silent"
+                );
+            }
         }
 
         /// Programs that end with the test.

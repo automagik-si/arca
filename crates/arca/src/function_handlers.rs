@@ -538,8 +538,11 @@ impl ServiceHandler {
                 // The image it was fetched from with a registry's credential goes with its last user.
                 self.drop_fetched_images(read, &config);
                 // What the edge did is not part of this answer: a write it did not take is made by its next change.
-                for edge in &edges {
-                    let _ = self.edge_relinked(edge, caller);
+                if !edges.is_empty() {
+                    let _write = self.writes.lock().map_err(|_| internal())?;
+                    for edge in &edges {
+                        let _ = self.edge_relinked(edge, caller);
+                    }
                 }
                 Ok(json!({ "removed": true }))
             }

@@ -7294,7 +7294,9 @@ A public route with `"certificate": "tls-alpn"` serves a name whose DNS is anywh
 owner points one DNS record at this node and needs no account with you. The edge gets a certificate from Let's Encrypt
 and renews it. The authority checks the name by connecting to its port 443 (the TLS-ALPN-01 challenge), so the edge needs
 no Cloudflare token for it. Such a route is always served on the edge's own port 443, also on a node with a Cloudflare
-tunnel, and Arca never writes its DNS. All other routes keep the certificates they have.
+tunnel, and Arca writes no DNS record for a new one (switching a name that Arca already serves through its Cloudflare
+tunnel removes it from the tunnel and deletes Arca's managed CNAME; see below). All other routes keep the certificates
+they have.
 
 What the node needs once:
 
@@ -7363,8 +7365,11 @@ itself, by adding it again: `route_remove` it first. The rule is for the exact n
 who owns the domain: when one tenant's domain has a wildcard record that leads to this node, a route of another tenant for
 a name under it would get a certificate. Whoever approves the route has to know whose domain it is. When a customer leaves, remove the route and have the owner take the
 DNS record away. A `route_add` that leaves `certificate` out keeps what the route has, and `"certificate": "cloudflare"`
-switches back. A live site has no trusted certificate between such a switch and the new certificate, usually one or two
-minutes.
+switches back. Switching a name that Arca already serves through the Cloudflare tunnel to `tls-alpn` takes it off the
+tunnel and deletes Arca's managed CNAME in Cloudflare DNS, so the site is unreachable until its owner sets the new DNS
+record pointing at this node and the new certificate arrives. Switching a route served directly by the edge (or
+switching back to `cloudflare`) leaves a live site with an untrusted certificate until the new certificate arrives,
+usually one or two minutes.
 
 Private keys stay where Caddy keeps all of them, on the edge's data volume (`/data`). Arca does not read them. A release
 before this one cannot read an edge record that holds such a route, so remove these routes before going back to one.
