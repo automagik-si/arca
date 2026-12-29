@@ -24,6 +24,46 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
   asks the target for its signed record. Settle any open move with the old release before you update.
 
+## 0.167.0 (2026-12-29)
+
+- **A public route can serve a customer's own domain, wherever its DNS is.** Add the route with
+  `"certificate": "tls-alpn"`, and the customer points one DNS record at the node. The edge then gets and renews the
+  certificate over its own port 443, without Cloudflare. Nothing is asked of the certificate authority until the name really
+  reaches the edge, and the answer says what is missing. Routes you have keep their certificates as they are. It needs an
+  edge, so a node without Incus cannot do it yet. See "A domain whose DNS is not at Cloudflare" in `docs/OPERATING.md`.
+- **One bad route no longer takes the other sites down at the next start of the edge.** The edge starts only from a config
+  that its Caddy took. `route_add` now refuses a route that needs Cloudflare's DNS challenge while the edge has no
+  `CLOUDFLARE_API_TOKEN`, and a name with an `xn--` label that is no punycode: Caddy refused the whole config for either.
+  A config that Caddy runs and that could not be saved is saved within a minute, and one it refused is said in `route_list`.
+  For a config written while the edge was stopped, an existing edge gets the check with the template's new entrypoint
+  (`service_reconfigure`).
+
+- feat(routes): certificates for domains whose DNS is not at Cloudflare (#647)
+
+## 0.166.0 (2026-12-29)
+
+- **An imported Linux VM is now shut down properly.** Stop and Restart asked the guest to shut down, but its kernel had no keyboard
+  driver to hear it, so after 35 seconds Arca killed it, which is a power cut for the guest. The guest kernel now has the driver,
+  the guest has 70 seconds, and the answer says whether it was a clean shutdown or a forced one.
+- **When the host stops or restarts, also into a new Arca OS version, Arca first shuts down all workspaces and imported VMs,** all at
+  once and within about 85 seconds. They start again with Arca, as before. An update or a restart of Arca alone leaves them running.
+  **The unit that runs Arca has to allow it:** a system unit needs `After=dbus.service` and at least 90 seconds to stop. The unit in
+  an Arca OS 2 image has the first only once that image brings it. With the installer's own service on Ubuntu, Arca gets 5 seconds,
+  which is enough to ask the guests but not to wait for them. See "When the host stops or restarts" in `docs/OPERATING.md`.
+- **`arca call` waits for a removal as long as for a Stop,** and a call that names a linked node waits as long as one to this node. They
+  gave up after 60 and 30 seconds, while the node went on.
+- A VM keeps the kernel it started with. After this update, put the new `vmlinux` in place and start each imported VM once more. That
+  one stop is still forced, unless you run `reboot` inside the VM first, which ends it cleanly.
+
+- fix(microvm): shut Firecracker guests down cleanly (#641)
+
+## 0.165.0 (2026-12-29)
+
+- **`arca git`: the checks' own `/tmp` is private**, whatever the Lander's umask, and they can see that the host has cgroup v2.
+- **`arca git init` imports the tags too**, and the checks see them. A pass counts only while the tags are the same.
+
+- feat(git): let Arca's own Lander check Arca (#648)
+
 ## 0.164.0 (2026-12-23)
 
 - fix(gpu-fabric): meter Verda spot slots from live price_per_hour plus disk (#646)

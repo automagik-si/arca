@@ -3,8 +3,9 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use arca_fc_agent::{Identity, WorkspaceStart};
 use arca_incus::UnixIncus;
@@ -256,7 +257,11 @@ pub(crate) fn set_intended_running(
     save().map_err(refused)
 }
 
-/// Take this workspace's lock without waiting under the node's write gate.
+/// How long a lock that was let go can still look taken: a helper that is just being started has a copy of every open file
+/// until it runs.
+const COPIED_LOCK: Duration = Duration::from_millis(200);
+
+/// Take this workspace's lock without waiting for a start under the node's write gate.
 pub(crate) fn start_lock(node: &NodeConfig, config: &ServiceConfig) -> Result<File, CallError> {
     let dir = state_dir(node, config);
     fs::create_dir_all(&dir).map_err(refused)?;
@@ -286,13 +291,38 @@ fn lock_path(dir: &std::path::Path, name: &str) -> Result<File, CallError> {
         .mode(0o600)
         .open(dir.join(name))
         .map_err(refused)?;
-    file.try_lock().map_err(|error| match error {
-        TryLockError::WouldBlock => {
-            refused("the workspace is still starting, stopping or moving; retry after it finishes")
+    let until = Instant::now() + COPIED_LOCK;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(refused(
+                    "the workspace is still starting, stopping or moving; retry after it finishes",
+                ));
+            }
+            Err(TryLockError::Error(error)) => return Err(refused(error)),
         }
-        TryLockError::Error(error) => refused(error),
-    })?;
-    Ok(file)
+    }
+}
+
+/// The workspace's lock, waited for until `until`.
+pub(crate) fn start_lock_by(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+    until: Instant,
+) -> Option<File> {
+    loop {
+        match start_lock(node, config) {
+            Ok(lock) => return Some(lock),
+            Err(_) if Instant::now() < until => {
+                std::thread::park_timeout(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 pub(crate) fn bind_storage(node: &NodeConfig, config: &mut ServiceConfig) -> Result<(), CallError> {
@@ -648,6 +678,19 @@ impl Starting {
     }
 }
 
+/// Refuses to make a VM once the host stops. A start that is under way asks as late as it can: a guest that boots now
+/// would be cut off with the host. The next start of Arca starts it.
+fn ensure_host_stays(kernel: &Mutex<Kernel>) -> Result<(), LaunchError> {
+    let kernel = kernel.lock().unwrap_or_else(PoisonError::into_inner);
+    if kernel.host_stops.load(Ordering::SeqCst) {
+        return Err(LaunchError(
+            "the host stops, so nothing is started any more; the next start of Arca starts it"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn start(
     node: &NodeConfig,
     kernel: &Mutex<Kernel>,
@@ -659,7 +702,10 @@ pub(crate) fn start(
         let rules = network(node, config, None)?;
         let dir = state_dir(node, config);
         set_intended_running(node, config, &lock, true)?;
-        with(node, config, |w| w.start_imported(vcpu, mem_mib, rules))?;
+        with(node, config, |w| {
+            ensure_host_stays(kernel)?;
+            w.start_imported(vcpu, mem_mib, rules)
+        })?;
         fs::write(dir.join("started"), iso_utc(now_ms())).map_err(refused)?;
         return Ok(Starting {
             guest: None,
@@ -716,6 +762,7 @@ pub(crate) fn start(
     start_progress(&progress, "working")?;
     let result = with(node, config, |workspace| {
         let (file, refusal) = root_file(node, &workspace, rootfs);
+        ensure_host_stays(kernel)?;
         let guest = workspace
             .start(
                 file,
@@ -769,13 +816,31 @@ pub(crate) fn stop_locked(
     config: &ServiceConfig,
     _lock: &File,
 ) -> Result<arca_microvm::stop::StopOutcome, CallError> {
+    shut_down(node, config)
+}
+
+/// Asks the guest to shut down and waits for it. Only a host that stops does this without the workspace's lock.
+pub(crate) fn shut_down(
+    node: &NodeConfig,
+    config: &ServiceConfig,
+) -> Result<arca_microvm::stop::StopOutcome, CallError> {
     with(node, config, |w| {
-        if matches!(config.backend, Some(ServiceBackend::Imported { .. })) {
+        if imported(config) {
             w.stop_imported()
         } else {
             w.stop()
         }
     })
+}
+
+/// Ends the VM at once, which is a power cut for its guest.
+pub(crate) fn kill(node: &NodeConfig, config: &ServiceConfig) -> Result<bool, CallError> {
+    with(node, config, |w| w.kill())
+}
+
+/// Whether the guest is a VM from elsewhere, with no agent of Arca's in it.
+pub(crate) fn imported(config: &ServiceConfig) -> bool {
+    matches!(config.backend, Some(ServiceBackend::Imported { .. }))
 }
 
 pub(crate) fn update_now(node: &NodeConfig, config: &ServiceConfig) -> Result<(), CallError> {
@@ -850,5 +915,40 @@ mod tests {
             selected(Some(&cfg), Some("aaaaaaaa"), TEMPLATE, Some("tailnet")),
             None
         );
+    }
+
+    #[test]
+    fn lock_path_waits_out_a_copied_lock_and_names_moves_when_still_held() {
+        let dir =
+            std::env::temp_dir().join(format!("arca-ws-lock-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // A lock held longer than COPIED_LOCK refuses with the combined starting/stopping/moving message.
+        let held = lock_path(&dir, "ws-busy").unwrap();
+        let err = lock_path(&dir, "ws-busy").unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CallError::Refused { message, .. }
+                    if message == "the workspace is still starting, stopping or moving; retry after it finishes"
+            ),
+            "unexpected refusal: {err:?}"
+        );
+        drop(held);
+
+        // A transient copied lock released within COPIED_LOCK succeeds once released.
+        let brief = lock_path(&dir, "ws-brief").unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(brief);
+        });
+        let acquired = lock_path(&dir, "ws-brief");
+        releaser.join().unwrap();
+        assert!(
+            acquired.is_ok(),
+            "expected copied lock to clear: {acquired:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

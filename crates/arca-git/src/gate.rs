@@ -13,6 +13,7 @@ use crate::wire::CheckResult;
 use crate::{Error, Result, internal, sha256};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -28,8 +29,9 @@ pub struct Gate<'a> {
 }
 
 impl Gate<'_> {
-    /// Checks out `commit` from the repository at `from`.
-    pub fn checkout(&self, from: &Path, commit: &str) -> Result<()> {
+    /// Checks out `commit` from the repository at `from`, with the tags of the Lander's own repository at `main`.
+    /// Returns a digest of those tags: a check may read them, so a pass counts for these only.
+    pub fn checkout(&self, from: &Path, commit: &str, main: &Path) -> Result<String> {
         let unfinished = self.work.join("not-landed");
         if unfinished.exists() {
             fs::remove_dir_all(&self.work)?;
@@ -39,16 +41,13 @@ impl Gate<'_> {
         }
         File::create(&unfinished)?;
         let tree = Git::init(&self.work.join("tree"), &[])?;
-        let from = from
-            .to_str()
-            .ok_or_else(|| Error::Internal("the path is not UTF-8".into()))?;
-        tree.run(&[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            from,
-            &format!("+{commit}:refs/gate"),
-        ])?;
+        let commit = format!("+{commit}:refs/gate");
+        for (from, refspec) in [(from, commit.as_str()), (main, "+refs/tags/*:refs/tags/*")] {
+            let from = from
+                .to_str()
+                .ok_or_else(|| Error::Internal("the path is not UTF-8".into()))?;
+            tree.run(&["fetch", "--quiet", "--no-tags", "--prune", from, refspec])?;
+        }
         tree.run(&["checkout", "--quiet", "--force", "--detach", "refs/gate"])?;
         let keep: Vec<String> = self
             .policy
@@ -59,7 +58,12 @@ impl Gate<'_> {
         let mut clean = vec!["clean", "-ffdxq"];
         clean.extend(keep.iter().map(String::as_str));
         tree.run(&clean)?;
-        Ok(())
+        let tags = tree.run(&[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/tags",
+        ])?;
+        Ok(sha256(&tags))
     }
 
     /// The run landed: its build output may be used by the next one.
@@ -109,7 +113,8 @@ impl Gate<'_> {
         if tmp.exists() {
             fs::remove_dir_all(&tmp)?;
         }
-        fs::create_dir_all(&tmp)?;
+        // Whatever the Lander's umask: programs under test refuse a folder that others may write.
+        fs::DirBuilder::new().mode(0o700).create(&tmp)?;
         // Beside its final name: the work folder may be on another disk.
         let running = self.logs.join("running");
         let mut log = File::options()
@@ -192,6 +197,9 @@ impl Gate<'_> {
             ]);
         }
         cmd.args(["--proc", "/proc", "--dev", "/dev"]);
+        // This one file says that the host has cgroup v2. The tree itself, which names the host's services, stays out.
+        let cgroup2 = "/sys/fs/cgroup/cgroup.controllers";
+        cmd.args(["--ro-bind-try", cgroup2, cgroup2]);
         cmd.arg("--bind").arg(&tree).arg("/src");
         cmd.arg("--ro-bind").arg(tree.join(".git")).arg("/src/.git");
         cmd.arg("--bind").arg(self.work.join("cache")).arg("/cache");

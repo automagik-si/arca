@@ -803,6 +803,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         if let Err(error) = groups.spawn_connector_monitor() {
             eprintln!("arca: the group connector monitor did not start: {error}");
         }
+        if let Err(error) = crate::handlers::spawn_certificate_watch(&service_handlers) {
+            eprintln!("arca: the watch over the edge's certificates did not start: {error}");
+        }
     }
     if incus_writer.is_some()
         && cfg.kernel.service_cidr.is_some()
@@ -827,6 +830,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     {
         eprintln!("arca: workspace recovery could not start: {error}");
     }
+    let guests = lifecycle.clone();
     // A database made from the node's template is created by the service handler itself.
     let service_create = crate::handlers::service_create_handler(&service_handlers);
     // The moves to linked hosts: their plans, their runs and their journal. A move a stopped kernel left unfinished is
@@ -1352,7 +1356,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 workloads.shutdown().await;
             }
         };
-        stop_work(stop_apps, runner_pools.take()).await;
+        let stop_guests = async {
+            if let Some(guests) = guests {
+                let _ = tokio::task::spawn_blocking(move || guests.end_with_host()).await;
+            }
+        };
+        tokio::join!(stop_work(stop_apps, runner_pools.take()), stop_guests);
         resume_link.abort();
         let _ = resume_link.await;
         local.shutdown_link().await;

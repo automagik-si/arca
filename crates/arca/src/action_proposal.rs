@@ -633,6 +633,7 @@ impl ActionKind {
                 .map_err(|error| format!("args: {}", crate::ingress::argument_words(&error)))?,
             Self::RouteAdd => {
                 crate::route::adopt_unmanaged_dns(&args)?;
+                crate::route::certificate_arg(&args)?;
             }
             Self::ServicePublish => {
                 if args["reach"].as_str() != Some("tailnet") {
@@ -1205,6 +1206,13 @@ impl ActionKind {
                     "" => arca_netproject::PROJECT,
                     project => project,
                 };
+                let (edge, switch_note) = match gpu_product {
+                    Some(fact) => match fact.split_once('\n') {
+                        Some((edge, note)) => (edge, Some(note)),
+                        None => (fact, None),
+                    },
+                    None => ("read when the route is added", None),
+                };
                 let mut rows = vec![
                     row(
                         "Address",
@@ -1214,17 +1222,30 @@ impl ActionKind {
                     row("Project", project),
                     row("Port", &args["port"].to_string()),
                     row("Reach", reach.words()),
-                    row(
-                        "Edge",
-                        gpu_product.unwrap_or("read when the route is added"),
-                    ),
+                    row("Edge", edge),
                     row(
                         "Effect",
-                        "The edge passes requests to the backend on this port. A Firecracker workspace opens that port to the edge's IPv4. Firecracker apps and functions use the node router directly for private reach or through the edge for public and tailnet HTTPS. Cloudflare serves HTTPS for a tunneled public route, Tailscale supplies certificates for embedded routes under .ts.net, and the edge obtains all other certificates through Cloudflare DNS-01. Adding an address that already has a route moves it here.",
+                        "The edge passes requests to the backend on this port. A Firecracker workspace opens that port to the edge's IPv4. Firecracker apps and functions use the node router directly for private reach or through the edge for public and tailnet HTTPS. Cloudflare serves HTTPS for a tunneled public route, Tailscale supplies certificates for embedded routes under .ts.net, and the edge obtains all other certificates through Cloudflare DNS-01 unless a certificate row says otherwise. Adding an address that already has a route moves it here, with the kind of certificate it has.",
                     ),
                 ];
                 if args.get("pathPrefix").is_some() {
                     rows.push(row("Path prefix", text("pathPrefix")));
+                }
+                match args["certificate"].as_str() {
+                    Some(crate::route::TLS_ALPN) => {
+                        rows.push(row(
+                            "Certificate",
+                            "From the public certificate authority Let's Encrypt, which connects to this address on port 443 (TLS-ALPN-01). The route is served there directly, also when a Cloudflare tunnel is configured. The domain's owner points one DNS record at this node; until it reaches this edge nothing is asked. Arca checks that the name leads here, not who owns the domain: a wildcard record of another tenant's domain leads here too. The name appears in the public certificate logs.",
+                        ));
+                        if let Some(note) = switch_note {
+                            rows.push(row("Existing route", note));
+                        }
+                    }
+                    Some(_) => rows.push(row(
+                        "Certificate",
+                        "Through Cloudflare or, under .ts.net, Tailscale.",
+                    )),
+                    None => {}
                 }
                 if args["adopt_unmanaged_dns"] == true {
                     rows.push(row(

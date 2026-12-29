@@ -3566,8 +3566,9 @@ Arca OS 2 has no incus-osd. `serve` there builds the same document from the imag
   only the slot that is not running. It refuses a release that the TPM of this machine would not open the data volumes
   for. Data partitions are not touched. Nothing restarts, and the staged version does not start before the restart is
   approved, not even after a power cut.
-- **Approving `reboot`** starts the staged version. **Every microVM, VM and container stops at each restart**, and a
-  version that fails means up to four restarts, which can take an hour. The version has three tries. It is confirmed only
+- **Approving `reboot`** starts the staged version. **Every microVM, VM and container stops at each restart** (see
+  "When the host stops or restarts"), and a version that fails means up to four restarts, which can take an hour. The
+  version has three tries. It is confirmed only
   when Arca answers and the machine is as reachable as it was right before the restart: the gateway answers, the default
   route is there, the ports that were open in the perimeter are open, and one of the paired machines has connected over
   Arca Link. What did not work before is not asked for, except that Arca has to answer in any case. The check waits three
@@ -4761,7 +4762,7 @@ A call sends `initialize` and then `tools/call`, each on its own connection. Its
 | `desired.lock` | the lock held while `serve` runs. A second process over the same directory is refused |
 | `journal.jsonl` | the journal of every effect the reconciler sent, as intents and outcomes |
 | `action-proposals.jsonl` | the action proposals and their `proposed`, `approved`, `declined` and `result` events. Opening re-checks every proposed record against its action's validation and `kernel.postgresImage`, then compacts it to the waiting, unexpired proposals; an unreadable, invalid or oversized file is renamed `*.bad-<ts>` and the kernel starts empty. An append that takes it past about 1 MiB compacts it too, and a stale compaction temporary file is removed at open |
-| `instance-actions.jsonl` | every `instance_start`, `instance_stop` and `instance_restart` that passed its gate: a `begin` line before anything is sent to Incus and an `end` line with what happened. Mode 0600, created on the first action |
+| `instance-actions.jsonl` | every `instance_start`, `instance_stop` and `instance_restart` that passed its gate: a `begin` line before anything is sent to Incus and an `end` line with what happened. Also a `host_stop` line for each Firecracker workspace and imported VM that the host's own stop ended. Mode 0600, created on the first action |
 | `approval-nonces.jsonl` | the approval nonces that were spent |
 | `passkey-counts.jsonl` | the last sign count kept for each passkey. Mode 0600 |
 | `secrets/` | the secret files the writer reads, if any |
@@ -7162,7 +7163,9 @@ it: it holds no rights over the host firewall.
 A route gives an instance of this node a name a person types, for example `https://app.example.com`. Each node has one
 **edge**, a Caddy container made from the shipped `arca-edge` template, and every route of the node is a site on it. The
 edge gets certificates by the Cloudflare ACME DNS challenge or, for embedded tailnet routes under `.ts.net`, from
-Tailscale. Arca generates the entire Caddyfile from the edge's desired state.
+Tailscale. A public route may instead get its own over port 443, for
+[a domain whose DNS is not at Cloudflare](#a-domain-whose-dns-is-not-at-cloudflare). Arca generates the entire Caddyfile
+from the edge's desired state.
 
 A route is kept in the edge's own desired-state record, so it is signed node state like the rest of the service:
 
@@ -7173,6 +7176,7 @@ A route is kept in the edge's own desired-state record, so it is signed node sta
 | `port` | The instance's tcp port. The edge speaks plain HTTP to it. |
 | `reach` | `lan` allows only `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16` (RFC1918) on host HTTPS `:443`. The legacy `private` mode is the default and also allows `100.64.0.0/10` on that listener. Both return 403 to other addresses. `tailnet` uses the embedded Tailscale listener (`tsnet`). `public` uses the configured Cloudflare tunnel (internal HTTP `:8080` by default) or direct host HTTPS `:443`. |
 | `address` | The instance's own IPv4 address, read from Incus when the route is added: the edge connects there. |
+| `certificate` | On a public route only: `tls-alpn` for [a domain whose DNS is not at Cloudflare](#a-domain-whose-dns-is-not-at-cloudflare). `cloudflare` is the default and stands for everything else. |
 
 ### The edge
 
@@ -7309,13 +7313,24 @@ on, and records the steps in `group-rollouts.jsonl`.
 The answer of a write says `applied` (the edge took the new config: it was written into the edge, and reloaded when the
 edge runs) and `reloaded` (Caddy reloaded it). An edge that is stopped gets the file and reads it when it starts, and
 an update of the stopped edge writes it again onto the rebuilt root, so the change is not lost (see below). A
-config Caddy refuses keeps the old one serving, and the old one is put back in its file, so a restart serves it too: the
-change stays recorded, the answer says why, and the same call again, or the next route change, writes it once more.
+running Caddy loads a new config from a file of its own, and only a config it took becomes the one the edge starts from.
+So one it refuses keeps the old one serving, after a restart too: the change stays recorded, the answer says why, and the
+same call again, or the next route change, writes it once more. Two kinds of route that Caddy would refuse are refused
+before anything is recorded: one that needs the Cloudflare DNS challenge on an edge without `CLOUDFLARE_API_TOKEN`, and a
+name with an `xn--` label that is no punycode.
+
+Caddy runs a new config a moment before Arca saves it. When the save fails, or Arca stops in between, the node finishes it
+within a minute: it saves what Caddy runs without loading it again, and loads again, at most three times an hour, only when
+it cannot know whether Caddy took it or when the edge shows its own certificate for a name that was issued one. A config
+that Caddy refused, also one that was written while the edge was stopped, is said in the log of `arca serve` and as
+`configNote` on the edge in `route_list`, until Caddy takes one.
 
 Once Caddy takes a config, the edge keeps a copy on its data volume (`/data/Caddyfile`), and the edge copies an Arca
 config on its root there each time it starts. An update of the edge rebuilds its root from the new image, and the update
 writes the config of the edge's routes onto the new root before it starts it (its journal shows the step `edge
-config`). A re-created edge starts from the image, and the template's entrypoint puts the kept copy back before Caddy
+config`). A config written while the edge was stopped was never tried, so at its start the entrypoint has Caddy check one
+that differs from the kept copy, and goes back to the copy when Caddy refuses it. An edge made before this check has it
+once `service_reconfigure` gave it the template's entrypoint. A re-created edge starts from the image, and the template's entrypoint puts the kept copy back before Caddy
 starts. A route changed while the edge was stopped, and an instance deleted before the edge started again, is the one
 case that comes back without that change; the next route change, or the same call again, writes it.
 
@@ -7373,6 +7388,94 @@ cause a conflict, including zone-apex CNAMEs, CNAMEs managed by another node, an
 
 `edge_cloudflare_configure` with `{"clear": true}` clears local settings and closes the internal listener. To remove a
 hostname from Cloudflare as well, remove its route and confirm synchronization before clearing the settings.
+
+### A domain whose DNS is not at Cloudflare
+
+A public route with `"certificate": "tls-alpn"` serves a name whose DNS is anywhere, such as a customer's own domain. Its
+owner points one DNS record at this node and needs no account with you. The edge gets a certificate from Let's Encrypt
+and renews it. The authority checks the name by connecting to its port 443 (the TLS-ALPN-01 challenge), so the edge needs
+no Cloudflare token for it. Such a route is always served on the edge's own port 443, also on a node with a Cloudflare
+tunnel, and Arca writes no DNS record for a new one (switching a name that Arca already serves through its Cloudflare
+tunnel removes it from the tunnel and deletes Arca's managed CNAME; see below). All other routes keep the certificates
+they have.
+
+What the node needs once:
+
+- An edge that runs. A new edge without a Cloudflare token is created stopped. `instance_start` starts it, and with only
+  such routes it needs no token.
+- Port 443 of a public address that leads to the edge: the edge listens on the public address itself, or the router
+  forwards the port to the address the edge listens on. The forward must also work from inside the network (hairpin NAT),
+  or the check below cannot pass. Port 80 is not used, so `http://` addresses of the name do not answer.
+
+1. Add the route, before the DNS changes:
+
+   ```json
+   {"hostname": "www.example.com", "instance": "web", "project": "default", "port": 8080, "reach": "public",
+    "certificate": "tls-alpn"}
+   ```
+
+   The answer says `certificateState: waiting`, and `certificateNote` says what is missing and where the record must
+   point. Until the certificate is there, the edge serves the name with a certificate of its own that no browser trusts,
+   so the site can be tried first:
+
+   ```sh
+   curl -k --resolve www.example.com:443:198.51.100.7 https://www.example.com/
+   ```
+
+2. The owner of the domain points the name at the node: an `A` record with the node's public address, or a `CNAME` to a
+   name that has one. An `AAAA` record must lead to this edge too, so an old one has to go: the authority may use it.
+   A proxy or CDN in front of the name must be off.
+3. Nothing more. The node looks every minute, asks for the certificate when the name reaches the edge, and `route_list`
+   then says `issued`. The same `route_add` again says at once what is still missing.
+
+| `certificateState` | What it means |
+| --- | --- |
+| `waiting` | The name does not reach this edge yet. Nothing was asked of the authority. |
+| `requested` | The authority was asked, and the certificate is not there yet. |
+| `issued` | A certificate that browsers trust is there, and Caddy renews it. No look takes this back (see below). |
+| `failed` | The authority was asked and gave none. Only the same `route_add` again starts over, at most once an hour. |
+
+Before anything is asked, Arca looks up every address of the name, refuses one that the internet cannot reach, and
+connects to port 443 of each. All of them must show the very certificate this edge serves for the name. That tells a
+closed port, a record that still names another server, and a proxy in front apart, and each has its own words in
+`certificateNote`. It cannot see a firewall that lets this node through and not the internet, nor a `CAA` record of the
+domain that does not allow `letsencrypt.org`: those end as `failed`.
+
+Let's Encrypt limits failed checks of a name to five an hour. Caddy starts over each time the edge's config is loaded,
+also when nothing in it changed. So a request ends as `failed` after ten minutes, or when Arca would load the config a
+fifth time before the certificate is there, and the next one starts at the earliest an hour after the last one began. The node keeps
+this per name for that hour, also when the route is removed and added again or Arca or the edge restarts. At most 100 names
+may be asked for without success in an hour; others stay `waiting`. A request goes on past its end only while the edge does
+not say whether the certificate is there. Leave the node's other routes alone for a minute while a name is `requested`.
+
+This keeps failed checks few. It does not promise to stay inside every limit of the authority: a start of the edge during
+the ten minutes is one more try that Arca does not count, Caddy may try twice in one load, and the limits per registered
+domain and per account are not followed.
+
+The node looks at issued certificates every hour. A look that fails, because the edge is slow, closed, or shows a
+certificate this node does not trust, never switches the site back to the edge's own certificate. `route_list` then has a
+`certificateNote` that says so, and the node looks every minute until it sees the certificate again. So a certificate that
+ran out also shows as `issued` with that note: look at the domain's DNS, and remove the route if the name has left. Two weeks
+before a certificate ends, when Caddy should have renewed it long ago, `certificateNote` says that too.
+
+What was asked for in the last hour is in `edge-certificates/asked.json` of the state folder. If that file cannot be read, no
+new name is asked for, and other changes of the edge go on. Removing the file is safe: it only forgets that hour.
+
+A name with such a certificate does not pass from one tenant's route to another's, or to or from a route of the node
+itself, by adding it again: `route_remove` it first. The rule is for the exact name. Arca sees that a name leads here, not
+who owns the domain: when one tenant's domain has a wildcard record that leads to this node, a route of another tenant for
+a name under it would get a certificate. Whoever approves the route has to know whose domain it is. When a customer leaves, remove the route and have the owner take the
+DNS record away. A `route_add` that leaves `certificate` out keeps what the route has, and `"certificate": "cloudflare"`
+switches back. Switching a name that Arca already serves through the Cloudflare tunnel to `tls-alpn` takes it off the
+tunnel and deletes Arca's managed CNAME in Cloudflare DNS, so the site is unreachable until its owner sets the new DNS
+record pointing at this node and the new certificate arrives. Switching a route served directly by the edge (or
+switching back to `cloudflare`) leaves a live site with an untrusted certificate until the new certificate arrives,
+usually one or two minutes.
+
+Private keys stay where Caddy keeps all of them, on the edge's data volume (`/data`). Arca does not read them. A release
+before this one cannot read an edge record that holds such a route, so remove these routes before going back to one.
+
+A node without Incus, such as an Arca OS 2 node, has no edge. It refuses `tls-alpn` and says so.
 
 ## Publishing a service through a Cloudflare Tunnel
 
@@ -7830,6 +7933,65 @@ ends Stop with an error, with no SIGKILL. The response identifies the fallback a
 Stop succeeds after the VM has exited, the jail is removed and the data disk is unmapped. Restart uses the
 same shutdown before starting the workspace again.
 
+An imported VM has no agent of Arca's. Arca presses Ctrl+Alt+Del on the keyboard that Firecracker emulates, which systemd in
+the guest takes as a restart, and Firecracker ends when the guest restarts. The guest has 70 seconds. After half of them Arca
+presses the keys once more, for a guest that was still booting. At the end Arca sends SIGKILL, which is a power cut for the
+guest. The answer says which of the two it was: `after a clean shutdown` or
+`after a forced shutdown (Firecracker received SIGKILL)`. A guest whose init program does not handle Ctrl+Alt+Del restarts at
+once, without stopping its services.
+
+The guest sees the keys only if its kernel has the keyboard drivers. The changelog says which release added them to the
+kernel that Arca builds ("An imported Linux VM is now shut down properly"). A VM keeps the kernel it started with. So one
+that still runs on an older kernel gets a forced shutdown one last time, at its next stop or restart. To avoid that, run
+`reboot` inside the VM: it stops its services and Firecracker ends. Then start it with `instance_start`. From its first start
+with the new `vmlinux` in the image folder on, it shuts down cleanly. A workspace is stopped by its agent, with any kernel.
+
+`poweroff` inside a VM shuts the guest down too, but on x86 it cannot tell Firecracker, which stays until Stop kills it. For
+a guest that has halted already this does no harm.
+
+### When the host stops or restarts
+
+Workspaces and imported VMs run outside Arca's service, so an update or a restart of Arca leaves them running. When systemd stops
+the whole host (a power off, a restart, or the restart into a staged Arca OS version), Arca first shuts all of them down, the same
+way as Stop and all at once. From that moment on it starts none. A Start, Stop or Restart that is under way may end with an
+error; Arca then does it when it starts again. What still runs after 75 seconds is killed. Arca is then done within about 85 seconds.
+
+This is not a Stop by the owner: the guests start again when Arca starts. Arca's log and `instance-actions.jsonl` say for each
+guest how it ended, in a line without an `id`:
+
+```
+{"kind":"host_stop","at_ms":<ms>,"project":"<project>","instance":"<instance>","workspace_id":"<id>","outcome":"clean"}
+```
+
+`outcome` is `clean`, `forced` (killed) or `failed`. Arca cannot help when it does not run itself while the host stops, or when
+the host stops without systemd's shutdown (a power cut, `reboot -f`). Machines of runner pools are not shut down: each is made
+for one job.
+
+The unit that runs Arca has to allow this:
+
+- **`After=dbus.service`** in a system unit. Arca asks `systemctl is-system-running` whether the host stops, and that goes over
+  D-Bus. Some systems, such as Debian 13, otherwise end D-Bus at the same moment as Arca. Without an answer Arca stops no guest,
+  and says so in its log.
+- **At least 90 seconds to stop.** That is systemd's default, so do not set a shorter `TimeoutStopSec`. `After=network.target` keeps
+  the network up for the guests meanwhile.
+
+The service that `install.sh` writes is a user unit. It has D-Bus, but its time ends with that of the user's whole session, and
+Ubuntu gives the session 5 seconds (`/usr/lib/systemd/system/user@.service.d/timeout.conf`). That is enough for Arca to ask the
+guests. They go on shutting down without it, until systemd kills all that is left, by default 90 seconds later. What is missing then:
+
+- the lines in the log and the journal, and the kill after 75 seconds;
+- a guest that is being started is not asked, because Arca waits up to 10 seconds for its start. If Arca was starting it by itself,
+  it stays off until you start it.
+
+To give Arca its time on such a machine, write this as root to `/etc/systemd/system/user@.service.d/timeout.conf`, which replaces
+Ubuntu's file of that name, and run `systemctl daemon-reload`. It holds for every user of the machine: a program that hangs can then
+delay a shutdown by two minutes.
+
+```
+[Service]
+TimeoutStopSec=2min
+```
+
 `arca-fc-helper` is installed separately from Arca: root replaces it with the release's own, as
 [RUNNERS.md](RUNNERS.md#install-or-update-the-root-helper) says. The Arca self-updater leaves the helper in place, and the
 fallback recognizes the same timeout response from older helpers.
@@ -7855,9 +8017,15 @@ As soon as the guest reports ready, Arca leaves it serving and records `recovere
 interrupted action was a Stop. If the VM is down or the window expires, Arca uses the regular Stop or Restart
 path to complete the interrupted action.
 
+An imported VM counts as ready while its process runs, also when its guest is already shutting down. So if only Arca
+restarts during your Stop or Restart of such a VM, the VM goes off a little later and Arca boots it again at its own next
+start, even after a Stop. After a Stop that was cut short like this, look at the VM's state and stop it again.
+
 Arca records the outcome in the instance action journal. If Arca was interrupted during the repair itself
 and the guest still cannot report ready, the next pass records `recovery_aborted` and suppresses automatic
-retries until a later action settles the power state.
+retries until a later action settles the power state. A repair that ended only because Arca itself was stopped,
+alone or with the host, ends with `interrupted` instead, and the next pass does it again. A Start, Stop or Restart of yours that
+was cut short in that way gets no `end` row, so it is an unfinished action for the next pass.
 
 ### On a tailnet instead
 
@@ -9625,7 +9793,9 @@ finish before closing them. The app then has 10 seconds of its own to stop:
 the guest sends SIGTERM to its entrypoint alone, and SIGKILL to what is left
 after that. It stops at once a start that Arca is making by itself. When Arca
 ends, it stops every app in the same way, one that is still starting too, but
-closes the streams at once: allow 25 seconds in the unit's `TimeoutStopSec`.
+closes the streams at once: allow 25 seconds in the unit's `TimeoutStopSec`,
+and 90 on a node that also has workspaces or imported VMs (see "When the host
+stops or restarts").
 An Arca that crashes or is killed leaves its guests, and its next start ends
 them at once.
 

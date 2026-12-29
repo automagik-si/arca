@@ -15,8 +15,8 @@ use crate::snapshot::{FirecrackerApi, UnixFirecracker, boot_vm};
 /// The shared Firecracker kernel enables `CONFIG_BLK_DEV_WRITE_MOUNTED=y` for disposable CI runners,
 /// so persistent workspaces explicitly pass `bdev_allow_write_mounted=0` to preserve strict write
 /// protection on mounted block devices such as the durable `/dev/vdb` data volume.
-const BOOT_ARGS: &str = "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule root=/dev/vda ro quiet \
-    bdev_allow_write_mounted=0 arca.role=workspace";
+const BOOT_ARGS: &str = "8250.nr_uarts=0 reboot=k panic=1 pci=off nomodule i8042.noaux i8042.nomux \
+    i8042.dumbkbd root=/dev/vda ro quiet bdev_allow_write_mounted=0 arca.role=workspace";
 /// A guest that can move to another host reads time from KVM's clock, which a move steps over its pause.
 /// With a real host's CPU Linux would choose the CPU's own counter, and that stands still meanwhile.
 pub(crate) const MOVABLE_CLOCK: &str = "clocksource=kvm-clock";
@@ -49,7 +49,7 @@ fn boot_imported_with(
     movable: bool,
 ) -> Result<(), LaunchError> {
     let mut args = format!(
-        "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={address}:::255.255.255.255::eth0:off"
+        "console=ttyS0 reboot=k panic=1 pci=off nomodule i8042.noaux i8042.nomux i8042.dumbkbd root=/dev/vda rw bdev_allow_write_mounted=0 ip={address}:::255.255.255.255::eth0:off"
     );
     if movable {
         args = format!("{args} {MOVABLE_CLOCK}");
@@ -203,14 +203,26 @@ mod tests {
         );
         assert_eq!(
             vm.boot_args(),
-            "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip=192.0.2.10:::255.255.255.255::eth0:off"
+            "console=ttyS0 reboot=k panic=1 pci=off nomodule i8042.noaux i8042.nomux i8042.dumbkbd root=/dev/vda rw bdev_allow_write_mounted=0 ip=192.0.2.10:::255.255.255.255::eth0:off"
+        );
+        let movable_imported = RecordingFirecracker::default();
+        boot_imported_with(&movable_imported, root, 4, 2048, address, "tap0", true).unwrap();
+        let movable_calls = movable_imported.calls.lock().unwrap().clone();
+        assert_eq!(movable_calls[0].2["track_dirty_pages"], true);
+        assert_eq!(
+            movable_imported.boot_args(),
+            "console=ttyS0 reboot=k panic=1 pci=off nomodule i8042.noaux i8042.nomux i8042.dumbkbd root=/dev/vda rw bdev_allow_write_mounted=0 ip=192.0.2.10:::255.255.255.255::eth0:off clocksource=kvm-clock"
         );
         for movable in [false, true] {
             let vm = RecordingFirecracker::default();
             boot_with(&vm, root, "ws-1", &test_identity(), movable).unwrap();
             let calls = vm.calls.lock().unwrap().clone();
             assert_eq!(calls[0].2.get("track_dirty_pages").is_some(), movable);
-            assert_eq!(vm.boot_args().contains("clocksource"), movable);
+            assert!(
+                vm.boot_args()
+                    .contains("i8042.noaux i8042.nomux i8042.dumbkbd")
+            );
+            assert_eq!(vm.boot_args().contains("clocksource=kvm-clock"), movable);
         }
     }
 
