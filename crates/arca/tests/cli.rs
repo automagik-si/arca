@@ -2171,6 +2171,28 @@ fn help_says_the_defaults_and_the_order_they_are_taken_in() {
 }
 
 #[test]
+fn git_needs_no_node_and_names_its_own_commands() {
+    let out = arca().arg("git").output().expect("run the binary");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr_text(&out)
+            .starts_with("arca: usage: arca git [--root <dir>] <command>\n  init <repo>"),
+        "{}",
+        stderr_text(&out)
+    );
+    let root = std::env::temp_dir().join(format!("arca-cli-git-{}", std::process::id()));
+    let out = arca()
+        .args(["git", "verify", "nothing", "--root"])
+        .arg(&root)
+        .env_remove("HOME")
+        .output()
+        .expect("run the binary");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stderr_text(&out), "arca: no such repository\n");
+    assert!(!root.exists(), "a look creates nothing");
+}
+
+#[test]
 fn a_mistyped_command_action_or_flag_is_answered_with_the_closest_known_one() {
     let cases: [(&[&str], &str); 6] = [
         (

@@ -190,6 +190,7 @@ refused without the value being echoed back.
 | `canvasOrigin` | no | Accepted for compatibility with existing node configuration. It must be an HTTP literal loopback address with a port and no path. |
 | `approval.trustOwnerKeysFrom` | no | Absolute paths of other kernels' owner passkeys files on this machine, which this kernel also trusts, read-only, for action approvals only (never to change its own passkeys). See "Approving on another kernel of this machine". |
 | `approval.origins` | with `trustOwnerKeysFrom` | The page origins (`approvalOrigin` form) a passkey from those files may answer from. A line for any other origin is not trusted. |
+| `approval.pages` | no | The owner's other pages (`https://` origins), such as their Void: this kernel's own passkeys also approve actions from them. Needs an `https://` `approvalOrigin` with no port. See "Approving from another page of yours". |
 | `approval.linkedHosts` | no | `[{ "name": "<host>", "socket": "<path>", "tokenFile": "<path>", "incusSocket": "<path>" }]`: the kernels on this machine whose proposals this kernel's approval page lists and relays approvals to. The optional `incusSocket` is that host's Incus socket on this machine (local, or forwarded to a path here); `instance_move_preflight` reads the host through it, with GETs only, and an approved `instance_move` writes through it (the copy it receives, its start, and its removal on a rollback). The optional `ceph` (`{ "cluster": "<name>", "client": "<name>", "readClient": "<name>" }`) names that host's Ceph cluster as this machine reaches it; a stopped virtual machine on Ceph then moves there by `rbd` from this machine (see [Stopped virtual machines](#moving-containers-and-stopped-virtual-machines-to-a-linked-host-instance_move)). |
 
 Omit `incus` from `node.json`, or set it to `null`, to run an Incus-free Firecracker node.
@@ -221,7 +222,8 @@ The config is refused, with exit 2, when:
 - `kernel.projects` is not empty and `kernel.droiddProjects` is empty;
 - `kernel.scratch` is `true` and a kernel project does not start with `arcak-scratch-`.
 - `approval.trustOwnerKeysFrom` names a relative path, or names a file while `approval.origins` is empty; an
-  `approval.origins` entry is not an `approvalOrigin`; or a linked host's name is not a host name or is listed twice, or its
+  `approval.origins` or `approval.pages` entry is not an `https://` origin; `approval.pages` is set and
+  `approvalOrigin` is not `https://` with no port; or a linked host's name is not a host name or is listed twice, or its
   `socket` or `tokenFile` is a relative path.
 - an adopted instance is not a plain name (`^[a-z][a-z0-9-]{0,56}$`), its `to` does not start with `arcak-adopt-` or is
   not in `kernel.projects`, an instance or a `to` is listed twice, an attach network is not a plain name, or
@@ -3052,7 +3054,7 @@ them would change nothing a user sees. They move to `2026-07-28` before `2025-11
   with this kernel's own verifier, nonce store and sign counts, and when it holds runs the action once, exactly as the
   approval page does, answering `{plan, id, action, result}`. It is a doctor verb that writes. Another kernel's approval
   page on the same machine relays a linked host's approvals here; see "Approving on another kernel of this machine". It is
-  served only by a kernel whose `approval` key names at least one `trustOwnerKeysFrom` file or sets `peerKeys`; any other
+  served only by a kernel whose `approval` key names at least one `trustOwnerKeysFrom` file or page, or sets `peerKeys`; any other
   kernel neither lists it nor answers it (`not_found`).
 - `peer_keys_sync` takes `{lines, statement?, approval?, from?}`: the page host's whole owner passkey list, and, for a
   changed list, the statement this kernel issued with the owner's passkey proof over it (its JSON) in `approval`. `from`
@@ -3564,8 +3566,9 @@ Arca OS 2 has no incus-osd. `serve` there builds the same document from the imag
   only the slot that is not running. It refuses a release that the TPM of this machine would not open the data volumes
   for. Data partitions are not touched. Nothing restarts, and the staged version does not start before the restart is
   approved, not even after a power cut.
-- **Approving `reboot`** starts the staged version. **Every microVM, VM and container stops at each restart**, and a
-  version that fails means up to four restarts, which can take an hour. The version has three tries. It is confirmed only
+- **Approving `reboot`** starts the staged version. **Every microVM, VM and container stops at each restart** (see
+  "When the host stops or restarts"), and a version that fails means up to four restarts, which can take an hour. The
+  version has three tries. It is confirmed only
   when Arca answers and the machine is as reachable as it was right before the restart: the gateway answers, the default
   route is there, the ports that were open in the perimeter are open, and one of the paired machines has connected over
   Arca Link. What did not work before is not asked for, except that Arca has to answer in any case. The check waits three
@@ -4328,6 +4331,108 @@ makes a longer cutover; a pool other than btrfs on both hosts gets no delta at a
 has been run on live daemons; dir, zfs, ceph and lvm have not); Incus may not report the bytes of a delta round; and two
 hosts that list one snapshot's time in different zones read as not sharing it, which costs a whole round.
 
+## Moving imported virtual machines to a paired node: `instance_move`
+
+On a node without Incus the same four verbs move an imported virtual machine (template `cloud-imported-vm`), with its whole
+disk, to another such node over Arca Link. The guest is stopped for the last part, so this is a cold move: it boots again on
+the target.
+
+One rule holds on every path: at most one copy runs, and the only copy is never deleted. The root helpers of the two nodes
+sign each handover, and their records, not this node's journal, say which copy may boot.
+
+**What it needs.** Both nodes run this release, have tenants and virtual machine workspaces switched on, are paired over Arca
+Link, and trust one owner passkey in common: the target checks your approval of the source's card itself. The target needs
+the used size of each disk plus 1 GiB, and the memory of every machine. An Arca binary update leaves running guests up; an
+Arca OS restart on v0.166.0 or newer asks them to shut down cleanly first (an upgrade from an older release, or a guest still
+running a kernel from before v0.166.0, still cuts power). Plan that stop as well.
+
+A plan needs no approval on the target. A paired node that asks for one learns the target's free capacity, and for each tenant
+that it names the limits and the names of its services. So pair only nodes that have the same owner.
+
+**1. The plan.** `instance_move_plan` takes 1 to 50 `{project, name}` references, the paired `target`, and `rounds`. It asks
+the target what it would do with the whole batch, and changes nothing. When the answer is no, it lists every reason of every
+machine at once (`blocked`), the reasons that belong to the batch (`reasons`), and the tenants that would fit without the
+others (`fitting`). What this node or the target cannot read is a reason too: it says that it is not known.
+
+A machine with any of these does not move yet, and each is named: secrets in Arca, a published or private port, routes, links
+in either direction, access to private addresses or to Arca, another data volume or mount, a release that it follows. An
+imported virtual machine on such a node has no snapshots in Arca.
+
+**Tenants.** A machine keeps its tenant: the target makes it with the same ID, label and limits, or uses the one with that ID.
+The rest of the tenant stays on the source. When the limits do not fit the target's capacity together, the plan is refused
+with the numbers. `lowerLimits: true` gives new tenants less, never below what their moved machines need, and the card names
+each change. To take one machine out of a shared tenant, give its reference a `tenant`:
+
+```sh
+arca call instance_move_plan '{"instances":[{"project":"arcak-t-abcdefgh","name":"web","tenant":{"label":"Web"}}],"target":"node-b"}'
+```
+
+A label alone makes a new tenant, with the target's default limits if they fit and are enough. An `id` names one, which may be
+there already; the card says who is in it. The machine keeps its ID and disk. It loses its private network to the others of its
+old tenant, and access rights are given per tenant, so give them again.
+
+**Addresses.** The card shows the old and the new address of each machine. A guest that takes its address from Arca at boot
+gets the new one. A guest that has its old address fixed inside fails the check, because the target's network drops every packet
+from another address. Expect such a machine to end `held`, stopped on both nodes until you choose: its kernel starts with the new
+address and answers on it until the guest's own setup replaces it. The guest runs on the source again by
+itself only if it set the old address before the target's first question. So let a guest take its address from Arca before you
+move it, or be there to choose.
+
+**2. The move.** After the card (`action_propose` with `instance_move`; it takes the owner's passkey), machines go one after the
+other:
+
+1. The disk is copied while the guest runs, `rounds` times. Only blocks that differ go over, and empty ones not at all.
+   `instance_move_status` shows the bytes, the rate and the time left. A cut copy goes on by itself. After 30 minutes
+   without progress the machine's move ends, and the guest never stopped.
+2. The guest is asked to shut down. After 70 seconds its power is cut. The status says which it was (`stop`).
+3. A last round sends what changed since. To find it, both nodes read all that is in use on the disk once more while the guest
+   is stopped. So the downtime grows with the size of the disk, also when little changed. The time of the round before is a good
+   guess. Then the source signs the machine over and can no longer boot its copy.
+4. The target boots it. It must stay up for a minute and answer on its address as it did on the source, on the network and on
+   the SSH port, within 3 minutes. Arca does not look inside the guest.
+
+While a move uses a machine, both nodes refuse `service_remove` and `tenant_remove` for it (`InstanceMoving`, with the move's ID
+and the node that has its status). When a move ends without the machine, the source tells the target to clear what it has of it:
+the record, the part of the disk that came, and the tenant if the move made it. If the two nodes cannot reach each other then,
+the source asks again until it is done, also after a restart. Until then the target goes on refusing, because it cannot know
+that the move is over.
+
+If the source is gone for good, or no longer paired, propose `instance_move_finish` with `{"move": "mv-...", "keep": "source"}`
+on the target, with the ID that the refusal names. It takes the owner's passkey and clears the same things there. This works
+only for a machine that was not handed over to the target yet. If the source is there after all, its move ends and the machine
+stays on it.
+
+A machine that was stopped is started on the target for the check and stopped again. The card names other services from the
+same image, because a twin that wakes up may do their work a second time.
+
+**3. When the check fails.** If the guest never started or never answered on the target, although it answered on the source, nobody
+can have used it. Its copy there is switched off at once and deleted, and it runs on the source again. In every other case the
+machine is `held`: stopped on both nodes, with both disks kept. That is also so when the target could not look at the guest for
+more than five seconds, because then nobody knows what it did. `choices` in the status says what each choice loses. Propose
+`instance_move_finish` with `{"move": "mv-...", "keep": "source"}` or `"target"`; `instances` limits it to some of the held
+machines. If a machine fails after its stop, the ones after it are not started.
+
+**4. Finishing.** The source keeps each moved machine, stopped and fenced, until you approve `instance_move_finish` with
+`{move}`. It deletes a source only while the target says that it has the running copy's disk. The image that the machine was
+imported from stays. A finish that was cut can be repeated. A machine that is on its way back here is kept until that move has
+ended (`kept` says so), and once it is back, nothing of the first move is left to finish.
+
+**Going back** is the same move in the other direction. It also works before you finish; then only the blocks that changed go
+over. A machine that got a tenant of its own returns to the one that it left. If that one is gone, the plan says so, and you name
+another.
+
+**After a restart** of either node the move goes on where it was. A move whose target did not have the approval yet ends
+instead, with nothing stopped; plan it again. If the target is away after the handover, the machine waits stopped until the
+target is back, because only the target knows whether it ran. Arca has no command yet for a target that never comes back: the
+source's disk is whole, but it stays fenced. Do not delete it. The same is true the other way round for a machine that is `held`
+when its source is lost for good: the choice is made on the source, and the target keeps its copy stopped.
+
+**Before you go back to a release without this move**, on either node, let every move end, and finish it or bring the machines home.
+An older release cannot go on with a move. On the source it keeps every machine stopped that was handed over, also if you start it
+by hand, and it does not remove its disk: it says `invalid workspace disk ownership marker`. So no machine runs twice, but one
+that waited for the target's answer stays stopped on the source until this release is back there. Install it again, and the move
+goes on. A removal that the older release refused is forgotten when the machine comes back to the source.
+
 ## Snapshot storage and snapshots
 
 The owner plugs a disk (normally USB) into any Arca machine, picks it as snapshot storage, and copies every app and data
@@ -4658,7 +4763,7 @@ A call sends `initialize` and then `tools/call`, each on its own connection. Its
 | `desired.lock` | the lock held while `serve` runs. A second process over the same directory is refused |
 | `journal.jsonl` | the journal of every effect the reconciler sent, as intents and outcomes |
 | `action-proposals.jsonl` | the action proposals and their `proposed`, `approved`, `declined` and `result` events. Opening re-checks every proposed record against its action's validation and `kernel.postgresImage`, then compacts it to the waiting, unexpired proposals; an unreadable, invalid or oversized file is renamed `*.bad-<ts>` and the kernel starts empty. An append that takes it past about 1 MiB compacts it too, and a stale compaction temporary file is removed at open |
-| `instance-actions.jsonl` | every `instance_start`, `instance_stop` and `instance_restart` that passed its gate: a `begin` line before anything is sent to Incus and an `end` line with what happened. Mode 0600, created on the first action |
+| `instance-actions.jsonl` | every `instance_start`, `instance_stop` and `instance_restart` that passed its gate: a `begin` line before anything is sent to Incus and an `end` line with what happened. Also a `host_stop` line for each Firecracker workspace and imported VM that the host's own stop ended. Mode 0600, created on the first action |
 | `approval-nonces.jsonl` | the approval nonces that were spent |
 | `passkey-counts.jsonl` | the last sign count kept for each passkey. Mode 0600 |
 | `secrets/` | the secret files the writer reads, if any |
@@ -5231,6 +5336,28 @@ In the canvas, the Doctor proposes on the page host and on any machine the page 
 `approval.linkedHosts`; any other machine is refused with "this machine is not linked for approvals yet" before a proposal
 is recorded. Every card shows the host its statement names, and a linked machine's card approves and declines through the
 page host with that machine's name.
+
+#### Approving from another page of yours
+
+A passkey belongs to one host, so a browser does not let another page use it. `approval.pages` names the pages that may, such
+as your Void:
+
+```json
+"approval": { "pages": ["https://void.localhost:7743"] }
+```
+
+- The node answers `GET /.well-known/webauthn` on `approvalOrigin` with `{"origins": [...]}`, those pages. The browser reads it
+  before it asks for your passkey (WebAuthn's related origins). It
+  reads it at the host's own address on port 443 only, so `approvalOrigin` has no port here, and a reverse proxy in front of
+  the node must pass that path. Anyone who reaches the page can read the list. With no pages the answer is 404.
+- The page asks for the passkey with the node's own host as the rp id, and its server hands the approval to `action_approve`
+  (`approval_submit` for a delete plan) with a token of its own: scope `doctor`, `--tools
+  plan_list,action_approve,plan_decline,approval_submit`. The node's page still refuses every POST from another origin.
+- It is for waiting action proposals and delete plans. The node's own page alone takes the rest: adding or removing a passkey,
+  keeping another machine's passkeys, letting an app in, a GitHub connection, an Arca OS update, an owner approval request, a
+  sign-in link, and signing in.
+- It adds no passkey: a passkey trusted from another kernel does not answer from these pages.
+- Name only pages you run. Such a page words what you are asked to sign.
 
 #### Approving on another machine
 
@@ -7037,7 +7164,9 @@ it: it holds no rights over the host firewall.
 A route gives an instance of this node a name a person types, for example `https://app.example.com`. Each node has one
 **edge**, a Caddy container made from the shipped `arca-edge` template, and every route of the node is a site on it. The
 edge gets certificates by the Cloudflare ACME DNS challenge or, for embedded tailnet routes under `.ts.net`, from
-Tailscale. Arca generates the entire Caddyfile from the edge's desired state.
+Tailscale. A public route may instead get its own over port 443, for
+[a domain whose DNS is not at Cloudflare](#a-domain-whose-dns-is-not-at-cloudflare). Arca generates the entire Caddyfile
+from the edge's desired state.
 
 A route is kept in the edge's own desired-state record, so it is signed node state like the rest of the service:
 
@@ -7048,6 +7177,7 @@ A route is kept in the edge's own desired-state record, so it is signed node sta
 | `port` | The instance's tcp port. The edge speaks plain HTTP to it. |
 | `reach` | `lan` allows only `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16` (RFC1918) on host HTTPS `:443`. The legacy `private` mode is the default and also allows `100.64.0.0/10` on that listener. Both return 403 to other addresses. `tailnet` uses the embedded Tailscale listener (`tsnet`). `public` uses the configured Cloudflare tunnel (internal HTTP `:8080` by default) or direct host HTTPS `:443`. |
 | `address` | The instance's own IPv4 address, read from Incus when the route is added: the edge connects there. |
+| `certificate` | On a public route only: `tls-alpn` for [a domain whose DNS is not at Cloudflare](#a-domain-whose-dns-is-not-at-cloudflare). `cloudflare` is the default and stands for everything else. |
 
 ### The edge
 
@@ -7184,13 +7314,24 @@ on, and records the steps in `group-rollouts.jsonl`.
 The answer of a write says `applied` (the edge took the new config: it was written into the edge, and reloaded when the
 edge runs) and `reloaded` (Caddy reloaded it). An edge that is stopped gets the file and reads it when it starts, and
 an update of the stopped edge writes it again onto the rebuilt root, so the change is not lost (see below). A
-config Caddy refuses keeps the old one serving, and the old one is put back in its file, so a restart serves it too: the
-change stays recorded, the answer says why, and the same call again, or the next route change, writes it once more.
+running Caddy loads a new config from a file of its own, and only a config it took becomes the one the edge starts from.
+So one it refuses keeps the old one serving, after a restart too: the change stays recorded, the answer says why, and the
+same call again, or the next route change, writes it once more. Two kinds of route that Caddy would refuse are refused
+before anything is recorded: one that needs the Cloudflare DNS challenge on an edge without `CLOUDFLARE_API_TOKEN`, and a
+name with an `xn--` label that is no punycode.
+
+Caddy runs a new config a moment before Arca saves it. When the save fails, or Arca stops in between, the node finishes it
+within a minute: it saves what Caddy runs without loading it again, and loads again, at most three times an hour, only when
+it cannot know whether Caddy took it or when the edge shows its own certificate for a name that was issued one. A config
+that Caddy refused, also one that was written while the edge was stopped, is said in the log of `arca serve` and as
+`configNote` on the edge in `route_list`, until Caddy takes one.
 
 Once Caddy takes a config, the edge keeps a copy on its data volume (`/data/Caddyfile`), and the edge copies an Arca
 config on its root there each time it starts. An update of the edge rebuilds its root from the new image, and the update
 writes the config of the edge's routes onto the new root before it starts it (its journal shows the step `edge
-config`). A re-created edge starts from the image, and the template's entrypoint puts the kept copy back before Caddy
+config`). A config written while the edge was stopped was never tried, so at its start the entrypoint has Caddy check one
+that differs from the kept copy, and goes back to the copy when Caddy refuses it. An edge made before this check has it
+once `service_reconfigure` gave it the template's entrypoint. A re-created edge starts from the image, and the template's entrypoint puts the kept copy back before Caddy
 starts. A route changed while the edge was stopped, and an instance deleted before the edge started again, is the one
 case that comes back without that change; the next route change, or the same call again, writes it.
 
@@ -7248,6 +7389,94 @@ cause a conflict, including zone-apex CNAMEs, CNAMEs managed by another node, an
 
 `edge_cloudflare_configure` with `{"clear": true}` clears local settings and closes the internal listener. To remove a
 hostname from Cloudflare as well, remove its route and confirm synchronization before clearing the settings.
+
+### A domain whose DNS is not at Cloudflare
+
+A public route with `"certificate": "tls-alpn"` serves a name whose DNS is anywhere, such as a customer's own domain. Its
+owner points one DNS record at this node and needs no account with you. The edge gets a certificate from Let's Encrypt
+and renews it. The authority checks the name by connecting to its port 443 (the TLS-ALPN-01 challenge), so the edge needs
+no Cloudflare token for it. Such a route is always served on the edge's own port 443, also on a node with a Cloudflare
+tunnel, and Arca writes no DNS record for a new one (switching a name that Arca already serves through its Cloudflare
+tunnel removes it from the tunnel and deletes Arca's managed CNAME; see below). All other routes keep the certificates
+they have.
+
+What the node needs once:
+
+- An edge that runs. A new edge without a Cloudflare token is created stopped. `instance_start` starts it, and with only
+  such routes it needs no token.
+- Port 443 of a public address that leads to the edge: the edge listens on the public address itself, or the router
+  forwards the port to the address the edge listens on. The forward must also work from inside the network (hairpin NAT),
+  or the check below cannot pass. Port 80 is not used, so `http://` addresses of the name do not answer.
+
+1. Add the route, before the DNS changes:
+
+   ```json
+   {"hostname": "www.example.com", "instance": "web", "project": "default", "port": 8080, "reach": "public",
+    "certificate": "tls-alpn"}
+   ```
+
+   The answer says `certificateState: waiting`, and `certificateNote` says what is missing and where the record must
+   point. Until the certificate is there, the edge serves the name with a certificate of its own that no browser trusts,
+   so the site can be tried first:
+
+   ```sh
+   curl -k --resolve www.example.com:443:198.51.100.7 https://www.example.com/
+   ```
+
+2. The owner of the domain points the name at the node: an `A` record with the node's public address, or a `CNAME` to a
+   name that has one. An `AAAA` record must lead to this edge too, so an old one has to go: the authority may use it.
+   A proxy or CDN in front of the name must be off.
+3. Nothing more. The node looks every minute, asks for the certificate when the name reaches the edge, and `route_list`
+   then says `issued`. The same `route_add` again says at once what is still missing.
+
+| `certificateState` | What it means |
+| --- | --- |
+| `waiting` | The name does not reach this edge yet. Nothing was asked of the authority. |
+| `requested` | The authority was asked, and the certificate is not there yet. |
+| `issued` | A certificate that browsers trust is there, and Caddy renews it. No look takes this back (see below). |
+| `failed` | The authority was asked and gave none. Only the same `route_add` again starts over, at most once an hour. |
+
+Before anything is asked, Arca looks up every address of the name, refuses one that the internet cannot reach, and
+connects to port 443 of each. All of them must show the very certificate this edge serves for the name. That tells a
+closed port, a record that still names another server, and a proxy in front apart, and each has its own words in
+`certificateNote`. It cannot see a firewall that lets this node through and not the internet, nor a `CAA` record of the
+domain that does not allow `letsencrypt.org`: those end as `failed`.
+
+Let's Encrypt limits failed checks of a name to five an hour. Caddy starts over each time the edge's config is loaded,
+also when nothing in it changed. So a request ends as `failed` after ten minutes, or when Arca would load the config a
+fifth time before the certificate is there, and the next one starts at the earliest an hour after the last one began. The node keeps
+this per name for that hour, also when the route is removed and added again or Arca or the edge restarts. At most 100 names
+may be asked for without success in an hour; others stay `waiting`. A request goes on past its end only while the edge does
+not say whether the certificate is there. Leave the node's other routes alone for a minute while a name is `requested`.
+
+This keeps failed checks few. It does not promise to stay inside every limit of the authority: a start of the edge during
+the ten minutes is one more try that Arca does not count, Caddy may try twice in one load, and the limits per registered
+domain and per account are not followed.
+
+The node looks at issued certificates every hour. A look that fails, because the edge is slow, closed, or shows a
+certificate this node does not trust, never switches the site back to the edge's own certificate. `route_list` then has a
+`certificateNote` that says so, and the node looks every minute until it sees the certificate again. So a certificate that
+ran out also shows as `issued` with that note: look at the domain's DNS, and remove the route if the name has left. Two weeks
+before a certificate ends, when Caddy should have renewed it long ago, `certificateNote` says that too.
+
+What was asked for in the last hour is in `edge-certificates/asked.json` of the state folder. If that file cannot be read, no
+new name is asked for, and other changes of the edge go on. Removing the file is safe: it only forgets that hour.
+
+A name with such a certificate does not pass from one tenant's route to another's, or to or from a route of the node
+itself, by adding it again: `route_remove` it first. The rule is for the exact name. Arca sees that a name leads here, not
+who owns the domain: when one tenant's domain has a wildcard record that leads to this node, a route of another tenant for
+a name under it would get a certificate. Whoever approves the route has to know whose domain it is. When a customer leaves, remove the route and have the owner take the
+DNS record away. A `route_add` that leaves `certificate` out keeps what the route has, and `"certificate": "cloudflare"`
+switches back. Switching a name that Arca already serves through the Cloudflare tunnel to `tls-alpn` takes it off the
+tunnel and deletes Arca's managed CNAME in Cloudflare DNS, so the site is unreachable until its owner sets the new DNS
+record pointing at this node and the new certificate arrives. Switching a route served directly by the edge (or
+switching back to `cloudflare`) leaves a live site with an untrusted certificate until the new certificate arrives,
+usually one or two minutes.
+
+Private keys stay where Caddy keeps all of them, on the edge's data volume (`/data`). Arca does not read them. A release
+before this one cannot read an edge record that holds such a route, so remove these routes before going back to one.
+
+A node without Incus, such as an Arca OS 2 node, has no edge. It refuses `tls-alpn` and says so.
 
 ## Publishing a service through a Cloudflare Tunnel
 
@@ -7705,6 +7934,65 @@ ends Stop with an error, with no SIGKILL. The response identifies the fallback a
 Stop succeeds after the VM has exited, the jail is removed and the data disk is unmapped. Restart uses the
 same shutdown before starting the workspace again.
 
+An imported VM has no agent of Arca's. Arca presses Ctrl+Alt+Del on the keyboard that Firecracker emulates, which systemd in
+the guest takes as a restart, and Firecracker ends when the guest restarts. The guest has 70 seconds. After half of them Arca
+presses the keys once more, for a guest that was still booting. At the end Arca sends SIGKILL, which is a power cut for the
+guest. The answer says which of the two it was: `after a clean shutdown` or
+`after a forced shutdown (Firecracker received SIGKILL)`. A guest whose init program does not handle Ctrl+Alt+Del restarts at
+once, without stopping its services.
+
+The guest sees the keys only if its kernel has the keyboard drivers. The changelog says which release added them to the
+kernel that Arca builds ("An imported Linux VM is now shut down properly"). A VM keeps the kernel it started with. So one
+that still runs on an older kernel gets a forced shutdown one last time, at its next stop or restart. To avoid that, run
+`reboot` inside the VM: it stops its services and Firecracker ends. Then start it with `instance_start`. From its first start
+with the new `vmlinux` in the image folder on, it shuts down cleanly. A workspace is stopped by its agent, with any kernel.
+
+`poweroff` inside a VM shuts the guest down too, but on x86 it cannot tell Firecracker, which stays until Stop kills it. For
+a guest that has halted already this does no harm.
+
+### When the host stops or restarts
+
+Workspaces and imported VMs run outside Arca's service, so an update or a restart of Arca leaves them running. When systemd stops
+the whole host (a power off, a restart, or the restart into a staged Arca OS version), Arca first shuts all of them down, the same
+way as Stop and all at once. From that moment on it starts none. A Start, Stop or Restart that is under way may end with an
+error; Arca then does it when it starts again. What still runs after 75 seconds is killed. Arca is then done within about 85 seconds.
+
+This is not a Stop by the owner: the guests start again when Arca starts. Arca's log and `instance-actions.jsonl` say for each
+guest how it ended, in a line without an `id`:
+
+```
+{"kind":"host_stop","at_ms":<ms>,"project":"<project>","instance":"<instance>","workspace_id":"<id>","outcome":"clean"}
+```
+
+`outcome` is `clean`, `forced` (killed) or `failed`. Arca cannot help when it does not run itself while the host stops, or when
+the host stops without systemd's shutdown (a power cut, `reboot -f`). Machines of runner pools are not shut down: each is made
+for one job.
+
+The unit that runs Arca has to allow this:
+
+- **`After=dbus.service`** in a system unit. Arca asks `systemctl is-system-running` whether the host stops, and that goes over
+  D-Bus. Some systems, such as Debian 13, otherwise end D-Bus at the same moment as Arca. Without an answer Arca stops no guest,
+  and says so in its log.
+- **At least 90 seconds to stop.** That is systemd's default, so do not set a shorter `TimeoutStopSec`. `After=network.target` keeps
+  the network up for the guests meanwhile.
+
+The service that `install.sh` writes is a user unit. It has D-Bus, but its time ends with that of the user's whole session, and
+Ubuntu gives the session 5 seconds (`/usr/lib/systemd/system/user@.service.d/timeout.conf`). That is enough for Arca to ask the
+guests. They go on shutting down without it, until systemd kills all that is left, by default 90 seconds later. What is missing then:
+
+- the lines in the log and the journal, and the kill after 75 seconds;
+- a guest that is being started is not asked, because Arca waits up to 10 seconds for its start. If Arca was starting it by itself,
+  it stays off until you start it.
+
+To give Arca its time on such a machine, write this as root to `/etc/systemd/system/user@.service.d/timeout.conf`, which replaces
+Ubuntu's file of that name, and run `systemctl daemon-reload`. It holds for every user of the machine: a program that hangs can then
+delay a shutdown by two minutes.
+
+```
+[Service]
+TimeoutStopSec=2min
+```
+
 `arca-fc-helper` is installed separately from Arca: root replaces it with the release's own, as
 [RUNNERS.md](RUNNERS.md#install-or-update-the-root-helper) says. The Arca self-updater leaves the helper in place, and the
 fallback recognizes the same timeout response from older helpers.
@@ -7730,9 +8018,15 @@ As soon as the guest reports ready, Arca leaves it serving and records `recovere
 interrupted action was a Stop. If the VM is down or the window expires, Arca uses the regular Stop or Restart
 path to complete the interrupted action.
 
+An imported VM counts as ready while its process runs, also when its guest is already shutting down. So if only Arca
+restarts during your Stop or Restart of such a VM, the VM goes off a little later and Arca boots it again at its own next
+start, even after a Stop. After a Stop that was cut short like this, look at the VM's state and stop it again.
+
 Arca records the outcome in the instance action journal. If Arca was interrupted during the repair itself
 and the guest still cannot report ready, the next pass records `recovery_aborted` and suppresses automatic
-retries until a later action settles the power state.
+retries until a later action settles the power state. A repair that ended only because Arca itself was stopped,
+alone or with the host, ends with `interrupted` instead, and the next pass does it again. A Start, Stop or Restart of yours that
+was cut short in that way gets no `end` row, so it is an unfinished action for the next pass.
 
 ### On a tailnet instead
 
@@ -9500,7 +9794,9 @@ finish before closing them. The app then has 10 seconds of its own to stop:
 the guest sends SIGTERM to its entrypoint alone, and SIGKILL to what is left
 after that. It stops at once a start that Arca is making by itself. When Arca
 ends, it stops every app in the same way, one that is still starting too, but
-closes the streams at once: allow 25 seconds in the unit's `TimeoutStopSec`.
+closes the streams at once: allow 25 seconds in the unit's `TimeoutStopSec`,
+and 90 on a node that also has workspaces or imported VMs (see "When the host
+stops or restarts").
 An Arca that crashes or is killed leaves its guests, and its next start ends
 them at once.
 
@@ -10484,6 +10780,102 @@ which host owns the volume and confirm the previous migration and pager have
 stopped using the files. Preserve them while ownership or post-copy completion
 is uncertain. Once recovery is settled, remove only those files from the
 source jail root and verify that the paths are clear before retrying.
+
+### Move a running workspace between two linked hosts
+
+`arca fc-migrate` moves a running workspace or imported machine whose disk is a
+local file. The guest keeps its memory, its processes, its address and its open
+files. It pauses twice: once for the first memory copy and once for the switch.
+Both hosts need this release's `arca` and `arca-fc-helper`, and a paired Link.
+
+This is an experiment and off by default. `kernel.workspaceMicrovm.liveMove: true`
+on both hosts turns on `prepare` and `send`. It also changes how guests boot
+(memory tracking and the clock source), so a guest can move only if it started
+after that. To move an imported virtual machine, use `instance_move`, which does
+not need this setting.
+
+1. On the target, approve this one arrival, with the network the guest has:
+   `arca fc-migrate prepare <source-peer> <workspace-id> --network <json>`.
+   Add `--rootfs <image>` for a workspace that runs on a shared root image.
+2. On the source, run `arca fc-migrate send <target-peer> <workspace-id>`.
+3. Check the guest on the target. Then, on the source,
+   `arca fc-migrate finish <workspace-id>` deletes the old copy of the disk.
+
+`arca fc-migrate status <workspace-id>` works on both hosts at any time and
+changes nothing. It says whether the guest runs here, and what to do next.
+
+Nobody but an operator with a shell on both hosts can start a move. The command
+does not move routes, records or approvals: the target's Arca does not list
+the guest yet, so do not use it for a guest that Arca must keep managing.
+
+**What cannot move while it runs.** The source refuses each of these, with the
+reason, before it asks the target or pauses anything:
+
+| Guest | Why |
+|---|---|
+| Workspace on Ceph RBD or DRBD | Its disk is a network block device, and this copies local files only |
+| App from a container image | It lives in a pool with its own disks, address range and lifecycle, which the move does not know |
+| Runner job, CX session | They are short-lived. Start a new one on the other host |
+| Service or machine with a GPU of its host | What is on the card is in no snapshot |
+
+Stop such a service and create it on the other host.
+
+**What the two hosts must share.** The target refuses before the guest is
+paused, and says why, when:
+
+- it did not approve this workspace, source and address;
+- the Firecracker version, the kernel series or the CPU model differ, or its
+  CPU lacks a feature that the source has. A paused program may be in the middle
+  of an instruction that the other CPU does not have;
+- its CPU's counter (TSC) runs at another speed and the CPU cannot adapt. The
+  guest reads time from that counter, so its clock would run too fast or too slow;
+- the two clocks differ by more than 30 seconds. Each step of the handover ends at
+  a set time, and both hosts have to agree when that is;
+- it lacks the memory or the disk space, or already uses the guest's address;
+- the source's key is not the one it saw first from that peer.
+
+When both hosts keep time with the CPU's counter (`current_clocksource` is
+`tsc`, as on a real server), the guest's clock is stepped over the pause.
+Otherwise it stays behind by the pause until the guest's own time service corrects
+it, and so does the clock of a guest that an older release started. A small
+difference between the two hosts' clocks goes into the guest's clock too, so let
+both hosts run a time service.
+
+Open vsock connections end at the switch, so an exec session has to reconnect. A
+guest that an older release started pauses for longer, because none of its memory
+can be copied early. Restart it once to shorten that and to give it a clock that
+follows the move.
+
+**After a cut.** Run `arca fc-migrate status <workspace-id>` on both hosts and do
+what it says. At most one of them says that it may start the guest.
+
+- The source stops the guest for good only once the target has signed that the
+  guest runs there. Before the source has authorized the target, a failed move
+  resumes the guest on the source by itself.
+- `settle` in the status means `arca fc-migrate settle <target-peer> <workspace-id>`
+  on the source. It is safe to repeat. It asks the target for its signed record
+  and then either retires the source's copy or resumes the guest. When the
+  records on the source already decide it, such as after a source that was killed during the
+  copy, it does not need the target.
+- After the authorization, a source without a signed answer keeps its guest
+  paused, because the target may be running it. If the target is down, bring it back
+  first. No command resumes the source on an operator's word. If
+  the target is lost for good in that moment, the guest stays paused and its disk stays
+  intact on the source, and no command recovers it yet.
+- `start` on the target means that the guest belongs there and died with its
+  host. It starts from its disk, which holds every confirmed write. No `arca`
+  command does that yet. It takes the target's helper and the Firecracker API.
+- While a move is open, the source's disk cannot be booted, exported or
+  removed.
+
+The helper keeps its records in `arca-workspace-disks`, in the folder of the jails:
+`<id>.moved` on the source, and `moves/` and `<id>.arriving` on the target.
+While `<id>.moved` is there, the file `<id>` holds the word `moved`. Releases that do
+not know the other files read only this one, and then refuse to use the disk.
+`moves/key` signs this host's answers and `moves/peer-*` holds the keys of its
+peers. Never delete or copy these files: they are what stops a guest from running
+twice. The key of a peer is trusted at first use, and it travels through the
+unprivileged `arca`.
 
 For a cross-cluster `cluster_move`, use the same framed transfer over a trusted
 storage TCP link or the paired `arca-link` Iroh QUIC protocol

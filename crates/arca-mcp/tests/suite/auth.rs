@@ -355,15 +355,15 @@ fn a_token_directory_only_its_owner_may_write_loads() {
 
 #[test]
 fn a_token_directory_owned_by_another_uid_is_refused() {
-    // Only root can give a directory away, so the test uses `/`, which root owns. Run as root, the server owns `/`, and the
-    // refusal cannot be shown; the test then says so and passes.
+    // Only root can give a directory away, so the test uses `/usr`, which root owns (a sandbox's `/` can be the user's).
+    // Run as root, the server owns it, and the refusal cannot be shown; the test then says so and passes.
     let scratch = Scratch::new("dirowner");
     if own_uid(scratch.path()) == 0 {
-        eprintln!("skipped: running as root, which owns `/`");
+        eprintln!("skipped: running as root, which owns `/usr`");
         return;
     }
-    let err =
-        TokenStore::load(Path::new("/")).expect_err("a directory another uid owns must not load");
+    let err = TokenStore::load(Path::new("/usr"))
+        .expect_err("a directory another uid owns must not load");
     assert_eq!(
         err,
         TokenStoreError::UnsafeDir {

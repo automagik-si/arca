@@ -538,6 +538,26 @@ fn claims(host: &Host) -> Result<BTreeMap<String, Claim>, String> {
     Ok(claims)
 }
 
+/// Whether the workspace ID `id` is a GPU service this host runs: its unit is named after its pool and that ID. A folder
+/// whose claim is missing or cannot be read counts too.
+pub(crate) fn is_service(host: &Host, id: &str) -> Result<bool, String> {
+    let end = format!("-{}", id.strip_prefix("svc_").unwrap_or(id));
+    let folders = match fs::read_dir(host.path(RUNS)) {
+        Ok(folders) => folders,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("{RUNS}: {error}")),
+    };
+    for folder in folders {
+        let name = folder
+            .map_err(|error| format!("{RUNS}: {error}"))?
+            .file_name();
+        if name.to_string_lossy().ends_with(&end) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The unit's own words for how it is.
 #[derive(Debug, Default)]
 struct Unit(BTreeMap<String, String>);

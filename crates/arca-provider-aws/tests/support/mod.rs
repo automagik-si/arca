@@ -204,7 +204,14 @@ impl Fixture {
     }
 
     fn install(&self, image: &Digest, methods: &Capabilities) {
-        fs::hard_link(BIN, self.work.join(NAME)).unwrap();
+        // A link where it can be one: the build output and the temporary folder may be on different mounts.
+        let installed = self.work.join(NAME);
+        match fs::hard_link(BIN, &installed) {
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                fs::copy(BIN, &installed).unwrap();
+            }
+            linked => linked.unwrap(),
+        }
         self.write("arca-provider-aws.toml",&format!(
             "name = \"{NAME}\"\nexecutable = \"{NAME}\"\nprotocol = \"{PROTOCOL}\"\nsha256 = \"{}\"\ncapabilities = {}\n",
             image.to_hex(),json!(methods)));

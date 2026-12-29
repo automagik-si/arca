@@ -1895,7 +1895,7 @@ static VERBS: [Verb; 133] = [
     },
     Verb {
         name: "route_add",
-        summary: "Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval.",
+        summary: "Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With certificate tls-alpn a public route serves a domain whose DNS is not at Cloudflare, once its owner points one DNS record at this node. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval.",
         class: VerbClass::L,
         min_scope: Scope::Doctor,
         writes: true,
@@ -2718,6 +2718,7 @@ fn summary_edge_tailnet(v: &Value) -> String {
 }
 
 const ROUTE_REACH: [&str; 4] = ["private", "public", "tailnet", "lan"];
+const ROUTE_CERTIFICATE: [&str; 2] = ["cloudflare", "tls-alpn"];
 
 fn route_add_params() -> Value {
     json!({
@@ -2730,6 +2731,11 @@ fn route_add_params() -> Value {
                 "description": "With public reach and a configured Cloudflare tunnel, adopt an unmanaged CNAME for this exact hostname once.",
                 "type": "boolean",
                 "default": false
+            },
+            "certificate": {
+                "description": "tls-alpn is for a public route whose domain does not have its DNS at Cloudflare: its owner points one DNS record at this node, and the edge gets and renews the certificate over its own port 443, also when a Cloudflare tunnel is configured. Nothing is asked of the certificate authority until the name reaches this edge. cloudflare uses the edge's Cloudflare token or tunnel, or Tailscale under .ts.net. When left out, a route that exists keeps what it has and a new one is cloudflare.",
+                "enum": ROUTE_CERTIFICATE,
+                "type": "string"
             },
             "instance": {
                 "description": "The Incus instance or Firecracker workspace that serves the route on this node.",
@@ -3068,7 +3074,17 @@ fn route_view_schema() -> Value {
             "project": { "type": "string" },
             "address": { "type": "string" },
             "port": { "maximum": 65535, "minimum": 1, "type": "integer" },
-            "reach": { "enum": ROUTE_REACH, "type": "string" }
+            "reach": { "enum": ROUTE_REACH, "type": "string" },
+            "certificate": { "enum": ["tls-alpn"], "type": "string" },
+            "certificateState": {
+                "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                "enum": ["waiting", "requested", "issued", "failed"],
+                "type": "string"
+            },
+            "certificateNote": {
+                "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                "type": "string"
+            }
         },
         "required": ["hostname", "url", "instance", "project", "address", "port", "reach"],
         "type": "object"
@@ -3116,6 +3132,10 @@ fn route_list_result() -> Value {
                     "name": { "type": "string" },
                     "address": { "type": "string" },
                     "ipv4": { "type": "string" },
+                    "configNote": {
+                        "description": "Caddy refused the newest config, so the edge serves the last one it took.",
+                        "type": "string"
+                    },
                     "cloudflare": cloudflare_view_schema()
                 },
                 "required": ["name", "address", "ipv4"],
@@ -3137,8 +3157,11 @@ fn summary_route(v: &Value) -> String {
     } else {
         "recorded, but the edge did not take it"
     };
+    let certificate = v["certificateState"]
+        .as_str()
+        .map_or_else(String::new, |held| format!("; certificate {held}"));
     format!(
-        "{what} {} -> {}:{} ({}): {state}",
+        "{what} {} -> {}:{} ({}): {state}{certificate}",
         v["url"].as_str().unwrap_or("?"),
         v["instance"].as_str().unwrap_or("?"),
         v["port"],
@@ -3657,6 +3680,13 @@ fn move_instances_schema() -> Value {
 }
 
 fn instance_move_plan_params() -> Value {
+    let mut tenant = params(vec![
+        ("id", false, tenant_id_schema()),
+        ("label", false, tenant_label_schema()),
+    ]);
+    tenant["description"] = json!(
+        "Imported virtual machines only: take this one out of its tenant. A label alone makes a new tenant for it on the target; an id names one, which may be there already. The card names who is in it and what the machine loses. Absent: its own tenant, and the rest of that tenant stays where it is."
+    );
     let reference = params(vec![
         ("project", true, move_project_schema()),
         ("name", true, instance_name_schema()),
@@ -3671,13 +3701,14 @@ fn instance_move_plan_params() -> Value {
                 "type": "string"
             }),
         ),
+        ("tenant", false, tenant),
     ]);
     params(vec![
         (
             "instances",
             true,
             json!({
-                "description": "The containers to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
+                "description": "The containers or imported virtual machines to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
                 "items": reference,
                 "maxItems": 50,
                 "type": "array"
@@ -3692,6 +3723,14 @@ fn instance_move_plan_params() -> Value {
                 "maximum": 5,
                 "minimum": 1,
                 "type": "integer"
+            }),
+        ),
+        (
+            "lowerLimits",
+            false,
+            json!({
+                "description": "Imported virtual machines only: where the tenants' limits do not fit the target together, give new tenants there lower ones, at least what their moved machines need. The card names each. Absent: false, and such a batch is not planned.",
+                "type": "boolean"
             }),
         ),
     ])
@@ -3714,6 +3753,9 @@ fn instance_move_plan_result() -> Value {
                 ("reasons", true, array(string())),
             ])),
         ),
+        // What speaks against the whole batch, and the tenants that would fit without the others.
+        ("reasons", false, array(string())),
+        ("fitting", false, array(string())),
         ("preflight", true, json!({ "type": "object" })),
         ("message", true, string()),
     ])
@@ -3778,7 +3820,7 @@ fn instance_move_status_result() -> Value {
         (
             "result",
             true,
-            nullable_enum(&["moved", "rolled_back", "failed", "finished"]),
+            nullable_enum(&["moved", "rolled_back", "failed", "held", "finished"]),
         ),
         ("roundsDone", true, at_least(0)),
         ("roundsTotal", true, at_least(0)),
@@ -3808,6 +3850,22 @@ fn instance_move_status_result() -> Value {
             ])),
         ),
         ("finalRoundBytes", true, nullable(int())),
+        // The rest is told of imported virtual machines only.
+        (
+            "stop",
+            false,
+            nullable_enum(&["guest_powered_off", "power_cut", "was_stopped"]),
+        ),
+        ("oldAddress", false, nullable(string())),
+        ("newAddress", false, nullable(string())),
+        (
+            "choices",
+            false,
+            array(result(vec![
+                ("keep", true, one_of(&["source", "target"])),
+                ("loses", true, string()),
+            ])),
+        ),
     ]);
     let one = result(vec![
         ("move", true, string()),
@@ -3860,6 +3918,28 @@ pub fn summary_move_status(v: &Value) -> String {
 fn instance_move_finish_params() -> Value {
     with_confirm(params(vec![
         ("move", true, move_id_schema()),
+        (
+            "keep",
+            false,
+            json!({
+                "description": "Imported virtual machines only: the owner's choice for a machine whose move is held, because it may have run on the target and failed its check there. target starts it there again, source gives it back and starts it here; what the other copy wrote is lost. Nothing else is finished. On the node that a machine was to go to, source ends a move whose source node is gone for good, for machines that were not handed over yet.",
+                "enum": ["source", "target"],
+                "type": "string"
+            }),
+        ),
+        (
+            "instances",
+            false,
+            json!({
+                "description": "With keep: the held machines that the choice is for. Absent: every held one of the move.",
+                "items": params(vec![
+                    ("project", true, move_project_schema()),
+                    ("name", true, instance_name_schema()),
+                ]),
+                "maxItems": 50,
+                "type": "array"
+            }),
+        ),
         ("approval", true, approval_schema()),
     ]))
 }

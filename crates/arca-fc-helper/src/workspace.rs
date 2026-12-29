@@ -2,8 +2,12 @@ use super::*;
 use serde::Serialize;
 use std::fmt::Write as _;
 
+mod answers;
+mod cold;
 mod import;
 mod local;
+mod migration;
+mod records;
 pub use serial::capture as capture_console;
 pub(crate) mod serial;
 mod snapshot;
@@ -19,6 +23,56 @@ const NAMESPACE: &str = "arca-workspaces";
 pub enum WorkspaceCommand {
     ReceiveImage,
     ExportDisk(String),
+    /// Finish an attempt whose end this source did not see.
+    HotSettle {
+        id: String,
+        peer: String,
+    },
+    /// Remove the stopped copy that a finished move left on the source.
+    HotFinish(String),
+    /// Say what this host holds of a moved guest and what to do next.
+    HotStatus(String),
+    HotSend {
+        id: String,
+        peer: String,
+        precopy: bool,
+    },
+    HotReceive {
+        id: String,
+        peer: String,
+    },
+    /// One round of a cold move from here. The last one stops with the machine given away.
+    ColdSend {
+        id: String,
+        peer: String,
+        plan: String,
+        last: bool,
+    },
+    ColdPrepare {
+        id: String,
+        peer: String,
+        plan: String,
+        bytes: u64,
+    },
+    ColdDiscard(String),
+    ColdBegin(String),
+    ColdDecide {
+        id: String,
+        peer: String,
+        word: String,
+    },
+    ColdStatus(String),
+    /// Say whether the running guest answers on its address: to ARP, and to a connection to its SSH port.
+    GuestAnswers {
+        id: String,
+        address: Ipv4Addr,
+    },
+    HotPrepare {
+        id: String,
+        peer: String,
+        network: WorkspaceNetwork,
+        rootfs: Option<String>,
+    },
     ListImages,
     ImageSize(String),
     RemoveImage(String),
@@ -162,6 +216,71 @@ impl WorkspaceCommand {
         Ok(match words {
             ["receive-image"] => Self::ReceiveImage,
             ["export-disk", name] => Self::ExportDisk(id(name)?),
+            ["hot-settle", name, peer] if migration::valid_peer(peer) => Self::HotSettle {
+                id: id(name)?,
+                peer: (*peer).into(),
+            },
+            ["hot-finish", name] => Self::HotFinish(id(name)?),
+            ["hot-status", name] => Self::HotStatus(id(name)?),
+            ["hot-send", name, peer, precopy @ ..]
+                if migration::valid_peer(peer) && matches!(precopy, [] | ["no-precopy"]) =>
+            {
+                Self::HotSend {
+                    id: id(name)?,
+                    peer: (*peer).into(),
+                    precopy: precopy.is_empty(),
+                }
+            }
+            ["cold-send", name, peer, plan, round]
+                if migration::valid_peer(peer)
+                    && migration::valid_peer(plan)
+                    && ["last", "running"].contains(round) =>
+            {
+                Self::ColdSend {
+                    id: id(name)?,
+                    peer: (*peer).into(),
+                    plan: (*plan).into(),
+                    last: *round == "last",
+                }
+            }
+            ["cold-prepare", name, peer, plan, bytes]
+                if migration::valid_peer(peer) && migration::valid_peer(plan) =>
+            {
+                Self::ColdPrepare {
+                    id: id(name)?,
+                    peer: (*peer).into(),
+                    plan: (*plan).into(),
+                    bytes: number(bytes, "disk size")?,
+                }
+            }
+            ["cold-discard", name] => Self::ColdDiscard(id(name)?),
+            ["cold-begin", name] => Self::ColdBegin(id(name)?),
+            ["cold-decide", name, peer, word] if migration::valid_peer(peer) => Self::ColdDecide {
+                id: id(name)?,
+                peer: (*peer).into(),
+                word: (*word).into(),
+            },
+            ["cold-status", name] => Self::ColdStatus(id(name)?),
+            ["guest-answers", name, address] => Self::GuestAnswers {
+                id: id(name)?,
+                address: address
+                    .parse()
+                    .map_err(|_| format!("{address:?} is not an IPv4 address"))?,
+            },
+            ["hot-receive", name, peer] if migration::valid_peer(peer) => Self::HotReceive {
+                id: id(name)?,
+                peer: (*peer).into(),
+            },
+            ["hot-prepare", name, peer, net, rootfs]
+                if migration::valid_peer(peer) && (*rootfs == "-" || file_ok(rootfs).is_ok()) =>
+            {
+                Self::HotPrepare {
+                    id: id(name)?,
+                    peer: (*peer).into(),
+                    network: network(net)?,
+                    rootfs: (*rootfs != "-").then(|| (*rootfs).into()),
+                }
+            }
             ["list-images"] => Self::ListImages,
             ["image-size", image] if raw_image::name_ok(image) => Self::ImageSize((*image).into()),
             ["remove-image", image] if raw_image::name_ok(image) => {
@@ -268,6 +387,62 @@ impl WorkspaceCommand {
         match self {
             Self::ReceiveImage => vec!["receive-image".into()],
             Self::ExportDisk(id) => args("export-disk", id),
+            Self::HotSettle { id, peer } => vec!["hot-settle".into(), id.clone(), peer.clone()],
+            Self::HotFinish(id) => args("hot-finish", id),
+            Self::HotStatus(id) => args("hot-status", id),
+            Self::HotSend { id, peer, precopy } => {
+                let mut words = vec!["hot-send".into(), id.clone(), peer.clone()];
+                if !precopy {
+                    words.push("no-precopy".into());
+                }
+                words
+            }
+            Self::ColdSend {
+                id,
+                peer,
+                plan,
+                last,
+            } => vec![
+                "cold-send".into(),
+                id.clone(),
+                peer.clone(),
+                plan.clone(),
+                if *last { "last" } else { "running" }.into(),
+            ],
+            Self::ColdPrepare {
+                id,
+                peer,
+                plan,
+                bytes,
+            } => vec![
+                "cold-prepare".into(),
+                id.clone(),
+                peer.clone(),
+                plan.clone(),
+                bytes.to_string(),
+            ],
+            Self::ColdDiscard(id) => args("cold-discard", id),
+            Self::ColdBegin(id) => args("cold-begin", id),
+            Self::ColdDecide { id, peer, word } => {
+                vec!["cold-decide".into(), id.clone(), peer.clone(), word.clone()]
+            }
+            Self::ColdStatus(id) => args("cold-status", id),
+            Self::GuestAnswers { id, address } => {
+                vec!["guest-answers".into(), id.clone(), address.to_string()]
+            }
+            Self::HotReceive { id, peer } => vec!["hot-receive".into(), id.clone(), peer.clone()],
+            Self::HotPrepare {
+                id,
+                peer,
+                network,
+                rootfs,
+            } => vec![
+                "hot-prepare".into(),
+                id.clone(),
+                peer.clone(),
+                json!(network).to_string(),
+                rootfs.as_deref().unwrap_or("-").into(),
+            ],
             Self::ListImages => vec!["list-images".into()],
             Self::ImageSize(image) => args("image-size", image),
             Self::RemoveImage(image) => args("remove-image", image),
@@ -386,23 +561,7 @@ impl WorkspaceCommand {
 }
 
 /// Accept only the literal spelling of a kernel RBD or DRBD device.
-pub fn validate_block_device_path(path: &Path) -> Result<(), String> {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let digits = bytes
-        .strip_prefix(b"/dev/rbd")
-        .or_else(|| bytes.strip_prefix(b"/dev/drbd"));
-    if bytes.len() <= 32
-        && digits.is_some_and(|digits| {
-            !digits.is_empty()
-                && (digits.len() == 1 || digits[0] != b'0')
-                && digits.iter().all(u8::is_ascii_digit)
-        })
-    {
-        Ok(())
-    } else {
-        Err("expected a canonical /dev/rbd<N> or /dev/drbd<N> block device".into())
-    }
-}
+pub use arca_fc_api::validate_block_device_path;
 
 fn device(text: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(text);
@@ -884,6 +1043,8 @@ fn kill(settings: &Settings, cgroups: &Path, id: &str) -> Result<bool, String> {
     }
 }
 
+const SHARED_LOCK_WAIT: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskOwner {
     Rbd,
@@ -903,7 +1064,9 @@ impl DiskOwnership {
         Self::lock_with(settings, id, false)
     }
 
-    fn lock_with(settings: &Settings, id: &str, nonblocking: bool) -> Result<Self, String> {
+    /// With `bounded` a lock that stays busy is an error. All IDs that begin with the same two characters share
+    /// it, so another machine's short step is waited for.
+    fn lock_with(settings: &Settings, id: &str, bounded: bool) -> Result<Self, String> {
         let dir = settings.jails.join("arca-workspace-disks");
         folder(&dir, 0o700)?;
         let shard = id.get(4..6).ok_or("missing workspace ID prefix")?;
@@ -913,14 +1076,22 @@ impl DiskOwnership {
             .truncate(false)
             .open(dir.join(format!("{shard}.lock")))
             .map_err(|error| error.to_string())?;
-        if nonblocking {
-            lock.try_lock()
-                .map_err(|error| format!("workspace disk lock: {error}"))?;
+        if bounded {
+            let end = Instant::now() + SHARED_LOCK_WAIT;
+            while let Err(error) = lock.try_lock() {
+                if !matches!(error, fs::TryLockError::WouldBlock) || Instant::now() >= end {
+                    return Err(format!("workspace disk lock: {error}"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         } else {
             lock.lock().map_err(|error| error.to_string())?;
         }
+        let marker = dir.join(id);
+        migration::check_transfer(&marker)?;
+        records::lift_stale(&marker)?;
         Ok(Self {
-            marker: dir.join(id),
+            marker,
             _lock: FileLock(lock),
         })
     }
@@ -930,6 +1101,8 @@ impl DiskOwnership {
             Ok(value) if value == b"rbd" => Ok(Some(DiskOwner::Rbd)),
             Ok(value) if value == b"helper" => Ok(Some(DiskOwner::Helper)),
             Ok(value) if value == b"backend" => Ok(Some(DiskOwner::Backend)),
+            // Only older releases need the word. This one reads the mark beside it.
+            Ok(value) if value == records::MOVED => Ok(None),
             Ok(_) => Err("invalid workspace disk ownership marker".into()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.to_string()),
@@ -1027,6 +1200,7 @@ fn boot_local(
     mib: Option<u64>,
 ) -> Result<String, String> {
     let ownership = DiskOwnership::lock(settings, id)?;
+    migration::require_bootable(&ownership)?;
     ownership.require_local(id)?;
     let disk = local::Disk::for_boot(settings, id, rootfs.is_none())?
         .ok_or("workspace disk is missing")?;
@@ -1338,6 +1512,7 @@ fn export_disk(
         validate_id(id)?;
         // Boot, Clean and Remove take the same ownership lock before changing the jail or disk.
         let owner = DiskOwnership::lock_with(settings, id, true)?;
+        migration::require_unfenced(&owner)?;
         let name = name(id);
         let group = cgroup(cgroups, &name);
         match fs::symlink_metadata(&group) {
@@ -1404,6 +1579,49 @@ pub fn execute(
         )
         .map(|()| String::new())
         .map_err(|e| e.to_string()),
+        WorkspaceCommand::HotSettle { id, peer } => migration::settle(settings, cgroups, id, peer),
+        WorkspaceCommand::HotFinish(id) => {
+            migration::finish(settings, cgroups, id, Path::new(local::SYS_BLOCK))
+        }
+        WorkspaceCommand::HotStatus(id) => migration::status(settings, cgroups, id),
+        WorkspaceCommand::HotSend { id, peer, precopy } => {
+            migration::send(settings, cgroups, id, peer, *precopy)
+        }
+        WorkspaceCommand::ColdSend {
+            id,
+            peer,
+            plan,
+            last,
+        } => cold::send(settings, cgroups, id, peer, plan, *last),
+        WorkspaceCommand::ColdPrepare {
+            id,
+            peer,
+            plan,
+            bytes,
+        } => cold::prepare(settings, cgroups, id, peer, plan, *bytes),
+        WorkspaceCommand::ColdDiscard(id) => cold::discard(settings, id),
+        WorkspaceCommand::ColdBegin(id) => cold::begin(settings, id),
+        WorkspaceCommand::ColdDecide { id, peer, word } => {
+            cold::decide(settings, cgroups, id, peer, word)
+        }
+        WorkspaceCommand::ColdStatus(id) => cold::status(settings, cgroups, id),
+        WorkspaceCommand::GuestAnswers { id, address } => answers::ask(
+            &settings.jail(&name(id)),
+            Path::new(NET_DEVICES),
+            id,
+            *address,
+            packet_socket::open,
+        )
+        .map(|answers| json!(answers).to_string()),
+        WorkspaceCommand::HotReceive { id, peer } => {
+            migration::receive(settings, cgroups, id, peer)
+        }
+        WorkspaceCommand::HotPrepare {
+            id,
+            peer,
+            network,
+            rootfs,
+        } => migration::prepare(settings, cgroups, id, peer, network, rootfs.as_deref()),
         WorkspaceCommand::ListImages => raw_image::list(&settings.store)
             .map(|v| v.to_string())
             .map_err(|e| e.to_string()),
@@ -1417,6 +1635,7 @@ pub fn execute(
         WorkspaceCommand::Console(id) => serial::read(settings, id),
         WorkspaceCommand::AdoptImage { id, image, bytes } => {
             let owner = DiskOwnership::lock(settings, id)?;
+            migration::require_unfenced(&owner)?;
             owner.require_local(id)?;
             local::adopt(settings, id, image, *bytes).map_err(|e| e.to_string())?;
             Ok(String::new())
@@ -1431,6 +1650,7 @@ pub fn execute(
         WorkspaceCommand::Create(id, storage) => {
             let ownership = DiskOwnership::lock(settings, id)?;
             if *storage == WorkspaceStorage::Local {
+                migration::require_unfenced(&ownership)?;
                 ownership.require_local(id)?;
                 local::create(settings, id)?;
                 return Ok(String::new());
@@ -1547,7 +1767,9 @@ pub fn execute(
                 ownership.require_local(id)?;
                 clean_jail(settings, cgroups, id, |group| fs::remove_dir(group))?;
                 if matches!(command, WorkspaceCommand::Remove(..)) {
-                    local::remove(settings, id)?;
+                    migration::remove_local(&ownership, || {
+                        local::remove(settings, id, Path::new(local::SYS_BLOCK))
+                    })?;
                     serial::remove(settings, id)?;
                 } else if let Some(disk) = local::Disk::open(settings, id, None)? {
                     disk.restore()?;

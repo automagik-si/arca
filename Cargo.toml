@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.157.0"
+version = "0.167.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/automagik-si/arca"
@@ -18,8 +18,11 @@ arca-alerts = { path = "crates/arca-alerts" }
 arca-api = { path = "crates/arca-api" }
 arca-approval = { path = "crates/arca-approval" }
 arca-cx = { path = "crates/arca-cx" }
+arca-fc-api = { path = "crates/arca-fc-api" }
 arca-fc-agent = { path = "crates/arca-fc-agent" }
 arca-fc-helper = { path = "crates/arca-fc-helper" }
+arca-fc-migrate = { path = "crates/arca-fc-migrate", default-features = false }
+arca-git = { path = "crates/arca-git" }
 arca-gpu-fabric = { path = "crates/arca-gpu-fabric" }
 arca-hostnet = { path = "crates/arca-hostnet" }
 arca-import = { path = "crates/arca-import" }
@@ -62,6 +65,8 @@ libc = "=0.2.191"
 # behavior verified against this exact pin.
 iroh = { version = "=1.6.0", features = ["unstable-custom-transports"] }
 iroh-base = { version = "=1.6.0", features = ["key"] }
+# Whether Caddy can read a route's punycode. In the lock already through url (reqwest).
+idna = "=1.1.0"
 iroh-gossip = { version = "=0.103.0", default-features = false, features = ["net"] }
 # Endpoint tickets carry peer addresses for pairing and mesh sync.
 iroh-tickets = "=1.0.0"

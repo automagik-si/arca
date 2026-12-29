@@ -1539,6 +1539,12 @@ exec "$REAL" "$@""#;
             eprintln!("/dev/null is not a device node here; nothing to check");
             return;
         }
+        // In a sandbox each node can be a mount of its own, and the walk stays on one filesystem.
+        let on = |path| std::os::linux::fs::MetadataExt::st_dev(&std::fs::metadata(path).unwrap());
+        if on("/dev/null") != on("/dev") {
+            eprintln!("/dev/null is mounted on its own here; nothing to check");
+            return;
+        }
         let script = concat!(
             copy_functions!(),
             "skipped /dev\necho ---\nlisted /dev -printf '%y\\n' | sort -u\n"

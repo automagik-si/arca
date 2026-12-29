@@ -14,12 +14,18 @@ use std::{
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
     os::unix::process::parent_id,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{ChildStderr, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 /// How often a long step tells the host that it moves. Shorter steps say nothing.
 const BEAT: Duration = Duration::from_secs(30);
+/// The line that a command writes to stderr when it reads data on the source and sends nothing yet.
+const READS: &str = "arca-source-reads";
 
 pub use block::Block;
 pub use ssh::Ssh;
@@ -46,12 +52,12 @@ impl std::error::Error for Exit {}
 pub struct System;
 impl Runner for System {
     fn run(&self, program: &str, args: &[String]) -> io::Result<Vec<u8>> {
-        supervise(program, args, Stdio::null(), |_| Ok(()))
+        supervise(program, args, Stdio::null(), |_, _| Ok(()))
     }
 }
 /// Runs commands that may take hours. It calls `beat` at most once per `every`, and only when the
-/// command has read or written data since, so a command that hangs stays silent. It stops the
-/// command when the host that started this plugin is gone.
+/// command has read or written data since, here or on the source, so a command that hangs stays
+/// silent. It stops the command when the host that started this plugin is gone.
 pub struct Active<F> {
     every: Duration,
     beat: F,
@@ -66,16 +72,22 @@ impl<F: Fn()> Active<F> {
         }
     }
     fn supervise(&self, program: &str, args: &[String], input: Stdio) -> io::Result<Vec<u8>> {
-        let (mut checked, mut seen) = (Instant::now(), 0);
-        supervise(program, args, input, |pid| {
+        let (mut checked, mut seen) = (Instant::now(), (0, 0));
+        supervise(program, args, input, |pid, reads| {
             if parent_id() != self.host {
+                // The host gives a plugin a process group of its own. End all of it: rsync's
+                // receiver would otherwise wait for the network and keep the files locked.
+                use rustix::process::{Signal, getpgrp, getpid, kill_current_process_group};
+                if getpgrp() == getpid() {
+                    let _ = kill_current_process_group(Signal::KILL);
+                }
                 return Err(invalid("the import host is gone"));
             }
             if checked.elapsed() >= self.every {
                 checked = Instant::now();
-                let bytes = io_bytes(pid);
-                if bytes != seen {
-                    seen = bytes;
+                let now = (io_bytes(pid), reads);
+                if now != seen {
+                    seen = now;
                     (self.beat)();
                 }
             }
@@ -92,22 +104,21 @@ impl<F: Fn()> Runner for Active<F> {
         self.supervise(program, args, lock.try_clone()?.into())
     }
 }
-/// Bytes that a process and its children have read and written so far. ssh does not count: its
-/// keepalive traffic says that the connection lives, not that the copy moves.
+/// Bytes that a process and its children have read and written so far. ssh and what it starts do
+/// not count: keepalive traffic says that the connection lives, not that the copy moves.
 fn io_bytes(pid: u32) -> u64 {
     let read = |file: &str| fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
-    let own = if read("comm").trim_end() == "ssh" {
-        0
-    } else {
-        read("io")
-            .lines()
-            .filter_map(|line| {
-                line.strip_prefix("rchar: ")
-                    .or(line.strip_prefix("wchar: "))
-            })
-            .filter_map(|n| n.parse::<u64>().ok())
-            .sum()
-    };
+    if read("comm").trim_end() == "ssh" {
+        return 0;
+    }
+    let own = read("io")
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("rchar: ")
+                .or(line.strip_prefix("wchar: "))
+        })
+        .filter_map(|n| n.parse::<u64>().ok())
+        .sum();
     let children = fs::read_dir(format!("/proc/{pid}/task"))
         .into_iter()
         .flatten()
@@ -120,18 +131,38 @@ fn io_bytes(pid: u32) -> u64 {
         });
     children.map(io_bytes).fold(own, u64::wrapping_add)
 }
+/// Count the lines that report reading on the source. Nothing else of stderr is used.
+fn count_reads(stderr: ChildStderr, reads: &AtomicU64) {
+    let mut stderr = io::BufReader::new(stderr);
+    let mut line = vec![];
+    while (&mut stderr)
+        .take(4096)
+        .read_until(b'\n', &mut line)
+        .is_ok_and(|n| n > 0)
+    {
+        if line.strip_suffix(b"\n") == Some(READS.as_bytes()) {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
+        line.clear();
+    }
+}
+/// Run a command and call `idle` with its process ID and the reports of reading on the source.
 fn supervise(
     program: &str,
     args: &[String],
     input: Stdio,
-    mut idle: impl FnMut(u32) -> io::Result<()>,
+    mut idle: impl FnMut(u32, u64) -> io::Result<()>,
 ) -> io::Result<Vec<u8>> {
     let mut child = Command::new(program)
         .args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .stdin(input)
         .spawn()?;
+    let reads = Arc::new(AtomicU64::new(0));
+    let (stderr, counter) = (child.stderr.take().unwrap(), reads.clone());
+    // Not joined: a process that outlives the command may hold stderr.
+    std::thread::spawn(move || count_reads(stderr, &counter));
     let output = child.stdout.take().unwrap();
     // Past the bound the pipe closes, which ends the command.
     let reader = std::thread::spawn(move || {
@@ -146,7 +177,7 @@ fn supervise(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if let Err(e) = idle(child.id()) {
+        if let Err(e) = idle(child.id(), reads.load(Ordering::Relaxed)) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(e);

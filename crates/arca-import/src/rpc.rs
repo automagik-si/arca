@@ -50,7 +50,7 @@ impl Session {
             Reply::Result(value) => Ok(value),
             Reply::Error { data, .. } => Err(data
                 .and_then(|data| serde_json::from_value::<Refusal>(data).ok())
-                .filter(|refusal| refusal.source_changed || !refusal.uncopied_mounts.is_empty())
+                .filter(|refusal| *refusal != Refusal::default())
                 .map_or_else(
                     || invalid("plugin refused request or returned an invalid response"),
                     Into::into,

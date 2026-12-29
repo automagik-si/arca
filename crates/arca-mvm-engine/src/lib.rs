@@ -41,8 +41,7 @@ use serde_json::{Value, json};
 
 use class::ClassState;
 use helper::{
-    API_SOCKET, Command, FIRECRACKER_LOG, GUEST_MAC, Helper, KERNEL, ROOT_DISK, Subnet,
-    VSOCK_SOCKET, tap_name,
+    API_SOCKET, Command, GUEST_MAC, Helper, KERNEL, ROOT_DISK, Subnet, VSOCK_SOCKET, tap_name,
 };
 
 /// Why a launcher call failed.
@@ -855,45 +854,9 @@ fn boot_with(
     put("/actions", json!({ "action_type": "InstanceStart" }))
 }
 
-/// The most of Firecracker's log a failure quotes.
-const LOG_QUOTED: u64 = 64 * 1024;
-
-/// Firecracker's log in a jail: the tail of a regular log or the data buffered in its FIFO,
-/// read without waiting for more and without following a link.
-fn firecracker_log(root: &Path) -> String {
-    use rustix::fs::{Mode, OFlags};
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    use std::os::unix::fs::FileTypeExt as _;
-    let Ok(fd) = rustix::fs::open(
-        root.join(FIRECRACKER_LOG),
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return String::new();
-    };
-    let mut file = std::fs::File::from(fd);
-    let Ok(meta) = file.metadata() else {
-        return String::new();
-    };
-    if meta.is_file() {
-        if file
-            .seek(SeekFrom::Start(meta.len().saturating_sub(LOG_QUOTED)))
-            .is_err()
-        {
-            return String::new();
-        }
-    } else if !meta.file_type().is_fifo() {
-        return String::new();
-    }
-    let mut kept = Vec::new();
-    // An empty FIFO with its writer open answers "would block": the end of what it holds.
-    let _ = file.take(LOG_QUOTED).read_to_end(&mut kept);
-    String::from_utf8_lossy(&kept).trim().to_string()
-}
-
 /// Adds any available Firecracker diagnostics to an API error.
 pub fn with_log(root: &Path, error: LaunchError) -> LaunchError {
-    let log = firecracker_log(root);
+    let log = arca_fc_api::firecracker_log(root);
     if log.is_empty() {
         error
     } else {

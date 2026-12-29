@@ -47,8 +47,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use arca_approval::{
-    ARCA_NAMESPACE, ArcaAction, ISSUE_SKEW_MS, TTL_MAX_MS, challenge_for, iso_ms, parse_proof,
-    parse_statement, split_approval, valid_enroll_code,
+    ARCA_NAMESPACE, ApprovalRefusal, ArcaAction, ISSUE_SKEW_MS, TTL_MAX_MS, challenge_for, iso_ms,
+    parse_proof, parse_statement, split_approval, valid_enroll_code,
 };
 use arca_kernel::canon::{canonical_json, params_digest};
 use arca_mcp::{CallError, Caller};
@@ -750,6 +750,14 @@ impl ApprovalRequests {
             STANDARD.encode(&proof_bytes)
         );
         let action = action_of(&row).ok_or_else(page_internal)?;
+        // A request is answered on the node's own page: whoever asked spends the approval themselves.
+        if kernel.approval_from_page(statement, proof_bytes.as_bytes()) {
+            return Err(PageRefusal::new(
+                403,
+                "assertion_refused",
+                ApprovalRefusal::WrongOrigin.to_string(),
+            ));
+        }
         let spent = kernel
             .preview_approval(action, row.field("target"), &row.args, &approval, now)
             .map_err(|refusal| {

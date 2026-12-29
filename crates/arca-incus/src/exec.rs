@@ -132,8 +132,9 @@ pub enum ExecCommand {
     ServeStatus,
     ServeOff,
     Logout,
-    /// Caddy in an edge service reloads the Caddyfile Arca wrote ([`ServiceFile::EdgeConfig`]). Caddy checks the new
-    /// config before it swaps, so one it refuses leaves the old one serving.
+    /// Caddy in an edge service loads the Caddyfile Arca wrote beside the one it starts from
+    /// ([`ServiceFile::EdgeConfigNext`]). Caddy checks the new config before it swaps, so one it refuses leaves the old
+    /// one serving.
     EdgeReload,
 }
 impl ExecCommand {
@@ -264,7 +265,7 @@ impl ExecCommand {
                 "/usr/bin/caddy".into(),
                 "reload".into(),
                 "--config".into(),
-                EDGE_CONFIG.into(),
+                EDGE_CONFIG_NEXT.into(),
                 "--adapter".into(),
                 "caddyfile".into(),
                 "--force".into(),
@@ -402,8 +403,11 @@ pub enum ServiceFile {
     GuestSettings,
     /// One secret's file in [`GUEST_SECRETS_DIR`].
     GuestSecret(SecretName),
-    /// The Caddyfile of an edge service ([`EDGE_CONFIG`]), which Arca renders whole from the node's routes.
+    /// The Caddyfile an edge service starts from ([`EDGE_CONFIG`]), which Arca renders whole from the node's routes.
+    /// While the edge runs, only a config its Caddy took is written there.
     EdgeConfig,
+    /// The Caddyfile a running edge is asked to load ([`EDGE_CONFIG_NEXT`]). Nothing starts from it.
+    EdgeConfigNext,
     /// Garage reads this TOML before it opens its listeners.
     GarageConfig,
     /// The copy of that Caddyfile an edge keeps on its data volume ([`EDGE_CONFIG_KEPT`]), written only while it runs. The
@@ -413,6 +417,8 @@ pub enum ServiceFile {
 
 /// Where an edge service's Caddy reads its config: the path the `arca-edge` template runs Caddy with.
 pub const EDGE_CONFIG: &str = "/etc/caddy/Caddyfile";
+/// Where a new config waits until the running Caddy took it.
+pub const EDGE_CONFIG_NEXT: &str = "/etc/caddy/Caddyfile.next";
 /// Where an edge keeps a copy of its Caddyfile on its data volume, so a rebuilt root gets its routes back.
 pub const EDGE_CONFIG_KEPT: &str = "/data/Caddyfile";
 #[derive(Clone, Debug)]
@@ -440,6 +446,7 @@ impl ServiceFile {
             Self::GuestSecretsDir => GUEST_SECRETS_DIR.into(),
             Self::GuestSecret(key) => format!("{GUEST_SECRETS_DIR}/{}", key.0),
             Self::EdgeConfig => EDGE_CONFIG.into(),
+            Self::EdgeConfigNext => EDGE_CONFIG_NEXT.into(),
             Self::GarageConfig => "/garage.toml".into(),
             Self::EdgeConfigKept => EDGE_CONFIG_KEPT.into(),
         }
@@ -746,6 +753,7 @@ impl UnixIncusWriter {
             ServiceFile::TailnetKey
             | ServiceFile::Secret(_)
             | ServiceFile::EdgeConfig
+            | ServiceFile::EdgeConfigNext
             | ServiceFile::GarageConfig
             | ServiceFile::EdgeConfigKept => (target(owned)?, SERVICE_PROJECT),
         };

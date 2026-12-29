@@ -391,7 +391,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     let reader = Arc::new(Mutex::new(reader));
     let mode = if kernel_mode { "kernel" } else { "watch-only" };
     // action_approve is served only to a kernel set up to accept relayed approvals: an `approval` key that trusts another
-    // kernel's passkeys file. Without one it is not in the served table, so tools/list never lists it and a call answers
+    // page host's passkeys or names another page of the owner's. Without one it is not in the served table, so tools/list never lists it and a call answers
     // not_found, exactly as before the verb existed.
     let relayed = accepts_relayed_approvals(&cfg);
     // The loopback door's state: the listener reports each bind it tries, and arca_status says what the last one found.
@@ -803,6 +803,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         if let Err(error) = groups.spawn_connector_monitor() {
             eprintln!("arca: the group connector monitor did not start: {error}");
         }
+        if let Err(error) = crate::handlers::spawn_certificate_watch(&service_handlers) {
+            eprintln!("arca: the watch over the edge's certificates did not start: {error}");
+        }
     }
     if incus_writer.is_some()
         && cfg.kernel.service_cidr.is_some()
@@ -827,6 +830,7 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     {
         eprintln!("arca: workspace recovery could not start: {error}");
     }
+    let guests = lifecycle.clone();
     // A database made from the node's template is created by the service handler itself.
     let service_create = crate::handlers::service_create_handler(&service_handlers);
     // The moves to linked hosts: their plans, their runs and their journal. A move a stopped kernel left unfinished is
@@ -839,6 +843,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     ));
     if incus_writer.is_some() {
         moves.recover();
+    } else if kernel_mode
+        && cfg.incus.is_none()
+        && cfg.kernel.workspace_microvm.is_some()
+        && let Err(error) = crate::handlers::cold_move::serve(&moves)
+    {
+        eprintln!("arca: this node takes no virtual machines from others: {error}");
     }
     let cx = if kernel_mode && cfg.cx.is_some() {
         // The helper's global pool sweep includes configured CX pools. Run it
@@ -1346,7 +1356,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
                 workloads.shutdown().await;
             }
         };
-        stop_work(stop_apps, runner_pools.take()).await;
+        let stop_guests = async {
+            if let Some(guests) = guests {
+                let _ = tokio::task::spawn_blocking(move || guests.end_with_host()).await;
+            }
+        };
+        tokio::join!(stop_work(stop_apps, runner_pools.take()), stop_guests);
         resume_link.abort();
         let _ = resume_link.await;
         local.shutdown_link().await;
@@ -1640,7 +1655,13 @@ fn owner_keys(
         Ok(lines)
     })();
     let passkeys = match loaded {
-        Ok(lines) => PasskeyVerifier::new(lines, counts).with_foreign(foreign),
+        Ok(lines) => PasskeyVerifier::new(lines, counts)
+            .with_foreign(foreign)
+            .with_pages(
+                cfg.approval
+                    .as_ref()
+                    .map_or_else(Vec::new, |approval| approval.pages.clone()),
+            ),
         Err(refusal) => {
             eprintln!("arca: every passkey approval is refused: {refusal}");
             PasskeyVerifier::refusing(refusal)
@@ -1736,9 +1757,19 @@ pub fn github_link_origins(cfg: &NodeConfig) -> Vec<String> {
     origins
 }
 
-/// Whether this kernel accepts approvals relayed from another kernel's page: its config has an `approval` key that names at
-/// least one passkeys file to trust, or keeps another machine's page host's passkeys. Only then is `action_approve` served.
+/// Whether this kernel accepts approvals another page hands it: it trusts another page host's passkeys, or its config names
+/// another page of the owner's (`approval.pages`). Only then is `action_approve` served.
 pub fn accepts_relayed_approvals(cfg: &NodeConfig) -> bool {
+    trusts_another_page_host(cfg)
+        || cfg
+            .approval
+            .as_ref()
+            .is_some_and(|approval| !approval.pages.is_empty())
+}
+
+/// Whether this kernel trusts another page host's passkeys: its `approval` key names at least one passkeys file to trust, or
+/// keeps another machine's page host's passkeys. Then its cards can be approved with no passkey of its own.
+pub fn trusts_another_page_host(cfg: &NodeConfig) -> bool {
     cfg.approval.as_ref().is_some_and(|approval| {
         !approval.trust_owner_keys_from.is_empty() || approval.peer_keys.is_some()
     })
@@ -1776,7 +1807,7 @@ fn owner_signers(cfg: &NodeConfig) -> Result<Vec<SignerLine>, Failure> {
 }
 
 /// The host name the approval statements name: the config's approval host when one is set, else the system's host name.
-fn approval_host(cfg: &NodeConfig) -> Result<String, Failure> {
+pub(crate) fn approval_host(cfg: &NodeConfig) -> Result<String, Failure> {
     if let Some(host) = &cfg.approval_host {
         return Ok(host.clone());
     }

@@ -49,7 +49,7 @@ use crate::foreign::ForeignPasskeys;
 use crate::nonces::open_records;
 use crate::peer::PeerPasskeys;
 use crate::signers::{TrustRoot, effective_uid, namespaces_ok, read_trusted, trust_for, untrusted};
-use crate::statement::valid_hex;
+use crate::statement::{parse_statement, valid_hex};
 use crate::verifier::SignatureVerifier;
 use crate::{ARCA_NAMESPACE, ApprovalRefusal};
 
@@ -954,6 +954,9 @@ pub struct PasskeyVerifier {
     /// Other machines' page hosts' passkeys kept in sync here, one value per source in the config's order, trusted for
     /// approvals and read at each check. None by default.
     peers: Vec<PeerPasskeys>,
+    /// The owner's other pages: this kernel's own passkeys also answer from these origins, for the approvals
+    /// [`crate::ArcaAction::approved_from_pages`] admits. None by default.
+    pages: Vec<String>,
 }
 
 enum Keys {
@@ -962,6 +965,19 @@ enum Keys {
         counts: Mutex<FileSignCounts>,
     },
     Refused(ApprovalRefusal),
+}
+
+/// Whether `target` is the id of a waiting card for `action`: a delete plan's whole digest, or a proposal's twelve hex digits.
+/// A service may be named like a proposal's id, but not as long as a plan's, and a `delete` of a service names the service: so
+/// `delete` takes a plan's id alone.
+fn names_a_card(action: crate::ArcaAction, target: &str) -> bool {
+    let (prefix, digits) = match action {
+        crate::ArcaAction::Delete => ("plan-", 64),
+        _ => ("act-", 12),
+    };
+    target.strip_prefix(prefix).is_some_and(|id| {
+        id.len() == digits && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 impl PasskeyVerifier {
@@ -974,7 +990,16 @@ impl PasskeyVerifier {
             },
             foreign: ForeignPasskeys::default(),
             peers: Vec::new(),
+            pages: Vec::new(),
         }
+    }
+
+    /// Lets this kernel's own passkeys approve from the origins `pages` too, such as the owner's Void. The browser lets a
+    /// page use a passkey of another host only when that host lists the page (WebAuthn's related origins), so the approval
+    /// page serves the same list. The sign-in route and every change of who owns the kernel still take the line's own origin.
+    pub fn with_pages(mut self, pages: Vec<String>) -> Self {
+        self.pages = pages;
+        self
     }
 
     /// Also trusts, for approvals, the passkeys `foreign` reads from other kernels' files. The sign-in route and the passkey
@@ -1015,7 +1040,29 @@ impl PasskeyVerifier {
             keys: Keys::Refused(refusal),
             foreign: ForeignPasskeys::default(),
             peers: Vec::new(),
+            pages: Vec::new(),
         }
+    }
+
+    /// Whether `signature` answers `statement` from one of the owner's other pages. A caller whose approvals belong to the
+    /// kernel's own page alone refuses those.
+    pub fn from_page(&self, statement: &[u8], signature: &[u8]) -> bool {
+        parse_proof(signature).is_ok_and(|proof| self.page_of(statement, &proof).is_some())
+    }
+
+    /// The page of [`PasskeyVerifier::with_pages`] this proof answers from, when the statement is one a page may approve:
+    /// a waiting proposal or delete plan, whose target is its id, for an action [`crate::ArcaAction::approved_from_pages`] admits.
+    fn page_of(&self, statement: &[u8], proof: &PasskeyProof) -> Option<String> {
+        if self.pages.is_empty()
+            || !parse_statement(statement).is_ok_and(|parsed| {
+                names_a_card(parsed.action, &parsed.target) && parsed.action.approved_from_pages()
+            })
+        {
+            return None;
+        }
+        let client: Value = serde_json::from_slice(&proof.client_data_json).ok()?;
+        let origin = client.get("origin")?.as_str()?;
+        self.pages.iter().find(|page| *page == origin).cloned()
     }
 
     /// The number of passkeys this verifier trusts.
@@ -1069,7 +1116,7 @@ impl PasskeyVerifier {
 
     /// Refuses in this order: a passkeys file that could not be trusted; a namespace other than Arca's; a proof that is not
     /// one strict proof; every check of [`verify_assertion`]; a sign count that does not advance, or a count that cannot be
-    /// made durable. With `foreign`, the lines of the trusted foreign files and the peer files are read now and added after the
+    /// made durable. For an `approval`, the lines of the trusted foreign files and the peer files are read now and added after the
     /// kernel's own; such a line never replaces an own line, or an earlier trusted one, with the same credential or key.
     ///
     /// Without `advance`, the count is checked as `advance` would check it and nothing is written: [`SignatureVerifier::peek`].
@@ -1078,7 +1125,7 @@ impl PasskeyVerifier {
         namespace: &str,
         statement: &[u8],
         signature: &[u8],
-        foreign: bool,
+        approval: bool,
         advance: bool,
     ) -> Result<String, ApprovalRefusal> {
         let (lines, counts) = match &self.keys {
@@ -1089,25 +1136,32 @@ impl PasskeyVerifier {
             return Err(ApprovalRefusal::WrongNamespace);
         }
         let proof = parse_proof(signature)?;
-        let asserted = if foreign && (!self.foreign.is_empty() || !self.peers.is_empty()) {
+        let mut trusted = if approval && (!self.foreign.is_empty() || !self.peers.is_empty()) {
             let mut all = lines.clone();
-            let trusted = self
+            let others = self
                 .foreign
                 .load()
                 .0
                 .into_iter()
                 .chain(self.peers.iter().flat_map(|peer| peer.load().0.into_iter()));
-            for line in trusted {
+            for line in others {
                 if !all.iter().any(|own| {
                     own.credential_id == line.credential_id || own.fingerprint == line.fingerprint
                 }) {
                     all.push(line);
                 }
             }
-            verify_assertion(namespace, statement, &proof, &all)?
+            all
         } else {
-            verify_assertion(namespace, statement, &proof, lines)?
+            lines.clone()
         };
+        // Only this kernel's own lines answer from the owner's other pages; a trusted line keeps its one origin.
+        if approval && let Some(page) = self.page_of(statement, &proof) {
+            for line in trusted.iter_mut().take(lines.len()) {
+                line.origin.clone_from(&page);
+            }
+        }
+        let asserted = verify_assertion(namespace, statement, &proof, &trusted)?;
         let mut counts = counts.lock().map_err(|_| {
             ApprovalRefusal::Storage("the sign-count store is poisoned".to_string())
         })?;

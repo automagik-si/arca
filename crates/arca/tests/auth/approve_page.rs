@@ -31,6 +31,9 @@ use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use webauthn::{Assert, ORIGIN, SoftPasskey, passkey_approval};
 
+/// The owner's other page every node here lists (`approval.pages`).
+const PAGE: &str = "https://void.localhost:7743";
+
 /// The desktop display seam replaced in tests: it captures the code, or fails when asked.
 #[derive(Default)]
 struct FakeDisplay {
@@ -67,6 +70,8 @@ struct Rig {
     /// Why the page is closed, while a test says it is: what `serve` reads from the loopback door of a localhost page.
     closed: Arc<Mutex<Option<String>>>,
     reach_state: Arc<Mutex<String>>,
+    /// The same page with one other page of the owner's (`approval.pages`).
+    paged_socket: PathBuf,
     _runtime: Runtime,
 }
 
@@ -176,7 +181,20 @@ impl Rig {
                     .expect("nonces"),
             )
         } else {
-            verifier_with_passkeys(&scratch, &[], &lines, tag)
+            arca_approval::ApprovalVerifier::new(
+                HOST.to_string(),
+                arca_approval::OwnerKeys::new(
+                    arca_approval::SshSigVerifier::new(Vec::new()),
+                    arca_approval::PasskeyVerifier::new(
+                        parse_passkeys(lines.as_bytes()).expect("the lines"),
+                        arca_approval::FileSignCounts::open(&scratch.path("page-counts.jsonl"))
+                            .expect("counts"),
+                    )
+                    .with_pages(vec![PAGE.to_string()]),
+                ),
+                arca_approval::FileNonces::open(&scratch.path("page-nonces.jsonl"))
+                    .expect("nonces"),
+            )
         };
         let kernel = Arc::new(Mutex::new(
             kernel(&scratch, &fake, verifier, NOW).expect("the kernel opens"),
@@ -238,6 +256,7 @@ impl Rig {
         let page = page
             .with_gate(Arc::new(move || gate.lock().expect("gate lock").clone()))
             .with_setup_command("arca setup-code --config /the/node.json".to_string());
+        let plain = base.clone();
         let proxy_router = if with_page {
             base.clone().merge(page.router(true))
         } else {
@@ -249,6 +268,7 @@ impl Rig {
         } else {
             base
         };
+        let paged_router = plain.merge(page.with_pages(vec![PAGE.to_string()]).router(true));
         let socket = scratch.path("serve.sock");
         let runtime = Runtime::new().expect("a runtime");
         let served_socket = socket.clone();
@@ -260,8 +280,13 @@ impl Rig {
         runtime.spawn(async move {
             let _ = serve_unix(proxy_router, &served_proxy_socket).await;
         });
+        let paged_socket = scratch.path("paged.sock");
+        let served_paged_socket = paged_socket.clone();
+        runtime.spawn(async move {
+            let _ = serve_unix(paged_router, &served_paged_socket).await;
+        });
         let until = Instant::now() + Duration::from_secs(5);
-        while !socket.exists() || !proxy_socket.exists() {
+        while !socket.exists() || !proxy_socket.exists() || !paged_socket.exists() {
             assert!(Instant::now() < until, "the test server started");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -279,6 +304,7 @@ impl Rig {
             requests,
             closed,
             reach_state,
+            paged_socket,
             _runtime: runtime,
         };
         (rig, key)
@@ -774,6 +800,29 @@ fn the_page_and_plan_list_are_open_and_mcp_still_refuses_every_origin() {
 }
 
 #[test]
+fn a_browser_reads_the_owners_other_pages_and_only_when_there_are_any() {
+    let (mut rig, _) = Rig::new("page-related", true);
+    assert_eq!(rig.get("/.well-known/webauthn", None).0, 404);
+    assert_eq!(rig.get("/.well-known/webauthn/", None).0, 404);
+    rig.socket = rig.paged_socket.clone();
+    let (status, body) = rig.get("/.well-known/webauthn", None);
+    assert_eq!(status, 200);
+    let body: Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(body, json!({ "origins": ["https://void.localhost:7743"] }));
+    assert_eq!(
+        rig.request(
+            "POST",
+            "/approve/approve",
+            Some("https://void.localhost:7743"),
+            b"{}"
+        )
+        .0,
+        403,
+        "the owner's other page answers through its own server, never by calling this page"
+    );
+}
+
+#[test]
 fn a_valid_approval_runs_the_plan_once_and_every_bad_post_deletes_nothing() {
     let (rig, key) = Rig::new("page-approve", true);
     let (plan, statement) = rig.waiting_plan();
@@ -981,6 +1030,23 @@ fn a_passkey_approval_runs_an_action_proposal_exactly_once() {
         1,
         "the action did not run again"
     );
+}
+
+#[test]
+fn a_waiting_action_is_approved_with_an_answer_from_the_owners_other_page() {
+    let (rig, key) = Rig::new("page-other", true);
+    rig.waiting_action();
+    let row = rig.action_from_page();
+    let statement = row["statement"].as_str().expect("a statement");
+    let mut from_page = Assert::over(NAMESPACE, statement.as_bytes());
+    from_page.origin = Some(PAGE.to_string());
+    let (status, body) = rig.post(
+        "/approve/approve",
+        Some(ORIGIN),
+        json!({ "plan": row["id"], "approval": passkey_approval(statement, &key.assert(&from_page)) }),
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(rig.action_runs.load(Ordering::SeqCst), 1);
 }
 
 /// F4: an approval that Arca accepted, for an action that then failed, answers with the action's own message, keeps it
@@ -3382,6 +3448,31 @@ fn g7_a_kind_arca_request_is_approved_by_one_tap_on_the_page_and_kind_upgrade_is
             ),
             "begin needs the page's exact origin: {origin:?}"
         );
+    }
+
+    // A request is answered on the node's own page: a passkey's answer from the owner's other page is refused, also for a
+    // request that names itself as a waiting card.
+    for target in ["nats", "act-0123456789ab"] {
+        let id = if target == "nats" {
+            id.clone()
+        } else {
+            ask(target, &args)
+        };
+        let (_, begun) = rig.post("/approve/requests/begin", Some(ORIGIN), json!({ "id": id }));
+        let begun: Value = serde_json::from_slice(&begun).expect("begin JSON");
+        let statement = begun["statement"].as_str().expect("a statement");
+        let mut from_page = Assert::over(NAMESPACE, statement.as_bytes());
+        from_page.origin = Some(PAGE.to_string());
+        let (status, _) = rig.post(
+            "/approve/requests/approve",
+            Some(ORIGIN),
+            json!({ "id": id, "statement": statement, "proof": key.proof_value(&from_page) }),
+        );
+        assert_eq!(status, 403, "{target}");
+        let read = verbs["owner_approval_status"]
+            .call(json!({ "id": id }), &doctor)
+            .expect("its status");
+        assert_eq!(read["state"], "pending", "{target}");
     }
 
     // One tap: begin mints the statement, the software authenticator signs it, approve takes id, statement and proof.

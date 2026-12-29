@@ -237,6 +237,8 @@ pub fn timeout_for(verb: &str) -> Duration {
         // GitHub's returns: the node converts GitHub's code, or reads the installation and puts its runner group in
         // place, several GitHub requests of their own limit each, before it answers.
         "github_link" => LINK_TIMEOUT,
+        // A call that names a linked node waits as long as one to this node.
+        _ if crate::cmd_call::runs_long(verb) => crate::handlers::STEP_DEADLINE,
         _ => TIMEOUT,
     }
 }
@@ -393,6 +395,19 @@ mod tests {
         assert_eq!(timeout_for("plan_list"), LIST_TIMEOUT);
         assert_eq!(timeout_for("arca_status"), LIST_TIMEOUT);
         assert_eq!(timeout_for("plan_decline"), TIMEOUT);
+    }
+
+    #[test]
+    fn a_relayed_stop_waits_until_the_guest_would_have_been_killed() {
+        for verb in [
+            "instance_stop",
+            "instance_restart",
+            "service_remove",
+            "tenant_remove",
+        ] {
+            let kill = Duration::from_secs(arca_microvm::stop::IMPORTED_STOP_SECONDS.into());
+            assert!(timeout_for(verb) > kill * 2, "{verb}");
+        }
     }
 
     #[test]

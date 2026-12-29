@@ -134,6 +134,12 @@ impl Helper for ExecHelper {
     }
 }
 
+/// Whether a call failed because its helper got SIGTERM. systemd sends that to every process of Arca's service when the
+/// service stops, so the call did not fail, it ended with Arca.
+pub fn ended_with_the_service(error: &str) -> bool {
+    error.contains("failed (signal: 15")
+}
+
 fn answer(command: &str, output: &Output) -> Result<String, LaunchError> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())

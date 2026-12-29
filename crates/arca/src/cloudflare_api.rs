@@ -13,7 +13,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::github_api::Secret;
-use crate::route::{self, ACME_TOKEN, EdgeRecord, GroupTunnel, INGRESS_TOKEN, Reach};
+use crate::route::{self, ACME_TOKEN, EdgeRecord, GroupTunnel, INGRESS_TOKEN};
 use crate::service;
 
 const API: &str = "https://api.cloudflare.com/client/v4";
@@ -377,7 +377,7 @@ impl Client {
         let candidates = record
             .routes
             .iter()
-            .filter(|route| route.reach == Reach::Public && route.ok());
+            .filter(|route| route.cloudflare_public() && route.ok());
         let mut public = BTreeSet::new();
         let mut fallback = BTreeSet::new();
         for route in candidates {
@@ -425,7 +425,7 @@ impl Client {
             .iter()
             .filter(|hostname| {
                 !record.find(hostname).is_some_and(|route| {
-                    route.reach == Reach::Public && record.group_tunnel(route).is_some()
+                    route.cloudflare_public() && record.group_tunnel(route).is_some()
                 })
             })
             .cloned()
@@ -457,7 +457,7 @@ impl Client {
             .routes
             .iter()
             .filter(|route| {
-                route.reach == Reach::Public
+                route.cloudflare_public()
                     && route.ok()
                     && record.group_tunnel(route) == Some(tunnel)
             })
@@ -708,6 +708,7 @@ fn cf_id<'a>(record: &'a Value, operation: &'static str) -> Result<&'a str, Erro
 pub(crate) mod tests {
     use super::*;
     use crate::route::CloudflareIngress;
+    use crate::route::Reach;
     use axum::Router;
     use axum::body::to_bytes;
     use axum::extract::{Request, State};
@@ -745,6 +746,7 @@ pub(crate) mod tests {
             workload_id: None,
             group: None,
             peer_upstreams: Vec::new(),
+            certificate: None,
             address: Ipv4Addr::new(198, 51, 100, 21),
             port: 8300,
             reach: Reach::Public,

@@ -12,6 +12,8 @@ mod foreign;
 mod nonces;
 #[path = "suite/owner_approvals.rs"]
 mod owner_approvals;
+#[path = "suite/pages.rs"]
+mod pages;
 #[path = "suite/passkey.rs"]
 mod passkey;
 #[path = "suite/passkey_rs256.rs"]

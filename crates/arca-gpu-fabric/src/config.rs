@@ -8,14 +8,21 @@ use arca_provider::{
 };
 use reqwest::Url;
 use rustix::fs::{CWD, Mode, OFlags, openat};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, File},
     io::Read,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::MetadataExt,
+    os::{fd::OwnedFd, unix::fs::MetadataExt},
     path::{Component, Path, PathBuf},
 };
+
+const MAX_CREDENTIAL: usize = 8192;
+const MAX_MODELS: usize = 16;
+// The longest startup script that Verda accepts.
+const MAX_SCRIPT: usize = 65536;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
@@ -45,9 +52,101 @@ pub(crate) struct Deployment {
     pub instance_type: String,
     pub location_code: String,
     pub hostname: String,
-    pub os_volume_id: String,
+    /// The OS image that every machine boots, on an OS volume of its own.
+    pub image: Option<String>,
+    pub os_volume: Option<OsVolume>,
+    // A slot never keeps a disk. These exist only to refuse one with a clear reason.
+    #[serde(default, deserialize_with = "present")]
+    os_volume_id: bool,
+    #[serde(default, deserialize_with = "present")]
+    disk_mode: bool,
+    pub startup_script_id: Option<String>,
+    pub startup_script_file: Option<PathBuf>,
     #[serde(default)]
     pub ssh_key_ids: Vec<String>,
+    // Required. The gateway rents interruptible compute only.
+    #[serde(default)]
+    pub spot: bool,
+}
+
+// Any value counts, even null.
+fn present<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<bool, D::Error> {
+    IgnoredAny::deserialize(value).map(|_| true)
+}
+
+/// The OS volume that Verda creates with a machine.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OsVolume {
+    pub name: String,
+    /// In GB.
+    pub size: u32,
+    #[serde(default, alias = "on_spot_discontinue")]
+    pub on_spot_discontinue: OnSpotDiscontinue,
+}
+
+/// What Verda does with the OS volume when it evicts a spot machine. A slot accepts only
+/// a permanent deletion.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OnSpotDiscontinue {
+    KeepDetached,
+    MoveToTrash,
+    #[default]
+    DeletePermanently,
+}
+
+impl Deployment {
+    /// The image and the OS volume of every create. Both end with their machine.
+    pub fn disk(&self) -> Result<(&str, &OsVolume)> {
+        if self.os_volume_id || self.disk_mode {
+            return Err("a Verda slot never keeps a disk: use image and osVolume");
+        }
+        if !self.spot {
+            return Err("a Verda slot rents spot machines only: set spot to true");
+        }
+        let (Some(image), Some(volume)) = (&self.image, &self.os_volume) else {
+            return Err("Verda requires image and osVolume");
+        };
+        if !valid_image(image) {
+            return Err("invalid Verda image");
+        }
+        // Verda would boot an existing volume with this ID, and lose it with the machine.
+        if instance_id_valid(Kind::Verda, &image.to_ascii_lowercase()) {
+            return Err("a Verda image requires a name, not an ID");
+        }
+        if volume.name.trim().is_empty()
+            || volume.name.chars().any(char::is_control)
+            || volume.size == 0
+        {
+            return Err("osVolume requires a name and a positive size");
+        }
+        if volume.on_spot_discontinue != OnSpotDiscontinue::DeletePermanently {
+            return Err("a spot osVolume requires delete_permanently");
+        }
+        Ok((image, volume))
+    }
+
+    /// The create field for the startup script, and its value. This reads the file.
+    pub fn startup_script(&self) -> Result<Option<(&'static str, String)>> {
+        match (&self.startup_script_id, &self.startup_script_file) {
+            (None, None) => Ok(None),
+            (Some(id), None) if valid_id(id) => Ok(Some(("startup_script_id", id.clone()))),
+            (Some(_), None) => Err("invalid startupScriptId"),
+            (None, Some(path)) => Ok(Some(("startup_script", read_script(path)?))),
+            (Some(_), Some(_)) => Err("set only one of startupScriptId and startupScriptFile"),
+        }
+    }
+}
+
+/// A Verda API client. It has no `Debug`, so that it cannot reach a log.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OauthCredentials {
+    #[serde(alias = "client_id")]
+    pub client_id: String,
+    #[serde(alias = "client_secret")]
+    pub client_secret: String,
 }
 
 #[derive(Deserialize)]
@@ -64,8 +163,18 @@ pub(crate) struct Slot {
     pub instance_id: String,
     pub api_base: Option<String>,
     pub token_file: Option<PathBuf>,
+    pub oauth_credentials_file: Option<PathBuf>,
     pub deployment: Option<Deployment>,
+    // Either one model, or every model that the slot serves. See `declared_models`.
     pub model: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    // Floor only: the floor model that answers for a burst model until a rental can.
+    #[serde(default)]
+    pub fallback_rewrites: BTreeMap<String, String>,
+    // Floor only: it never receives a request that holds an image.
+    #[serde(default)]
+    pub text_only: bool,
     pub heartbeat_url: Option<String>,
     pub dev_sleep_url: Option<String>,
     #[serde(default)]
@@ -92,6 +201,8 @@ pub(crate) struct Slot {
 pub(crate) struct Policy {
     pub reconcile_interval_s: u64,
     pub boot_grace_s: u64,
+    /// The usual boot time, for the wait that callers are told. It ends no wake.
+    pub boot_hint_s: Option<u64>,
     pub zombie_grace_s: u64,
     pub scheduling_timeout_s: u64,
     pub create_reconcile_s: u32,
@@ -99,6 +210,8 @@ pub(crate) struct Policy {
     pub drain_grace_s: u64,
     pub soft_sleep_idle_s: Option<u64>,
     pub tier0_slots: usize,
+    /// How long a request may wait for a floor slot. Without it, the floor has no limit.
+    pub tier0_queue_timeout_s: Option<u64>,
     pub wake_concurrency: Option<usize>,
     pub wake_queue_ms: u64,
     pub tier0_max_context: usize,
@@ -121,6 +234,7 @@ impl Default for Policy {
         Self {
             reconcile_interval_s: 60,
             boot_grace_s: 300,
+            boot_hint_s: None,
             zombie_grace_s: 300,
             scheduling_timeout_s: 45,
             create_reconcile_s: 60,
@@ -128,6 +242,7 @@ impl Default for Policy {
             drain_grace_s: 30,
             soft_sleep_idle_s: None,
             tier0_slots: 2,
+            tier0_queue_timeout_s: None,
             wake_concurrency: None,
             wake_queue_ms: 100,
             tier0_max_context: 8192,
@@ -199,6 +314,18 @@ pub(crate) fn endpoint(raw: &str, private: bool, credential: bool) -> Result<()>
     Ok(())
 }
 
+/// An OS image slug. It may hold dots, such as in a version number.
+fn valid_image(image: &str) -> bool {
+    !image.is_empty()
+        && image.len() <= 128
+        && image
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !image.starts_with('.')
+        && !image.ends_with('.')
+        && !image.contains("..")
+}
+
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -254,19 +381,25 @@ pub(crate) fn instance_id_valid(kind: Kind, id: &str) -> bool {
 
 pub(crate) enum FileUse {
     Credential,
+    // Any regular file. It needs no owner-only permissions.
+    Script,
     JournalCheck,
     JournalAppend,
 }
 
-pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> {
+const PRIVATE_FLAGS: OFlags = OFlags::NOFOLLOW
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+/// Open the directory of a private file without following a symlink, and name the file.
+pub(crate) fn private_parent(path: &Path) -> Result<(OwnedFd, &OsStr)> {
     let parent = path.parent().ok_or("private file requires a filename")?;
     let name = path.file_name().ok_or("private file requires a filename")?;
-    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     #[cfg(target_os = "linux")]
     let access = OFlags::PATH;
     #[cfg(not(target_os = "linux"))]
     let access = OFlags::RDONLY;
-    let dir_flags = flags | OFlags::DIRECTORY | access;
+    let dir_flags = PRIVATE_FLAGS | OFlags::DIRECTORY | access;
     let mut dir =
         openat(CWD, ".", dir_flags, Mode::empty()).map_err(|_| "cannot open working directory")?;
     for component in parent.components() {
@@ -276,17 +409,29 @@ pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> 
         dir = openat(&dir, component.as_os_str(), dir_flags, Mode::empty())
             .map_err(|_| "cannot open private file parent")?;
     }
+    Ok((dir, name))
+}
+
+pub(crate) fn private_file(path: &Path, usage: FileUse) -> Result<Option<File>> {
+    let (dir, name) = private_parent(path)?;
     let access = match usage {
-        FileUse::Credential => OFlags::RDONLY,
+        FileUse::Credential | FileUse::Script => OFlags::RDONLY,
         FileUse::JournalCheck => OFlags::RDWR,
         FileUse::JournalAppend => OFlags::RDWR | OFlags::APPEND | OFlags::CREATE,
     };
-    let f = match openat(&dir, name, flags | access, Mode::RUSR | Mode::WUSR) {
+    let f = match openat(&dir, name, PRIVATE_FLAGS | access, Mode::RUSR | Mode::WUSR) {
         Ok(fd) => File::from(fd),
         Err(rustix::io::Errno::NOENT) if matches!(usage, FileUse::JournalCheck) => return Ok(None),
         Err(_) => return Err("cannot open private file"),
     };
     let m = f.metadata().map_err(|_| "cannot inspect private file")?;
+    if matches!(usage, FileUse::Script) {
+        return if m.is_file() {
+            Ok(Some(f))
+        } else {
+            Err("startup script requires a regular file")
+        };
+    }
     let mode = m.mode() & 0o7777;
     if !m.is_file()
         || m.uid() != rustix::process::geteuid().as_raw()
@@ -301,13 +446,50 @@ pub(crate) fn token(path: &Path) -> Result<String> {
     read_token(&private_file(path, FileUse::Credential)?.ok_or("missing credential")?)
 }
 
-fn read_token(file: &File) -> Result<String> {
+pub(crate) fn oauth_credentials(path: &Path) -> Result<OauthCredentials> {
+    let file = private_file(path, FileUse::Credential)?.ok_or("missing credential")?;
+    let credentials: OauthCredentials =
+        serde_json::from_str(&read_credential(&file)?).map_err(|_| "invalid credential file")?;
+    if !valid_secret(&credentials.client_id) || !valid_secret(&credentials.client_secret) {
+        return Err("invalid credential file");
+    }
+    Ok(credentials)
+}
+
+fn read_script(path: &Path) -> Result<String> {
+    let file = private_file(path, FileUse::Script)
+        .ok()
+        .flatten()
+        .ok_or("cannot open startup script")?;
+    let mut script = String::new();
+    file.take(MAX_SCRIPT as u64 + 1)
+        .read_to_string(&mut script)
+        .map_err(|_| "cannot read startup script")?;
+    if script.len() > MAX_SCRIPT || !script.starts_with("#!") {
+        return Err("startup script requires a #! line and at most 64 KiB");
+    }
+    Ok(script)
+}
+
+pub(crate) fn valid_secret(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_CREDENTIAL && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn read_credential(file: &File) -> Result<String> {
     let mut s = String::new();
-    file.take(8193)
+    file.take(MAX_CREDENTIAL as u64 + 1)
         .read_to_string(&mut s)
         .map_err(|_| "invalid credential file")?;
+    if s.len() > MAX_CREDENTIAL {
+        return Err("invalid credential file");
+    }
+    Ok(s)
+}
+
+fn read_token(file: &File) -> Result<String> {
+    let s = read_credential(file)?;
     let t = s.trim_end_matches(['\r', '\n']);
-    if s.len() > 8192 || t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic()) {
+    if !valid_secret(t) {
         return Err("invalid credential file");
     }
     Ok(t.into())
@@ -417,6 +599,55 @@ impl Slot {
             .to_owned())
     }
 
+    /// Every model that the operator declared for this slot. None means any model.
+    pub fn declared_models(&self) -> Vec<&str> {
+        let models = self.model.iter().chain(&self.models);
+        models.map(String::as_str).collect()
+    }
+    pub fn declares(&self, model: &str) -> bool {
+        self.declared_models().contains(&model)
+    }
+
+    fn validate_models(&self, floor: bool) -> Result<()> {
+        let declared = self.declared_models();
+        if self.model.is_some() && !self.models.is_empty() {
+            return Err("set only one of model and models");
+        }
+        if declared.len() > MAX_MODELS
+            || declared.iter().any(|m| m.trim().is_empty())
+            || declared.iter().collect::<BTreeSet<_>>().len() != declared.len()
+        {
+            return Err("models requires at most 16 distinct names");
+        }
+        if !floor && (self.text_only || !self.fallback_rewrites.is_empty()) {
+            return Err("fallbackRewrites and textOnly require tier0");
+        }
+        if self
+            .fallback_rewrites
+            .iter()
+            .any(|(from, to)| from.trim().is_empty() || self.declares(from) || !self.declares(to))
+        {
+            return Err("fallbackRewrites must map other models to a declared tier0 model");
+        }
+        Ok(())
+    }
+
+    /// Every configured secret, for checks that no public field repeats one.
+    fn secrets(&self) -> Result<Vec<String>> {
+        let mut secrets = Vec::new();
+        if let Some(path) = &self.token_file {
+            secrets.push(token(path)?);
+        }
+        if let Some(path) = &self.oauth_credentials_file {
+            let OauthCredentials {
+                client_id,
+                client_secret,
+            } = oauth_credentials(path)?;
+            secrets.extend([client_id, client_secret]);
+        }
+        Ok(secrets)
+    }
+
     fn validate(&self, tier: BackendTier) -> Result<()> {
         let floor = tier == BackendTier::Tier0;
         let posture = self.posture(tier);
@@ -426,6 +657,7 @@ impl Slot {
                 .map_err(PlacementError::message)?;
         }
         endpoint(&self.endpoint, false, false)?;
+        self.validate_models(floor)?;
         if let Some(raw) = &self.dev_sleep_url {
             endpoint(raw, true, false)?;
         }
@@ -464,8 +696,19 @@ impl Slot {
         if let Some(base) = &self.api_base {
             endpoint(base, false, true)?;
         }
-        if matches!(self.provider, Kind::Vast | Kind::Verda) != self.token_file.is_some() {
-            return Err("Vast and Verda require tokenFile");
+        match (
+            self.provider,
+            self.token_file.is_some(),
+            self.oauth_credentials_file.is_some(),
+        ) {
+            (Kind::Vast, true, false) | (Kind::Verda, true, false) | (Kind::Verda, false, true) => {
+            }
+            (Kind::Vast, ..) => return Err("Vast requires tokenFile only"),
+            (Kind::Verda, ..) => {
+                return Err("Verda requires either tokenFile or oauthCredentialsFile");
+            }
+            (_, false, false) => {}
+            _ => return Err("credential files require a Vast or Verda slot"),
         }
         if self.mock_running && self.provider != Kind::Mock {
             return Err("mockRunning requires a mock provider");
@@ -480,14 +723,12 @@ impl Slot {
             let d = self
                 .deployment
                 .as_ref()
-                .ok_or("Verda requires a deployment with an existing OS volume")?;
-            if d.instance_type.is_empty()
-                || d.location_code.is_empty()
-                || d.hostname.is_empty()
-                || !valid_id(&d.os_volume_id)
-            {
+                .ok_or("Verda requires a deployment")?;
+            if d.instance_type.is_empty() || d.location_code.is_empty() || d.hostname.is_empty() {
                 return Err("incomplete Verda deployment");
             }
+            d.disk()?;
+            d.startup_script()?;
         } else if self.deployment.is_some() {
             return Err("deployment requires a Verda slot");
         }
@@ -525,7 +766,7 @@ impl Config {
     pub(crate) fn credential_paths(&self) -> impl Iterator<Item = &PathBuf> {
         std::iter::once(&self.tier1)
             .chain(self.fallback.iter())
-            .filter_map(|s| s.token_file.as_ref())
+            .flat_map(|s| s.token_file.iter().chain(&s.oauth_credentials_file))
     }
 
     fn check_journal(&self) -> Result<()> {
@@ -560,25 +801,23 @@ impl Config {
             f.validate(BackendTier::Fallback)?;
         }
         let slots = std::iter::once(&self.tier1).chain(self.fallback.iter());
-        for path in slots.clone().filter_map(|s| s.token_file.as_ref()) {
-            let credential = token(path)?;
-            if slots.clone().chain([&self.tier0]).any(|s| {
-                s.instance_id.contains(&credential)
-                    || s.pin_reason
-                        .as_ref()
-                        .is_some_and(|r| r.contains(&credential))
-            }) {
-                return Err("invalid instance identifier");
+        for slot in slots.clone() {
+            for credential in slot.secrets()? {
+                if slots.clone().chain([&self.tier0]).any(|s| {
+                    s.instance_id.contains(&credential)
+                        || s.pin_reason
+                            .as_ref()
+                            .is_some_and(|r| r.contains(&credential))
+                }) {
+                    return Err("invalid instance identifier");
+                }
             }
         }
         if let Some(f) = &self.fallback
             && f.provider == self.tier1.provider
-            && ((f.api_base()? == self.tier1.api_base()?
-                && f.instance_id == self.tier1.instance_id)
-                || f.deployment
-                    .as_ref()
-                    .zip(self.tier1.deployment.as_ref())
-                    .is_some_and(|(a, b)| a.os_volume_id.eq_ignore_ascii_case(&b.os_volume_id)))
+            // The journal knows a slot only by its provider and ID.
+            && (f.provider == Kind::Verda || f.api_base()? == self.tier1.api_base()?)
+            && f.instance_id == self.tier1.instance_id
         {
             return Err("fallback requires a distinct instance");
         }
@@ -599,11 +838,18 @@ impl Config {
             || p.idle_stop_s == 0
             || p.tier0_slots == 0
             || p.tier0_slots > tokio::sync::Semaphore::MAX_PERMITS
+            || p.tier0_queue_timeout_s
+                .is_some_and(|s| !(1..=3600).contains(&s))
+            || p.boot_hint_s
+                .is_some_and(|s| !(1..=p.boot_grace_s).contains(&s))
             || p.wake_concurrency == Some(0)
             || !(1..=3600).contains(&p.canary_interval_s)
             || p.soft_sleep_idle_s.is_some_and(|s| s >= p.idle_stop_s)
         {
             return Err("invalid GPU fabric policy");
+        }
+        if p.tier0_max_context == 0 {
+            return Err("tier0MaxContext must be at least 1");
         }
         Ok(())
     }
@@ -629,6 +875,82 @@ mod tests {
         };
         assert!(policy.daily_budget_micros().is_ok());
         assert!(policy.weekly_budget_micros().is_err());
+    }
+
+    #[test]
+    fn the_context_of_the_floor_is_never_zero() {
+        let check = |context: usize| {
+            let cfg = serde_json::json!({"listen":"127.0.0.1:0","receiptsPath":"journal",
+                "tier0":{"provider":"owned","endpoint":"http://127.0.0.1:8080"},
+                "tier1":{"provider":"mock","instanceId":"mock-1",
+                    "endpoint":"http://127.0.0.1:8081"},
+                "policy":{"tier0MaxContext":context}});
+            let cfg: Config = serde_json::from_value(cfg).unwrap();
+            cfg.validate_service()
+        };
+        assert_eq!(check(0), Err("tier0MaxContext must be at least 1"));
+        assert_eq!(check(1), Ok(()));
+    }
+
+    #[test]
+    fn the_floor_queue_and_the_boot_hint_are_bounded() {
+        let check = |policy: serde_json::Value| {
+            let cfg = serde_json::json!({"listen":"127.0.0.1:0","receiptsPath":"journal",
+                "tier0":{"provider":"owned","endpoint":"http://127.0.0.1:8080"},
+                "tier1":{"provider":"mock","instanceId":"mock-1",
+                    "endpoint":"http://127.0.0.1:8081"},
+                "policy":policy});
+            let cfg: Config = serde_json::from_value(cfg).unwrap();
+            cfg.validate_service()
+        };
+        let invalid = Err("invalid GPU fabric policy");
+        for (seconds, expected) in [(0, invalid), (1, Ok(())), (3600, Ok(())), (3601, invalid)] {
+            let policy = serde_json::json!({"tier0QueueTimeoutS":seconds});
+            assert_eq!(check(policy), expected, "{seconds}");
+        }
+        for (seconds, expected) in [(0, invalid), (1, Ok(())), (900, Ok(())), (901, invalid)] {
+            let policy = serde_json::json!({"bootGraceS":900,"bootHintS":seconds});
+            assert_eq!(check(policy), expected, "{seconds}");
+        }
+        assert_eq!(check(serde_json::json!({"bootGraceS":0})), Ok(()));
+        // Without a boot time, no hint fits in it.
+        let policy = serde_json::json!({"bootGraceS":0,"bootHintS":1});
+        assert_eq!(check(policy), invalid);
+    }
+
+    #[test]
+    fn an_image_slug_may_hold_dots_but_no_path_or_control_character() {
+        let longest = "a".repeat(128);
+        for image in [
+            "24.04.cuda12.9-v100.docker",
+            "00000000-0000-4000-8000-000000000001",
+            "disk-image",
+            "task-runner_2",
+            "a",
+            longest.as_str(),
+        ] {
+            assert!(valid_image(image), "{image}");
+        }
+        let oversized = "a".repeat(129);
+        for image in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "trailing.",
+            "24..04",
+            "a/b",
+            "../image",
+            "a\\b",
+            "an image",
+            " image",
+            "image\n",
+            "image\0",
+            "imagé",
+            oversized.as_str(),
+        ] {
+            assert!(!valid_image(image), "{image:?}");
+        }
     }
 
     #[test]

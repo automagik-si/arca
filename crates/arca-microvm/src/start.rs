@@ -36,10 +36,7 @@ impl Workspace<'_> {
             return Err(LaunchError("the VM is already running".into()));
         }
         self.command(WorkspaceCommand::Clean(self.id.into(), self.storage))?;
-        let args = format!(
-            "console=ttyS0 reboot=k panic=1 pci=off nomodule root=/dev/vda rw bdev_allow_write_mounted=0 ip={}:::255.255.255.255::eth0:off",
-            network.address
-        );
+        let address = network.address;
         let root = self
             .run(&WorkspaceCommand::BootImported {
                 id: self.id.into(),
@@ -48,21 +45,15 @@ impl Workspace<'_> {
                 mib,
             })?
             .root;
-        let result = arca_mvm_engine::cold_boot(
-            &root,
-            vcpu,
-            mib,
-            &args,
-            &arca_mvm_engine::helper::workspace_tap(self.id),
-            None,
-        )
-        .and_then(|()| {
-            if self.inspect()?.running {
-                Ok(())
-            } else {
-                Err(LaunchError("imported VM exited during boot".into()))
-            }
-        });
+        let tap = arca_mvm_engine::helper::workspace_tap(self.id);
+        let result = crate::boot::boot_imported(&root, vcpu, mib, address, &tap, self.live_move)
+            .and_then(|()| {
+                if self.inspect()?.running {
+                    Ok(())
+                } else {
+                    Err(LaunchError("imported VM exited during boot".into()))
+                }
+            });
         if let Err(error) = result {
             self.stop_imported()?;
             return Err(error);
@@ -102,7 +93,13 @@ impl Workspace<'_> {
             identity,
             settings,
             |root, identity| {
-                crate::boot::boot(root, self.id, identity)?;
+                crate::boot::boot(
+                    root,
+                    self.id,
+                    identity,
+                    self.live_move
+                        && self.storage == arca_mvm_engine::helper::WorkspaceStorage::Local,
+                )?;
                 booted()
             },
             guest,
@@ -167,9 +164,14 @@ fn guest_with_wait(root: &Path, request: &Request, wait: Duration) -> Result<(),
                 "the workspace application did not become ready".into()
             }));
         }
-        match api::agent_with_deadline(&socket, request, Duration::from_secs(2).min(remaining)) {
-            Ok((answer, _)) if answer.ready == Some(true) => return Ok(()),
-            _ => std::thread::park_timeout(
+        match api::agent_ready(&socket, request, Duration::from_secs(2).min(remaining)) {
+            Some(true) => return Ok(()),
+            None => {
+                return Err(LaunchError(
+                    "the VM ended before the workspace was ready".into(),
+                ));
+            }
+            Some(false) => std::thread::park_timeout(
                 Duration::from_millis(100).min(until.saturating_duration_since(Instant::now())),
             ),
         }
@@ -218,6 +220,25 @@ mod tests {
             "workspace start exceeded its guest deadline: {elapsed:?}"
         );
         assert!(result.unwrap_err().0.starts_with("the guest agent: "));
+    }
+
+    /// An owner's start may wait for 20 minutes, but not for a guest that is gone.
+    #[test]
+    fn a_start_does_not_wait_for_a_guest_whose_vm_has_ended() {
+        let root = socket_dir();
+        let socket = UnixListener::bind(root.join(VSOCK_SOCKET)).unwrap();
+        let answer = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut stream = accept(socket).expect("accept the question");
+                read_guest_request(&mut stream, &Request::WorkspaceReady);
+            });
+            guest_with_wait(&root, &Request::WorkspaceReady, Duration::from_secs(5))
+        });
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            answer.unwrap_err().0,
+            "the VM ended before the workspace was ready"
+        );
     }
 
     #[test]

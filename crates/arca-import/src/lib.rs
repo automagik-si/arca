@@ -293,8 +293,8 @@ pub const KEPT: &str = "snapshot/tree";
 /// A warning of `verify`: files disappeared on the source while a rehearsal copied it.
 pub const VANISHED: &str = "source-files-vanished";
 
-/// Optional `data` of a plugin's error: what the operator has to change on the source.
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// Optional `data` of a plugin's error: what the operator has to change or wait for.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Refusal {
     /// The mounts whose data the import would miss.
@@ -303,12 +303,18 @@ pub struct Refusal {
     /// Files disappeared during a last copy.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub source_changed: bool,
+    /// Processes of an earlier copy still hold its files.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub earlier_copy: bool,
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const SHOWN: usize = 8;
         if self.source_changed {
             return f.write_str("files disappeared on the source during the last copy, so something there still writes. Find it, stop it, and run apply again. The files copied so far are kept");
+        }
+        if self.earlier_copy {
+            return f.write_str("an earlier copy of this machine is still ending, so nothing was copied now. It can take about 5 minutes when its connection to the source is dead. Wait 5 minutes and run the same command again");
         }
         f.write_str("the source has filesystems that the import does not copy: ")?;
         for (n, mount) in self.uncopied_mounts.iter().take(SHOWN).enumerate() {

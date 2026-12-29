@@ -15,6 +15,7 @@
 //!
 //! What it does not do yet is in `docs/GIT.md`.
 
+pub mod cli;
 pub mod config;
 pub mod gate;
 pub mod git;

@@ -72,6 +72,8 @@ struct PageState {
     github_sessions: Arc<GitHubSessions>,
     actions: ActionExecutor,
     linked: Arc<Vec<LinkedHost>>,
+    /// The owner's other pages (`approval.pages`), which a browser may let use this page's passkeys.
+    pages: Arc<Vec<String>>,
     /// How long the relay waits for each linked action card's approval, by `host\nid`, as the last listing read its action
     /// and arguments. A card not listed since this page started waits [`linked::APPROVAL_TIMEOUT`].
     linked_waits: Arc<Mutex<HashMap<String, Duration>>>,
@@ -243,6 +245,7 @@ impl Page {
                 github_sessions,
                 actions: ActionExecutor::default(),
                 linked: Arc::new(Vec::new()),
+                pages: Arc::new(Vec::new()),
                 linked_waits: Arc::new(Mutex::new(HashMap::new())),
                 peer_sync: None,
                 requests: None,
@@ -295,6 +298,12 @@ impl Page {
                 .kept_in(self.state.state_dir.join(GITHUB_LINKED_INDEX)),
         );
         self.state.linked = Arc::new(hosts);
+        self
+    }
+
+    /// The owner's other pages, listed for browsers at [`RELATED_ORIGINS_PATH`].
+    pub fn with_pages(mut self, pages: Vec<String>) -> Self {
+        self.state.pages = Arc::new(pages);
         self
     }
 
@@ -398,8 +407,18 @@ impl Page {
                 origin_rule,
             ))
             .layer(middleware::from_fn(security_headers))
+            // Outside the page's rules: the browser itself reads it, with no cookie, before it asks for the passkey.
+            .route(RELATED_ORIGINS_PATH, get(related_origins))
             .with_state(state)
     }
+}
+
+/// WebAuthn's related origins: which other pages a browser may let use this host's passkeys. `404` when there is none.
+async fn related_origins(State(state): State<Arc<PageState>>) -> Response {
+    if state.pages.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(json!({ "origins": *state.pages })).into_response()
 }
 
 impl PageRoutes {
@@ -421,7 +440,12 @@ impl PageRoutes {
         .with_actions(attachments.actions)
         .with_reach(attachments.reach)
         .with_approval_requests(attachments.requests)
-        .with_linked_hosts(attachments.linked_hosts);
+        .with_linked_hosts(attachments.linked_hosts)
+        .with_pages(
+            cfg.approval
+                .as_ref()
+                .map_or_else(Vec::new, |approval| approval.pages.clone()),
+        );
         page.state.incus_configured = cfg.incus.is_some();
         if let Some(syncer) = attachments.peer_sync {
             page = page.with_peer_sync(syncer);
@@ -599,6 +623,8 @@ async fn security_headers(request: Request, next: Next) -> Response {
 pub const PASSKEYS_PATH: &str = "/auth/passkeys";
 /// Prefix of an individual approval link returned by the node.
 pub const APPROVAL_PATH: &str = "/ap";
+/// Where WebAuthn looks for a host's related origins.
+pub const RELATED_ORIGINS_PATH: &str = "/.well-known/webauthn";
 
 async fn passkey_setup(State(state): State<Arc<PageState>>) -> Response {
     html_response(

@@ -406,7 +406,9 @@ async fn primary_traffic_after_cooldown_does_not_keep_fallback_billing() {
     cfg["fallback"] = json!({"provider":"vast","instanceId":"42","endpoint":spare.url,
         "model":"shared","apiBase":api.serve().await,"tokenFile":dir.credential(),"dphUsd":2});
     cfg["policy"] = json!({"dailyBudgetUsd":10,"idleStopS":8,"drainGraceS":2,
-        "circuitBreakerBaseS":3,"circuitBreakerMaxS":3});
+        "circuitBreakerBaseS":3,"circuitBreakerMaxS":3,
+        // Every request prefers a rental.
+        "wakeConcurrency":1});
     let cfg: Config = serde_json::from_value(cfg).unwrap();
     cfg.validate().unwrap();
     let f = Fabric::new(cfg).unwrap();
@@ -419,7 +421,7 @@ async fn primary_traffic_after_cooldown_does_not_keep_fallback_billing() {
         let response = f
             .upstream
             .post(format!("{url}{CHAT}"))
-            .json(&json!({"model":"shared","max_tokens":f.cfg.policy.tier0_max_context + 1}))
+            .json(&json!({"model":"shared"}))
             .send()
             .await
             .unwrap();
@@ -532,10 +534,10 @@ async fn demand_during_idle_stop_survives_a_slow_cold_boot() {
     assert!(f.lock().rentals[0].phase == Phase::Stopping(Stop::Idle));
     let dev = ComputeProfile::builtin(ComputeProfileId::DevEvalCheap);
     f.press_for_profile(Some(&dev), Some("shared"), true, &HashSet::new());
-    assert!(f.lock().rentals[0].wake_pending);
+    assert!(f.lock().rentals[0].wake_pending.is_some());
     assert!(f.lock().rental_idle(0) < Duration::from_secs(5));
     f.tick(0, false).await.unwrap();
-    assert!(!f.lock().rentals[0].wake_pending);
+    assert!(f.lock().rentals[0].wake_pending.is_none());
     assert!(f.lock().rentals[0].phase == Phase::Waking);
     f.tick(0, false).await.unwrap();
     elapsed(6).await;

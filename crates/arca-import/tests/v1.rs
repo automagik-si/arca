@@ -135,6 +135,8 @@ read -r request
 echo '{"id":3,"jsonrpc":"2.0","error":{"code":-32000,"message":"private","data":{"other":"private"}}}'
 read -r request
 echo '{"id":4,"jsonrpc":"2.0","error":{"code":-32000,"message":"private","data":{"uncopied_mounts":["/srv/my data (ext4)","/a\u001b[2J (xfs)","3","4","5","6","7","8","9"]}}}'
+read -r request
+echo '{"id":5,"jsonrpc":"2.0","error":{"code":-32000,"message":"private","data":{"earlier_copy":true}}}'
 "#;
     let scratch = install("refusal", script);
     let manifest = scratch.0.join("sample.json");
@@ -172,6 +174,11 @@ echo '{"id":4,"jsonrpc":"2.0","error":{"code":-32000,"message":"private","data":
             assert_eq!(
                 refused().await,
                 "the source has filesystems that the import does not copy: /srv/my data (ext4), /a\\u{1b}[2J (xfs), 3, 4, 5, 6, 7, 8 and 1 more"
+            );
+            let text = refused().await;
+            assert!(
+                text.contains("earlier copy") && text.contains("5 minutes"),
+                "{text}"
             );
         });
 }

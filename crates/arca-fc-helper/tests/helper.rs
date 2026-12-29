@@ -341,6 +341,34 @@ fn imported_disk_adoption_checks_size_and_preserves_both_existing_files() {
     assert_eq!(fs::read(source).unwrap()[0], 0);
 }
 
+#[test]
+fn guest_answers_takes_only_the_address_that_the_workspace_has() {
+    let lab = Lab::user();
+    let id = "svc_0123456789abcdef0123456789abcdef";
+    let ask = |id, address| lab.helper(&["workspace", "guest-answers", id, address]);
+    let nobody = |output: Output| {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"{\"arp\":false,\"ssh\":false}\n");
+    };
+    nobody(ask(id, "192.0.2.2"));
+    let jail = lab.jail(&format!("ws-{}", &id[4..]), "workspace/", &[]);
+    fs::write(jail.join("arca-workspace-address"), "192.0.2.2").unwrap();
+    // It has an address and no tap: a stop is at work.
+    nobody(ask(id, "192.0.2.2"));
+    let other = ask(id, "192.0.2.3");
+    assert_eq!(other.status.code(), Some(1));
+    let why = String::from_utf8_lossy(&other.stderr);
+    assert!(why.contains("another address"), "{why}");
+    for (id, address) in [
+        (id, "::1"),
+        (id, "192.0.2"),
+        (id, "192.0.2.2/32"),
+        ("svc_1", "192.0.2.2"),
+    ] {
+        assert_eq!(ask(id, address).status.code(), Some(2), "{id} {address}");
+    }
+}
+
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).expect("metadata").mode() & 0o7777
 }
@@ -1048,7 +1076,11 @@ fn an_imported_vm_boots_its_own_disk_with_a_shipped_kernel() {
     // With a proper one only the next step fails: a test's user cannot give the disk to the jail's.
     fs::set_permissions(&kernel, fs::Permissions::from_mode(0o444)).unwrap();
     let next = why(lab.helper_with(&boot, b""));
-    assert!(next.contains("Operation not permitted"), "{next}");
+    // The second answer is that of a user namespace without the jail's user, such as a sandbox.
+    assert!(
+        next.contains("Operation not permitted") || next.contains("Invalid argument"),
+        "{next}"
+    );
     assert!(!next.contains("vmlinux"), "{next}");
 }
 
@@ -1120,13 +1152,16 @@ fn a_link_in_the_image_folder_counts_as_the_file_it_leads_to() {
         }
     }
     // Anyone may add a link to /tmp, though only its owner may replace it.
-    let shared = PathBuf::from(format!("/tmp/afh-link-{}", std::process::id()));
-    let _ = fs::remove_file(&shared);
-    symlink(kept.join("vmlinux"), &shared).unwrap();
-    let answer = to(&shared);
-    fs::remove_file(&shared).unwrap();
-    let why = String::from_utf8_lossy(&answer.stderr);
-    assert!(says_to_move(&why, Path::new("/tmp")), "{why}");
+    // A sandbox's own /tmp may be private.
+    if fs::metadata("/tmp").unwrap().mode() & 0o1002 == 0o1002 {
+        let shared = PathBuf::from(format!("/tmp/afh-link-{}", std::process::id()));
+        let _ = fs::remove_file(&shared);
+        symlink(kept.join("vmlinux"), &shared).unwrap();
+        let answer = to(&shared);
+        fs::remove_file(&shared).unwrap();
+        let why = String::from_utf8_lossy(&answer.stderr);
+        assert!(says_to_move(&why, Path::new("/tmp")), "{why}");
+    }
     to(Path::new("vmlinux"));
     assert!(!key("vmlinux").status.success(), "a link to itself ends");
 }
@@ -1263,17 +1298,15 @@ fn the_pools_rules_drop_what_a_tap_was_not_given() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("nft");
-        nft.stdin
-            .take()
-            .expect("stdin")
-            .write_all(rules.as_bytes())
-            .expect("rules");
+        // Without nft this write may fail too. What stderr says tells why, so that is what the test reports.
+        let written = nft.stdin.take().expect("stdin").write_all(rules.as_bytes());
         let output = nft.wait_with_output().expect("nft");
         assert!(
             output.status.success(),
             "nft -c: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        written.expect("rules");
     }
 }
 
@@ -1567,14 +1600,26 @@ fn the_jails_folder_itself_is_never_a_shared_sticky_one_nor_open_below() {
     let lab = Lab::user();
     let mut settings: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&lab.settings).expect("settings")).expect("json");
-    settings["jails"] = serde_json::json!("/tmp");
+    // As /tmp is; a sandbox's own /tmp may be private.
+    let shared = lab.dir.join("shared");
+    fs::create_dir(&shared).expect("the shared folder");
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).expect("mode");
+    settings["jails"] = serde_json::json!(shared);
     fs::write(&lab.settings, settings.to_string()).expect("settings");
     let output = lab.helper(&["list", "acme"]);
     assert_eq!(
         output.status.code(),
         Some(2),
-        "a sticky /tmp is no jails folder"
+        "a sticky folder is no jails folder"
     );
+    // The real one is root's, which is enough on the way to a folder, but not for the folder itself.
+    let tmp = fs::metadata("/tmp").expect("/tmp");
+    if tmp.uid() == 0 && tmp.mode() & 0o1002 == 0o1002 {
+        settings["jails"] = serde_json::json!("/tmp");
+        fs::write(&lab.settings, settings.to_string()).expect("settings");
+        let output = lab.helper(&["list", "acme"]);
+        assert_eq!(output.status.code(), Some(2), "/tmp is no jails folder");
+    }
     settings["jails"] = serde_json::json!(lab.dir.join("jails"));
     fs::write(&lab.settings, settings.to_string()).expect("settings");
     assert!(lab.helper(&["list", "acme"]).status.success());

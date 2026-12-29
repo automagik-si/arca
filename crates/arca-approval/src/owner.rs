@@ -53,6 +53,11 @@ impl OwnerKeys {
         self.passkeys.verify_own(namespace, statement, signature)
     }
 
+    /// Whether a passkey proof answers from one of the owner's other pages. See [`PasskeyVerifier::from_page`].
+    pub fn from_page(&self, statement: &[u8], signature: &[u8]) -> bool {
+        self.passkeys.from_page(statement, signature)
+    }
+
     /// The other kernels' passkeys files trusted for approvals.
     pub fn foreign(&self) -> &crate::foreign::ForeignPasskeys {
         self.passkeys.foreign()

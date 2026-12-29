@@ -4,6 +4,113 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **Imported virtual machines move from one Arca node to another, with one approval.** `instance_move_plan` on a node without
+  Incus checks a whole batch against a paired node and lists everything that speaks against it. The disks go over Arca Link
+  while the guests run. Then each guest stops, boots on the other node and must answer there as it did before. At most one
+  copy ever runs, and the old one stays until you finish the move. A guest that may have worked on the other node and
+  failed its check is held until you choose a copy.
+- One machine can leave a shared tenant on the way and get a new one of its own.
+- While a move uses a machine, both nodes refuse to remove it or its tenant, and say which move it is. What a failed move left on
+  the other node goes by itself once the two nodes reach each other. If the source is gone for good, you end the move there.
+- After a step back to an older release, a machine that was handed over stays stopped on its old node, so it never runs twice.
+- Both nodes need this release. A moved machine gets a new address when the two nodes use different ranges. Machines with
+  secrets, routes, links, published ports or extra volumes do not move yet; the plan names each. See "Moving imported virtual
+  machines to a paired node" in `docs/OPERATING.md`.
+- **An operator can move a running workspace to a linked host, as an experiment.** `arca fc-migrate prepare`, `send`,
+  `settle` and `finish` move a guest whose disk is a local file, with its memory and its open files. The two hosts sign each
+  step, so the guest never runs on both, and `status` says on each host what to do next. Both need the same Firecracker
+  version, kernel series and CPU model. The target's Arca does not list the guest yet, so do not use this for a guest that Arca
+  must keep managing. It is off by default: `kernel.workspaceMicrovm.liveMove` turns it on, and a guest must have started after that.
+- `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
+  asks the target for its signed record. Settle any open move with the old release before you update.
+
+## 0.167.0 (2026-12-29)
+
+- **A public route can serve a customer's own domain, wherever its DNS is.** Add the route with
+  `"certificate": "tls-alpn"`, and the customer points one DNS record at the node. The edge then gets and renews the
+  certificate over its own port 443, without Cloudflare. Nothing is asked of the certificate authority until the name really
+  reaches the edge, and the answer says what is missing. Routes you have keep their certificates as they are. It needs an
+  edge, so a node without Incus cannot do it yet. See "A domain whose DNS is not at Cloudflare" in `docs/OPERATING.md`.
+- **One bad route no longer takes the other sites down at the next start of the edge.** The edge starts only from a config
+  that its Caddy took. `route_add` now refuses a route that needs Cloudflare's DNS challenge while the edge has no
+  `CLOUDFLARE_API_TOKEN`, and a name with an `xn--` label that is no punycode: Caddy refused the whole config for either.
+  A config that Caddy runs and that could not be saved is saved within a minute, and one it refused is said in `route_list`.
+  For a config written while the edge was stopped, an existing edge gets the check with the template's new entrypoint
+  (`service_reconfigure`).
+
+- feat(routes): certificates for domains whose DNS is not at Cloudflare (#647)
+
+## 0.166.0 (2026-12-29)
+
+- **An imported Linux VM is now shut down properly.** Stop and Restart asked the guest to shut down, but its kernel had no keyboard
+  driver to hear it, so after 35 seconds Arca killed it, which is a power cut for the guest. The guest kernel now has the driver,
+  the guest has 70 seconds, and the answer says whether it was a clean shutdown or a forced one.
+- **When the host stops or restarts, also into a new Arca OS version, Arca first shuts down all workspaces and imported VMs,** all at
+  once and within about 85 seconds. They start again with Arca, as before. An update or a restart of Arca alone leaves them running.
+  **The unit that runs Arca has to allow it:** a system unit needs `After=dbus.service` and at least 90 seconds to stop. The unit in
+  an Arca OS 2 image has the first only once that image brings it. With the installer's own service on Ubuntu, Arca gets 5 seconds,
+  which is enough to ask the guests but not to wait for them. See "When the host stops or restarts" in `docs/OPERATING.md`.
+- **`arca call` waits for a removal as long as for a Stop,** and a call that names a linked node waits as long as one to this node. They
+  gave up after 60 and 30 seconds, while the node went on.
+- A VM keeps the kernel it started with. After this update, put the new `vmlinux` in place and start each imported VM once more. That
+  one stop is still forced, unless you run `reboot` inside the VM first, which ends it cleanly.
+
+- fix(microvm): shut Firecracker guests down cleanly (#641)
+
+## 0.165.0 (2026-12-29)
+
+- **`arca git`: the checks' own `/tmp` is private**, whatever the Lander's umask, and they can see that the host has cgroup v2.
+- **`arca git init` imports the tags too**, and the checks see them. A pass counts only while the tags are the same.
+
+- feat(git): let Arca's own Lander check Arca (#648)
+
+## 0.164.0 (2026-12-23)
+
+- fix(gpu-fabric): meter Verda spot slots from live price_per_hour plus disk (#646)
+
+## 0.163.0 (2026-12-23)
+
+- fix(gpu-fabric): bound floor queue and add cold-start boot hint (#644)
+
+## 0.162.0 (2026-12-23)
+
+- feat(gpu-fabric): add a watchdog, model lists and a floor fallback (#638)
+
+## 0.161.0 (2026-12-23)
+
+- **New command `arca git`: every Arca release now brings the Lander.** It needs no Arca node, and there is nothing more to
+  install. The separate `arca-git` program stays, with the same commands.
+- **A copy of somebody's repository can follow it.** Each update is merged, tested with your own checks, and waits for your
+  yes. [How it works](docs/GIT.md).
+
+- feat(git): arca git, so every release brings the Lander (#632)
+- fix(gpu-fabric): rent one recorded Verda spot machine per demand (#640)
+
+## 0.160.0 (2026-12-23)
+
+- **You can approve from another page of yours, such as your Void, with the passkey you already have.** Name the page in
+  `approval.pages`. It works for actions only: passkeys, apps, GitHub connections, OS updates and signing in stay on the node's own
+  page. See "Approving from another page of yours" in `docs/OPERATING.md`.
+
+- feat(approval): approve actions from the owner's other pages, such as Void (#639)
+- feat(gpu-fabric): rent Verda spot machines with or without a kept disk (#635)
+
+## 0.159.0 (2026-12-23)
+
+- Repeating a large copy with `arca import apply` no longer needs `--max-silence 600`, which 0.152.0 told you to add. Reading on
+  the source now counts as moving data, also when the source compares files for hours and sends nothing. A source that hangs is
+  still stopped after 60 minutes.
+- When Arca ends during an import, all processes of that copy on this machine end at once. If one is still there, the next apply
+  says that an earlier copy is still ending and when to run it again. Arca ends no process on the source: after a lost
+  connection rsync there can read on until it next has something to send, for hours with a large database folder. A retry
+  meanwhile is safe, only slower.
+- A repeated copy no longer joins two equal files that were one hard-linked file in the first attempt.
+- Install the new `arca-import-ssh-linux` and its manifest with this release.
+
+- fix(import): do not stop a copy while the source still reads (#619)
+
+## 0.158.0 (2026-12-22)
+
 - **A machine with Arca OS 2 can be updated remotely,** with the steps the older machines already have: `os_update` shows
   what is there, and `os_update_apply` stages a version, restarts into it, retries it or goes back, each with your approval.
   The card names the version and the SHA-256 of its release, and exactly that one is installed. A version that leaves the
@@ -21,6 +128,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - **A machine whose disk hangs for a while no longer drops out of the fleet view for that reason.** Arca waited for the small
   files of its link to the other machines on the same threads that send its heartbeats. On a machine with one or two cores,
   and at times on a larger one, the others then showed it as suspect or silent although it ran. Nothing was stopped or moved.
+
+- feat(os2): update a machine with Arca OS 2 remotely (#614)
+- fix(gpu): say in the status why a GPU service did not start or go (#624)
 
 ## 0.157.0 (2026-12-22)
 
@@ -58,8 +168,7 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - **New program `arca-git`, first version: a repository's main branch can live on your own machine.** It takes a change from
   `alex-serve land`, merges it, runs the repository's checks on the merged result in a sealed box, and moves the branch with a
   signed receipt. A change to the checks themselves waits for a person. A hosting site can stay as a copy. It is not in the
-  release files yet: build it from source. A copy of somebody's repository can follow it: each update is merged,
-  tested with your own checks, and waits for your yes. [What it does and does not protect against](docs/GIT.md).
+  release files yet: build it from source. [What it does and does not protect against](docs/GIT.md).
 
 - feat(git): add arca-git, which lands changes on a branch kept on your own machine (#625)
 

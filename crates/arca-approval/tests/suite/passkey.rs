@@ -263,6 +263,30 @@ fn check_passkey_refuses_an_ssh_approval_before_its_signature_and_spends_nothing
 }
 
 #[test]
+fn another_nodes_card_passes_only_for_that_node_with_a_passkey_and_once() {
+    let scratch = Scratch::new("pk-other-node");
+    let (owner, key) = (SkKey::from_seed(1), SoftPasskey::from_seed(1));
+    let mut v = verifier(&scratch, &[&owner], &lines_for(&[&key]));
+    let theirs = statement_with(json!({"host": "other-node"}));
+    let approval = genuine(&key, &theirs);
+    let ssh = approval_of(&theirs, &owner.sign(ARCA_NAMESPACE, theirs.as_bytes()));
+    let mut of = |host: &str, approval: &str| {
+        v.check_passkey_of(host, ArcaAction::Delete, &target(), &args(), approval, NOW)
+            .map(|_| ())
+    };
+    assert_eq!(of("third-node", &approval), Err(ApprovalRefusal::WrongHost));
+    assert!(matches!(of("other-node", &ssh), Err(Malformed(_))));
+    assert_eq!(of("other-node", &approval), Ok(()));
+    assert_eq!(of("other-node", &approval), Err(ApprovalRefusal::Replayed));
+    // It is no approval of this node's own cards.
+    let again = statement_with(json!({"host": "other-node", "nonce": NONCE_B}));
+    assert_eq!(
+        check(&mut v, &genuine(&key, &again)),
+        Err(ApprovalRefusal::WrongHost)
+    );
+}
+
+#[test]
 fn without_a_passkey_a_passkey_proof_is_refused_no_verifier_and_never_reaches_ssh() {
     let scratch = Scratch::new("pk-dispatch");
     let mut v = verifier(&scratch, &[&SkKey::from_seed(1)], "");

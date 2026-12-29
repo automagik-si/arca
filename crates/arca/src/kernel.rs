@@ -109,6 +109,8 @@ pub struct Kernel {
     /// database or a tenant create picks its address or block and records it under it, so no two pick from the same
     /// reading.
     writes: Arc<std::sync::Mutex<()>>,
+    /// Set for good once the host stops. Every start of a guest reads it right before it makes the VM.
+    pub(crate) host_stops: Arc<std::sync::atomic::AtomicBool>,
     verifier: ApprovalVerifier<OwnerKeys, FileNonces>,
     host: String,
     action_proposals: ActionProposalStore,
@@ -128,6 +130,9 @@ struct ActionGrant {
     token: String,
     /// Whether the owner's passkey approved it, not an SSH key, the terminal or a signed-in session.
     passkey: bool,
+    /// What the owner signed. The other node of a move checks it for itself.
+    #[allow(dead_code)]
+    approval: Option<String>,
 }
 
 /// An action proposal whose owner approval verified and whose nonce was spent, ready to run once.
@@ -323,6 +328,7 @@ impl Kernel {
             retained,
             tenants,
             writes: Arc::default(),
+            host_stops: Arc::default(),
             verifier,
             host,
             action_proposals,
@@ -807,7 +813,8 @@ impl Kernel {
         ) {
             return Err(ActionApprovalError::Stale(why));
         }
-        let passkey = action.needs_passkey(&proposal.args);
+        let passkey = action.needs_passkey(&proposal.args)
+            || crate::handlers::cold_move::needs_passkey(&self.state_dir, action, &proposal.args);
         if terminal.is_some() && passkey {
             return Err(ActionApprovalError::PasskeyOnly);
         }
@@ -850,6 +857,7 @@ impl Kernel {
             args_digest: digest,
             token: grant.clone(),
             passkey: passkey && approval.is_some(),
+            approval: approval.map(str::to_string),
         });
         Ok(ApprovedAction {
             id: proposal.id,
@@ -926,8 +934,37 @@ impl Kernel {
             args_digest: action_args_digest(action, args).expect("the digest"),
             token: token.clone(),
             passkey,
+            approval: None,
         });
         token
+    }
+
+    /// What the owner signed for a live grant that a passkey armed, for the other node of a move.
+    #[allow(dead_code)]
+    pub(crate) fn grant_approval(&self, token: &str) -> Option<String> {
+        self.action_grants
+            .iter()
+            .find(|grant| grant.token == token && grant.passkey)
+            .and_then(|grant| grant.approval.clone())
+    }
+
+    /// Check and spend here what the owner approved on the node named `host`.
+    pub(crate) fn check_approval_of(
+        &mut self,
+        host: &str,
+        action: ActionKind,
+        proposal: &str,
+        args: &Value,
+        approval: &str,
+        now_ms: u64,
+    ) -> Result<(), arca_approval::ApprovalRefusal> {
+        let name = action.as_str();
+        let action =
+            ArcaAction::from_name(name).ok_or(arca_approval::ApprovalRefusal::WrongAction)?;
+        let payload = json!({ "action": name, "args": args });
+        self.verifier
+            .check_passkey_of(host, action, proposal, &payload, approval, now_ms)
+            .map(|_| ())
     }
 
     /// The approved proposal a live grant belongs to.
@@ -1416,6 +1453,13 @@ impl Kernel {
     ) -> Result<arca_approval::Spent, ApprovalRefusal> {
         self.verifier
             .preview(action, target, args, approval, now_ms)
+    }
+
+    /// Whether a passkey proof answers from one of the owner's other pages (`approval.pages`).
+    pub fn approval_from_page(&self, statement: &str, proof: &[u8]) -> bool {
+        self.verifier
+            .verifier()
+            .from_page(statement.as_bytes(), proof)
     }
 
     /// Why every passkey approval is refused, when the owner's passkeys file could not be trusted or read.

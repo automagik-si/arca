@@ -82,6 +82,7 @@ pub(crate) fn boot_vm(
     mem_mib: u64,
     boot_args: &str,
     tap: &str,
+    track_dirty_pages: bool,
 ) -> Result<(), LaunchError> {
     vm.wait(root)?;
     cold_boot_with(
@@ -90,7 +91,12 @@ pub(crate) fn boot_vm(
         boot_args,
         tap,
         Some(DATA_DISK),
-        |path, body| vm.call(root, "PUT", path, body),
+        |path, mut body| {
+            if track_dirty_pages && path == "/machine-config" {
+                body["track_dirty_pages"] = json!(true);
+            }
+            vm.call(root, "PUT", path, body)
+        },
     )
 }
 

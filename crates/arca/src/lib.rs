@@ -47,6 +47,7 @@ pub mod cx;
 pub mod desired_store;
 pub mod external;
 pub mod fabric;
+mod fc_migrate;
 pub mod fleet;
 pub mod function;
 pub mod function_run;
@@ -66,6 +67,7 @@ pub mod guest_secrets;
 pub mod handlers;
 pub(crate) use handlers::ingress;
 mod cmd_import;
+mod edge_config;
 pub mod host_network;
 mod http_ingress;
 pub mod image_version;
@@ -81,6 +83,7 @@ pub mod oci_image;
 pub mod omni;
 pub mod os2_update;
 pub mod os_update;
+mod own_domain;
 pub mod page_gate;
 mod passkey_change;
 pub mod peer_sync;
@@ -149,6 +152,11 @@ const USAGE: &str = concat!("usage: arca <command>
   import inspect --plugin <name> --source <ref> [--plugin-dir <dir>]
   import plan --plugin <name> --source <ref> [--rehearsal] [--out <file>] [--plugin-dir <dir>]
   import apply --plan <file> [--plugin-dir <dir>] [--rehearsal | --source-fenced] [--dry-run] [--resume] [--max-silence <minutes>] [--peer <name> --token-file <file>] [--tenant <id>] [--config <file>]
+  fc-migrate prepare <source-peer> <workspace-id> --network <json> [--rootfs <image>] [--config <file>]
+  fc-migrate send <target-peer> <workspace-id> [--no-precopy] [--config <file>]
+  fc-migrate settle <target-peer> <workspace-id> [--config <file>]
+  fc-migrate status <workspace-id> [--config <file>]
+  fc-migrate finish <workspace-id> [--config <file>]
   vm-import push <peer> <local-path> --name <name> [--resume] [--config <file>]
   vm-import pull <peer> <workspace-id> <output-path> [--resume] [--config <file>]
   vm-import list [--config <file>]
@@ -160,12 +168,22 @@ const USAGE: &str = concat!("usage: arca <command>
   link remove [--] <name> [--config <file>]
   gpu-fabric check --config <file> [--mode mock]
   gpu-fabric serve --config <file> [--mode mock]
+  gpu-fabric watchdog --config <file> [--once]
+  gpu-fabric watchdog-check --config <file>
   fabric check [--config <file>] [--json] [--render]
   fabric status [--config <file>] [--json]
   witness serve [--state-dir <dir>] [--name <name>] [--port <udp>] [--local-only] [--config <file>]
   witness pair [--state-dir <dir>] [--minutes <n>] [--config <file>]
   witness status [--state-dir <dir>] [--config <file>]
   witness verify --lease-file <path> --witness-id <id>
+  git init <repo> --from <path or URL> [--branch <name>] [--follow] [--root <dir>]
+  git token <repo> --out <file> [--root <dir>]
+  git serve [--listen <loopback address>] [--root <dir>]
+  git update <repo> [--root <dir>]
+  git waiting <repo> [--root <dir>]
+  git approve <repo> <id> [--root <dir>]
+  git refuse <repo> <id> [--root <dir>]
+  git verify <repo> [--json] [--root <dir>]
   probe consumer add --name <n> --image <fingerprint> [--config <file>]
   probe consumer remove --name <n> [--config <file>]
   serve [--config <file>]
@@ -658,10 +676,12 @@ const COMMANDS: &[&str] = &[
     #[cfg(feature = "provider-reads")]
     "absorb",
     "import",
+    "fc-migrate",
     "vm-import",
     "gpu-fabric",
     "fabric",
     "witness",
+    "git",
     "probe",
     "serve",
     "init",
@@ -694,7 +714,8 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
     // for it: the process becomes that program before it does anything else.
     let long_running = matches!(command, "serve" | "shim")
         || (matches!(command, "link" | "witness")
-            && rest.first().is_some_and(|action| action == "serve"));
+            && rest.first().is_some_and(|action| action == "serve"))
+        || (command == "git" && arca_git::cli::serves(rest));
     if long_running {
         self_update::hand_over();
     }
@@ -724,11 +745,18 @@ fn run_command(command: &str, rest: &[String]) -> Result<Option<Value>, Failure>
             "offline provider reads are disabled in this build".into(),
         )),
         "import" => cmd_import::command(rest),
+        "fc-migrate" => fc_migrate::command(rest),
         "vm-import" => raw_import::command(rest),
         "link" => cmd_link::link(rest),
         "gpu-fabric" => cmd_gpu_fabric::command(rest),
         "fabric" => cmd_fabric::fabric(rest),
         "witness" => cmd_witness::witness(rest),
+        "git" => arca_git::cli::run("arca git", rest.to_vec())
+            .map(|()| None)
+            .map_err(|e| match e.downcast::<arca_git::cli::Usage>() {
+                Ok(usage) => Failure::Usage(usage.to_string()),
+                Err(e) => Failure::Runtime(e.to_string()),
+            }),
         "probe" => cmd_probe::probe(rest),
         "adopt" => cmd_adopt::adopt(rest),
         "service" => service_import::command(rest),
