@@ -312,7 +312,7 @@ pub fn execute_takeover_with(
                 &mut jail_may_exist,
             )?;
             let root = helper_response::<Inspection>(&answer)?.root;
-            crate::boot::boot_with(vm, &root, &id, &plan.identity)?;
+            crate::boot::boot_with(vm, &root, &id, &plan.identity, false)?;
             Ok::<_, LaunchError>(root)
         })()
         .map_err(|error| LaunchError(format!("{snapshot_fallback}; cold boot failed: {error}")))?;

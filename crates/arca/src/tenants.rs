@@ -106,7 +106,11 @@ pub(super) fn tenants(entries: &[Entry]) -> Vec<(Entry, TenantConfig)> {
 }
 
 /// The scope of tenant `id`, or "not found".
-fn scope_of(cfg: &NodeConfig, id: &str, entries: &[Entry]) -> Result<TenantScope, CallError> {
+pub(super) fn scope_of(
+    cfg: &NodeConfig,
+    id: &str,
+    entries: &[Entry],
+) -> Result<TenantScope, CallError> {
     let service_cidr = cfg.kernel.service_cidr.as_deref().ok_or_else(no_tenants)?;
     tenants(entries)
         .into_iter()
@@ -559,13 +563,13 @@ impl ToolHandler for SnapshotListInTenant {
 
 /// What one instance counts against its tenant's caps.
 #[derive(Clone, Copy, Default)]
-struct Use {
+pub(super) struct Use {
     containers: u128,
-    virtual_machines: u128,
+    pub(super) virtual_machines: u128,
     apps: u128,
-    cpu: u128,
-    memory: u128,
-    disk: u128,
+    pub(super) cpu: u128,
+    pub(super) memory: u128,
+    pub(super) disk: u128,
 }
 
 impl Use {
@@ -578,7 +582,7 @@ impl Use {
         self.disk = self.disk.saturating_add(other.disk);
     }
 
-    fn instances(&self) -> u128 {
+    pub(super) fn instances(&self) -> u128 {
         self.containers + self.virtual_machines + self.apps
     }
 }
@@ -650,7 +654,7 @@ pub(super) fn app_caps_refusal(
 }
 
 /// What the tenant's records use together: its services, whether or not they run.
-fn used(scope: &TenantScope, entries: &[Entry], except: Option<&str>) -> Use {
+pub(super) fn used(scope: &TenantScope, entries: &[Entry], except: Option<&str>) -> Use {
     let mut total = Use::default();
     for (_, record) in service_entries(entries) {
         if record.project != scope.project || except == Some(record.instance.as_str()) {
@@ -996,7 +1000,7 @@ fn caps_json(caps: &TenantCaps) -> Value {
     })
 }
 
-fn fresh_id(taken: &[String]) -> Result<String, CallError> {
+pub(super) fn fresh_id(taken: &[String]) -> Result<String, CallError> {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
     for _ in 0..16 {
         let mut raw = [0u8; 8];
@@ -2319,6 +2323,11 @@ impl TenantHandler {
     ) -> Result<Value, CallError> {
         let scope = scope_of(&self.cfg, id_arg(args)?, entries)?;
         check_no_groups(entries, &scope.id)?;
+        for (_, config) in service_entries(entries) {
+            if workspace_services::matches(&config, Some(&scope)) {
+                cold_move::refuse_moving(&self.cfg.state_dir, &config)?;
+            }
+        }
         for config in tenant_apps(entries, &scope) {
             workload_handlers::remove_tenant_app(&self.kernel, &config, self.verb, now)?;
         }
