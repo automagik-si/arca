@@ -4,6 +4,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.166.0 (2026-12-29)
+
 - **An imported Linux VM is now shut down properly.** Stop and Restart asked the guest to shut down, but its kernel had no keyboard
   driver to hear it, so after 35 seconds Arca killed it, which is a power cut for the guest. The guest kernel now has the driver,
   the guest has 70 seconds, and the answer says whether it was a clean shutdown or a forced one.
@@ -16,6 +18,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   gave up after 60 and 30 seconds, while the node went on.
 - A VM keeps the kernel it started with. After this update, put the new `vmlinux` in place and start each imported VM once more. That
   one stop is still forced, unless you run `reboot` inside the VM first, which ends it cleanly.
+
+- fix(microvm): shut Firecracker guests down cleanly (#641)
 
 ## 0.165.0 (2026-12-29)
 
