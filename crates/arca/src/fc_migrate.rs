@@ -410,10 +410,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let id = "svc_11111111111111111111111111111111";
         let held = crate::workspace::lock_lifecycle(&dir, id).unwrap();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(120));
-            drop(held);
-        });
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -428,18 +424,28 @@ mod tests {
             let ticker = tokio::spawn(async move {
                 while !finished.load(Ordering::Relaxed) {
                     ticked.fetch_add(1, Ordering::Relaxed);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             });
-            // Yield once so ticker starts, then acquire the contended lifecycle lock.
+            // Let ticker arm its timer, then reset count so only ticks during lock_lifecycle_async count.
             tokio::task::yield_now().await;
-            let lock = lock_lifecycle_async(&dir, id).await.unwrap();
+            ticks.store(0, Ordering::SeqCst);
+            // Keep `held` across the full 200 ms COPIED_LOCK window: no releaser race is possible.
+            let err = lock_lifecycle_async(&dir, id).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("still starting, stopping or moving"),
+                "unexpected lock error: {err}"
+            );
             done.store(true, Ordering::Relaxed);
-            drop(lock);
             ticker.await.unwrap();
+
+            // Once released, lock_lifecycle_async acquires the lock cleanly.
+            drop(held);
+            let lock = lock_lifecycle_async(&dir, id).await.unwrap();
+            drop(lock);
         });
 
-        release.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             ticks.load(Ordering::Relaxed) >= 5,

@@ -63,6 +63,8 @@ pub(super) struct State {
     pub crash: Option<(u64, bool)>,
     /// This many of the calls whose name starts so fail.
     pub fail: Option<(&'static str, u32)>,
+    /// Exact error returned when a guest does not start (`starts == false`).
+    pub start_error: Option<&'static str>,
     /// Every call whose name starts so waits for the test, and the model's time with it.
     pub hold: Option<&'static str>,
     pub waits: bool,
@@ -456,6 +458,7 @@ impl Host for Side {
     fn start(&self, record: &ServiceConfig, _lock: File) -> Result<(), String> {
         let id = record.id.as_deref().unwrap();
         self.world.step(self.side, "start", id, |state, now| {
+            let start_error = state.start_error.unwrap_or("Firecracker did not start");
             let one = copy(state, self.side, id);
             let slow = one.guest.unwrap_or(GOOD).start_ms;
             self.world.clock.pass(slow);
@@ -464,10 +467,7 @@ impl Host for Side {
                 matches!(one.arrival, None | Some(Arrival::Trying)),
                 "this copy may not start",
             )?;
-            need(
-                one.guest.unwrap_or(GOOD).starts,
-                "Firecracker did not start",
-            )?;
+            need(one.guest.unwrap_or(GOOD).starts, start_error)?;
             one.boots += 1;
             one.up_since = one.up_since.or(Some(now));
             Ok(())

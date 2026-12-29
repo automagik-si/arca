@@ -1361,7 +1361,9 @@ fn a_new_plan_holds_although_the_guest_wrote_since() {
 fn batch_files(pair: &Pair) -> Vec<PathBuf> {
     (std::fs::read_dir(pair.world.dirs[1].join("vm-moves")).into_iter())
         .flatten()
-        .map(|file| file.unwrap().path())
+        .flatten()
+        .map(|file| file.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .collect()
 }
 

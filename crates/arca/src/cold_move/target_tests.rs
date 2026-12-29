@@ -786,14 +786,28 @@ fn a_drop_that_comes_late_leaves_the_next_move_of_the_machine_alone() {
 fn a_target_host_shutdown_during_trial_neither_gives_back_nor_holds_the_machine() {
     use std::sync::atomic::Ordering;
 
-    // Case 1: first trial (first == true) hits host shutdown during start -> stays trying, not given-back.
+    const SIGTERM_START: &str = "the root helper's workspace failed (signal: 15 (SIGTERM)): ";
+
+    let wait_saved = |bench: &Bench, prev_reason: Option<&str>| -> Value {
+        let digest = bench.plan["digest"].as_str().unwrap();
+        let path = bench.world.dirs[1]
+            .join("vm-moves")
+            .join(format!("{digest}.json"));
+        wait_for(|| {
+            let bytes = std::fs::read(&path).ok()?;
+            let saved: Value = serde_json::from_slice(&bytes).ok()?;
+            let machine = saved["machines"][&bench.ids[0]].clone();
+            let reason = machine["reason"].as_str();
+            if !machine["end"].is_null() || (reason.is_some() && reason != prev_reason) {
+                Some(machine)
+            } else {
+                None
+            }
+        })
+    };
+
+    // Case 1: pre-ColdBegin guard (host already stopping before the trial starts).
     let mut bench = Bench::new(1);
-    bench.world.change(1, &bench.ids[0], |copy| {
-        copy.guest = Some(Guest {
-            starts: false,
-            ..GOOD
-        });
-    });
     bench
         .kernel
         .lock()
@@ -801,16 +815,59 @@ fn a_target_host_shutdown_during_trial_neither_gives_back_nor_holds_the_machine(
         .host_stops
         .store(true, Ordering::SeqCst);
     bench.arrive(GOOD.answers, true);
-    wait_for(|| {
-        let told = bench.ask("trial", json!({})).unwrap();
-        assert_eq!(told["state"], "trying", "{told}");
-        told["reason"]
-            .as_str()?
-            .contains("shutting down")
-            .then_some(())
-    });
+    let told = bench.ask("trial", json!({})).unwrap();
+    assert_eq!(told["state"], "trying", "{told}");
+    let saved = wait_saved(&bench, None);
+    assert!(saved["end"].is_null(), "{saved}");
+    assert!(
+        saved["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("shutting down")),
+        "{saved}"
+    );
+    assert_eq!(bench.world.calls(1, "begin"), 0);
+    assert_eq!(bench.world.calls(1, "start"), 0);
     assert_eq!(bench.here().outcome, None);
-    // Target boots back up and resumes the trial cleanly.
+    bench
+        .kernel
+        .lock()
+        .unwrap()
+        .host_stops
+        .store(false, Ordering::SeqCst);
+    bench.restart();
+    assert_eq!(bench.trial().0, "runs");
+
+    // Case 2: post-host.start guard (host_stops flips while start is in flight, first == true).
+    let mut bench = Bench::new(1);
+    bench.world.change(1, &bench.ids[0], |copy| {
+        copy.guest = Some(Guest {
+            starts: false,
+            ..GOOD
+        });
+    });
+    bench.world.state().hold = Some("start");
+    bench.arrive(GOOD.answers, true);
+    let told = bench.ask("trial", json!({})).unwrap();
+    assert_eq!(told["state"], "trying", "{told}");
+    wait_for(|| bench.world.state().waits.then_some(()));
+    assert_eq!(bench.world.calls(1, "begin"), 1);
+    bench
+        .kernel
+        .lock()
+        .unwrap()
+        .host_stops
+        .store(true, Ordering::SeqCst);
+    bench.world.state().hold = None;
+    let saved = wait_saved(&bench, None);
+    assert!(saved["end"].is_null(), "{saved}");
+    assert!(
+        saved["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("shutting down")),
+        "{saved}"
+    );
+    assert_eq!(bench.world.calls(1, "start"), 1);
+    assert_eq!(bench.here().outcome, None);
     bench
         .kernel
         .lock()
@@ -823,8 +880,83 @@ fn a_target_host_shutdown_during_trial_neither_gives_back_nor_holds_the_machine(
     bench.restart();
     assert_eq!(bench.trial().0, "runs");
 
-    // Case 2: mid-trial host shutdown on retry after Keep::Target (first == false) -> stays trying, not held again.
+    // Case 3a: systemd SIGTERM kills start helper before host_stops flips (first == true -> not given back).
+    let mut bench = Bench::new(1);
+    bench.world.state().start_error = Some(SIGTERM_START);
+    bench.world.change(1, &bench.ids[0], |copy| {
+        copy.guest = Some(Guest {
+            starts: false,
+            ..GOOD
+        });
+    });
+    bench.arrive(GOOD.answers, true);
+    let told = bench.ask("trial", json!({})).unwrap();
+    assert_eq!(told["state"], "trying", "{told}");
+    let saved = wait_saved(&bench, None);
+    assert!(saved["end"].is_null(), "{saved}");
+    assert!(
+        saved["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("stopping")),
+        "{saved}"
+    );
+    assert_eq!(bench.world.calls(1, "start"), 1);
+    assert_eq!(bench.here().outcome, None);
+    assert_eq!(bench.here().arrival, Some(Arrival::Trying));
+    bench.world.state().start_error = None;
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(GOOD));
+    bench.restart();
+    assert_eq!(bench.trial().0, "runs");
+
+    // Case 3b: systemd SIGTERM kills start helper during retry after Keep::Target (first == false -> not held again).
     let (mut bench, mut args) = held();
+    let prev_reason = bench.ask("trial", json!({})).unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    args["keep"] = json!("target");
+    let approval = approve(
+        &bench.world,
+        0,
+        ActionKind::InstanceMoveFinish,
+        "card-2",
+        &args,
+    );
+    bench.world.state().start_error = Some(SIGTERM_START);
+    bench.world.change(1, &bench.ids[0], |copy| {
+        copy.guest = Some(Guest {
+            starts: false,
+            ..GOOD
+        });
+    });
+    let starts_before = bench.world.calls(1, "start");
+    let ask = json!({"args": args, "proposal": "card-2", "approval": approval});
+    bench.ask("keep", ask).unwrap();
+    let saved = wait_saved(&bench, Some(&prev_reason));
+    assert!(saved["end"].is_null(), "{saved}");
+    assert!(
+        saved["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("stopping")),
+        "{saved}"
+    );
+    assert_eq!(bench.world.calls(1, "start"), starts_before + 1);
+    assert_eq!(bench.here().arrival, Some(Arrival::Trying));
+    bench.world.state().start_error = None;
+    bench
+        .world
+        .change(1, &bench.ids[0], |copy| copy.guest = Some(GOOD));
+    bench.restart();
+    assert_eq!(bench.trial().0, "runs");
+
+    // Case 4: mid-trial host shutdown on retry after Keep::Target (first == false) -> stays trying, not held again.
+    let (mut bench, mut args) = held();
+    let prev_reason = bench.ask("trial", json!({})).unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
     args["keep"] = json!("target");
     let approval = approve(
         &bench.world,
@@ -850,14 +982,14 @@ fn a_target_host_shutdown_during_trial_neither_gives_back_nor_holds_the_machine(
         .host_stops
         .store(true, Ordering::SeqCst);
     bench.world.state().hold = None;
-    wait_for(|| {
-        let told = bench.ask("trial", json!({})).unwrap();
-        assert_eq!(told["state"], "trying", "{told}");
-        told["reason"]
-            .as_str()?
-            .contains("shutting down")
-            .then_some(())
-    });
+    let saved = wait_saved(&bench, Some(&prev_reason));
+    assert!(saved["end"].is_null(), "{saved}");
+    assert!(
+        saved["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("shutting down")),
+        "{saved}"
+    );
     bench
         .kernel
         .lock()

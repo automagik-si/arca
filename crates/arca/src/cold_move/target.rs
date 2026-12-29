@@ -776,8 +776,13 @@ impl Target {
         } else {
             host.start(&record, lock)
         };
-        if started.is_err() && self.host_stopping() {
-            return Err("the host is shutting down".into());
+        if let Err(why) = &started {
+            if self.host_stopping() {
+                return Err("the host is shutting down".into());
+            }
+            if arca_mvm_engine::helper::ended_with_the_service(why) {
+                return Err("the target service is stopping".into());
+            }
         }
         // After the owner chose this copy, the guest only has to stay up.
         let saw = match kept {
@@ -868,9 +873,11 @@ impl Target {
     }
 
     fn host_stopping(&self) -> bool {
-        lock(&self.kernel)
-            .ok()
-            .is_some_and(|kernel| kernel.host_stops.load(std::sync::atomic::Ordering::SeqCst))
+        self.kernel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .host_stops
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The machine is this node's own. One that was stopped on its source is stopped again.
