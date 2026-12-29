@@ -23,6 +23,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   must keep managing. It is off by default: `kernel.workspaceMicrovm.liveMove` turns it on, and a guest must have started after that.
 - `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
   asks the target for its signed record. Settle any open move with the old release before you update.
+- **A machine whose disk hangs for a while no longer drops out of the fleet view for that reason.** Arca waited for the small
+  files of its link to the other machines on the same threads that send its heartbeats. On a machine with one or two cores,
+  and at times on a larger one, the others then showed it as suspect or silent although it ran. Nothing was stopped or moved.
 
 ## 0.167.0 (2026-12-29)
 
@@ -125,9 +128,6 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - `arca call action_approve` waits ten minutes instead of one. When a wait runs out, `arca call` says whether the node got the
   call and may still be working on it, or nothing was started.
 - The guide has the set-up steps of GPU services for a Linux machine with a shell, and what has run on a real card.
-- **A machine whose disk hangs for a while no longer drops out of the fleet view for that reason.** Arca waited for the small
-  files of its link to the other machines on the same threads that send its heartbeats. On a machine with one or two cores,
-  and at times on a larger one, the others then showed it as suspect or silent although it ran. Nothing was stopped or moved.
 
 - feat(os2): update a machine with Arca OS 2 remotely (#614)
 - fix(gpu): say in the status why a GPU service did not start or go (#624)
