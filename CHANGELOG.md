@@ -4,8 +4,12 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+## 0.165.0 (2026-12-29)
+
 - **`arca git`: the checks' own `/tmp` is private**, whatever the Lander's umask, and they can see that the host has cgroup v2.
 - **`arca git init` imports the tags too**, and the checks see them. A pass counts only while the tags are the same.
+
+- feat(git): let Arca's own Lander check Arca (#648)
 
 ## 0.164.0 (2026-12-23)
 
