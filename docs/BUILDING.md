@@ -27,10 +27,11 @@ Nobody writes a version or types a tag. Every push to `dev` starts the release w
 ([`.github/workflows/release.yml`](../.github/workflows/release.yml)), which cuts a release by itself when something that
 ships has changed:
 
-1. It runs the gates: `cargo fmt`, `cargo clippy`, the tests, and the canvas package's tests.
+1. It runs the gates: `cargo fmt`, `cargo clippy`, the tests, and the `arca-ui` and `arca-dsh` package tests.
 2. It works out the version from the release tags (`scripts/version.sh`). The whole repository carries one version,
    `0.N.P`. A change to anything the binary is built from is a full release, `0.N.0`, with `N` one above the last. A
-   change that ships without changing the binary (the canvas package, the units, the schema) is a patch,
+   change that ships without changing the binary (`packages/arca-ui`, `packages/arca-dsh`, the units, the schema, the
+   release/install scripts) is a patch,
    `0.N.(P+1)`. A change to documents, tests or the workflows alone releases nothing. The lists are at the top of
    `scripts/version.sh`.
 3. It writes the version into the manifests, the lock files and the installer (the `ARCA_VERSION` line of
@@ -54,10 +55,12 @@ release commit against the copy of each file from the `dev` commit used to cut:
 
 - one commit whose parent is the cut's starting point and is still in `dev`'s history. Its whole message is
   `chore(release): v<version>`. The annotated tag of that name points to it and says `Automagik Arca <version>`;
-- six files changed and no other, none changing its kind or mode;
-- in the manifests and lock files, only the version lines of the workspace's crates and of the canvas package, from
-  the old version to the new one. A manifest or a lock file can carry code, so nothing else in them may change in a
-  commit nobody reviews;
+- eight files changed and no other (`Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `packages/arca-dsh/package.json`,
+  `packages/arca-dsh/package-lock.json`, `packages/arca-ui/package.json`, `packages/arca-ui/package-lock.json`, and
+  `scripts/install.sh`), none changing its kind or mode;
+- in the manifests and lock files, only the version lines of the workspace's crates and of the `arca-ui` and `arca-dsh`
+  packages, from the old version to the new one. A manifest or a lock file can carry code, so nothing else in them may
+  change in a commit nobody reviews;
 - in `scripts/install.sh`, only its one `ARCA_VERSION` line, from the old version to the new one. Every other byte
   of the installer is `dev`'s own;
 - in `CHANGELOG.md`, no line removed or changed, and the added lines being the one heading, right under `Unreleased`

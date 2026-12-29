@@ -15,7 +15,7 @@ Automagik Arca runs your services on machines you own. Set up the way the quicks
 
 **Status: alpha.** Arca is an alpha. Each machine runs its own Arca. Machines you pair form a group, and an assistant
 can call a paired machine with a token that machine made; Arca does not yet spread services across machines by itself.
-Today it needs a Linux machine (x86_64 or aarch64) with Incus, and a person comfortable with a terminal. The current
+Today it needs a Linux machine (x86_64 or aarch64) with Firecracker and/or Incus, and a person comfortable with a terminal. The current
 version is on the [releases page](https://github.com/automagik-si/arca/releases).
 
 | Works today | Not yet |
@@ -71,7 +71,7 @@ node, so its `--token-file` is always named. `token mint` and `token revoke` wit
 all, not even the variable's.
 
 **The variable alone never picks the node for a command that hands out, removes or rewrites something.** `token mint`,
-`token revoke`, `token reload`, `call --peer`, `link pair`, `link join`, `link remove`, `probe consumer remove`, `adopt
+`token revoke`, `token reload`, `call --peer`, `link pair`, `link join`, `link remove`, `witness pair`, `probe consumer remove`, `adopt
 apply`, `adopt release` and both modes of `init` would succeed on whatever node `ARCA_CONFIG` was left set for, and the installer mints the same token id on every
 node. So with the
 variable set and no `--config`, they go on only when the variable names the same file as the default. When it names
@@ -113,9 +113,16 @@ node takes a new token after `arca token reload` or a restart.
 | `arca fabric status [--config <file>] [--json]` | reads both WireGuard interfaces and their latest peer handshakes | plane observations and a failover recommendation per peer |
 | `arca call <verb> [--config <file>] [--token-file <file>]`, with `--args <json>` or `--args-file <file>`; `arca call` alone lists the verbs | one tool call against the local node | the verb's result, as JSON |
 | `arca call --peer <name> <verb> [--config <file>] --token-file <file>`, with `--args <json>` or `--args-file <file>` | one tool call through a paired peer. The token is sent to the peer, so it is one the peer minted and `--token-file` is always named: this node's own token is never sent by default | the verb's result, as JSON |
-| `arca token mint --scope <s> --id <id> --out <file> [--tools <comma list>] [--tenant <id>] [--services <comma list>] [--expires <span or time>]` with `--config <file>`, `--hash-dir <dir>` or neither (the config every command finds) | nothing | the id and scope, and the tenant, services and expiry when given |
+| `arca token mint --scope <s> --id <id> --out <file> [--tools <comma list>] [--tenant <id>] [--services <comma list>] [--expires <span or time>] [--replace]` with `--config <file>`, `--hash-dir <dir>` or neither (the config every command finds) | nothing | the id and scope, and the tenant, services and expiry when given |
 | `arca token revoke <id>` with `--config <file>`, `--hash-dir <dir>` or neither (the config every command finds) | the token's hash file | the id and `revoked: true` |
 | `arca token reload [--config <file>]` | the pid file and the reload record in the state directory, and `/proc` | one line: `reloaded: the node on this config (pid <n>) read its tokens again and holds <k> token(s)`. It exits non-zero, with the reason on stderr, when no node runs on the config, when the node could not read its token directory, or when it cannot tell |
+| `arca oauth list \| revoke <client> [--config <file>]` | the node's OAuth client grants | connected MCP apps, or revokes one immediately |
+| `arca import plugins \| inspect \| plan \| apply ...` | digest-pinned import plugins and source host/disk | plugin list, inspection snapshot, plan file, or applied import ([`IMPORT-PLUGINS.md`](IMPORT-PLUGINS.md)) |
+| `arca vm-import push \| pull \| list \| remove ...` | paired peer and staged VM disk images | transfer progress or staged image listing |
+| `arca gpu-fabric check \| serve \| watchdog \| watchdog-check --config <file>` | GPU fabric configuration and provider state | validation result, gateway/watchdog loop, or health check |
+| `arca witness serve \| pair \| status \| verify ...` | witness state directory or lease file | external witness daemon, pairing link, status, or lease verification |
+| `arca git init \| token \| serve \| update \| waiting \| approve \| refuse \| verify ...` | local Lander repository root | Lander branch-landing status and receipts ([`GIT.md`](GIT.md)) |
+| `arca provider list \| quote \| observe --mock` / `arca absorb discover \| plan \| status --mock` | offline mock cloud provider fixtures (`--mock` required) | provider catalogue, quote/observation, or absorption plan |
 | `arca shim --upstream <socket> --listen <socket> --log <file> [--log-max-bytes <n>]` | forwards GET, refuses the rest | the shim summary, on SIGTERM; the summary so far on stderr, on SIGUSR1 |
 | `arca adopt plan\|apply\|release\|verify\|status --instance <name> ... [--config <file>]` | one listed container, and its adoption record | the plan, the steps run, or the check made; see "Adopting a container" |
 | `arca --version`, `arca version` or `arca -V` | nothing | one line: `Automagik Arca <version> (<short commit>, <target triple>)`; the commit reads `unknown` when the binary was built with no git checkout |
@@ -161,7 +168,7 @@ refused without the value being echoed back.
 | `incus.local` | no | Whether `incus.socket` reaches the local Incus daemon. When absent, the node asks Incus `GET /1.0` for `environment.server_name` and compares it with the local host name: a match is local, a mismatch is remote. The socket path rule (the standard local daemon sockets) is the fallback only when `/1.0` or the host name cannot be read. An explicit value wins. See "Host metrics". |
 | `identityPhones` | no | Instance names the watch flags with `identity: true`. |
 | `listen.unix` | yes | The MCP socket. Created with mode 0600. |
-| `listen.loopback` | no | One loopback address and port, such as `"127.0.0.1:7471"`, or `null`: the HTTP MCP door for a client on the same machine. It serves the MCP routes alone, never the approval page, to loopback peers that name it by its own address or as `localhost`. `null` is the owner's word for no door: `scripts/install.sh` writes it for `--no-door` and never opens a door in a config that says it. See below. |
+| `listen.loopback` | no | One loopback address and port, such as `"127.0.0.1:7471"`, or `null`: the HTTP MCP door for a client on the same machine. It serves the MCP routes, and also the approval and passkey routes when `approvalOrigin` is `http://localhost:<port>`, to loopback peers that name it by its own address or as `localhost`. `null` is the owner's word for no door: `scripts/install.sh` writes it for `--no-door` and never opens a door in a config that says it. See below. |
 | `listen.tailnet` | no | One tailnet address, or `null`. See below. |
 | `listen.proxy` | no | `{ "addr": "<ip>:<port>", "peer": "<ip>" }`, or `null`: one address for a reverse proxy on the same host, served to the single peer address `peer`. See below. |
 | `listen.services` | no | The path of a second unix socket, or `null`: the services socket. It serves the MCP routes alone, never the approval page, to the server's own user and to root. A service with kernel access connects to it. See below, and "A service that may talk to the kernel". |
@@ -192,6 +199,16 @@ refused without the value being echoed back.
 | `approval.origins` | with `trustOwnerKeysFrom` | The page origins (`approvalOrigin` form) a passkey from those files may answer from. A line for any other origin is not trusted. |
 | `approval.pages` | no | The owner's other pages (`https://` origins), such as their Void: this kernel's own passkeys also approve actions from them. Needs an `https://` `approvalOrigin` with no port. See "Approving from another page of yours". |
 | `approval.linkedHosts` | no | `[{ "name": "<host>", "socket": "<path>", "tokenFile": "<path>", "incusSocket": "<path>" }]`: the kernels on this machine whose proposals this kernel's approval page lists and relays approvals to. The optional `incusSocket` is that host's Incus socket on this machine (local, or forwarded to a path here); `instance_move_preflight` reads the host through it, with GETs only, and an approved `instance_move` writes through it (the copy it receives, its start, and its removal on a rollback). The optional `ceph` (`{ "cluster": "<name>", "client": "<name>", "readClient": "<name>" }`) names that host's Ceph cluster as this machine reaches it; a stopped virtual machine on Ceph then moves there by `rbd` from this machine (see [Stopped virtual machines](#moving-containers-and-stopped-virtual-machines-to-a-linked-host-instance_move)). |
+| `serveHost` | no | This process's serve DNS name for `service_publish` (and fallback node display name when `link.name` is absent). See "Service wiring". |
+| `tailnet` | no | The owner's tailnet label (without `.ts.net`), paired with `serveHost` for `service_publish`. See "Service wiring". |
+| `fleet` | no | Advisory fleet telemetry and peer heartbeat settings across linked nodes. See "Advisory fleet telemetry". |
+| `fabric` | no | Dual-plane WireGuard fabric settings (`arca fabric check/status`). See "Dual WireGuard fabric". |
+| `groupTunnels` | no | Declarative per-group Cloudflare tunnels copied to `arca-edge` by `ingress_sync`. See "Per-group Cloudflare ingress". |
+| `runners` | no | Managed GitHub Actions runner pools (`arca-runners`, [`RUNNERS.md`](RUNNERS.md)). |
+| `cx` | no | Journaled Fractal-CX Firecracker session pool settings (`clusterId`, `pools`, `peerPublicKeys`, `secretFiles`). |
+| `workloads` | no | Firecracker app and function router/pool configuration. See "Firecracker apps and functions". |
+| `gpuServices` | no | Direct NVIDIA OCI container GPU services on Incus-free hosts (`crun` + CDI). |
+| `osUpdate` | no | Arca OS 2 signed A/B OTA update source and channel settings (`os_update` / `os_update_apply`). |
 
 Omit `incus` from `node.json`, or set it to `null`, to run an Incus-free Firecracker node.
 Runner pools without a `launcher` use `firecracker` on that node and `incus` on a node with Incus configured.
@@ -2631,12 +2648,10 @@ does, so it can be up to 59 seconds over. The third chat's bare 429 has no body.
 ## The MCP server
 
 `serve` answers `POST /mcp` with JSON responses (streamable HTTP, protocol versions `2026-07-28` and `2025-11-25`) on the
-unix socket. The verbs
-in this build are `arca_status`, `node_metrics`, `watch_report`, `alerts_list`, `token_list`, `journal_list`, `plan_list`,
-`action_propose`, `plan_decline`, `plan_renew`, `approval_submit`, `action_approve`, `peer_keys_sync`, the Postgres and ontology verbs, `service_create`, `service_list` and
-`service_status`, `gpu_attach` and `gpu_detach`, `storage_list`, `storage_add`, `snapshot_create`, `snapshot_list` and
-`snapshot_delete`, `instance_start`, `instance_stop` and `instance_restart`, `instance_move_preflight`, and the move verbs
-`instance_move_plan`, `instance_move`, `instance_move_status` and `instance_move_finish`.
+unix socket. The full verb contract (133 verbs in this build, covering status, metrics, alerts, approvals, services,
+routes, ingress, tenants, functions, groups, replicas, runners, storage, snapshots, moves, GitHub, Tailscale, OS
+updates, and provider/absorb tools) is defined in [`schema/arca.openrpc.json`](../schema/arca.openrpc.json); run
+`arca call` with no arguments to list every verb on your node.
 
 The unix socket serves only a peer whose credentials carry the server's own uid. Any other peer is closed before a byte of
 its request is read.
@@ -7678,6 +7693,32 @@ Three things are not settings. The gate's port is 3082, as Automagik's compose f
 is fixed in the script at the digest the `cloudflare-tunnel` template pins, and the tailnet node's at a digest of
 Tailscale's own image (`docker.io/tailscale/tailscale`, release 1.104.4).
 
+### Workspace checkout, roster provenance, and `GITHUB_TOKEN`
+
+The workspace template requires `repoUrl` at creation: a GitHub HTTPS URL with an owner and repository, with no
+credentials. `repoRef` may name a branch or tag; leaving it empty selects the remote default branch. Checkout delivery
+runs before the first server launch. A stopped server waits when the checkout identity or roster provenance cannot be
+verified. Existing commits and untracked files are retained; the keeper never fetches or resets an existing checkout.
+
+The keeper records checkout provenance in `/var/lib/automagik-workspace/checkout.json`, outside `/data`. File backups
+must carry this marker and any pending `checkout.json.new` alongside the workspace's `data/` and `gate/` directories.
+VM snapshots already include them. Restoring a checkout with an untracked roster but without its marker leaves its
+provenance UNKNOWN and prevents seeding. The roster remains intact. Independent receipt verification and an owner
+recovery screen are UNAVAILABLE; no roster identity is inferred from its origin or JSON format.
+
+Both repository roster paths are protected: `.herdr/bots.json` (v1) and `.automagik/bots/bots.json` (v2). Either is
+foreign when tracked at clone or present before this instance's first server launch. The home registry at
+`/data/bots/bots.json` is separate. The keeper persists `seedStartedAt` before launching the container, so a fast
+entrypoint may safely create this instance's roster before Docker returns.
+
+Arca supplies `GITHUB_TOKEN`, with one repository's contents and pull requests write permissions and metadata read
+permission. The keeper copies rotations into `/data/secrets/github-token`, owned by the image user with mode 0600,
+and configures only an absent GitHub credential helper. It preserves any effective Git author identity; when both
+name and email are absent, the App bot's verified numeric user ID supplies its no-reply email. The companion repository
+App change supplies that metadata. The App is created and installed by the owner later; no live installation is part
+of template delivery. An Arca outage longer than the credential lifetime interrupts Git operations until refresh
+resumes; it does not shut down the workspace.
+
 ### How Firecracker workspaces update
 
 A new or imported Firecracker workspace uses the release bundled in its read-only root for the first install.
@@ -10412,16 +10453,20 @@ The repository's gate runs on GitHub Actions: on Arca's own runner pool (the shi
 see "A pool of GitHub Actions runners") for the events we trust, and on GitHub's hosted runners for a pull request
 from a fork.
 
-**What runs.** `.github/workflows/ci.yml` has four jobs, each on a runner of its own:
+**What runs.** `.github/workflows/ci.yml` has ten jobs:
 
-| Job | Command | Pool class |
-|-----|---------|------------|
+| Job | Command / purpose | Runner / pool class |
+|-----|-------------------|---------------------|
+| `runners` | chooses self-hosted pool vs GitHub-hosted runners and path filters | `ubuntu-latest` |
 | `fmt` | `cargo fmt --all --check` | `standard` |
+| `brand` | `node scripts/brand-sync.mjs --check` and `packages/arca-ci-analysis` `node --test` | `standard` |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` | `large` |
-| `test` | `cargo test --workspace` | `large` |
+| `test` | `cargo nextest` across 2 shards plus `cargo test --doc` | `large` |
 | `ui` | in `packages/arca-ui`: verify the committed bundle, rebuild it, install Playwright Chromium, and run the package tests | `standard` |
-
-A fifth, `runners`, comes first and only decides where those four run (below).
+| `arca-dsh` | in `packages/arca-dsh`: `node --test` | `standard` |
+| `portable-aarch64` | `scripts/build-portable.sh` portable aarch64 binary check | `ubuntu-24.04-arm` |
+| `fc-helper` | `scripts/build-portable.sh --fc-helper` static musl root helper check | `ubuntu-24.04` |
+| `ci-result` | aggregate status gate over every job above | `ubuntu-latest` |
 
 The Rust toolchain is the one `rust-toolchain.toml` names (1.100.1, with clippy and rustfmt), installed by rustup
 1.29.3, which `scripts/ci-setup.sh` fetches and checks by SHA-256. Node is pinned to 24.11.0. The two actions, `actions/checkout` (v7.0.1) and `actions/setup-node` (v7.1.0), are named by
@@ -10445,7 +10490,7 @@ its build script. So a pull request that a bot opened (its author's type is `Bot
 actor's name ends in `[bot]`), does not use the pool, whatever repository its branch is in. Once a person with write
 access has merged it, it reaches the pool like every other commit on `dev`.
 
-A pull request from a fork or from a bot runs the same four jobs on GitHub's hosted runners (`ubuntu-latest`), and so
+A pull request from a fork or from a bot runs those jobs on GitHub's hosted runners (`ubuntu-latest`), and so
 does any event that is later added to the workflow without being added to that list. The rule is one condition, in the
 `runners` job of `ci.yml`; the other jobs take their runner from its answer and name no label themselves. There is
 no `pull_request_target` trigger, and none may be added.
@@ -10469,10 +10514,9 @@ outside the workflow files stop that, and all three have to be in place:
 What is left if all of that fails is what the pool gives every job: one job per runner, in a virtual machine that is
 the wall between the job and the machine Arca runs on.
 
-**On the pool.** `fmt` and `canvas` ask for `[self-hosted, linux, x64, arca]`, the `standard` class; `clippy` and
+**On the pool.** `fmt`, `brand`, `ui`, and `arca-dsh` ask for `[self-hosted, linux, x64, arca]`, the `standard` class; `clippy` and
 `test` ask for `[self-hosted, linux, x64, arca-large]`, the `large` class. The pool that serves this repository has
-two slots of each, `standard` with 2 CPUs and 4GiB and `large` with 6 CPUs and 10GiB, so all four jobs run at the
-same time once the machine has memory for all four slots ("Sizing so that every slot fits"). Those are not the
+two slots of each, `standard` with 2 CPUs and 4GiB and `large` with 6 CPUs and 10GiB, so the `standard` and `large` jobs run in parallel once the machine has memory for all four slots ("Sizing so that every slot fits"). Those are not the
 shipped template's sizes (its two `large` slots have 6 CPUs and 9GiB). The workflow carries the two CPU numbers
 (`CI_SLOT_CPUS`); change them there when the pool's classes change.
 
@@ -10498,31 +10542,6 @@ the CPUs and memory the job sees, and the seconds the toolchain, the build and t
 the class (`arca-large`, which `test` uses, or `arca`). With `pool_cache` off, both build from nothing, which
 compares the machines; with it on, the pool uses its kept cache as `ci.yml` does, which shows what an everyday run
 costs.
-
-
-The workspace template requires `repoUrl` at creation: a GitHub HTTPS URL with an owner and repository, with no
-credentials. `repoRef` may name a branch or tag; leaving it empty selects the remote default branch. Checkout delivery
-runs before the first server launch. A stopped server waits when the checkout identity or roster provenance cannot be
-verified. Existing commits and untracked files are retained; the keeper never fetches or resets an existing checkout.
-
-The keeper records checkout provenance in `/var/lib/automagik-workspace/checkout.json`, outside `/data`. File backups
-must carry this marker and any pending `checkout.json.new` alongside the workspace's `data/` and `gate/` directories.
-VM snapshots already include them. Restoring a checkout with an untracked roster but without its marker leaves its
-provenance UNKNOWN and prevents seeding. The roster remains intact. Independent receipt verification and an owner
-recovery screen are UNAVAILABLE; no roster identity is inferred from its origin or JSON format.
-
-Both repository roster paths are protected: `.herdr/bots.json` (v1) and `.automagik/bots/bots.json` (v2). Either is
-foreign when tracked at clone or present before this instance's first server launch. The home registry at
-`/data/bots/bots.json` is separate. The keeper persists `seedStartedAt` before launching the container, so a fast
-entrypoint may safely create this instance's roster before Docker returns.
-
-Arca supplies `GITHUB_TOKEN`, with one repository's contents and pull requests write permissions and metadata read
-permission. The keeper copies rotations into `/data/secrets/github-token`, owned by the image user with mode 0600,
-and configures only an absent GitHub credential helper. It preserves any effective Git author identity; when both
-name and email are absent, the App bot's verified numeric user ID supplies its no-reply email. The companion repository
-App change supplies that metadata. The App is created and installed by the owner later; no live installation is part
-of template delivery. An Arca outage longer than the credential lifetime interrupts Git operations until refresh
-resumes; it does not shut down the workspace.
 
 ## Recovering a missed workspace bootstrap
 
