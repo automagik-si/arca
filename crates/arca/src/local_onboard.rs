@@ -148,16 +148,34 @@ impl LocalOnboard {
             .map_err(|_| ApiError::internal("Cluster state is unavailable."))
     }
 
+    /// Opens the link's state and makes sure that a link runs on it, within `JOIN_BUDGET`.
+    async fn linked_state(
+        self: &Arc<Self>,
+        failed: fn() -> ApiError,
+    ) -> Result<LinkState, ApiError> {
+        let ready = async {
+            let local = self.clone();
+            let state = off_runtime(move || local.link_state())
+                .await
+                .map_err(|_| failed())??;
+            self.ensure_link(&state, true).await.map_err(|_| failed())?;
+            Ok::<_, ApiError>(state)
+        };
+        tokio::time::timeout(JOIN_BUDGET, ready)
+            .await
+            .map_err(|_| failed())?
+    }
+
     async fn ensure_link(&self, state: &LinkState, remember: bool) -> arca_link::Result<()> {
         let mut managed = self.managed_link.lock().await;
-        if state.status().is_ok() {
+        if link_runs(state).await {
             if self.fleet.is_some() && managed.is_none() {
                 return Err(arca_link::Error::Runtime(
                     "fleet requires the link managed by arca serve",
                 ));
             }
-            if remember && self.fleet.is_some() {
-                self.remember_link()?;
+            if remember && managed.is_some() {
+                self.remember_link().await?;
             }
             return Ok(());
         }
@@ -188,30 +206,58 @@ impl LocalOnboard {
         };
         match result {
             Ok(link) => {
-                if remember {
-                    self.remember_link()?;
-                }
+                // Kept before the disk is waited for: a caller that gives up then does not stop the link, and the next
+                // caller saves the setting.
                 *managed = Some(link);
+                if remember {
+                    self.remember_link().await?;
+                }
                 Ok(())
             }
-            // A simultaneous caller may have started a separate endpoint.
-            Err(_) if self.fleet.is_none() && state.status().is_ok() => Ok(()),
-            Err(error) => Err(error),
+            Err(error) => {
+                // A simultaneous caller may have started a separate endpoint.
+                if self.fleet.is_none() && link_runs(state).await {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
         }
     }
 
-    fn remember_link(&self) -> arca_link::Result<()> {
-        atomic_private(&self.state_dir, MANAGED_LINK, b"")
-            .map_err(|_| arca_link::Error::Runtime("could not save the local link setting"))
+    async fn remember_link(&self) -> arca_link::Result<()> {
+        let dir = self.state_dir.clone();
+        off_runtime(move || {
+            if dir.join(MANAGED_LINK).is_file() {
+                return Ok(());
+            }
+            atomic_private(&dir, MANAGED_LINK, b"")
+        })
+        .await?
+        .map_err(|_| arca_link::Error::Runtime("could not save the local link setting"))
     }
 
-    pub(crate) async fn resume_link(&self) {
-        if (self.fleet.is_some() || self.state_dir.join(MANAGED_LINK).is_file())
-            && let Ok(state) = self.link_state()
+    pub(crate) async fn resume_link(self: &Arc<Self>) {
+        let local = self.clone();
+        let state = off_runtime(move || {
+            let managed = local.fleet.is_some() || local.state_dir.join(MANAGED_LINK).is_file();
+            managed.then(|| local.link_state())
+        })
+        .await;
+        if let Ok(Some(Ok(state))) = state
             && self.ensure_link(&state, false).await.is_err()
         {
             eprintln!("arca: the local cluster link could not restart");
         }
+    }
+
+    /// Whether `pid` is a local process of its own, and not the link that carries a paired node's requests.
+    fn is_direct_peer(&self, pid: u32) -> bool {
+        is_direct_process(pid)
+            && !(self.state_dir.join("status.json").is_file()
+                && self
+                    .link_state()
+                    .is_ok_and(|state| state.status().is_ok_and(|status| status.pid == pid)))
     }
 
     pub(crate) async fn shutdown_link(&self) {
@@ -220,6 +266,23 @@ impl LocalOnboard {
             link.shutdown().await;
         }
     }
+}
+
+/// Works on the files away from the async threads, which run nothing else while a disk hangs. Work that has begun ends
+/// even if the caller is gone.
+async fn off_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> arca_link::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| arca_link::Error::Runtime("work on the link's files stopped"))
+}
+
+async fn link_runs(state: &LinkState) -> bool {
+    let state = state.clone();
+    off_runtime(move || state.status().is_ok())
+        .await
+        .unwrap_or(false)
 }
 
 fn local_authority(text: &str) -> Option<Authority> {
@@ -290,17 +353,16 @@ async fn require_direct_unix_peer(
     request: Request,
     next: Next,
 ) -> Response {
-    let direct = request
+    let pid = request
         .extensions()
         .get::<ConnectInfo<UnixPeer>>()
-        .and_then(|ConnectInfo(peer)| peer.pid)
-        .is_some_and(|pid| {
-            is_direct_process(pid)
-                && !(local.state_dir.join("status.json").is_file()
-                    && local
-                        .link_state()
-                        .is_ok_and(|state| state.status().is_ok_and(|status| status.pid == pid)))
-        });
+        .and_then(|ConnectInfo(peer)| peer.pid);
+    let direct = match pid {
+        Some(pid) => off_runtime(move || local.is_direct_peer(pid))
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
     if !direct {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -535,16 +597,14 @@ async fn join(
 ) -> Result<Json<Value>, ApiError> {
     let link = input(body)?.link;
     PairLink::parse(&link).map_err(|_| ApiError::bad("Invalid pairing link."))?;
-    let state = local.link_state()?;
-    let operation = async {
-        local.ensure_link(&state, true).await?;
-        arca_link::join_running(&state, &link).await
-    };
-    let peer = tokio::time::timeout(JOIN_BUDGET, operation)
+    let state = local.linked_state(ApiError::peer).await?;
+    // The link bounds the wait for the other node itself. A budget here could report a pairing as failed while a slow
+    // disk still saves it.
+    let peer = arca_link::join_running(&state, &link)
         .await
-        .map_err(|_| ApiError::peer())?
         .map_err(|_| ApiError::peer())?;
-    let members = peers(&state);
+    // The pairing is saved by now, so nothing here may report it as failed.
+    let members = off_runtime(move || peers(&state)).await.unwrap_or_default();
     Ok(Json(
         json!({"ok": true, "peerName": peer.name, "peerCount": members.len(), "peers": members}),
     ))
@@ -561,15 +621,14 @@ async fn pair(
     body: Result<Json<PairRequest>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let minutes = input(body)?.minutes.unwrap_or(15).clamp(1, 60);
-    let state = local.link_state()?;
-    let operation = async {
-        local.ensure_link(&state, true).await?;
-        state.pair(minutes)
-    };
-    let output = tokio::time::timeout(JOIN_BUDGET, operation)
+    let failed = || ApiError::internal("The local pairing link could not be created.");
+    let state = local.linked_state(failed).await?;
+    // It waits for the lock on the link's files, which another process can hold. A budget here could report a failure
+    // while the new code still replaces the pending one.
+    let output = off_runtime(move || state.pair(minutes))
         .await
-        .map_err(|_| ApiError::internal("The local pairing link could not be created."))?
-        .map_err(|_| ApiError::internal("The local pairing link could not be created."))?;
+        .map_err(|_| failed())?
+        .map_err(|_| failed())?;
     Ok(Json(
         json!({"ok": true, "link": output.link, "expiresInMinutes": minutes}),
     ))
