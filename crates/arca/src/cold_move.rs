@@ -53,7 +53,7 @@ struct Open {
     way: String,
 }
 
-pub(super) fn read_journal(
+pub(crate) fn read_journal(
     journal: &crate::instance_move::Journal,
 ) -> Result<Vec<Value>, CallError> {
     journal.try_lines().map_err(|why| {

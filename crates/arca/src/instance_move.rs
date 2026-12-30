@@ -4004,10 +4004,21 @@ impl Moves {
         list.into_iter()
             .map(|record| {
                 let mut record = record.clone();
-                if let Err(why) = source::note_later(&self.cfg.state_dir, &records, &mut record) {
-                    eprintln!("arca: cold-move: could not read later moves for status: {why:?}");
+                let later_err = source::note_later(&self.cfg.state_dir, &records, &mut record)
+                    .err()
+                    .map(|why| {
+                        eprintln!(
+                            "arca: cold-move: could not read later moves for status: {why:?}"
+                        );
+                        "the move folder of this node does not read here, so what open moves still need is not known"
+                    });
+                let mut out = record.json(now, running.contains(&record.id), &live);
+                if let (Some(reason), Some(finish)) = (later_err, out["finish"].as_object_mut()) {
+                    finish.insert("available".into(), Value::Bool(false));
+                    finish.insert("reason".into(), Value::String(reason.into()));
+                    finish.insert("deletes".into(), Value::Array(Vec::new()));
                 }
-                record.json(now, running.contains(&record.id), &live)
+                out
             })
             .collect()
     }
@@ -5192,7 +5203,9 @@ impl ToolHandler for MoveFinishHandler {
             .prepare(&bare, None)
             .map_err(CallError::Invalid)?;
         let id = args["move"].as_str().unwrap_or_default().to_string();
-        let records = fold(&self.moves.journal.lines());
+        let records = fold(&crate::handlers::cold_move::read_journal(
+            &self.moves.journal,
+        )?);
         let Some(record) = records.get(&id).cloned() else {
             return match self.moves.arrivals.get() {
                 Some(target) => target.end(&id, args, &grant),

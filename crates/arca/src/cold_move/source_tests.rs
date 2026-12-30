@@ -1491,10 +1491,23 @@ fn an_unreadable_move_folder_refuses_finish_and_origin() {
     let pair = Pair::new(1);
     let id = pair.begin(pair.refs());
     assert_eq!(pair.wait(&id)["phase"], "moved");
+    let (_, approved_finish) = pair
+        .card(ActionKind::InstanceMoveFinish, &json!({"move": id}))
+        .unwrap();
 
     // On source node 0, place a regular file at vm-moves (ENOTDIR even as root).
     let folder0 = pair.world.dirs[0].join("vm-moves");
     std::fs::write(&folder0, b"not a directory").unwrap();
+    let status = pair.moves.status(Some(&id));
+    assert_eq!(status[0]["finish"]["available"], json!(false), "{status:?}");
+    assert_eq!(status[0]["finish"]["deletes"], json!([]), "{status:?}");
+    assert!(
+        status[0]["finish"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not read"),
+        "{status:?}"
+    );
     let why = pair
         .card(ActionKind::InstanceMoveFinish, &json!({"move": id}))
         .unwrap_err();
@@ -1503,15 +1516,20 @@ fn an_unreadable_move_folder_refuses_finish_and_origin() {
         !why.contains(pair.world.dirs[0].to_string_lossy().as_ref()),
         "path leaked in proposal: {why}"
     );
-    let finish_err = source::note_later(
-        &pair.world.dirs[0],
-        &fold(&pair.moves.journal().lines()),
-        &mut fold(&pair.moves.journal().lines()).remove(&id).unwrap(),
-    )
-    .unwrap_err();
-    assert!(said(finish_err).contains("does not read"));
+    // An already-approved finish call refuses BEFORE consuming the grant or deleting the disk.
+    let finish_why = pair
+        .call("instance_move_finish", approved_finish.clone())
+        .unwrap_err();
+    assert!(finish_why.contains("does not read"), "finish: {finish_why}");
+    assert!(
+        !finish_why.contains(pair.world.dirs[0].to_string_lossy().as_ref()),
+        "path leaked in finish: {finish_why}"
+    );
     assert!(pair.world.copy(0, &pair.ids[0]).disk);
     std::fs::remove_file(&folder0).unwrap();
+    // Once readable again, the unspent approval grant still finishes cleanly.
+    let finished = pair.call("instance_move_finish", approved_finish).unwrap();
+    assert_eq!(finished["deleted"], json!(["arcak-t-aaaaaaaa/vm1"]));
 
     // On target node 1, replace vm-moves with a regular file: target::origin must refuse
     // instead of silently returning None and changing tenant selection.
@@ -1535,6 +1553,20 @@ fn an_unreadable_move_journal_still_holds_its_machines() {
     let pair = Pair::new(1);
     let id = pair.begin(pair.refs());
     assert_eq!(pair.wait(&id)["phase"], "moved");
+    let (_, approved_finish) = pair
+        .card(ActionKind::InstanceMoveFinish, &json!({"move": id}))
+        .unwrap();
+
+    // Also stage an approved target-side finish on a second pair whose source is unreachable.
+    let (held_pair, held_id) = left_there("line");
+    let there = held_pair.there();
+    let (_, target_finish) = there
+        .card(
+            ActionKind::InstanceMoveFinish,
+            &json!({"move": held_id, "keep": "source"}),
+        )
+        .unwrap();
+
     let journal = pair.world.dirs[0].join("instance-moves.jsonl");
     let saved = pair.world.dirs[0].join("instance-moves.jsonl.saved");
     std::fs::rename(&journal, &saved).unwrap();
@@ -1545,13 +1577,90 @@ fn an_unreadable_move_journal_still_holds_its_machines() {
         assert!(why.contains("does not read"), "{verb}: {why}");
         assert!(!why.contains(&dir0), "path leaked in {verb}: {why}");
     }
+    let plan_why = pair
+        .call(
+            "instance_move_plan",
+            json!({"target": NODES[1], "instances": pair.refs()}),
+        )
+        .unwrap_err();
+    assert!(plan_why.contains("does not read"), "plan: {plan_why}");
+    assert!(!plan_why.contains(&dir0), "path leaked in plan: {plan_why}");
     let why = pair
         .card(ActionKind::InstanceMoveFinish, &json!({"move": id}))
         .unwrap_err();
     assert!(why.contains("does not read"), "proposal: {why}");
     assert!(!why.contains(&dir0), "path leaked in proposal: {why}");
+    let finish_why = pair
+        .call("instance_move_finish", approved_finish.clone())
+        .unwrap_err();
+    assert!(finish_why.contains("does not read"), "finish: {finish_why}");
+    assert!(
+        !finish_why.contains(&dir0),
+        "path leaked in finish: {finish_why}"
+    );
+    assert!(pair.world.copy(0, &pair.ids[0]).disk);
     std::fs::remove_dir(&journal).unwrap();
     std::fs::rename(&saved, &journal).unwrap();
+    // Grant was not consumed while the journal was unreadable.
+    let finished = pair.call("instance_move_finish", approved_finish).unwrap();
+    assert_eq!(finished["deleted"], json!(["arcak-t-aaaaaaaa/vm1"]));
+
+    // Target-side approved finish must also refuse without consuming its grant or deleting staged
+    // resources when the target node's own move journal is unreadable.
+    let target_journal = held_pair.world.dirs[1].join("instance-moves.jsonl");
+    std::fs::create_dir(&target_journal).unwrap();
+    let dir1 = held_pair.world.dirs[1].to_string_lossy().into_owned();
+    let target_why = there
+        .call("instance_move_finish", target_finish.clone())
+        .unwrap_err();
+    assert!(
+        target_why.contains("does not read"),
+        "target finish: {target_why}"
+    );
+    assert!(
+        !target_why.contains(&dir1),
+        "path leaked in target finish: {target_why}"
+    );
+    assert_eq!(held_pair.records(1).len(), 1);
+    std::fs::remove_dir(&target_journal).unwrap();
+    // Unspent grant still succeeds once the journal path is clear.
+    there.call("instance_move_finish", target_finish).unwrap();
+    assert!(held_pair.records(1).is_empty());
+
+    // Approved `instance_move` (begin) must also refuse without consuming its grant when the
+    // journal is unreadable.
+    let fresh = Pair::new(1);
+    let planned = fresh
+        .call(
+            "instance_move_plan",
+            json!({"target": NODES[1], "instances": fresh.refs()}),
+        )
+        .unwrap();
+    let plan = &planned["plan"];
+    let (_, approved_move) = fresh
+        .card(
+            ActionKind::InstanceMove,
+            &json!({"plan": plan["digest"], "target": NODES[1], "instances": Moves::refs_of(plan)}),
+        )
+        .unwrap();
+    let fresh_journal = fresh.world.dirs[0].join("instance-moves.jsonl");
+    std::fs::create_dir(&fresh_journal).unwrap();
+    let dir_fresh = fresh.world.dirs[0].to_string_lossy().into_owned();
+    let begin_why = fresh
+        .call("instance_move", approved_move.clone())
+        .unwrap_err();
+    assert!(begin_why.contains("does not read"), "begin: {begin_why}");
+    assert!(
+        !begin_why.contains(&dir_fresh),
+        "path leaked in begin: {begin_why}"
+    );
+    std::fs::remove_dir(&fresh_journal).unwrap();
+    // Grant was preserved and starts cleanly once the journal path is clear.
+    let started = fresh.call("instance_move", approved_move).unwrap();
+    assert_eq!(
+        fresh.wait(started["move"].as_str().unwrap())["phase"],
+        "moved"
+    );
 }
 
 /// End a move on its target, as the owner does who takes the source for gone.

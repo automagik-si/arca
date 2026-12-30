@@ -115,7 +115,7 @@ impl Source {
             plan: None,
         };
         let entries = lock(&moves.kernel)?.entries().to_vec();
-        let records = fold(&moves.journal.lines());
+        let records = fold(&super::read_journal(&moves.journal)?);
         let peer = self.wire.peer(&asked.target);
         let own = known("this node's Link identity", self.wire.own_key());
         let mut vms: Vec<Moved> = Vec::new();
@@ -543,7 +543,7 @@ impl Source {
         }
         self.still_holds(moves, plan)?;
         let _starting = moves.starting.lock().map_err(|_| internal())?;
-        for record in fold(&moves.journal.lines()).values() {
+        for record in fold(&super::read_journal(&moves.journal)?).values() {
             if record.plan == digest {
                 return Err(refused(
                     "AlreadyRun",
