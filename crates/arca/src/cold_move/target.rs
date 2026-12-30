@@ -53,7 +53,7 @@ struct Machine {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Saved {
+pub(crate) struct Saved {
     digest: String,
     /// The Link identity of the source.
     peer: String,
@@ -156,7 +156,7 @@ fn read(state: &Path) -> Result<Vec<Result<Saved, CallError>>, CallError> {
 
 /// Every batch that this node took. One that does not read, as after a step back from a later release, may hold any
 /// machine, so without it nothing is known of any.
-pub(super) fn batches(state: &Path) -> Result<Vec<Saved>, CallError> {
+pub(crate) fn batches(state: &Path) -> Result<Vec<Saved>, CallError> {
     read(state)?.into_iter().collect()
 }
 
