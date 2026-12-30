@@ -237,13 +237,27 @@ impl LocalOnboard {
         .map_err(|_| arca_link::Error::Runtime("could not save the local link setting"))
     }
 
-    pub(crate) async fn resume_link(&self) {
-        if (self.fleet.is_some() || self.state_dir.join(MANAGED_LINK).is_file())
-            && let Ok(state) = self.link_state()
+    pub(crate) async fn resume_link(self: &Arc<Self>) {
+        let local = self.clone();
+        let state = off_runtime(move || {
+            let managed = local.fleet.is_some() || local.state_dir.join(MANAGED_LINK).is_file();
+            managed.then(|| local.link_state())
+        })
+        .await;
+        if let Ok(Some(Ok(state))) = state
             && self.ensure_link(&state, false).await.is_err()
         {
             eprintln!("arca: the local cluster link could not restart");
         }
+    }
+
+    /// Whether `pid` is a local process of its own, and not the link that carries a paired node's requests.
+    fn is_direct_peer(&self, pid: u32) -> bool {
+        is_direct_process(pid)
+            && !(self.state_dir.join("status.json").is_file()
+                && self
+                    .link_state()
+                    .is_ok_and(|state| state.status().is_ok_and(|status| status.pid == pid)))
     }
 
     pub(crate) async fn shutdown_link(&self) {
@@ -339,17 +353,16 @@ async fn require_direct_unix_peer(
     request: Request,
     next: Next,
 ) -> Response {
-    let direct = request
+    let pid = request
         .extensions()
         .get::<ConnectInfo<UnixPeer>>()
-        .and_then(|ConnectInfo(peer)| peer.pid)
-        .is_some_and(|pid| {
-            is_direct_process(pid)
-                && !(local.state_dir.join("status.json").is_file()
-                    && local
-                        .link_state()
-                        .is_ok_and(|state| state.status().is_ok_and(|status| status.pid == pid)))
-        });
+        .and_then(|ConnectInfo(peer)| peer.pid);
+    let direct = match pid {
+        Some(pid) => off_runtime(move || local.is_direct_peer(pid))
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
     if !direct {
         return StatusCode::NOT_FOUND.into_response();
     }

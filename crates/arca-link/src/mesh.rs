@@ -4,7 +4,7 @@ use crate::{
     pairing::{read_line_bounded, write_line_bounded},
     path::Hints,
     runtime,
-    server::{Connections, sweep},
+    server::{Connections, admit, sweep},
     state::Snapshot,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -45,14 +45,18 @@ async fn exchange(
     peer: crate::Peer,
     peer_timeout: Duration,
 ) -> Result<bool> {
+    let mut registered = None;
     let operation = async {
         let connection = runtime(
             endpoint
                 .connect(named.dial(&peer.name, peer.addr()?), PEERS_ALPN)
                 .await,
         )?;
-        named.track(&connection);
+        registered = Some(connection.stable_id());
         let result: Result<Snapshot> = async {
+            // The peer may have been removed since the members were read.
+            admit(&state, &connections, &connection).await?;
+            named.track(&connection);
             let (mut send, mut recv) = runtime(connection.open_bi().await)?;
             let snapshot = state.blocking(State::snapshot).await?;
             write_line_bounded(&mut send, &snapshot, LINE_LIMIT).await?;
@@ -63,7 +67,11 @@ async fn exchange(
         connection.close(0u32.into(), b"done");
         result
     };
-    let snapshot = runtime(timeout(peer_timeout, operation).await)??;
+    let exchanged = timeout(peer_timeout, operation).await;
+    if let Some(id) = registered {
+        connections.forget(id);
+    }
+    let snapshot = runtime(exchanged)??;
     // The deadline is for the other member. A merge that has begun is waited for, so its outcome is known.
     let own_id = endpoint.id().to_string();
     state
@@ -130,4 +138,132 @@ pub(crate) async fn sync_within(
         }
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Peer};
+    use iroh::{EndpointAddr, RelayMode, SecretKey, endpoint::presets};
+    use iroh_tickets::endpoint::EndpointTicket;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    async fn endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap()
+            .alpns(vec![PEERS_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// The record of `other` as a peer, and files of `own` that list it.
+    fn paired(own: &Endpoint, other: &Endpoint) -> (Peer, State) {
+        let addr = EndpointAddr::new(other.id()).with_ip_addr(other.bound_sockets()[0]);
+        let peer = Peer {
+            id: other.id().to_string(),
+            name: "peer".to_string(),
+            paired: 1,
+            seen: 1,
+            ticket: Some(EndpointTicket::new(addr).to_string()),
+        };
+        let id = own.id().to_string();
+        let dir = std::env::temp_dir().join(format!("arca-mesh-{}", &id[..16]));
+        let state = State::new(dir).unwrap();
+        state.write("peers.json", &[&peer]).unwrap();
+        (peer, state)
+    }
+
+    /// The members are read before they are dialled. A peer removed in between was once synced with all the same.
+    #[tokio::test]
+    async fn a_peer_removed_before_it_is_dialled_is_not_synced_with() {
+        let (own, other) = (endpoint().await, endpoint().await);
+        let (peer, state) = paired(&own, &other);
+        let introduced = Snapshot {
+            peers: vec![Peer {
+                id: SecretKey::from_bytes(&[7; 32]).public().to_string(),
+                ticket: None,
+                ..peer.clone()
+            }],
+            removed: vec![],
+        };
+        // This peer answers a sync, so only the admission stands between its snapshot and the files.
+        let answering = tokio::spawn({
+            let other = other.clone();
+            async move {
+                let connection = runtime(other.accept().await.unwrap().await)?;
+                let (mut send, mut recv) = runtime(connection.accept_bi().await)?;
+                receive(&mut recv).await?;
+                write_line_bounded(&mut send, &introduced, LINE_LIMIT).await?;
+                runtime(send.finish())?;
+                connection.closed().await;
+                Ok::<_, crate::Error>(())
+            }
+        });
+        assert_eq!(state.remove("peer").unwrap(), 1);
+        let result = exchange(
+            own.clone(),
+            state.clone(),
+            Hints::new(&Config::default()),
+            Connections::default(),
+            peer,
+            EXCHANGE_TIMEOUT,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "not paired");
+        assert!(state.peers().unwrap().is_empty());
+        answering.abort();
+        own.close().await;
+        other.close().await;
+        std::fs::remove_dir_all(state.dir()).unwrap();
+    }
+
+    /// The connection of a sync was once not on record, so the removal of its peer left it open.
+    #[tokio::test]
+    async fn a_removal_ends_the_sync_with_the_removed_peer() {
+        let (own, other) = (endpoint().await, endpoint().await);
+        let (peer, state) = paired(&own, &other);
+        // This peer takes the connection and never answers.
+        let silent = tokio::spawn({
+            let other = other.clone();
+            async move {
+                let connection = other.accept().await.unwrap().await.unwrap();
+                connection.closed().await
+            }
+        });
+        let connections = Connections::default();
+        let exchanging = tokio::spawn(exchange(
+            own.clone(),
+            state.clone(),
+            Hints::new(&Config::default()),
+            connections.clone(),
+            peer,
+            Duration::from_secs(90),
+        ));
+        let admitted = async {
+            while state.peers().unwrap()[0].seen == 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(30), admitted)
+            .await
+            .expect("the sync was never admitted");
+        assert_eq!(state.remove("peer").unwrap(), 1);
+        sweep(&state, &connections);
+        let ended = timeout(Duration::from_secs(30), exchanging)
+            .await
+            .expect("the sync outlived the removal of its peer");
+        assert!(ended.unwrap().is_err());
+        let closed = timeout(Duration::from_secs(30), silent)
+            .await
+            .expect("the removed peer is still connected")
+            .unwrap();
+        assert!(closed.to_string().contains("not paired"), "{closed}");
+        own.close().await;
+        other.close().await;
+        std::fs::remove_dir_all(state.dir()).unwrap();
+    }
 }

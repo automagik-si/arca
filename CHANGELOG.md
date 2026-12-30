@@ -28,7 +28,8 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
   and at times on a larger one, the others then showed it as suspect or silent although it ran. Nothing was stopped or moved.
 - When you make a pairing link, or join or remove a machine, on a node with such a disk, Arca no longer says that it failed
   while the disk still makes the change. It waits for the disk and says what was saved, so the answer can take longer. If the
-  machine that joins has given up by then, its pairing link stays usable and neither side lists the other.
+  machine that joins has already given up before the node starts to write its files, its pairing link stays usable and
+  neither side lists the other.
 - A machine that you remove is now disconnected at once, also at the moment it connects or if your node opened the
   connection. It could stay connected.
 

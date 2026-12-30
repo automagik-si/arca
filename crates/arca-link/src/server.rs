@@ -77,6 +77,11 @@ impl ConnectionState {
         live.insert(id, connection);
     }
 
+    /// Takes a connection that is over off the record.
+    pub(crate) fn forget(&self, id: usize) {
+        self.live.lock().expect("connections lock").remove(&id);
+    }
+
     /// Admits a paired peer and puts its connection on record as one step. A sweep between the two would miss the
     /// connection, and a peer removed at that moment would stay connected. A connection that closed while the files were
     /// busy is refused, and leaves the peer's record as it is.
@@ -104,7 +109,11 @@ fn is_open(connection: &WeakConnectionHandle) -> bool {
 
 /// Admits a connection by what the files say now and puts it on record, whichever side opened it. The peer may have been
 /// removed since it was dialled, and a sweep closes only the connections on record.
-async fn admit(state: &State, connections: &Connections, connection: &Connection) -> Result<()> {
+pub(crate) async fn admit(
+    state: &State,
+    connections: &Connections,
+    connection: &Connection,
+) -> Result<()> {
     let (id, weak) = (connection.stable_id(), connection.weak_handle());
     let (peer, connections) = (connection.remote_id().to_string(), connections.clone());
     let admit = move |state: &State| connections.admit(state, &peer, id, weak);
@@ -766,11 +775,7 @@ async fn handle(
         }
     }
     if let Some(id) = registered {
-        connections
-            .live
-            .lock()
-            .expect("connections lock")
-            .remove(&id);
+        connections.forget(id);
     }
 }
 

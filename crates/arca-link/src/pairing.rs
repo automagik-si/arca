@@ -109,17 +109,22 @@ fn decode(text: &str) -> Result<String> {
 
 impl State {
     pub fn pair(&self, minutes: u64) -> Result<PairOutput> {
-        self.pair_at(minutes, now_ms())
+        self.pair_with(minutes, now_ms)
     }
 
     /// Allows callers to supply a clock, including expiry tests without sleeping.
     pub fn pair_at(&self, minutes: u64, now: u64) -> Result<PairOutput> {
+        self.pair_with(minutes, || now)
+    }
+
+    /// Asks `clock` once the lock is held: the wait for it can be long, and must not use up the code's minutes.
+    fn pair_with(&self, minutes: u64, clock: impl FnOnce() -> u64) -> Result<PairOutput> {
         let _lock = self.lock()?;
         let endpoint = self.running_endpoint()?;
         let mut random = [0; 16];
         runtime(getrandom::fill(&mut random))?;
         let code = URL_SAFE_NO_PAD.encode(random);
-        let expires = now.saturating_add(minutes.clamp(1, 60) * 60_000);
+        let expires = clock().saturating_add(minutes.clamp(1, 60) * 60_000);
         self.write(
             "pairing.json",
             &Pending {
