@@ -22,10 +22,10 @@ A/B remote OS updates (`arca#614` + `arca-os#27`) have landed. What remains open
 - [ ] **Volume backup off the machine.** Step 10 still needs a way to copy an app's volume off an Arca OS 2 node without
   root SSH.
 
-## 2. Build
+## 2. Build (optional) and first-boot seed (required)
 
 Arca OS 2 (`c4868ae2`) already ships Arca `0.158.0` (which includes standalone Omni `autostart` and ordered shutdown
-from `0.150.0`). Use the steps below only when testing a newer local Arca build before it is pinned in `arca-os`:
+from `0.150.0`). Only run the local build steps below when testing a newer local Arca build before it is pinned in `arca-os`:
 
 ```sh
 scripts/build-portable.sh                     # prints where the `arca` binary is
@@ -36,11 +36,15 @@ sudo ARCA_WORKLOAD_ROOTFS=1 images/firecracker/rootfs.sh SOURCE workload.ext4 \
   target/x86_64-unknown-linux-musl/release/arca-fc-agent
 ```
 
-- [ ] Put `arca`, `arca-fc-helper`, `arca-fc-agent`, `workload.ext4`, and the last image's `vmlinux` and `empty.ext4` in one
+- [ ] *(Optional local build only)* Put `arca`, `arca-fc-helper`, `arca-fc-agent`, `workload.ext4`, and the last image's `vmlinux` and `empty.ext4` in one
   folder, with `ARCA_COMMIT` (the full commit) and `SHA256SUMS` over them all.
-- [ ] In the arca-os checkout, set `scripts/arca/arca.commit`, and in `scripts/arca/arca.SHA256SUMS` the line of
+- [ ] *(Optional local build only)* In the arca-os checkout, set `scripts/arca/arca.commit`, and in `scripts/arca/arca.SHA256SUMS` the line of
   `arca-<version>-linux-x86_64`, to this build. The image build refuses any other. Do not commit that.
-- [ ] Build the image as arca-os's `os2/README.md` says, with that folder as `--artifacts` and the test CA.
+- [ ] *(Optional local build only)* Build the image as arca-os's `os2/README.md` says, with that folder as `--artifacts` and the test CA.
+
+**Required for every first boot (including pinned `c4868ae2`):** the default OS 2 `node.json` contains no `workloads`
+app pool, and Arca refuses app creation without one.
+
 - [ ] In the first-boot seed, add to `node.json`, with the host's own LAN address, and open its port in `ingress-ports.nft`:
 
 ```json

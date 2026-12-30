@@ -15,7 +15,7 @@ Automagik Arca runs your services on machines you own. Set up the way the quicks
 
 **Status: alpha.** Arca is an alpha. Each machine runs its own Arca. Machines you pair form a group, and an assistant
 can call a paired machine with a token that machine made; Arca does not yet spread services across machines by itself.
-Today it needs a Linux machine (x86_64 or aarch64) with Firecracker and/or Incus, and a person comfortable with a terminal. The current
+Today it needs a Linux machine (Arca binary on x86_64 or aarch64; the Firecracker helper is x86_64-only) with Firecracker and/or Incus, and a person comfortable with a terminal. The current
 version is on the [releases page](https://github.com/automagik-si/arca/releases).
 
 | Works today | Not yet |
@@ -70,10 +70,10 @@ config named with `--config` is not said back. One thing has no default: a call 
 node, so its `--token-file` is always named. `token mint` and `token revoke` with `--hash-dir` alone read no config at
 all, not even the variable's.
 
-**The variable alone never picks the node for a command that hands out, removes or rewrites something.** `token mint`,
+**The variable alone never picks the node for the explicitly guarded mutating and pairing commands.** `token mint`,
 `token revoke`, `token reload`, `call --peer`, `link pair`, `link join`, `link remove`, `witness pair`, `probe consumer remove`, `adopt
 apply`, `adopt release` and both modes of `init` would succeed on whatever node `ARCA_CONFIG` was left set for, and the installer mints the same token id on every
-node. So with the
+node (other commands such as `oauth revoke` and `vm-import push`/`pull` still follow `ARCA_CONFIG` directly when `--config` is omitted). So with the
 variable set and no `--config`, they go on only when the variable names the same file as the default. When it names
 another file they refuse with exit 2, do nothing, and say the flag to run them with:
 `ARCA_CONFIG names <path>, not the default config (<default>). ... run the same command with: --config <path>`. With
@@ -84,7 +84,7 @@ A writing command also refuses a config it found by itself that belongs to anoth
 root with a user's home directory kept (`sudo` without `-H`): the default path would lead to that user's node. Run the
 command as that user, or name the config with `--config`.
 
-`token mint` writes the hash and sends no signal: a node reads its tokens when it starts and on SIGHUP, so a running
+`token mint` writes the hash and normally sends no signal (except admin `--replace`, which can signal the running node to reload tokens): a node reads its tokens when it starts and on SIGHUP, so a running
 node takes a new token after `arca token reload` or a restart.
 
 | Command | Reads | Prints |
@@ -113,7 +113,7 @@ node takes a new token after `arca token reload` or a restart.
 | `arca fabric status [--config <file>] [--json]` | reads both WireGuard interfaces and their latest peer handshakes | plane observations and a failover recommendation per peer |
 | `arca call <verb> [--config <file>] [--token-file <file>]`, with `--args <json>` or `--args-file <file>`; `arca call` alone lists the verbs | one tool call against the local node | the verb's result, as JSON |
 | `arca call --peer <name> <verb> [--config <file>] --token-file <file>`, with `--args <json>` or `--args-file <file>` | one tool call through a paired peer. The token is sent to the peer, so it is one the peer minted and `--token-file` is always named: this node's own token is never sent by default | the verb's result, as JSON |
-| `arca token mint --scope <s> --id <id> --out <file> [--tools <comma list>] [--tenant <id>] [--services <comma list>] [--expires <span or time>] [--replace]` with `--config <file>`, `--hash-dir <dir>` or neither (the config every command finds) | nothing | the id and scope, and the tenant, services and expiry when given |
+| `arca token mint --scope <s> --id <id> --out <file> [--tools <comma list>] [--tenant <id>] [--services <comma list>] [--expires <span or time>] [--replace]` (`--replace` is admin-only) with `--config <file>`, `--hash-dir <dir>` or neither (the config every command finds) | nothing | the id and scope, and the tenant, services and expiry when given |
 | `arca token revoke <id>` with `--config <file>`, `--hash-dir <dir>` or neither (the config every command finds) | the token's hash file | the id and `revoked: true` |
 | `arca token reload [--config <file>]` | the pid file and the reload record in the state directory, and `/proc` | one line: `reloaded: the node on this config (pid <n>) read its tokens again and holds <k> token(s)`. It exits non-zero, with the reason on stderr, when no node runs on the config, when the node could not read its token directory, or when it cannot tell |
 | `arca oauth list \| revoke <client> [--config <file>]` | the node's OAuth client grants | connected MCP apps, or revokes one immediately |
@@ -2651,7 +2651,8 @@ does, so it can be up to 59 seconds over. The third chat's bare 429 has no body.
 unix socket. The full verb contract (133 verbs in this build, covering status, metrics, alerts, approvals, services,
 routes, ingress, tenants, functions, groups, replicas, runners, storage, snapshots, moves, GitHub, Tailscale, OS
 updates, and provider/absorb tools) is defined in [`schema/arca.openrpc.json`](../schema/arca.openrpc.json); run
-`arca call` with no arguments to list every verb on your node.
+`arca call` with no arguments to list the compiled verb table, or call MCP `tools/list` on a running node to see the
+tools enabled for your token.
 
 The unix socket serves only a peer whose credentials carry the server's own uid. Any other peer is closed before a byte of
 its request is read.
@@ -7856,8 +7857,8 @@ token passes through that assistant's conversation.
    Audience (AUD) Tag" on its overview. From now on Cloudflare asks every visitor of that address to prove one of the
    listed e-mail addresses before anything reaches the workspace.
 3. **Arca: `service_create`**, with the workspace's own settings in the call:
-   `{"name": "workspace1", "template": "automagik-workspace", "settings": {"automagikPnpm": "/usr/local/bin/pnpm", "publicUrl": "https://workspace.example.com", "accessTeamDomain": "<your team>.cloudflareaccess.com", "accessAudience": "<the audience tag>", "accessEmails": "owner@example.com"}}`.
-   `publicUrl` is the address the workspace will have, with no closing slash; the three Access settings are the two
+   `{"name": "workspace1", "template": "automagik-workspace", "settings": {"repoUrl": "https://github.com/<owner>/<repo>", "automagikPnpm": "/usr/local/bin/pnpm", "publicUrl": "https://workspace.example.com", "accessTeamDomain": "<your team>.cloudflareaccess.com", "accessAudience": "<the audience tag>", "accessEmails": "owner@example.com"}}`.
+   `repoUrl` is required (a GitHub HTTPS URL for a repository the node's repository App can access; see below). `publicUrl` is the address the workspace will have, with no closing slash; the three Access settings are the two
    values noted in step 2 and the same addresses as the policy. No copy of the template is made: these settings are
    given at create, and `service_status` shows them afterwards. The machine is created and stays `stopped`, because
    it has no token yet. Leave `bridge` out, so that it joins Arca's own service network.
@@ -8096,8 +8097,8 @@ choose a machine name you do not mind the world reading.
    treat it like a password. Decide the machine's name (for example `workspace1`) and note your tailnet's name:
    together they are the address, `https://workspace1.<tailnet>.ts.net`.
 2. **Arca: `service_create`** with
-   `{"name": "workspace1", "template": "automagik-workspace", "settings": {"reach": "tailnet", "publicUrl": "https://workspace1.<tailnet>.ts.net", "automagikPnpm": "/usr/local/bin/pnpm"}}`:
-   the reach, and that address with no port and no closing slash. Give none of the three Access settings; with
+   `{"name": "workspace1", "template": "automagik-workspace", "settings": {"repoUrl": "https://github.com/<owner>/<repo>", "reach": "tailnet", "publicUrl": "https://workspace1.<tailnet>.ts.net", "automagikPnpm": "/usr/local/bin/pnpm"}}`:
+   the required repository URL (for a repository the node's repository App can access), the reach, and that address with no port and no closing slash. Give none of the three Access settings; with
    `tailnet` they are refused. It stays `stopped`.
 3. **Arca: `service_secret_set`** with `{"name": "workspace1", "key": "TAILSCALE_AUTHKEY", "value": "<the key>"}`.
    The key is exactly `TAILSCALE_AUTHKEY`; `TUNNEL_TOKEN` is not used by this reach.
@@ -10696,8 +10697,9 @@ access has merged it, it reaches the pool like every other commit on `dev`.
 
 A pull request from a fork or from a bot runs those jobs on GitHub's hosted runners (`ubuntu-latest`), and so
 does any event that is later added to the workflow without being added to that list. The rule is one condition, in the
-`runners` job of `ci.yml`; the other jobs take their runner from its answer and name no label themselves. There is
-no `pull_request_target` trigger, and none may be added.
+`runners` job of `ci.yml`; the jobs consuming its `standard` and `large` outputs take their runner from its answer
+and name no label themselves (the portable `aarch64` build, static root helper, and `ci result` jobs explicitly run on
+GitHub-hosted runners). There is no `pull_request_target` trigger, and none may be added.
 
 That condition routes; it does not guard. For a pull request GitHub reads the workflow files of the pull request
 itself, so a fork can change the condition, or add a workflow of its own that asks for the pool's labels. Three things
