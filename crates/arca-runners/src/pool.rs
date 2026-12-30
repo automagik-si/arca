@@ -5,8 +5,11 @@
 //! made, handed one just-in-time configuration, watched until its runner exits, its logs read, destroyed. A machine is
 //! never reused. A machine that never took a job is destroyed too, its runner removed from GitHub first, so GitHub
 //! never hands a job to a runner whose machine is going. A runner with a job is never ended by the pool. A machine
-//! whose destroy fails keeps its share of the budget and is destroyed again later; a machine of the pool that the pool
-//! does not know (one an earlier run left) is destroyed by a sweep every few minutes.
+//! whose destroy fails keeps its share of the budget and is destroyed again later.
+//!
+//! A machine a later run can find again ([`Launcher::place`]) is on record from before its runner starts until it is
+//! over. At its start the pool takes those machines up and watches them to their end; a machine of the pool that it
+//! does not know (one an earlier run left with no record) is destroyed, at the start and by a sweep every few minutes.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -18,7 +21,7 @@ use tokio::sync::watch;
 use crate::access::{Access, AccessError, JobRef, MintRequest};
 use crate::config::PoolConfig;
 use crate::launcher::{LaunchError, Launcher, MachineSpec, RunnerStart};
-use crate::record::{JobRecord, Recorder};
+use crate::record::{JobRecord, MACHINE_RECORD_V, MachineRecord, Recorder};
 use crate::scaleset::{ApiError, JobMessage, Message, ScaleSetClient, Statistics};
 use crate::signin::SignInBoard;
 use crate::time::{now_ms, parse_rfc3339};
@@ -57,6 +60,9 @@ pub const CONFLICT_PAUSES: [Duration; 5] = [
 ];
 /// How long closing a session may take.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// A read of a runner that says "not exited" sooner than this is followed by a pause of this long: a guest that never
+/// got a start answers at once.
+const WATCH_PAUSE: Duration = Duration::from_millis(100);
 
 /// The pool's clocks. The defaults are the constants above; tests shorten them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +133,13 @@ pub enum Phase {
 
 #[derive(Debug)]
 struct Machine {
-    class: usize,
+    /// The class's index in the config. None for a machine taken up whose class the config no longer has.
+    class: Option<usize>,
+    /// The class's name, its scale set's.
+    scale_set: String,
+    /// What the machine is charged to the budget, and gives back.
+    cpu: u32,
+    memory: u64,
     phase: Phase,
     created_ms: u64,
     runner_start_ms: Option<u64>,
@@ -277,11 +289,28 @@ impl<A: Access, L: Launcher> Pool<A, L> {
             .unwrap_or_else(|error| Err(std::io::Error::other(error)))
     }
 
-    /// Runs the pool until `stop` turns true: removes what an earlier run left, starts one listener per class, sweeps
-    /// for unknown machines every few minutes and old logs every hour. On stop, the listeners close their sessions and
-    /// the machines without a job go.
+    /// Runs the pool until `stop` turns true: takes up the machines on record, removes what else an earlier run left,
+    /// starts one listener per class, sweeps for unknown machines every few minutes and old logs every hour. On stop,
+    /// the listeners close their sessions and the machines without a job go. A pool whose records cannot be read does
+    /// not start: which machines run a job is not known.
     pub async fn run(self: Arc<Self>, stop: watch::Receiver<bool>) {
+        let (taken, unreadable) = match self.take_up().await {
+            Ok(found) => found,
+            Err(error) => {
+                self.say(&format!(
+                    "its machine records could not be read, the pool does not start: {error}"
+                ));
+                return;
+            }
+        };
         self.sweep_unknown(true).await;
+        for name in unreadable {
+            self.forget(&name).await;
+        }
+        // Watched only now: a machine that ends at once is still one the sweep above knows.
+        for (name, cancel) in taken {
+            tokio::spawn(Arc::clone(&self).taken_up(name, cancel));
+        }
         self.recorder.sweep();
         let mut listeners = Vec::new();
         for class in 0..self.config.classes.len() {
@@ -311,10 +340,150 @@ impl<A: Access, L: Launcher> Pool<A, L> {
         self.stop_machines().await;
     }
 
-    /// Destroys every machine of the pool that the pool does not know: at start, all of them (a kernel that stopped
-    /// leaves none behind for long); later, one an earlier run left that could not be listed or destroyed then. Its
-    /// runner, if GitHub still lists it, is removed too. A machine is known from before its create until after its
-    /// destroy, so a machine being made or ended is never taken for an unknown one.
+    /// Takes up what an earlier run's records name, before anything is ended or asked of GitHub's queue: a machine
+    /// that lives is the pool's again, charged in full even above the budget; one that is gone is recorded and its
+    /// runner removed. Returns the machines to watch, and the names of the records that cannot be read, whose
+    /// machines the sweep ends as unknown ones.
+    async fn take_up(
+        self: &Arc<Self>,
+    ) -> std::io::Result<(Vec<(String, Arc<AtomicBool>)>, Vec<String>)> {
+        let found = self.record(Recorder::machines).await?;
+        let mut taken = Vec::new();
+        for record in found.machines {
+            if self.launcher.place(&record.name).is_none() {
+                self.gone(record).await;
+                continue;
+            }
+            let class = self
+                .config
+                .classes
+                .iter()
+                .position(|class| class.scale_set_name() == record.scale_set);
+            // Without a job on record the runner may still hold one: GitHub is asked to remove it, and keeps one that
+            // does.
+            let cancel = Arc::new(AtomicBool::new(record.job.is_none()));
+            self.say(&format!("taking up machine {}", record.name));
+            let mut state = self.lock();
+            state.cpu_used = state.cpu_used.saturating_add(record.cpu);
+            state.memory_used = state.memory_used.saturating_add(record.memory_mib);
+            state.machines.insert(
+                record.name.clone(),
+                Machine {
+                    class,
+                    scale_set: record.scale_set,
+                    cpu: record.cpu,
+                    memory: record.memory_mib,
+                    phase: if record.job.is_some() {
+                        Phase::Busy
+                    } else {
+                        Phase::Idle
+                    },
+                    created_ms: record.created_ms,
+                    runner_start_ms: Some(record.runner_start_ms),
+                    idle_since_ms: now_ms(),
+                    started: record.job,
+                    completed: None,
+                    completed_ms: None,
+                    mint_id: Some(record.mint_id),
+                    runner_id: Some(record.runner_id),
+                    cancel: Arc::clone(&cancel),
+                },
+            );
+            taken.push((record.name, cancel));
+        }
+        let mut unreadable = Vec::new();
+        for file in found.unreadable {
+            self.say(&format!(
+                "the machine record machines/{file} cannot be read: its machine is ended"
+            ));
+            unreadable.push(file.strip_suffix(".json").unwrap_or(&file).to_string());
+        }
+        Ok((taken, unreadable))
+    }
+
+    /// A machine on record that is no more: its runner leaves GitHub, its job line is written and its record forgotten.
+    async fn gone(self: &Arc<Self>, record: MachineRecord) {
+        let name = record.name;
+        let why = "the machine was gone when Arca started";
+        self.say(&format!("machine {name}: {why}"));
+        if let Err(error) = self.client.remove_runner(record.runner_id).await {
+            self.say(&format!(
+                "runner {name} could not be removed from GitHub: {error}"
+            ));
+        }
+        let line = self.job_record(
+            &name,
+            record.scale_set,
+            record.job.unwrap_or_default(),
+            record.created_ms,
+            Some(record.runner_start_ms),
+            Some(why.to_string()),
+        );
+        self.write_job(&line);
+        self.forget(&name).await;
+    }
+
+    /// Forgets a machine's record. One that stays is said: the next start would find it without its machine.
+    async fn forget(self: &Arc<Self>, name: &str) {
+        let forgotten = name.to_string();
+        if let Err(error) = self
+            .record(move |recorder| recorder.forget_machine(&forgotten))
+            .await
+        {
+            self.say(&format!(
+                "machine {name}: its record could not be removed: {error}"
+            ));
+        }
+    }
+
+    /// The job line of a machine that is over, with no exit and no logs.
+    fn job_record(
+        &self,
+        name: &str,
+        class: String,
+        job: JobMessage,
+        created_ms: u64,
+        runner_start_ms: Option<u64>,
+        note: Option<String>,
+    ) -> JobRecord {
+        JobRecord {
+            runner: name.to_string(),
+            class,
+            launcher: self.launcher.kind().map(str::to_owned),
+            repository: if job.owner_name.is_empty() {
+                job.repository_name.clone()
+            } else {
+                format!("{}/{}", job.owner_name, job.repository_name)
+            },
+            workflow_ref: job.job_workflow_ref.clone(),
+            run_id: job.workflow_run_id,
+            job_id: job.job_id.clone(),
+            job_name: job.job_display_name.clone(),
+            event: job.event_name.clone(),
+            result: job.result.clone(),
+            queued_at: job.queue_time.clone(),
+            assigned_at: job.runner_assign_time.clone(),
+            finished_at: job.finish_time.clone(),
+            queue_seconds: queue_seconds(&job),
+            boot_seconds: runner_start_ms.map(|start| seconds(start.saturating_sub(created_ms))),
+            connect_seconds: connect_seconds(&job.runner_assign_time, created_ms, runner_start_ms),
+            machine_seconds: seconds(now_ms().saturating_sub(created_ms)),
+            runner_exit: None,
+            logs: None,
+            note,
+        }
+    }
+
+    fn write_job(&self, record: &JobRecord) {
+        if let Err(error) = self.recorder.job(record) {
+            self.say(&format!("the job record could not be written: {error}"));
+        }
+    }
+
+    /// Destroys every machine of the pool that the pool does not know: at start, those with no record (a kernel that
+    /// stopped leaves none behind for long); later, one an earlier run left that could not be listed or destroyed
+    /// then. Its runner, if GitHub still lists it, is removed too. A machine is known from before its create until
+    /// after its destroy, so a machine being made or ended is never taken for an unknown one.
     async fn sweep_unknown(&self, at_start: bool) {
         let launcher = Arc::clone(&self.launcher);
         let names = match blocking(move || launcher.existing()).await {
@@ -504,6 +673,23 @@ impl<A: Access, L: Launcher> Pool<A, L> {
         self.reconcile(class);
     }
 
+    /// Puts each job the message says started on its machine's record, so a later run knows the machine holds it. A
+    /// machine with no record is nothing to say.
+    pub(crate) async fn keep_jobs(self: &Arc<Self>, message: &Message) {
+        for job in &message.started {
+            let noted = job.clone();
+            if let Err(error) = self
+                .record(move |recorder| recorder.note_job(&noted.runner_name, &noted))
+                .await
+            {
+                self.say(&format!(
+                    "machine {}: its job could not be recorded: {error}",
+                    job.runner_name
+                ));
+            }
+        }
+    }
+
     /// Starts the machines a class wants and has room for, and ends one idle machine above what it wants.
     pub fn reconcile(self: &Arc<Self>, class: usize) {
         let config = &self.config.classes[class];
@@ -520,6 +706,8 @@ impl<A: Access, L: Launcher> Pool<A, L> {
             let mut live = live_of(&state, class);
             while live < wanted
                 && makeable
+                // A machine taken up can end before the class's listener has its scale set.
+                && state.classes[class].scale_set_id.is_some()
                 && now >= state.classes[class].retry_at_ms
                 && state.cpu_used + config.cpu <= self.config.budget.cpu
                 && state.memory_used + config.memory <= self.config.budget.memory
@@ -536,7 +724,10 @@ impl<A: Access, L: Launcher> Pool<A, L> {
                 state.machines.insert(
                     name.clone(),
                     Machine {
-                        class,
+                        class: Some(class),
+                        scale_set: config.scale_set_name().to_string(),
+                        cpu: config.cpu,
+                        memory: config.memory,
                         phase: Phase::Booting,
                         created_ms: now,
                         runner_start_ms: None,
@@ -555,7 +746,7 @@ impl<A: Access, L: Launcher> Pool<A, L> {
             if live > wanted {
                 let grace = ms(self.timing.idle_grace);
                 if let Some(extra) = state.machines.values().find(|machine| {
-                    machine.class == class
+                    machine.class == Some(class)
                         && machine.phase == Phase::Idle
                         && now.saturating_sub(machine.idle_since_ms) > grace
                 }) {
@@ -568,9 +759,26 @@ impl<A: Access, L: Launcher> Pool<A, L> {
         }
     }
 
-    /// One machine's whole life, and what follows it: the record, the class's backoff, a reconcile.
+    /// One new machine's whole life, and what follows it.
     async fn machine(self: Arc<Self>, class: usize, name: String, cancel: Arc<AtomicBool>) {
         let outcome = self.machine_life(class, &name, &cancel).await;
+        self.finish(name, &cancel, outcome).await;
+    }
+
+    /// The rest of the life of a machine an earlier run made, and what follows it.
+    async fn taken_up(self: Arc<Self>, name: String, cancel: Arc<AtomicBool>) {
+        let outcome = self.watch(&name, &cancel).await;
+        self.finish(name, &cancel, outcome).await;
+    }
+
+    /// What follows a machine's life: its logs, its destroy, the job line, its share of the budget, the class's backoff
+    /// and a reconcile.
+    async fn finish(
+        self: Arc<Self>,
+        name: String,
+        cancel: &AtomicBool,
+        outcome: Result<Option<i64>, String>,
+    ) {
         if let Some(machine) = self.lock().machines.get_mut(&name) {
             machine.phase = Phase::Ending;
         }
@@ -594,35 +802,33 @@ impl<A: Access, L: Launcher> Pool<A, L> {
         };
         let mut destroyed = self.destroy(&name).await;
         // GitHub's JobCompleted can trail the runner's exit by a poll: wait a little for it, so the record has the result.
+        // A class that is gone has no listener to bring it.
         for _ in 0..150 {
-            let waiting =
-                self.lock().machines.get(&name).is_some_and(|machine| {
-                    machine.started.is_some() && machine.completed.is_none()
-                });
+            let waiting = self.lock().machines.get(&name).is_some_and(|machine| {
+                machine.class.is_some() && machine.started.is_some() && machine.completed.is_none()
+            });
             if !waiting {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let (machine, ran) = {
-            let state = self.lock();
-            let machine = state.machines.get(&name);
+        let machine = self.lock().machines.get(&name).map(|machine| {
             (
-                machine.map(|machine| {
-                    (
-                        machine.runner_id,
-                        machine.started.clone(),
-                        machine.completed.clone(),
-                        machine.created_ms,
-                        machine.runner_start_ms,
-                    )
-                }),
-                machine.is_some_and(|machine| machine.started.is_some()),
+                machine.runner_id,
+                machine.started.clone(),
+                machine.completed.clone(),
+                machine.created_ms,
+                machine.runner_start_ms,
+                machine.class,
+                machine.scale_set.clone(),
             )
-        };
-        let Some((runner_id, started, completed, created_ms, runner_start_ms)) = machine else {
+        });
+        let Some((runner_id, started, completed, created_ms, runner_start_ms, class, scale_set)) =
+            machine
+        else {
             return;
         };
+        let ran = started.is_some();
         if !ran && let Some(runner) = runner_id {
             // A runner that never took a job stays registered on GitHub until removed. An idle runner the pool ended
             // was removed before its machine went; this one exited or failed on its own.
@@ -649,53 +855,12 @@ impl<A: Access, L: Launcher> Pool<A, L> {
         if let Some(why) = &note {
             self.say(&format!("machine {name}: {why}"));
         }
-        let job = completed.or(started).unwrap_or_default();
-        let record = JobRecord {
-            runner: name.clone(),
-            class: self.config.classes[class].scale_set_name().to_string(),
-            launcher: self.launcher.kind().map(str::to_owned),
-            repository: if job.owner_name.is_empty() {
-                job.repository_name.clone()
-            } else {
-                format!("{}/{}", job.owner_name, job.repository_name)
-            },
-            workflow_ref: job.job_workflow_ref.clone(),
-            run_id: job.workflow_run_id,
-            job_id: job.job_id.clone(),
-            job_name: job.job_display_name.clone(),
-            event: job.event_name.clone(),
-            result: job.result.clone(),
-            queued_at: job.queue_time.clone(),
-            assigned_at: job.runner_assign_time.clone(),
-            finished_at: job.finish_time.clone(),
-            queue_seconds: queue_seconds(&job),
-            boot_seconds: runner_start_ms.map(|start| seconds(start.saturating_sub(created_ms))),
-            connect_seconds: connect_seconds(&job.runner_assign_time, created_ms, runner_start_ms),
-            machine_seconds: seconds(now_ms().saturating_sub(created_ms)),
-            runner_exit: exit,
-            logs,
-            note: note.clone(),
-        };
-        if let Err(error) = self.recorder.job(&record) {
-            self.say(&format!("the job record could not be written: {error}"));
-        }
-        // A machine that is not destroyed keeps its share of the budget, ending, until a destroy succeeds.
-        let mut tries: u32 = 0;
-        while destroyed.is_err() {
-            tries = tries.saturating_add(1);
-            tokio::time::sleep(self.timing.backoff(tries)).await;
-            destroyed = self.destroy(&name).await;
-        }
-        {
+        // A failure before the runner started, or a runner that refused its configuration, is the machine's, the
+        // image's or the credential's: the class waits before the next try, longer each time, so a broken image or
+        // credential does not spin. Set before anything below is awaited: a poll's reconcile meanwhile keeps to it.
+        if let Some(class) = class {
             let mut state = self.lock();
-            let config = &self.config.classes[class];
-            state.machines.remove(&name);
-            state.cpu_used = state.cpu_used.saturating_sub(config.cpu);
-            state.memory_used = state.memory_used.saturating_sub(config.memory);
             let class_state = &mut state.classes[class];
-            // A failure before the runner started, or a runner that refused its configuration, is the machine's, the
-            // image's or the credential's: the class waits before the next try, longer each time, so a broken image or
-            // credential does not spin.
             if note.is_some()
                 && (runner_start_ms.is_none() || refused)
                 && !cancel.load(Ordering::SeqCst)
@@ -707,7 +872,40 @@ impl<A: Access, L: Launcher> Pool<A, L> {
                 class_state.retry_at_ms = 0;
             }
         }
-        self.reconcile(class);
+        let job = completed.or(started).unwrap_or_default();
+        self.write_job(&JobRecord {
+            runner_exit: exit,
+            logs,
+            ..self.job_record(
+                &name,
+                scale_set,
+                job,
+                created_ms,
+                runner_start_ms,
+                note.clone(),
+            )
+        });
+        // Forgotten before any further try to destroy: a machine that is left then has no record, and the next start
+        // ends it.
+        self.forget(&name).await;
+        // A machine that is not destroyed keeps its share of the budget, ending, until a destroy succeeds.
+        let mut tries: u32 = 0;
+        while destroyed.is_err() {
+            tries = tries.saturating_add(1);
+            tokio::time::sleep(self.timing.backoff(tries)).await;
+            destroyed = self.destroy(&name).await;
+        }
+        {
+            let mut state = self.lock();
+            let Some(machine) = state.machines.remove(&name) else {
+                return;
+            };
+            state.cpu_used = state.cpu_used.saturating_sub(machine.cpu);
+            state.memory_used = state.memory_used.saturating_sub(machine.memory);
+        }
+        if let Some(class) = class {
+            self.reconcile(class);
+        }
     }
 
     /// One destroy of a machine; a machine that is gone already is destroyed.
@@ -748,10 +946,10 @@ impl<A: Access, L: Launcher> Pool<A, L> {
         }
     }
 
-    /// Makes the machine, hands it its runner, and waits for the runner to exit. `Ok(Some(code))` when it exited,
-    /// `Ok(None)` when it was ended without exiting, `Err` with what failed.
+    /// Makes the machine, hands it its runner, and watches it. `Ok(Some(code))` when the runner exited, `Ok(None)`
+    /// when the machine was ended without it, `Err` with what failed.
     async fn machine_life(
-        &self,
+        self: &Arc<Self>,
         class: usize,
         name: &str,
         cancel: &Arc<AtomicBool>,
@@ -823,6 +1021,36 @@ impl<A: Access, L: Launcher> Pool<A, L> {
             return Ok(None);
         }
         let minted = minted?;
+        // On record before the runner starts: from its start on, the machine may hold a job.
+        if let Some(place) = self.launcher.place(name) {
+            let created_ms = self
+                .lock()
+                .machines
+                .get(name)
+                .map_or_else(now_ms, |machine| machine.created_ms);
+            let record = MachineRecord {
+                v: MACHINE_RECORD_V,
+                name: name.to_string(),
+                scale_set: config.scale_set_name().to_string(),
+                cpu: config.cpu,
+                memory_mib: config.memory,
+                slot: place.slot,
+                root: place.root,
+                created_ms,
+                runner_start_ms: now_ms(),
+                runner_id: minted.runner_id,
+                mint_id: minted.mint_id,
+                job: None,
+            };
+            if let Err(error) = self
+                .record(move |recorder| recorder.save_machine(&record))
+                .await
+            {
+                self.say(&format!(
+                    "machine {name}: it could not be recorded, so a restart would not take it up: {error}"
+                ));
+            }
+        }
         let launcher = Arc::clone(&self.launcher);
         let target = name.to_string();
         let start = RunnerStart {
@@ -843,6 +1071,12 @@ impl<A: Access, L: Launcher> Pool<A, L> {
                 }
             }
         }
+        self.watch(name, cancel).await
+    }
+
+    /// Waits for the runner of a started machine to exit, taking an idle one off GitHub and ending it when it is
+    /// cancelled or old.
+    async fn watch(&self, name: &str, cancel: &AtomicBool) -> Result<Option<i64>, String> {
         let grace = ms(self.timing.completed_grace);
         let idle_max = ms(self.timing.idle_max);
         let mut retire_after_ms = 0;
@@ -876,6 +1110,7 @@ impl<A: Access, L: Launcher> Pool<A, L> {
             }
             let launcher = Arc::clone(&self.launcher);
             let watched = name.to_string();
+            let asked = std::time::Instant::now();
             match blocking(move || launcher.runner_exited(&watched, Duration::from_secs(5))).await {
                 Ok(Some(code)) => {
                     if let Some(machine) = self.lock().machines.get_mut(name) {
@@ -883,7 +1118,12 @@ impl<A: Access, L: Launcher> Pool<A, L> {
                     }
                     return Ok(Some(code));
                 }
-                Ok(None) => watch_failures = 0,
+                Ok(None) => {
+                    watch_failures = 0;
+                    if asked.elapsed() < WATCH_PAUSE {
+                        tokio::time::sleep(WATCH_PAUSE).await;
+                    }
+                }
                 // A failed read is not an exit: Incus restarting or stalled says nothing about the runner. A runner
                 // with a job is watched until it exits; one without is given up only after many failures in a row.
                 Err(error) => {
@@ -921,7 +1161,9 @@ impl<A: Access, L: Launcher> Pool<A, L> {
                         state
                             .machines
                             .values()
-                            .filter(|machine| machine.class == index && machine.phase == phase)
+                            .filter(|machine| {
+                                machine.class == Some(index) && machine.phase == phase
+                            })
                             .count(),
                     )
                     .unwrap_or(u32::MAX)
@@ -953,7 +1195,7 @@ fn live_of(state: &State, class: usize) -> u32 {
             .machines
             .values()
             .filter(|machine| {
-                machine.class == class
+                machine.class == Some(class)
                     && (machine.phase != Phase::Ending
                         || (machine.started.is_some() && machine.completed.is_none()))
             })

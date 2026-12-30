@@ -240,15 +240,16 @@ pub fn spawn(
         cfg.kernel.service_cidr.clone(),
         cfg.kernel.reserved_cidrs.clone(),
     );
+    let records = cfg.state_dir.join("runners");
     start_pools(
         runners.pools.clone(),
-        cfg.state_dir.join("runners"),
+        records.clone(),
         Arc::new(SignerAccess::new(signer)),
         board,
         owner,
         move |pool| {
             if pool.launcher == LauncherKind::Firecracker {
-                return firecracker_launcher(pool)
+                return firecracker_launcher(pool, &records)
                     .map(|launcher| Arc::new(AnyLauncher::Firecracker(launcher)));
             }
             let socket = socket.as_deref().ok_or_else(|| {
@@ -351,8 +352,12 @@ fn incus_launcher(
 }
 
 /// The Firecracker launcher of one pool: a microVM per job, restored from its class's snapshot, which the launcher
-/// makes at this start when the store has none (a boot of the class's size, a minute or two).
-fn firecracker_launcher(pool: &PoolConfig) -> Result<FirecrackerLauncher, String> {
+/// makes at this start when the store has none (a boot of the class's size, a minute or two). The microVMs on record
+/// in the pool's folder under `records` go on running; records that cannot be read at all stop the pool before any
+/// microVM is ended.
+fn firecracker_launcher(pool: &PoolConfig, records: &Path) -> Result<FirecrackerLauncher, String> {
+    use arca_runners::firecracker::{Place, Waits};
+
     let config = pool
         .firecracker
         .as_ref()
@@ -363,8 +368,30 @@ fn firecracker_launcher(pool: &PoolConfig) -> Result<FirecrackerLauncher, String
         .iter()
         .map(|class| (class.cpu, class.memory))
         .collect();
-    FirecrackerLauncher::new(Box::new(helper), &pool.name, config, &classes)
-        .map_err(|error| error.to_string())
+    let recorder = Recorder::open(records.join(&pool.name), pool.log_days)
+        .map_err(|error| format!("its folder could not be made: {error}"))?;
+    let kept: Vec<(String, Place)> = recorder
+        .machines()
+        .map_err(|error| format!("its machine records could not be read: {error}"))?
+        .machines
+        .into_iter()
+        .map(|record| {
+            let place = Place {
+                slot: record.slot,
+                root: record.root,
+            };
+            (record.name, place)
+        })
+        .collect();
+    FirecrackerLauncher::with_kept(
+        Box::new(helper),
+        &pool.name,
+        config,
+        &classes,
+        Waits::default(),
+        &kept,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Sweeps retired Firecracker pools and, on Incus hosts, removes retired Incus pool networks. The Incus sweep
@@ -861,6 +888,56 @@ mod tests {
         assert!(!github.session_open(LABEL), "its session is closed");
         assert!(launcher.live().is_empty(), "no machine is left");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn records_that_cannot_be_read_stop_the_pool_before_it_ends_anything() {
+        let dir = CleanupDir::new("unread-records");
+        let records = dir.0.join("runners");
+        // A root helper that notes each command and lists two jails.
+        let asked = dir.0.join("asked");
+        let script = r#"echo "$@" >> "$0"
+            case "$1" in list) echo '["example-0-0000000a","example-0-0000000b"]';; *) echo '{}';; esac"#;
+        let mut pool = firecracker_pool();
+        pool["firecracker"]["helper"] = json!(["sh", "-c", script, asked]);
+        let pool: PoolConfig = serde_json::from_value(pool).expect("a pool");
+        let folder = records.join("example/machines");
+        fs::create_dir_all(records.join("example")).expect("the pool's folder");
+        fs::write(&folder, "no folder").expect("a plain file");
+
+        let why = firecracker_launcher(&pool, &records)
+            .err()
+            .expect("the pool does not start");
+        assert!(why.contains("machine records"), "{why}");
+        assert!(!asked.exists(), "the helper was asked nothing");
+
+        // Records that can be read keep their jails, and the others are ended.
+        fs::remove_file(&folder).expect("remove");
+        Recorder::open(records.join("example"), 7)
+            .expect("recorder")
+            .save_machine(&arca_runners::record::MachineRecord {
+                v: arca_runners::record::MACHINE_RECORD_V,
+                name: "example-0-0000000a".to_string(),
+                scale_set: "example".to_string(),
+                cpu: 2,
+                memory_mib: 2048,
+                slot: 0,
+                root: PathBuf::from("/srv/acme/example-0-0000000a/root"),
+                created_ms: 1,
+                runner_start_ms: 2,
+                runner_id: 3,
+                mint_id: 4,
+                job: None,
+            })
+            .expect("a record");
+        // The helper's empty answer to the next command ends the launcher's start, after the jails.
+        assert!(firecracker_launcher(&pool, &records).is_err());
+        let asked = fs::read_to_string(&asked).expect("the commands");
+        let ended: Vec<&str> = asked
+            .lines()
+            .filter(|line| line.starts_with("end "))
+            .collect();
+        assert_eq!(ended, ["end example example-0-0000000b"], "{asked}");
     }
 
     #[tokio::test]

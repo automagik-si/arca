@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use arca_runners::access::{AccessError, RegistrationAccess};
 use arca_runners::config::PoolConfig;
 use arca_runners::fake::{FakeGitHub, FakeLauncher, JobSpec};
-use arca_runners::record::Recorder;
-use arca_runners::scaleset::{Auth, Http, Message, ScaleSetClient, Session};
+use arca_runners::record::{MACHINE_RECORD_V, MachineRecord, Recorder};
+use arca_runners::scaleset::{Auth, Http, JobMessage, Message, ScaleSetClient, Session};
 use arca_runners::signin::SignInReason;
 use arca_runners::{Access, ActionsConnection, JobRef, MintRequest, Minted};
-use arca_runners::{Pool, Secret, SignInBoard, Timing};
+use arca_runners::{Launcher as _, Pool, Secret, SignInBoard, Timing};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -99,6 +99,17 @@ fn start(
 ) -> Rig {
     let launcher = Arc::new(FakeLauncher::new(github.clone()));
     setup(&github, &launcher);
+    start_with(github, launcher, dir, config, timing)
+}
+
+/// A pool on `github` with the machines of `launcher`, as a daemon that starts again finds them.
+fn start_with(
+    github: FakeGitHub,
+    launcher: Arc<FakeLauncher>,
+    dir: std::path::PathBuf,
+    config: PoolConfig,
+    timing: Timing,
+) -> Rig {
     let client = Arc::new(client(&github, &config));
     let signin = SignInBoard::new();
     let recorder = Recorder::open(dir.clone(), 7).expect("recorder");
@@ -243,11 +254,12 @@ async fn each_job_gets_a_fresh_machine_of_its_class_that_is_destroyed_after_it()
         rig.github.session_open(LABEL)
     })
     .await;
+    // Long enough that each job's start is read before its runner exits, with every record written to a busy disk.
     for index in 0..3 {
         rig.github
-            .queue_job(job(&format!("plugin-gate {index}"), &[LABEL], 0.2));
+            .queue_job(job(&format!("plugin-gate {index}"), &[LABEL], 3.0));
     }
-    rig.github.queue_job(job("small", &["acme-small"], 0.1));
+    rig.github.queue_job(job("small", &["acme-small"], 3.0));
     until("four finished jobs", Duration::from_secs(20), || {
         rig.github.finished().len() == 4
     })
@@ -429,7 +441,7 @@ async fn the_leak_test_fails_on_a_machine_that_keeps_its_disk() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn machines_left_by_an_earlier_run_are_removed_at_start() {
+async fn a_machine_without_a_record_is_ended() {
     let rig = rig(config(0, 4, 32), |_, launcher| {
         launcher.leave_machine("acme-0-deadbeef");
     })
@@ -1509,4 +1521,589 @@ async fn a_lower_capacity_takes_nothing_back() {
         finished.iter().all(|job| job.result == "succeeded"),
         "{finished:?}"
     );
+}
+
+/// Runs a pool on a runtime of its own: `shutdown_background` on it ends the pool as a killed daemon ends, with
+/// nothing of it run on and nothing closed. Its machines stay with `launcher`.
+fn run_apart(
+    github: &FakeGitHub,
+    launcher: &Arc<FakeLauncher>,
+    dir: &std::path::Path,
+    config: PoolConfig,
+) -> tokio::runtime::Runtime {
+    let apart = tokio::runtime::Runtime::new().expect("runtime");
+    let (github, launcher, dir) = (github.clone(), Arc::clone(launcher), dir.to_path_buf());
+    apart.spawn(async move {
+        let _rig = start_with(github, launcher, dir, config, Timing::default());
+        std::future::pending::<()>().await;
+    });
+    apart
+}
+
+/// A fake GitHub, a launcher and a folder that outlive the daemons a test starts on them.
+async fn host() -> (FakeGitHub, Arc<FakeLauncher>, std::path::PathBuf) {
+    let github = FakeGitHub::start(TOKEN).await.expect("fake GitHub");
+    let launcher = Arc::new(FakeLauncher::new(github.clone()));
+    (github, launcher, scratch())
+}
+
+fn machine_records(dir: &std::path::Path) -> Vec<MachineRecord> {
+    Recorder::open(dir.to_path_buf(), 7)
+        .expect("recorder")
+        .machines()
+        .expect("records")
+        .machines
+}
+
+/// How many machines are on record with their job.
+fn jobs_on_record(dir: &std::path::Path) -> usize {
+    machine_records(dir)
+        .iter()
+        .filter(|record| record.job.is_some())
+        .count()
+}
+
+fn record_file(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    dir.join("machines").join(format!("{name}.json"))
+}
+
+/// A first daemon that ran one job of `seconds` of the class `label` until the job was on record, then was killed:
+/// the machine's name.
+async fn killed_during_a_job(
+    github: &FakeGitHub,
+    launcher: &Arc<FakeLauncher>,
+    dir: &std::path::Path,
+    config: PoolConfig,
+    label: &str,
+    seconds: f64,
+) -> String {
+    let first = run_apart(github, launcher, dir, config);
+    until("the session", Duration::from_secs(10), || {
+        github.session_open(label)
+    })
+    .await;
+    github.queue_job(job("long", &[label], seconds));
+    until("the job on record", Duration::from_secs(10), || {
+        jobs_on_record(dir) == 1
+    })
+    .await;
+    first.shutdown_background();
+    machine_records(dir)[0].name.clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_during_a_job_does_not_end_it() {
+    let (github, launcher, dir) = host().await;
+    let name = killed_during_a_job(&github, &launcher, &dir, one_class(), LABEL, 2.0).await;
+
+    let rig = start_with(
+        github.clone(),
+        Arc::clone(&launcher),
+        dir,
+        one_class(),
+        Timing::default(),
+    );
+    until("the machine taken up", Duration::from_secs(5), || {
+        rig.pool.status().classes[0].busy == 1
+    })
+    .await;
+    assert_eq!(rig.pool.status().cpu_used, 4);
+    assert_eq!(rig.pool.status().memory_used_mib, 16 * 1024);
+    assert!(github.finished().is_empty(), "the job still runs");
+    assert!(launcher.destroyed().is_empty(), "nothing was ended");
+    until("the job", Duration::from_secs(15), || {
+        github.finished().len() == 1
+    })
+    .await;
+    assert_eq!(github.finished()[0].result, "succeeded");
+    assert_eq!(github.finished()[0].runner, name);
+    until("the budget back", Duration::from_secs(10), || {
+        let status = rig.pool.status();
+        (status.cpu_used, status.memory_used_mib) == (0, 0)
+    })
+    .await;
+    assert_eq!(launcher.destroyed(), std::slice::from_ref(&name));
+    assert_eq!(launcher.destroyed_while_registered(), Vec::<String>::new());
+    assert_eq!(launcher.created().len(), 1, "no second machine for the job");
+    let lines = rig.jobs_file();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["runner"], name.as_str());
+    assert_eq!(lines[0]["repository"], "acme/omni");
+    assert_eq!(lines[0]["result"], "succeeded");
+    assert_eq!(lines[0]["note"], serde_json::Value::Null);
+    assert!(machine_records(&rig.dir).is_empty(), "forgotten");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_that_finished_while_arca_was_away_is_recorded() {
+    let (github, launcher, dir) = host().await;
+    let name = killed_during_a_job(&github, &launcher, &dir, one_class(), LABEL, 1.0).await;
+    // The machine runs its job to the end with no daemon there.
+    until(
+        "the job's end while Arca is away",
+        Duration::from_secs(10),
+        || launcher.runner_exited(&name, Duration::ZERO).expect("read") == Some(0),
+    )
+    .await;
+    assert_eq!(github.finished()[0].result, "succeeded");
+
+    let rig = start_with(
+        github,
+        Arc::clone(&launcher),
+        dir,
+        one_class(),
+        Timing::default(),
+    );
+    until("the job's line", Duration::from_secs(20), || {
+        !rig.jobs_file().is_empty()
+    })
+    .await;
+    let line = rig.jobs_file()[0].clone();
+    assert_eq!(line["runner"], name.as_str());
+    assert_eq!(line["repository"], "acme/omni");
+    assert_eq!(line["result"], "succeeded", "{line}");
+    assert_eq!(line["runnerExit"], 0);
+    until("the budget back", Duration::from_secs(10), || {
+        rig.pool.status().cpu_used == 0
+    })
+    .await;
+    assert_eq!(launcher.destroyed(), [name]);
+    assert_eq!(rig.jobs_file().len(), 1);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_that_started_unseen_is_not_ended() {
+    let (github, launcher, dir) = host().await;
+    github.hold_started(true);
+    let first = run_apart(&github, &launcher, &dir, one_class());
+    until("the session", Duration::from_secs(10), || {
+        github.session_open(LABEL)
+    })
+    .await;
+    github.queue_job(job("unseen", &[LABEL], 2.0));
+    until("the job on its runner", Duration::from_secs(10), || {
+        launcher
+            .live()
+            .iter()
+            .any(|name| github.runner_holds_job(name))
+    })
+    .await;
+    first.shutdown_background();
+    let records = machine_records(&dir);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].job, None, "no JobStarted came");
+    let name = records[0].name.clone();
+
+    let rig = start_with(
+        github.clone(),
+        Arc::clone(&launcher),
+        dir,
+        one_class(),
+        Timing::default(),
+    );
+    until("the removal refused", Duration::from_secs(5), || {
+        github.calls().iter().any(|call| {
+            call.method == "DELETE" && call.path.contains("/agents/") && call.status == 400
+        })
+    })
+    .await;
+    assert_eq!(launcher.created().len(), 1, "no second machine for the job");
+    assert!(launcher.destroyed().is_empty(), "nothing was ended");
+    until("the job", Duration::from_secs(15), || {
+        github.finished().len() == 1
+    })
+    .await;
+    assert_eq!(github.finished()[0].result, "succeeded");
+    assert_eq!(github.finished()[0].runner, name);
+    // Nothing told the pool of this job, so it may make a spare machine while GitHub still counts it: the budget then
+    // holds that one alone, the machine taken up having given its share back once.
+    until("the machine gone", Duration::from_secs(20), || {
+        launcher.destroyed().contains(&name)
+            && rig.pool.status().cpu_used as usize == 4 * launcher.live().len()
+    })
+    .await;
+    assert_eq!(launcher.destroyed(), [name]);
+    assert_eq!(launcher.destroyed_while_registered(), Vec::<String>::new());
+    rig.finish().await;
+}
+
+/// One class that keeps one runner waiting.
+fn one_warm_class() -> PoolConfig {
+    let mut config = config(1, 1, 32);
+    config.classes.truncate(1);
+    config
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_runner_left_by_a_restart_is_removed_first_then_its_machine() {
+    let (github, launcher, dir) = host().await;
+    let first = run_apart(&github, &launcher, &dir, one_warm_class());
+    until("a warm runner watched", Duration::from_secs(10), || {
+        launcher.watches() > 0
+    })
+    .await;
+    first.shutdown_background();
+    let name = machine_records(&dir)[0].name.clone();
+    assert!(github.runner_registered(&name));
+
+    let rig = start_with(
+        github.clone(),
+        Arc::clone(&launcher),
+        dir,
+        one_warm_class(),
+        Timing::default(),
+    );
+    until("the old machine gone", Duration::from_secs(10), || {
+        launcher.destroyed().contains(&name)
+    })
+    .await;
+    assert!(github.removed_runners().contains(&name));
+    assert_eq!(launcher.destroyed_while_registered(), Vec::<String>::new());
+    until("a fresh warm runner", Duration::from_secs(10), || {
+        rig.pool.status().classes[0].idle == 1 && !launcher.live().contains(&name)
+    })
+    .await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_without_a_machine_leaves_a_job_line_and_no_runner() {
+    let (github, launcher, dir) = host().await;
+    let first = run_apart(&github, &launcher, &dir, one_warm_class());
+    until("a warm runner watched", Duration::from_secs(10), || {
+        launcher.watches() > 0
+    })
+    .await;
+    first.shutdown_background();
+    let idle = machine_records(&dir)[0].clone();
+    // Gone with the host's reboot: the runner is still on GitHub.
+    launcher.lose_machine(&idle.name);
+    assert!(github.runner_registered(&idle.name));
+    // And one whose job was on record.
+    Recorder::open(dir.clone(), 7)
+        .expect("recorder")
+        .save_machine(&MachineRecord {
+            name: "acme-0-0000beef".to_string(),
+            runner_id: 999_999,
+            job: Some(JobMessage {
+                owner_name: "acme".to_string(),
+                repository_name: "omni".to_string(),
+                job_display_name: "build".to_string(),
+                ..JobMessage::default()
+            }),
+            ..idle.clone()
+        })
+        .expect("a record");
+
+    let rig = start_with(
+        github.clone(),
+        Arc::clone(&launcher),
+        dir,
+        one_class(),
+        Timing::default(),
+    );
+    until("both job lines", Duration::from_secs(10), || {
+        rig.jobs_file().len() == 2 && machine_records(&rig.dir).is_empty()
+    })
+    .await;
+    let lines = rig.jobs_file();
+    for line in &lines {
+        assert_eq!(line["note"], "the machine was gone when Arca started");
+        assert_eq!(line["class"], LABEL);
+    }
+    let of = |name: &str| {
+        lines
+            .iter()
+            .find(|line| line["runner"] == name)
+            .expect("its line")
+    };
+    assert_eq!(of("acme-0-0000beef")["repository"], "acme/omni");
+    assert_eq!(of("acme-0-0000beef")["jobName"], "build");
+    assert_eq!(of(&idle.name)["repository"], "");
+    assert!(!github.runner_registered(&idle.name));
+    assert!(launcher.destroyed().is_empty());
+    assert_eq!(rig.pool.status().cpu_used, 0);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_record_costs_one_machine() {
+    let (github, launcher, dir) = host().await;
+    let first = run_apart(&github, &launcher, &dir, one_class());
+    until("the session", Duration::from_secs(10), || {
+        github.session_open(LABEL)
+    })
+    .await;
+    github.queue_job(job("one", &[LABEL], 2.0));
+    github.queue_job(job("two", &[LABEL], 2.0));
+    until("both jobs on record", Duration::from_secs(10), || {
+        jobs_on_record(&dir) == 2
+    })
+    .await;
+    first.shutdown_background();
+    let records = machine_records(&dir);
+    let (damaged, good) = (records[0].name.clone(), records[1].name.clone());
+    let file = record_file(&dir, &damaged);
+    let text = std::fs::read(&file).expect("the record");
+    std::fs::write(&file, &text[..text.len() / 2]).expect("cut short");
+
+    let rig = start_with(
+        github.clone(),
+        Arc::clone(&launcher),
+        dir,
+        one_class(),
+        Timing::default(),
+    );
+    until("the other job", Duration::from_secs(15), || {
+        github.finished().len() == 1
+    })
+    .await;
+    assert_eq!(github.finished()[0].runner, good);
+    assert_eq!(github.finished()[0].result, "succeeded");
+    until("the good machine gone", Duration::from_secs(10), || {
+        launcher.destroyed().contains(&good)
+    })
+    .await;
+    assert!(launcher.destroyed().contains(&damaged));
+    assert_eq!(launcher.destroyed_while_registered(), [damaged]);
+    assert!(!file.exists(), "the damaged record is forgotten");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_capacity_after_a_restart_counts_the_machines_taken_up() {
+    // A budget of 8 CPUs holds two machines of the class, whose max is well above that.
+    let two = || {
+        let mut config = config(0, 10, 8);
+        config.classes.truncate(1);
+        config
+    };
+    let (github, launcher, dir) = host().await;
+    let name = killed_during_a_job(&github, &launcher, &dir, two(), LABEL, 3.0).await;
+    // A pool that asked GitHub for jobs before it had taken its machines up would have the time to here.
+    launcher.slow_places(Duration::from_millis(500));
+    let before = github.calls().len();
+
+    let rig = start_with(
+        github.clone(),
+        Arc::clone(&launcher),
+        dir,
+        two(),
+        Timing::default(),
+    );
+    let first_capacity = || {
+        let calls = github.calls().split_off(before);
+        let opened = calls.iter().position(|call| {
+            call.method == "POST" && call.path.ends_with("/sessions") && call.status == 200
+        })?;
+        calls[opened..]
+            .iter()
+            .find(|call| {
+                call.method == "GET" && call.path.starts_with("/queue/") && call.status != 401
+            })?
+            .capacity
+    };
+    until("the first poll", Duration::from_secs(10), || {
+        first_capacity().is_some()
+    })
+    .await;
+    assert_eq!(first_capacity(), Some(2), "the one taken up and one more");
+    assert_eq!(launcher.created().len(), 1, "no second machine for the job");
+    until("the job", Duration::from_secs(15), || {
+        github.finished().len() == 1
+    })
+    .await;
+    assert_eq!(github.finished()[0].runner, name);
+    assert_eq!(github.finished()[0].result, "succeeded");
+    assert_eq!(launcher.created().len(), 1);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_of_a_class_that_is_gone_runs_to_its_end() {
+    const SMALL: &str = "acme-2vcpu-ubuntu-2404";
+    let (github, launcher, dir) = host().await;
+    let name = killed_during_a_job(&github, &launcher, &dir, config(0, 4, 32), SMALL, 2.0).await;
+
+    // The config no longer has the small class.
+    let rig = start_with(
+        github.clone(),
+        Arc::clone(&launcher),
+        dir,
+        one_class(),
+        Timing::default(),
+    );
+    until("the machine taken up", Duration::from_secs(5), || {
+        rig.pool.status().cpu_used == 2
+    })
+    .await;
+    let status = rig.pool.status();
+    assert_eq!(status.memory_used_mib, 8 * 1024);
+    assert_eq!(status.classes.len(), 1);
+    assert_eq!(status.classes[0].busy, 0, "in no class's status");
+    until("the job", Duration::from_secs(15), || {
+        github.finished().len() == 1
+    })
+    .await;
+    assert_eq!(github.finished()[0].result, "succeeded");
+    until("the budget back", Duration::from_secs(10), || {
+        let status = rig.pool.status();
+        (status.cpu_used, status.memory_used_mib) == (0, 0)
+    })
+    .await;
+    assert_eq!(launcher.destroyed(), std::slice::from_ref(&name));
+    let lines = rig.jobs_file();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["runner"], name.as_str());
+    assert_eq!(lines[0]["class"], SMALL);
+    assert_eq!(lines[0]["repository"], "acme/omni");
+    assert!(machine_records(&rig.dir).is_empty());
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_record_is_on_disk_before_the_runner_starts() {
+    let (github, launcher, dir) = host().await;
+    launcher.read_records_in(dir.clone());
+    let rig = start_with(
+        github,
+        Arc::clone(&launcher),
+        dir,
+        one_class(),
+        Timing::default(),
+    );
+    until("the session", Duration::from_secs(10), || {
+        rig.github.session_open(LABEL)
+    })
+    .await;
+    rig.github.queue_job(job("build", &[LABEL], 0.2));
+    until("the job", Duration::from_secs(10), || {
+        rig.github.finished().len() == 1
+    })
+    .await;
+    let seen = launcher.records_at_start();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let (name, text) = &seen[0];
+    let text = text.as_deref().expect("on record at the runner's start");
+    let record: MachineRecord = serde_json::from_str(text).expect("a record");
+    assert_eq!(record.v, MACHINE_RECORD_V);
+    assert_eq!(&record.name, name);
+    assert_eq!(record.scale_set, LABEL);
+    assert_eq!((record.cpu, record.memory_mib), (4, 16 * 1024));
+    assert!(record.runner_id > 0);
+    assert!(record.runner_start_ms >= record.created_ms);
+    assert_eq!(record.job, None);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_job_is_on_disk_before_the_message_is_deleted() {
+    // The one scale set has the id 1, and its third message says the job started: the fake never answers its delete.
+    let rig = rig(one_class(), |github, _| {
+        github.fail_calls("DELETE", "/queue/1/3", None, 1);
+    })
+    .await;
+    until("the session", Duration::from_secs(10), || {
+        rig.github.session_open(LABEL)
+    })
+    .await;
+    rig.github.queue_job(job("build", &[LABEL], 30.0));
+    until("the job on record", Duration::from_secs(10), || {
+        jobs_on_record(&rig.dir) == 1
+    })
+    .await;
+    let deletes: Vec<String> = rig
+        .github
+        .calls()
+        .into_iter()
+        .filter(|call| call.method == "DELETE" && call.path.starts_with("/queue/"))
+        .map(|call| call.path)
+        .collect();
+    assert_eq!(
+        deletes,
+        ["/queue/1/1", "/queue/1/2"],
+        "the started job's message is not deleted yet"
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launcher_that_cannot_take_up_keeps_no_record() {
+    let (github, launcher, dir) = host().await;
+    launcher.cannot_take_up();
+    let first = run_apart(&github, &launcher, &dir, one_class());
+    until("the session", Duration::from_secs(10), || {
+        github.session_open(LABEL)
+    })
+    .await;
+    github.queue_job(job("lost", &[LABEL], 30.0));
+    until("the job watched", Duration::from_secs(10), || {
+        launcher.watches() > 0
+    })
+    .await;
+    assert!(machine_records(&dir).is_empty());
+    first.shutdown_background();
+    let name = launcher.live()[0].clone();
+
+    let rig = start_with(
+        github,
+        Arc::clone(&launcher),
+        dir,
+        one_class(),
+        Timing::default(),
+    );
+    until("the machine ended", Duration::from_secs(10), || {
+        launcher.destroyed().contains(&name)
+    })
+    .await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runner_that_never_started_is_not_read_in_a_hot_loop() {
+    // A daemon that ended between the record and the runner's start: the guest says "not exited" at once.
+    let (github, launcher, dir) = host().await;
+    let name = "acme-0-0000f00d";
+    Recorder::open(dir.clone(), 7)
+        .expect("recorder")
+        .save_machine(&MachineRecord {
+            v: MACHINE_RECORD_V,
+            name: name.to_string(),
+            scale_set: LABEL.to_string(),
+            cpu: 4,
+            memory_mib: 16 * 1024,
+            slot: 0,
+            root: std::path::PathBuf::from("/srv/acme")
+                .join(name)
+                .join("root"),
+            created_ms: arca_runners::time::now_ms(),
+            runner_start_ms: arca_runners::time::now_ms(),
+            runner_id: 999,
+            mint_id: 1,
+            job: None,
+        })
+        .expect("a record");
+    launcher.leave_machine(name);
+    launcher.answer_watches_at_once();
+    // GitHub does not remove the runner at once, so it is watched meanwhile.
+    github.fail_calls("DELETE", "/agents/999", Some(500), 1);
+    let timing = Timing {
+        retire_retry: Duration::from_millis(1500),
+        ..Timing::default()
+    };
+    let rig = start_with(github, Arc::clone(&launcher), dir, one_class(), timing);
+    until("the runner watched", Duration::from_secs(5), || {
+        launcher.watches() > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let reads = launcher.watches();
+    assert!(reads < 30, "{reads} reads in a second");
+    until("the machine ended", Duration::from_secs(10), || {
+        launcher.live().is_empty()
+    })
+    .await;
+    rig.finish().await;
 }

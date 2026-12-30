@@ -299,8 +299,10 @@ hour without a job, and an idle runner above what the class wants goes after fiv
 removed from GitHub first (call 8), and the machine stays if the runner stays on GitHub (GitHub has just handed it
 a job, or the removal call failed); the pool asks again thirty seconds later. A runner that exited without a job is removed from GitHub after its machine is destroyed.
 
-The controller deletes every instance in its project that carries its mark and that it does not know: all of them at
-start, and any it finds every five minutes after (a machine an earlier destroy or listing could not reach).
+The controller deletes every machine of its pool that it does not know: at start, every one it has no record of
+([Taking up running jobs](#taking-up-running-jobs); the Incus launcher keeps no record, so for it that is every instance
+in its project that carries its mark), and any it finds every five minutes after (a machine an earlier destroy or
+listing could not reach).
 
 **A stop closes the GitHub sessions.** A scale set has one message session at a time, and GitHub answers 409 to a new one
 while an old one is open, for some minutes if nobody closes it. When the kernel stops, it stops its pools together with
@@ -315,9 +317,10 @@ at the next try, after a crash or a close that failed, names a session to close 
 that GitHub has already ended is no error. If GitHub still answers 409 (another node has the session, or the crash came
 before the file was written), the class tries again after 2, 5, 10 and 20 seconds, and then every 30 seconds.
 
-**A kernel restart ends the pool's running jobs.** Machines are not adopted across a restart: the kernel that starts
-again destroys every machine of the pool, busy or not, and the jobs on them fail on GitHub and write no record here.
-Until adoption lands, deploy a node with a pool when its queue is quiet.
+**A kernel restart leaves a Firecracker pool's jobs running**, and the kernel that starts again takes them up
+([Taking up running jobs](#taking-up-running-jobs), which also lists when it cannot). **It ends an Incus pool's running
+jobs**: the kernel that starts again destroys every machine of the pool, busy or not, and the jobs on them fail on
+GitHub and write no record here. Deploy a node with an Incus pool when its queue is quiet.
 
 **Why a VM and not a container.** Docker inside an LXC container depends on the host's LXC and runc settings, and a
 runc security fix in November 2025 broke it on Incus and other LXC hosts until their configuration changed. A CI
@@ -332,6 +335,50 @@ service cannot have that class of outage. A VM also runs systemd services, sets 
 - the Incus agent (Incus VM images from the image server carry it; a built image adds the `incus-agent` setup);
 - `systemctl`, when the image has its own `arca-runner.service` (Arca's build has; `arca-job` stops it);
 - `bash`, `tar`, `gzip`, `runuser` (util-linux).
+
+## Taking up running jobs
+
+A job goes on in its microVM while the daemon is away, and the daemon that starts again watches it to its end.
+
+**What identifies a machine** is its name (the pool, the class's index and eight random hex digits, which is also its
+runner's name on GitHub), with a record on disk **and** a jail the root helper lists. No process id and no start time:
+nothing here signals a process by number, and a jail is ended by its name, through its own cgroup.
+
+**The record** is `runners/<pool>/machines/<name>.json` in the state directory, root's alone. It holds `v` (1), `name`,
+`scaleSet` (the class's first label), `cpu`, `memoryMib`, the jail's `slot` and `root`, `createdMs`, `runnerStartMs`,
+`runnerId`, `mintId` and, once GitHub said the job started, `job` (without its `acquire_job_url`). It never holds the
+runner's configuration or another credential. It is written after the machine booted and its configuration was minted,
+and **before** the runner starts, so no running job is without one. The job is added before the message that told of it
+is acknowledged: GitHub does not send it again. It is removed right after the job's line is written. A record that
+cannot be written is logged and the runner starts anyway: the job runs, it only cannot be taken up.
+
+**At a start**, before the pool asks GitHub for any job and before it ends any machine it does not know:
+
+| Record | Jail | What happens |
+|---|---|---|
+| yes | yes | **Taken up**, always. The usual watch finds out the rest: still running, finished while the daemon was away, or a microVM that ended (exit `-1`) |
+| no | yes | Ended: a class boot's jail, or a machine whose runner was never started |
+| yes | no | Logged; its runner is removed from GitHub by id, a job line is written with the job if it is known and the note `the machine was gone when Arca started`, and the record is removed |
+
+A machine taken up with no job on record may still hold one (GitHub's message had not arrived). The pool asks GitHub to
+remove its runner: an idle one is removed and its machine ends; one that holds a job is refused, and is watched on.
+GitHub is the one that knows.
+
+A machine taken up counts against the budget in full, even when the budget was lowered below it, and the first capacity
+GitHub is told counts it. One whose class the configuration no longer has runs to its end and writes its job line; it
+is in no class's numbers.
+
+A record that cannot be read costs one machine: its jail is ended, with a log line that names the file, and the file is
+removed. When the folder of records cannot be read at all, **the pool does not start and no jail is touched**.
+
+**The limits:**
+
+- the first update **to** a release with records still ends the running jobs, because the daemon before it wrote none;
+- so does going back to a release without them;
+- while jobs run, do not change the pool's `subnet`, its `uidRange` or the Firecracker program's file name: the jails
+  are found by them;
+- a reboot of the host ends every job;
+- the Incus launcher does not take machines up.
 
 ## The Firecracker launcher: a job machine restored, not booted
 
@@ -443,7 +490,8 @@ class's boot: the launcher's drop ends it. The snapshot is a full copy of the cl
    It answers success only once no process of the jail is left and its tap is gone (below); until then the jail stays.
 6. `existing`: the helper lists the jails marked with the pool's name, less the class boot the snapshot maker has
    under way, so the pool's sweep ends the ones it does not know, as it does Incus machines. At the launcher's start
-   every jail of the pool is ended, a class boot of an earlier run too.
+   every jail of the pool is ended, a class boot of an earlier run too, but for the jails of the machines on record
+   ([Taking up running jobs](#taking-up-running-jobs)).
 
 A snapshot is restored once per job and never resumed twice into the same state without step 2. What step 2 does not
 change is the same in every restore of a class, as it would be in clones of one machine:

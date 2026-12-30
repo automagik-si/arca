@@ -28,7 +28,7 @@ pub struct RunnerStart {
     pub work_folder: String,
 }
 
-pub use arca_mvm_engine::LaunchError;
+pub use arca_mvm_engine::{LaunchError, Place};
 
 /// A maker of job machines.
 pub trait Launcher: Send + Sync + 'static {
@@ -66,8 +66,24 @@ pub trait Launcher: Send + Sync + 'static {
         true
     }
 
-    /// The pool's machines that exist now, whatever made them: at start, every one of them is left over.
+    /// The pool's machines that exist now, whatever made them: at start, every one with no record is left over.
     fn existing(&self) -> Result<Vec<String>, LaunchError>;
+
+    /// Where a machine of this launcher is, for one a later run of the daemon can take up. `None` for a name it does
+    /// not run, and for every name of a launcher that cannot take machines up: no record is kept of those.
+    fn place(&self, _name: &str) -> Option<Place> {
+        None
+    }
+
+    /// The host memory a machine holds that cannot be reclaimed, in MiB, when the launcher can read it.
+    fn memory_used_mib(&self, _name: &str) -> Option<u64> {
+        None
+    }
+
+    /// The free space where the machines' disks are, in MiB, when the launcher can read it.
+    fn disk_free_mib(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The launcher a pool's config picked.
@@ -85,6 +101,8 @@ impl AnyLauncher {
     }
 }
 
+/// Every method is forwarded: one left to the trait's default would answer for the Firecracker launcher too.
+#[deny(clippy::missing_trait_methods)]
 impl Launcher for AnyLauncher {
     fn kind(&self) -> Option<&'static str> {
         self.inner().kind()
@@ -125,5 +143,17 @@ impl Launcher for AnyLauncher {
 
     fn existing(&self) -> Result<Vec<String>, LaunchError> {
         self.inner().existing()
+    }
+
+    fn place(&self, name: &str) -> Option<Place> {
+        self.inner().place(name)
+    }
+
+    fn memory_used_mib(&self, name: &str) -> Option<u64> {
+        self.inner().memory_used_mib(name)
+    }
+
+    fn disk_free_mib(&self) -> Option<u64> {
+        self.inner().disk_free_mib()
     }
 }
