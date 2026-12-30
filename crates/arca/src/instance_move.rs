@@ -299,18 +299,16 @@ impl Journal {
         }
         Ok(out)
     }
+}
 
-    /// Every line that reads as a JSON object, however long the journal grows. A torn last line (no newline after it)
-    /// is skipped; any other line that does not read, or is longer than 8 MiB, is skipped and said on the log.
-    pub fn lines(&self) -> Vec<Value> {
-        match self.try_lines() {
-            Ok(lines) => lines,
-            Err(why) => {
-                eprintln!("arca: the move journal does not read ({why})");
-                Vec::new()
-            }
-        }
-    }
+pub(crate) fn read_journal(journal: &Journal) -> Result<Vec<Value>, CallError> {
+    journal.try_lines().map_err(|why| {
+        eprintln!("arca: cannot read move journal: {why}");
+        refused(
+            "JournalUnreadable",
+            "the move journal of this node does not read here, so what open moves still need is not known",
+        )
+    })
 }
 
 /// The frozen plans: one private file each, named by the digest.
@@ -1647,7 +1645,7 @@ impl Moves {
         let mut instances = Vec::new();
         // The instances Incus pushes (every one not copied by Ceph): they need the target to listen.
         let mut pushed = Vec::new();
-        let records = fold(&self.journal.lines());
+        let records = fold(&read_journal(&self.journal)?);
         for (index, one) in wanted.iter().enumerate() {
             let row = &preflight["rows"][index];
             let mut size = row["checks"]
@@ -2255,7 +2253,7 @@ impl Moves {
         let refs = refs_pairs(&plan);
         // From here to the `begin` line no other start passes these checks.
         let _starting = self.starting.lock().map_err(|_| internal())?;
-        let lines = self.journal.lines();
+        let lines = read_journal(&self.journal)?;
         let probe = |target: &str, project: &str, name: &str, uuid: &str| {
             probe_copy(&self.cfg, target, project, name, uuid)
         };
@@ -3785,7 +3783,13 @@ impl Moves {
     /// Settles the moves a stopped kernel left unfinished, in the background, once, when the node starts. A move that
     /// the next start has not settled yet holds its instances: a new move of one is refused until it has.
     pub fn recover(self: &Arc<Self>) {
-        let lines = self.journal.lines();
+        let lines = match self.journal.try_lines() {
+            Ok(lines) => lines,
+            Err(why) => {
+                eprintln!("arca: move recovery: cannot read move journal: {why}");
+                return;
+            }
+        };
         let unfinished: Vec<MoveRecord> = fold(&lines)
             .into_values()
             .filter(|record| record.ended_at.is_none())
@@ -3986,8 +3990,8 @@ impl Moves {
     }
 
     /// The status of one move, or of the recent ones.
-    pub fn status(&self, id: Option<&str>) -> Vec<Value> {
-        let records = fold(&self.journal.lines());
+    pub fn status(&self, id: Option<&str>) -> Result<Vec<Value>, CallError> {
+        let records = fold(&read_journal(&self.journal)?);
         let now = self.now();
         let running = self.running.lock().map(|r| r.clone()).unwrap_or_default();
         let live = self
@@ -4001,17 +4005,34 @@ impl Moves {
         };
         list.sort_by_key(|record| std::cmp::Reverse(record.started_at));
         list.truncate(20);
-        list.into_iter()
+        let batches = if list.iter().any(|record| record.link) {
+            match crate::handlers::cold_move::target::batches(&self.cfg.state_dir) {
+                Ok(arrived) => Ok(arrived),
+                Err(why) => {
+                    eprintln!("arca: cold-move: could not read later moves for status: {why:?}");
+                    Err(
+                        "the move folder of this node does not read here, so what open moves still need is not known",
+                    )
+                }
+            }
+        } else {
+            Ok(Vec::new())
+        };
+        Ok(list
+            .into_iter()
             .map(|record| {
                 let mut record = record.clone();
-                let later_err = source::note_later(&self.cfg.state_dir, &records, &mut record)
-                    .err()
-                    .map(|why| {
-                        eprintln!(
-                            "arca: cold-move: could not read later moves for status: {why:?}"
-                        );
-                        "the move folder of this node does not read here, so what open moves still need is not known"
-                    });
+                let later_err = if record.link {
+                    match &batches {
+                        Ok(arrived) => {
+                            source::note_later_with(arrived, &records, &mut record);
+                            None
+                        }
+                        Err(reason) => Some(*reason),
+                    }
+                } else {
+                    None
+                };
                 let mut out = record.json(now, running.contains(&record.id), &live);
                 if let (Some(reason), Some(finish)) = (later_err, out["finish"].as_object_mut()) {
                     finish.insert("available".into(), Value::Bool(false));
@@ -4020,7 +4041,7 @@ impl Moves {
                 }
                 out
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -5014,8 +5035,9 @@ pub fn check_proposal(
             let probe = |target: &str, project: &str, name: &str, uuid: &str| {
                 probe_copy(cfg, target, project, name, uuid)
             };
+            let lines = read_journal(&journal)?;
             if let Some(refusal) = start_refusal(
-                &journal.lines(),
+                &lines,
                 plan["digest"].as_str().unwrap_or_default(),
                 &refs_pairs(&plan),
                 &probe,
@@ -5026,7 +5048,7 @@ pub fn check_proposal(
         }
         _ => {
             let id = args["move"].as_str().unwrap_or_default();
-            let records = fold(&journal.lines());
+            let records = fold(&read_journal(&journal)?);
             let record = records
                 .get(id)
                 .ok_or_else(|| refused("NoSuchMove", format!("no move {id} on this node")))?;
@@ -5126,8 +5148,9 @@ impl ToolHandler for MoveHandler {
         let probe = |target: &str, project: &str, name: &str, uuid: &str| {
             probe_copy(&self.moves.cfg, target, project, name, uuid)
         };
+        let lines = read_journal(&self.moves.journal)?;
         if let Some(refusal) = start_refusal(
-            &self.moves.journal.lines(),
+            &lines,
             plan["digest"].as_str().unwrap_or_default(),
             &refs_pairs(&plan),
             &probe,
@@ -5161,7 +5184,7 @@ impl ToolHandler for MoveStatusHandler {
                     .ok_or_else(|| invalid("move: expected mv- and twelve hex digits"))?,
             ),
         };
-        let moves = self.moves.status(id);
+        let moves = self.moves.status(id)?;
         if let Some(id) = id
             && moves.is_empty()
         {
@@ -5203,9 +5226,7 @@ impl ToolHandler for MoveFinishHandler {
             .prepare(&bare, None)
             .map_err(CallError::Invalid)?;
         let id = args["move"].as_str().unwrap_or_default().to_string();
-        let records = fold(&crate::handlers::cold_move::read_journal(
-            &self.moves.journal,
-        )?);
+        let records = fold(&read_journal(&self.moves.journal)?);
         let Some(record) = records.get(&id).cloned() else {
             return match self.moves.arrivals.get() {
                 Some(target) => target.end(&id, args, &grant),
@@ -5700,11 +5721,15 @@ mod tests {
             .expect("open");
         file.write_all(br#"{"event":"round","mo"#).expect("torn");
         drop(file);
-        assert_eq!(journal.lines().len(), 1, "the torn tail is skipped");
+        assert_eq!(
+            journal.try_lines().expect("lines").len(),
+            1,
+            "the torn tail is skipped"
+        );
         journal
             .append(&json!({ "event": "end", "move": "mv-000000000001" }))
             .expect("append after a torn tail");
-        let lines = journal.lines();
+        let lines = journal.try_lines().expect("lines");
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1]["event"], "end");
         let mode = fs::metadata(dir.join(MOVES_FILE))
@@ -5740,9 +5765,26 @@ mod tests {
         journal
             .append(&json!({ "event": "end", "move": "mv-000000000001" }))
             .expect("append");
-        let lines = journal.lines();
+        let lines = journal.try_lines().expect("lines");
         assert_eq!(lines.len(), 67, "every line but the overlong one");
         assert_eq!(lines.last().expect("last")["event"], "end");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_lines_fails_closed_on_non_regular_journal() {
+        let dir = scratch("journal-dir");
+        fs::create_dir(dir.join(MOVES_FILE)).expect("dir");
+        let err = Journal::at(&dir).try_lines().unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = scratch("journal-link");
+        let elsewhere = dir.join("other.jsonl");
+        fs::write(&elsewhere, "{}\n").expect("write");
+        std::os::unix::fs::symlink(&elsewhere, dir.join(MOVES_FILE)).expect("symlink");
+        let err = Journal::at(&dir).try_lines().unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

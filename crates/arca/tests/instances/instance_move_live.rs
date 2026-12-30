@@ -232,7 +232,7 @@ fn a_move_between_two_live_incus_daemons() {
         std::thread::sleep(Duration::from_secs(1));
     };
     println!("STATUS {}", serde_json::to_string_pretty(&status).unwrap());
-    for line in moves.journal().lines() {
+    for line in moves.journal().try_lines().expect("move journal") {
         if line["move"] == id && line["event"] != "plan" {
             println!("JOURNAL {line}");
         }
@@ -273,7 +273,7 @@ fn a_move_between_two_live_incus_daemons() {
             "FINISHED {}",
             serde_json::to_string_pretty(&finished["result"]).unwrap()
         );
-        for line in moves.journal().lines() {
+        for line in moves.journal().try_lines().expect("move journal") {
             if line["move"] == id && line["event"] == "finish" {
                 println!("JOURNAL {line}");
             }

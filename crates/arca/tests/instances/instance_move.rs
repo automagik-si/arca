@@ -440,7 +440,7 @@ impl Rig {
     }
 
     fn journal(&self) -> Vec<Value> {
-        self.moves.journal().lines()
+        self.moves.journal().try_lines().expect("move journal")
     }
 
     fn events(&self, id: &str) -> Vec<String> {

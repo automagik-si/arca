@@ -89,11 +89,7 @@ fn erase(path: &Path) -> Result<(), StoreError> {
 pub(super) const MOVED: &[u8] = b"moved";
 
 fn has_word(marker: &Path) -> Result<bool, StoreError> {
-    match fs::read(marker) {
-        Ok(word) => Ok(word == MOVED),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(StoreError::Unavailable),
-    }
+    read(marker).map(|bytes| bytes.as_deref() == Some(MOVED))
 }
 
 /// Keep older releases from the disk. Only a disk without a block-device owner moves, so no owner's word is lost.
@@ -677,10 +673,19 @@ mod tests {
     #[test]
     fn an_unreadable_marker_is_not_treated_as_absent() {
         let dir = Dir::new();
-        // A directory in place of the marker file causes fs::read to fail with EISDIR even as root.
+        // A directory in place of the marker file fails closed even as root.
         fs::create_dir(dir.marker()).unwrap();
-        assert_eq!(bar(&dir.marker()), Err(StoreError::Unavailable));
-        assert_eq!(lift(&dir.marker()), Err(StoreError::Unavailable));
+        assert_eq!(bar(&dir.marker()), Err(StoreError::UnrecognizedState));
+        assert_eq!(lift(&dir.marker()), Err(StoreError::UnrecognizedState));
         assert!(lift_stale(&dir.marker()).is_err());
+
+        // A symlink in place of the marker file also fails closed (O_NOFOLLOW).
+        let linked = Dir::new();
+        let target = linked.0.join("elsewhere");
+        fs::write(&target, MOVED).unwrap();
+        std::os::unix::fs::symlink(&target, linked.marker()).unwrap();
+        assert_eq!(bar(&linked.marker()), Err(StoreError::UnrecognizedState));
+        assert_eq!(lift(&linked.marker()), Err(StoreError::UnrecognizedState));
+        assert!(lift_stale(&linked.marker()).is_err());
     }
 }

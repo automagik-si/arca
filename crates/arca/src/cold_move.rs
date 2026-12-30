@@ -56,12 +56,7 @@ struct Open {
 pub(crate) fn read_journal(
     journal: &crate::instance_move::Journal,
 ) -> Result<Vec<Value>, CallError> {
-    journal.try_lines().map_err(|why| {
-        eprintln!("arca: cold-move: cannot read move journal: {why}");
-        crate::workspace::refused(
-            "the move journal of this node does not read here, so what open moves still need is not known",
-        )
-    })
+    crate::instance_move::read_journal(journal)
 }
 
 fn moving(state: &Path, id: &str) -> Result<Option<Open>, CallError> {

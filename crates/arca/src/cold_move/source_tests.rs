@@ -211,7 +211,7 @@ impl Pair {
     }
 
     fn status(&self, id: &str) -> Value {
-        self.moves.status(Some(id)).remove(0)
+        self.moves.status(Some(id)).unwrap().remove(0)
     }
 
     fn wait(&self, id: &str) -> Value {
@@ -501,7 +501,11 @@ fn a_copy_that_is_cut_goes_on_and_one_that_gets_nowhere_stops_nothing() {
     let (_, args) = pair.card(ActionKind::InstanceMove, &args).unwrap();
     let id = pair.call("instance_move", args).unwrap()["move"].clone();
     let id = id.as_str().unwrap();
-    wait_for(|| fold(&pair.moves.journal().lines())[id].opened.then_some(()));
+    wait_for(|| {
+        fold(&pair.moves.journal().try_lines().unwrap())[id]
+            .opened
+            .then_some(())
+    });
     pair.line.down.store(true, Ordering::SeqCst);
     let status = pair.wait(id);
     if status["instances"][0]["result"] == "rolled_back" {
@@ -692,7 +696,7 @@ fn cut(at: u64, after: bool, there: Guest) -> Option<String> {
         pair.call("instance_move", args)
     }));
     let id = Moves::move_id(plan["digest"].as_str().unwrap());
-    if !fold(&pair.moves.journal().lines()).contains_key(&id) {
+    if !fold(&pair.moves.journal().try_lines().unwrap()).contains_key(&id) {
         assert!(!matches!(started, Ok(Ok(_))), "step {at}");
         assert!(pair.runs(0, 0) && !pair.runs(1, 0));
         return None;
@@ -1394,7 +1398,7 @@ fn a_batch_that_this_release_cannot_read_still_holds_its_machines() {
     assert!(refuse_moving(&config(&pair.world, 1).state_dir, &other).is_ok());
     // Nor does it take the machine from anyone, or tell the source that nothing is left.
     let source = pair.moves.link.get().unwrap();
-    let vms = pair.moves.journal().lines();
+    let vms = pair.moves.journal().try_lines().unwrap();
     let vms = vms.iter().find(|line| line["event"] == "plan").unwrap()["plan"]["vms"].clone();
     pair.line.down.store(false, Ordering::SeqCst);
     let ask = |ask: Value| {
@@ -1425,7 +1429,7 @@ fn an_unreadable_move_folder_still_holds_its_machines() {
     let digest = batch["digest"].clone();
 
     let target = pair.line.target.lock().unwrap().clone();
-    let vms = pair.moves.journal().lines();
+    let vms = pair.moves.journal().try_lines().unwrap();
     let vms = vms.iter().find(|line| line["event"] == "plan").unwrap()["plan"]["vms"].clone();
     let target_dir = pair.world.dirs[1].to_string_lossy().into_owned();
     let ask = |ask: Value| match target.answer(&pair.line.own, &ask) {
@@ -1498,7 +1502,7 @@ fn an_unreadable_move_folder_refuses_finish_and_origin() {
     // On source node 0, place a regular file at vm-moves (ENOTDIR even as root).
     let folder0 = pair.world.dirs[0].join("vm-moves");
     std::fs::write(&folder0, b"not a directory").unwrap();
-    let status = pair.moves.status(Some(&id));
+    let status = pair.moves.status(Some(&id)).unwrap();
     assert_eq!(status[0]["finish"]["available"], json!(false), "{status:?}");
     assert_eq!(status[0]["finish"]["deletes"], json!([]), "{status:?}");
     assert!(
@@ -1577,6 +1581,26 @@ fn an_unreadable_move_journal_still_holds_its_machines() {
         assert!(why.contains("does not read"), "{verb}: {why}");
         assert!(!why.contains(&dir0), "path leaked in {verb}: {why}");
     }
+    let status_named = pair
+        .call("instance_move_status", json!({"move": id}))
+        .unwrap_err();
+    assert!(
+        status_named.contains("does not read"),
+        "status(id): {status_named}"
+    );
+    assert!(
+        !status_named.contains(&dir0),
+        "path leaked in status(id): {status_named}"
+    );
+    let status_all = pair.call("instance_move_status", json!({})).unwrap_err();
+    assert!(
+        status_all.contains("does not read"),
+        "status(all): {status_all}"
+    );
+    assert!(
+        !status_all.contains(&dir0),
+        "path leaked in status(all): {status_all}"
+    );
     let plan_why = pair
         .call(
             "instance_move_plan",
@@ -1626,6 +1650,18 @@ fn an_unreadable_move_journal_still_holds_its_machines() {
     // Unspent grant still succeeds once the journal path is clear.
     there.call("instance_move_finish", target_finish).unwrap();
     assert!(held_pair.records(1).is_empty());
+    // Restore the simulated link and clock so the source cleanup thread finishes instead of staying suspended.
+    mend(&held_pair);
+    wait_for(|| {
+        held_pair
+            .moves
+            .journal()
+            .try_lines()
+            .unwrap()
+            .iter()
+            .any(|line| line["event"] == "dropped")
+            .then_some(())
+    });
 
     // Approved `instance_move` (begin) must also refuse without consuming its grant when the
     // journal is unreadable.
@@ -1733,7 +1769,7 @@ fn the_owner_ends_a_move_whose_source_is_gone_for_good() {
     assert!(pair.runs(0, 0));
     mend(&pair);
     wait_for(|| {
-        let lines = pair.moves.journal().lines();
+        let lines = pair.moves.journal().try_lines().unwrap();
         lines
             .iter()
             .any(|line| line["event"] == "dropped")
