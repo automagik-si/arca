@@ -2421,7 +2421,6 @@ impl Moves {
                 "the move journal could not be written, so the move did not begin and nothing moved",
             ));
         }
-        drop(journal);
         if let Ok(mut running) = self.running.lock() {
             running.push(id.clone());
         }
@@ -2431,12 +2430,20 @@ impl Moves {
             .name(format!("arca-{id}"))
             .spawn(move || moves.run(&thread_id, &thread_plan, proposal));
         if spawned.is_err() {
-            self.note(json!({ "event": "end", "at": self.now(), "move": id, "reason": "the move's thread could not start" }));
+            let end_line = json!({
+                "event": "end", "at": self.now(), "move": id,
+                "reason": "the move's thread could not start",
+            });
+            if let Err(error) = journal.write_lines(&[&end_line]) {
+                eprintln!("arca: could not write move spawn failure to journal: {error}");
+            }
+            drop(journal);
             if let Ok(mut running) = self.running.lock() {
                 running.retain(|running| *running != id);
             }
             return Err(internal());
         }
+        drop(journal);
         Ok(json!({
             "move": id,
             "plan": digest,
