@@ -7,7 +7,7 @@ Running Postgres or NATS later needs Incus 7.3 or later: [why](OPERATING.md#a-sc
 
 **What you have at the end:** a node that looks, not one that changes things. An assistant connected to it can read your
 projects, instances, host readings and alerts. It cannot create a database or a service, and there is no approval page.
-Letting the node change things is a further step, done by hand today:
+Letting the node change things is a separate opt-in step (`arca init --enable-changes`):
 ["Next: a node that changes things"](#next-a-node-that-changes-things), at the end of this page.
 
 ## Install with one command
@@ -36,15 +36,18 @@ To hand it to a coding agent, paste this: *Download `https://get.automagik.si/ar
 `curl -fsSL -o install.sh`, read it, run it with `sh install.sh`, and tell me
 what it printed. Then tell me plainly that this node only looks: it can read my machines and it cannot change
 anything yet, and there is no approval page. Tell me the next step is "Next: a node that changes things" in
-docs/QUICKSTART.md, which is done by hand today, and do not start it unless I ask.*
+docs/QUICKSTART.md (`arca init --enable-changes`), and do not start it unless I ask.*
 
 **If you are an agent following this page:** end your report with those same words. The install is done when the node
 answers `arca_status` with `"mode":"watch-only"`. That is a node that reads. Do not tell the person that Arca is ready
 to run their services.
 
 - **It checks first.** Linux, x86_64 or aarch64, glibc, `curl`, `sha256sum`, a runtime directory that is yours
-  alone, and an Incus socket this user may open. When one is missing it says which and how to fix it, and stops before
-  it has changed anything. It never runs `sudo`, it refuses to run as root, and it writes only in your home directory.
+  alone, and an Incus socket this user may open (unless `--install-incus` is given). When one is missing it says which
+  and how to fix it, and stops before it has changed anything. Without `--install-incus` or `--fc-helper`, it never
+  runs `sudo`, refuses to run as root, and writes only in your home and runtime directories. (`--install-incus` uses
+  `sudo` and `apt` on Debian/Ubuntu; `sudo sh install.sh --fc-helper` installs the Firecracker root helper under
+  `/usr/local/sbin`; `--open` opens the local first-access UI in a browser when a browser launcher is available.)
 - **It installs one named release**, the one its own `ARCA_VERSION` line names, at `~/.local/bin/arca`. Each release
   sets that line to its own version.
   `sh install.sh --version VERSION` names another release; without it, an older release is never put over a newer program.
@@ -118,7 +121,8 @@ the two. `--ignore-missing` is there because `SHA256SUMS` also lists the release
 not download. `arca --version` prints `Automagik Arca <version> (<commit>, x86_64-unknown-linux-gnu)`
 (`aarch64-unknown-linux-gnu` on an ARM host); if the shell does not find `arca`, put `~/.local/bin` on your `PATH`.
 
-**2. Write the smallest config.** These five keys are the required ones. The two directories must be mode 0700.
+**2. Write the smallest config.** These five keys are the smallest Incus node config (`incus` is optional on
+Firecracker-only nodes). The two directories must be mode 0700.
 
 ```sh
 mkdir -p ~/.config/arca/tokens ~/.local/state/arca-node
@@ -174,7 +178,7 @@ node. `token reload` finds the node that runs on that config, signals nothing el
 bearer token on every request. It speaks protocol version `2026-07-28` (no handshake: each request names its version)
 and still `2025-11-25` (`initialize` first), so a client of either connects with no setting; `server/discover` names
 both. ["The MCP server"](OPERATING.md#the-mcp-server) in the operating guide has the details. With the `viewer` token
-from step 3, this read-only node lists 18 tools, among them `arca_status`, `node_metrics`, `watch_report`, `alerts_list`
+from step 3, this read-only node lists the read and proposal tools, among them `arca_status`, `node_metrics`, `watch_report`, `alerts_list`
 and `service_list`. Three ways to reach it work today:
 
 - **An assistant that takes an MCP server URL** (any client with an HTTP transport and a custom header) uses the

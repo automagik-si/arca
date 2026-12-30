@@ -4,13 +4,19 @@
 
 | Crate | What it holds |
 |-------|---------------|
-| `arca` | the node binary: `serve` (the MCP server, the approval page and the canvas routes), `call`, `watch`, `metrics`, `token`, `link`, `adopt`, `service import`, `probe`, `templates`, `store`, `shim`, `git` (the Lander), `update` (the kernel update), `version` |
+| `arca` | the node binary: `serve` (MCP server, approval page, and UI routes), `status`, `init`, `setup-code`, `call`, `watch`, `metrics`, `token`, `oauth`, `link`, `adopt`, `service import`, `import`, `vm-import`, `provider`, `absorb`, `gpu-fabric`, `fabric`, `witness`, `host-network`, `probe`, `templates`, `store`, `shim`, `git` (the Lander), `update` (the kernel update), `version` |
 | `arca-kernel` | canonical JSON, digests, node identity, signed desired state, the ownership model |
 | `arca-approval` | signed owner approvals, spent once |
 | `arca-incus` | the Incus client over the unix socket, a fake Incus, a GET-only recording shim, and the writer (feature `write`) |
 | `arca-providers` | the Incus provider plugins are served through |
 | `arca-reconcile` | the single reconciler: applies desired state, reverts removed entries, deletes only under an approved plan |
+| `arca-mvm-engine`, `arca-microvm`, `arca-fc-api`, `arca-fc-helper`, `arca-fc-agent` | Firecracker microVM runtime engine, workspace/app microVM lifecycle, shared Firecracker Unix API/path checks, privileged static root helper, and in-guest vsock agent |
+| `arca-fc-migrate`, `arca-uffd`, `arca-storage`, `arca-witness`, `arca-ws-keeper` | microVM migration transport, userfaultfd memory paging, shared storage/volume leases, external witness, and workspace keeper crate |
+| `arca-router`, `arca-cx`, `arca-hostnet` | workload HTTP router/activator, journaled Fractal-CX Firecracker session pools, and host forwarding/firewall root daemon |
 | `arca-runners` | GitHub Actions runner pools: the scale set protocol, the controller that starts one fresh VM per job, the launchers and a fake GitHub ([`RUNNERS.md`](RUNNERS.md)) |
+| `arca-gpu-fabric` | rented GPU fleet scheduler, watchdog, and metering gateway |
+| `arca-provider`, `arca-provider-aws`, `arca-provider-gcp` | cloud provider abstraction, read interfaces, and approval-controlled AWS/GCP lifecycle crates (`arca provider`/`absorb` CLI commands run against offline `--mock` fixtures) |
+| `arca-plugin-host`, `arca-import`, `arca-import-normalize`, `arca-import-plugins`, `arca-vmimport` | digest-pinned import plugin host, VM/Linux import planning/application ([`IMPORT-PLUGINS.md`](IMPORT-PLUGINS.md)), and `instance_import` / Ceph RBD disk copy |
 | `arca-watch` | the watch-only plugin |
 | `arca-netproject` | the shared service project and its bridge, and the tenant projects |
 | `arca-postgres` | database instances, their ingress ACL and consumer links |
@@ -23,9 +29,11 @@
 | `arca-janitor` | a polite, job-based cleanup runner (`arca-janitor`): space reports, growth, clean plans applied by id with every protection checked again, and rule-based insights on where the trash comes from; it depends on no other Arca crate yet ([`README`](../crates/arca-janitor/README.md)) |
 | `arca-git` | keeps a repository's main branch on your own machine: merges a change, tests the merged result in a sealed box, and moves the branch with a signed receipt; it is `arca git`, and depends on no other Arca crate ([`GIT.md`](GIT.md)) |
 
-Those are the main crates under `crates/`. Beside them: `packages/arca-ui` (the shared browser UI and its build),
-`templates/` (the shipped service templates), `schema/` (the OpenRPC document, `arca.openrpc.json`, and the released
-`0.1.0` one it is checked against), `ontology/`, `wit/`, `deploy/systemd/` and `scripts/`.
+Those are the 41 crates under `crates/`. Beside them: `packages/arca-ui` (the shared browser UI and its build),
+`packages/arca-dsh` (the DSH tool adapter), `packages/arca-ci-analysis` (CI failure analysis), `images/` (Firecracker
+and app image recipes), `templates/` (the shipped service templates), `schema/` (the OpenRPC document,
+`arca.openrpc.json`, and the released `0.1.0` one it is checked against), `ontology/`, `wit/`, `deploy/systemd/`,
+`tools/`, and `scripts/`.
 
 The API version, `0.1.0`, is the version of the verb contract in `schema/`. It moves on its own, not with each release.
 

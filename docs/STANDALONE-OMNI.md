@@ -3,8 +3,10 @@
 One Firecracker microVM with a whole [Omni](https://github.com/automagik-si/omni) in it: the messaging gateway, its
 PostgreSQL and its NATS. It needs no other service and no link. It is a new Omni: nothing is copied from another one.
 
-**No such microVM has run on a real host yet, and on Arca OS 2 none can start yet.**
-[STANDALONE-OMNI-FIRST-BOOT.md](STANDALONE-OMNI-FIRST-BOOT.md) says what is missing there and is the checklist for the first one.
+**No such microVM has run on a real host yet.** On Arca OS 2, Firecracker apps can now start (writable image folder and
+signed remote OS updates landed in Arca OS 2 / Arca 0.158.0), while shipping `omni.json` in the image and copying an
+app's volume off the node remain open — [STANDALONE-OMNI-FIRST-BOOT.md](STANDALONE-OMNI-FIRST-BOOT.md) is the checklist
+for the first boot.
 
 `templates/omni-api.json` is something else: Omni's API alone, in an Incus container, linked to a PostgreSQL and a NATS
 service. Firecracker apps have no links, so that template cannot run here.
