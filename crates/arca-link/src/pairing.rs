@@ -1,4 +1,8 @@
-use crate::{Error, PAIR_ALPN, Peer, Result, State, now_ms, runtime, state::Pending};
+use crate::{
+    Error, PAIR_ALPN, Peer, Result, State, now_ms, runtime,
+    server::{Connections, sweep},
+    state::Pending,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{Endpoint, EndpointId};
 use iroh_tickets::endpoint::EndpointTicket;
@@ -251,6 +255,7 @@ pub(crate) async fn join(
     endpoint: &Endpoint,
     state: &State,
     name: &str,
+    connections: &Connections,
     link: &PairLink,
 ) -> Result<Peer> {
     let operation = async {
@@ -277,16 +282,22 @@ pub(crate) async fn join(
             let host_name = response
                 .name
                 .ok_or(Error::Runtime("invalid pairing reply"))?;
-            let (id, ticket) = (connection.remote_id().to_string(), link.ticket.to_string());
-            state
-                .blocking(move |state| state.add(id, host_name, Some(ticket)))
-                .await
+            Ok((connection.remote_id().to_string(), host_name))
         }
         .await;
         connection.close(0u32.into(), b"done");
         result
     };
-    runtime(tokio::time::timeout(std::time::Duration::from_secs(10), operation).await)?
+    let (id, host_name) =
+        runtime(tokio::time::timeout(std::time::Duration::from_secs(10), operation).await)??;
+    // The deadline is for the other node. From here the disk decides, and the caller hears what it did.
+    let (ticket, connections) = (link.ticket.to_string(), connections.clone());
+    let add = move |state: &State| {
+        let peer = state.add(id, host_name, Some(ticket))?;
+        sweep(state, &connections);
+        Ok(peer)
+    };
+    state.blocking(add).await
 }
 
 /// A quiet zone of four modules; two rows per terminal character.

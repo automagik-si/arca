@@ -26,6 +26,9 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 - **A machine whose disk hangs for a while no longer drops out of the fleet view for that reason.** Arca waited for the small
   files of its link to the other machines on the same threads that send its heartbeats. On a machine with one or two cores,
   and at times on a larger one, the others then showed it as suspect or silent although it ran. Nothing was stopped or moved.
+- When you join or remove a machine on a node with such a disk, Arca no longer says that it failed while the disk still makes
+  the change. It waits for the disk and says what was saved, so the answer can take longer.
+- A machine that you remove at the moment it connects is now disconnected at once. It could stay connected for a few seconds.
 
 ## 0.167.0 (2026-12-29)
 

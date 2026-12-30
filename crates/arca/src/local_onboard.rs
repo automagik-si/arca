@@ -536,13 +536,14 @@ async fn join(
     let link = input(body)?.link;
     PairLink::parse(&link).map_err(|_| ApiError::bad("Invalid pairing link."))?;
     let state = local.link_state()?;
-    let operation = async {
-        local.ensure_link(&state, true).await?;
-        arca_link::join_running(&state, &link).await
-    };
-    let peer = tokio::time::timeout(JOIN_BUDGET, operation)
+    tokio::time::timeout(JOIN_BUDGET, local.ensure_link(&state, true))
         .await
         .map_err(|_| ApiError::peer())?
+        .map_err(|_| ApiError::peer())?;
+    // The link bounds the wait for the other node itself. A budget here could report a pairing as failed while a slow
+    // disk still saves it.
+    let peer = arca_link::join_running(&state, &link)
+        .await
         .map_err(|_| ApiError::peer())?;
     let members = peers(&state);
     Ok(Json(
@@ -564,7 +565,10 @@ async fn pair(
     let state = local.link_state()?;
     let operation = async {
         local.ensure_link(&state, true).await?;
-        state.pair(minutes)
+        // It waits for the lock on the link's files, which another process can hold.
+        tokio::task::spawn_blocking(move || state.pair(minutes))
+            .await
+            .map_err(|_| arca_link::Error::Runtime("could not create the pairing link"))?
     };
     let output = tokio::time::timeout(JOIN_BUDGET, operation)
         .await

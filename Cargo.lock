@@ -373,6 +373,7 @@ name = "arca-link"
 version = "0.167.0"
 dependencies = [
  "base64 0.23.1",
+ "futures-util",
  "getrandom 0.4.3",
  "iroh",
  "iroh-base",

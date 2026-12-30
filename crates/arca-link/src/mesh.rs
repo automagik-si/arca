@@ -4,32 +4,34 @@ use crate::{
     pairing::{read_line_bounded, write_line_bounded},
     path::Hints,
     runtime,
+    server::{Connections, sweep},
     state::Snapshot,
 };
-use iroh::{
-    Endpoint,
-    endpoint::{RecvStream, SendStream},
-};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use iroh::{Endpoint, endpoint::RecvStream};
 use std::{collections::BTreeSet, time::Duration};
-use tokio::{task::JoinSet, time::timeout};
+use tokio::time::timeout;
 
 pub(crate) const LINE_LIMIT: usize = 64 * 1024;
 
-pub(crate) async fn receive(
-    state: &State,
-    own_id: &str,
-    send: &mut SendStream,
-    recv: &mut RecvStream,
-) -> Result<bool> {
-    let snapshot: Snapshot = runtime(serde_json::from_slice(
+/// Reads the snapshot another member sends.
+pub(crate) async fn receive(recv: &mut RecvStream) -> Result<Snapshot> {
+    runtime(serde_json::from_slice(
         &read_line_bounded(recv, LINE_LIMIT).await?,
-    ))?;
-    let own_id = own_id.to_string();
-    let (changed, snapshot) = state
-        .blocking(move |state| Ok((state.merge(snapshot, &own_id)?, state.snapshot()?)))
-        .await?;
-    write_line_bounded(send, &snapshot, LINE_LIMIT).await?;
-    runtime(send.finish())?;
+    ))
+}
+
+/// Merges what another member knows and applies it to the open connections, as one piece of work on the files.
+pub(crate) fn merge(
+    state: &State,
+    connections: &Connections,
+    snapshot: Snapshot,
+    own_id: &str,
+) -> Result<bool> {
+    let changed = state.merge(snapshot, own_id)?;
+    if changed {
+        sweep(state, connections);
+    }
     Ok(changed)
 }
 
@@ -39,6 +41,7 @@ async fn exchange(
     endpoint: Endpoint,
     state: State,
     named: Hints,
+    connections: Connections,
     peer: crate::Peer,
     peer_timeout: Duration,
 ) -> Result<bool> {
@@ -49,64 +52,81 @@ async fn exchange(
                 .await,
         )?;
         named.track(&connection);
-        let result = async {
+        let result: Result<Snapshot> = async {
             let (mut send, mut recv) = runtime(connection.open_bi().await)?;
             let snapshot = state.blocking(State::snapshot).await?;
             write_line_bounded(&mut send, &snapshot, LINE_LIMIT).await?;
             runtime(send.finish())?;
-            let snapshot: Snapshot = runtime(serde_json::from_slice(
-                &read_line_bounded(&mut recv, LINE_LIMIT).await?,
-            ))?;
-            let own_id = endpoint.id().to_string();
-            state
-                .blocking(move |state| state.merge(snapshot, &own_id))
-                .await
+            receive(&mut recv).await
         }
         .await;
         connection.close(0u32.into(), b"done");
         result
     };
-    runtime(timeout(peer_timeout, operation).await)?
+    let snapshot = runtime(timeout(peer_timeout, operation).await)??;
+    // The deadline is for the other member. A merge that has begun is waited for, so its outcome is known.
+    let own_id = endpoint.id().to_string();
+    state
+        .blocking(move |state| merge(state, &connections, snapshot, &own_id))
+        .await
 }
 
 /// Try each member, including newly learned members, once. Offline peers are harmless.
-pub(crate) async fn sync(endpoint: &Endpoint, state: &State, named: &Hints) -> Result<bool> {
-    sync_within(endpoint, state, named, EXCHANGE_TIMEOUT).await
+pub(crate) async fn sync(
+    endpoint: &Endpoint,
+    state: &State,
+    named: &Hints,
+    connections: &Connections,
+) -> Result<bool> {
+    sync_within(endpoint, state, named, connections, EXCHANGE_TIMEOUT).await
 }
 
 /// Like [`sync`], bounding each per-peer exchange by `peer_timeout`.
+///
+/// The exchanges are part of this future and not tasks of their own: once it is dropped, none of them is left to begin
+/// work on the files.
 pub(crate) async fn sync_within(
     endpoint: &Endpoint,
     state: &State,
     named: &Hints,
+    connections: &Connections,
     peer_timeout: Duration,
 ) -> Result<bool> {
+    let own_id = endpoint.id().to_string();
     let mut attempted = BTreeSet::new();
     let mut changed = false;
     loop {
+        // The sweep lets newly learned members be dialled. The last round finds none, so a sync ends with a sweep.
+        let applied = connections.clone();
+        let members = move |state: &State| {
+            sweep(state, &applied);
+            state.peers()
+        };
         let peers: Vec<_> = state
-            .peers()?
+            .blocking(members)
+            .await?
             .into_iter()
-            .filter(|p| p.id != endpoint.id().to_string() && attempted.insert(p.id.clone()))
+            .filter(|p| p.id != own_id && attempted.insert(p.id.clone()))
             .collect();
         if peers.is_empty() {
             break;
         }
-        let mut tasks = JoinSet::new();
+        let mut exchanges = FuturesUnordered::new();
         for peer in peers {
-            if tasks.len() == 16 {
-                changed |= matches!(tasks.join_next().await, Some(Ok(Ok(true))));
+            if exchanges.len() == 16 {
+                changed |= matches!(exchanges.next().await, Some(Ok(true)));
             }
-            tasks.spawn(exchange(
+            exchanges.push(exchange(
                 endpoint.clone(),
                 state.clone(),
                 named.clone(),
+                connections.clone(),
                 peer,
                 peer_timeout,
             ));
         }
-        while let Some(result) = tasks.join_next().await {
-            changed |= matches!(result, Ok(Ok(true)));
+        while let Some(result) = exchanges.next().await {
+            changed |= matches!(result, Ok(true));
         }
     }
     Ok(changed)

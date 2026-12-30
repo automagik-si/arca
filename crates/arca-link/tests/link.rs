@@ -1248,22 +1248,57 @@ async fn path_now_reports_selected_named_path_with_two_open_paths() {
     .expect("the named path must be selected while the backup remains first");
 }
 
-/// Holds the link's files as another process or a busy disk can, until told to let go. It lets go after ten seconds in
+type Held = (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>);
+
+/// Holds the link's files as another process or a busy disk can, until told to let go. It lets go after `at_most` in
 /// any case, so that a runtime that stands still fails its test and does not hang it. Then the thread returns `false`.
-fn hold_files(temp: &Temp) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
+fn hold_files(temp: &Temp, at_most: Duration) -> Held {
     let lock = fs::File::open(temp.0.join(".link.lock")).unwrap();
     lock.lock().unwrap();
     let (let_go, told) = std::sync::mpsc::channel();
     let holder = std::thread::spawn(move || {
-        let told = told.recv_timeout(Duration::from_secs(10)).is_ok();
+        let told = told.recv_timeout(at_most).is_ok();
         drop(lock);
         told
     });
     (let_go, holder)
 }
 
-/// The link looks at its files every two seconds, so after this time it has begun to wait for held ones.
+/// The link looks at its files every two seconds, so in this time a regular look begins.
 const LOOKED: Duration = Duration::from_millis(2500);
+
+/// Holds the files of a link that has started, and returns once one of its regular looks waits for them.
+async fn hold_a_look(temp: &Temp) -> Held {
+    // A look writes this file last. Once it is there, the start and the first look are over.
+    let paths = temp.0.join("paths.json");
+    let first = async {
+        while !paths.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(LOADED, first)
+        .await
+        .expect("the link never looked at its files");
+    let held = hold_files(temp, Duration::from_secs(20));
+    tokio::time::sleep(LOOKED).await;
+    // Every look replaces the file, so a look was due and does not get on if the file stays as it is.
+    let written = || fs::metadata(&paths).unwrap().modified().unwrap();
+    let before = written();
+    tokio::time::sleep(LOOKED).await;
+    assert_eq!(before, written(), "no look waits for the held files");
+    held
+}
+
+async fn closes(endpoint: &iroh::Endpoint) {
+    let closed = async {
+        while !endpoint.is_closed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), closed)
+        .await
+        .expect("a link that stops closes its endpoint without waiting for its files");
+}
 
 /// The link once waited for its files on the runtime's own thread, and nothing else in the process ran meanwhile: no
 /// connection, and no heartbeat to the other machines.
@@ -1271,8 +1306,7 @@ const LOOKED: Duration = Duration::from_millis(2500);
 async fn a_link_that_waits_for_its_files_leaves_the_runtime_free() {
     let temp = Temp::new();
     let link = node(&temp, "held", false).await;
-    let (let_go, holder) = hold_files(&temp);
-    tokio::time::sleep(LOOKED).await;
+    let (let_go, holder) = hold_a_look(&temp).await;
     let _ = let_go.send(());
     assert!(
         holder.join().unwrap(),
@@ -1287,23 +1321,98 @@ async fn a_link_that_waits_for_its_files_leaves_the_runtime_free() {
 async fn a_link_that_stops_leaves_no_work_on_its_files_behind() {
     let temp = Temp::new();
     let link = node(&temp, "stopping", false).await;
-    let (let_go, holder) = hold_files(&temp);
-    tokio::time::sleep(LOOKED).await;
-    let mut stopping = tokio::spawn(link.shutdown());
+    let endpoint = link.endpoint().clone();
+    let (let_go, holder) = hold_a_look(&temp).await;
+    let stopping = tokio::spawn(link.shutdown());
+    // With the endpoint closed, only the look that waits for the files is left to hold up the stop.
+    closes(&endpoint).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
-        timeout(Duration::from_millis(500), &mut stopping)
-            .await
-            .is_err(),
+        !stopping.is_finished(),
         "the link stopped while a look at its files was still waiting"
+    );
+    assert!(
+        temp.state().status().is_ok(),
+        "another link could have taken the directory"
     );
     let _ = let_go.send(());
     assert!(holder.join().unwrap());
     timeout(LOADED, stopping).await.unwrap().unwrap();
-    for name in ["status.json", "paths.json"] {
-        assert!(!temp.0.join(name).exists(), "{name} is left");
-    }
+    let nothing_left = |when: &str| {
+        for name in ["status.json", "paths.json", ".link-control.sock"] {
+            assert!(!temp.0.join(name).exists(), "{name} is there {when}");
+        }
+    };
+    nothing_left("after the stop");
+    assert_eq!(
+        temp.state().status().unwrap_err().to_string(),
+        "link serve is not running"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    nothing_left("some time after the stop");
     let next = node(&temp, "next", false).await;
     next.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_link_told_to_stop_while_its_start_waits_for_the_files_closes_at_once() {
+    let temp = Temp::new();
+    let link = node(&temp, "starting", false).await;
+    let endpoint = link.endpoint().clone();
+    // The link's task has not run yet, so the first thing it does is wait for these files.
+    let (let_go, holder) = hold_files(&temp, Duration::from_secs(20));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stopping = tokio::spawn(link.shutdown());
+    closes(&endpoint).await;
+    let _ = let_go.send(());
+    assert!(holder.join().unwrap());
+    timeout(LOADED, stopping).await.unwrap().unwrap();
+    assert!(!temp.0.join("status.json").exists());
+}
+
+/// Pairing and removal have deadlines for the network, and the longest is 15 seconds. A slow disk once ran into them:
+/// the caller heard that the change had failed, and then the disk made it.
+#[tokio::test]
+async fn a_change_that_the_disk_makes_late_is_not_reported_as_failed() {
+    timeout(LOADED, async {
+        let (a, b, c) = (Temp::new(), Temp::new(), Temp::new());
+        let first = node(&a, "first", false).await;
+        let second = node(&b, "second", false).await;
+        let third = node(&c, "third", false).await;
+        paired(&a, &first, &second).await;
+        let text = invite(&c, &third);
+        let state = b.state();
+        let names = || -> Vec<String> {
+            let peers = state.peers().unwrap();
+            peers.into_iter().map(|peer| peer.name).collect()
+        };
+        let (let_go, holder) = hold_files(&b, LOADED);
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(16)).await;
+            let before = names();
+            let _ = let_go.send(());
+            before
+        };
+        let (removed, joined, before) = tokio::join!(
+            arca_link::remove_running(&state, "first"),
+            arca_link::join_running(&state, &text),
+            release
+        );
+        assert!(holder.join().unwrap());
+        assert_eq!(
+            before,
+            ["first"],
+            "the disk made a change while it was held"
+        );
+        assert_eq!(removed.unwrap(), 1);
+        assert_eq!(joined.unwrap().name, "third");
+        assert_eq!(names(), ["third"]);
+        first.shutdown().await;
+        second.shutdown().await;
+        third.shutdown().await;
+    })
+    .await
+    .expect("late change test deadline");
 }
 
 #[tokio::test]

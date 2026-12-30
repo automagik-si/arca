@@ -600,7 +600,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "transport")]
     #[tokio::test]
     async fn work_on_the_files_keeps_its_order_even_if_a_caller_is_gone() {
         let fixture = Fixture::new();
