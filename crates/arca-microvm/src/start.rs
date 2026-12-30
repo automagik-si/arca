@@ -36,7 +36,10 @@ impl Workspace<'_> {
             return Err(LaunchError("the VM is already running".into()));
         }
         self.command(WorkspaceCommand::Clean(self.id.into(), self.storage))?;
-        let address = network.address;
+        let args = format!(
+            "console=ttyS0 reboot=k panic=1 pci=off nomodule i8042.noaux i8042.nomux i8042.dumbkbd root=/dev/vda rw bdev_allow_write_mounted=0 ip={}:::255.255.255.255::eth0:off",
+            network.address
+        );
         let root = self
             .run(&WorkspaceCommand::BootImported {
                 id: self.id.into(),
@@ -45,15 +48,21 @@ impl Workspace<'_> {
                 mib,
             })?
             .root;
-        let tap = arca_mvm_engine::helper::workspace_tap(self.id);
-        let result = crate::boot::boot_imported(&root, vcpu, mib, address, &tap, self.live_move)
-            .and_then(|()| {
-                if self.inspect()?.running {
-                    Ok(())
-                } else {
-                    Err(LaunchError("imported VM exited during boot".into()))
-                }
-            });
+        let result = arca_mvm_engine::cold_boot(
+            &root,
+            vcpu,
+            mib,
+            &args,
+            &arca_mvm_engine::helper::workspace_tap(self.id),
+            None,
+        )
+        .and_then(|()| {
+            if self.inspect()?.running {
+                Ok(())
+            } else {
+                Err(LaunchError("imported VM exited during boot".into()))
+            }
+        });
         if let Err(error) = result {
             self.stop_imported()?;
             return Err(error);
@@ -93,13 +102,7 @@ impl Workspace<'_> {
             identity,
             settings,
             |root, identity| {
-                crate::boot::boot(
-                    root,
-                    self.id,
-                    identity,
-                    self.live_move
-                        && self.storage == arca_mvm_engine::helper::WorkspaceStorage::Local,
-                )?;
+                crate::boot::boot(root, self.id, identity)?;
                 booted()
             },
             guest,

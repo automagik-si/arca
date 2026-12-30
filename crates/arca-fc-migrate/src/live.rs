@@ -10,7 +10,11 @@ use crate::{
         UffdBackend, UffdPager, UffdStats,
     },
 };
-use arca_fc_api::{self as api, API_SOCKET, validate_block_device_path};
+use arca_microvm::snapshot::{FirecrackerApi, UnixFirecracker};
+use arca_mvm_engine::{
+    api,
+    helper::{API_SOCKET, workspace::validate_block_device_path},
+};
 use arca_storage::{StorageBackend, VolumeId};
 use rustix::{
     fs::{FlockOperation, SeekFrom, flock, seek},
@@ -205,27 +209,9 @@ impl UnixLiveFirecracker {
     }
 
     fn call(&self, method: &str, path: &str, body: Value) -> Result<(), String> {
-        let timeout = if path == "/snapshot/create" {
-            Duration::from_secs(180)
-        } else {
-            api::CALL_TIMEOUT
-        };
-        api::call_waiting(
-            &self.root.join(API_SOCKET),
-            method,
-            path,
-            Some(&body),
-            timeout,
-        )
-        .map(|_| ())
-        .map_err(|error| {
-            let log = api::firecracker_log(&self.root);
-            if log.is_empty() {
-                display(error)
-            } else {
-                format!("{error}; Firecracker logged: {log}")
-            }
-        })
+        UnixFirecracker
+            .call(&self.root, method, path, body)
+            .map_err(display)
     }
 
     fn patch_drive(&self, path: String) -> Result<(), String> {
