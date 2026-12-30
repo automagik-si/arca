@@ -202,6 +202,30 @@ pub struct Journal {
     lock: Mutex<()>,
 }
 
+/// A prepared journal append holding the journal lock and open handle with tail-newline state already checked.
+struct JournalAppend<'a> {
+    _held: std::sync::MutexGuard<'a, ()>,
+    file: fs::File,
+    needs_newline: bool,
+}
+
+impl JournalAppend<'_> {
+    fn write_lines(&mut self, lines: &[&Value]) -> std::io::Result<()> {
+        let mut bytes = Vec::new();
+        if self.needs_newline {
+            bytes.push(b'\n');
+        }
+        for line in lines {
+            bytes.extend(serde_json::to_vec(line).map_err(std::io::Error::other)?);
+            bytes.push(b'\n');
+        }
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()?;
+        self.needs_newline = false;
+        Ok(())
+    }
+}
+
 impl Journal {
     pub fn at(state_dir: &Path) -> Self {
         Self {
@@ -210,10 +234,8 @@ impl Journal {
         }
     }
 
-    /// Appends one line. A file that is not a private regular file is refused; a torn last line is closed first, so the
-    /// new line starts on its own.
-    pub fn append(&self, line: &Value) -> std::io::Result<()> {
-        let _held = self
+    fn prepare_append(&self) -> std::io::Result<JournalAppend<'_>> {
+        let held = self
             .lock
             .lock()
             .map_err(|_| std::io::Error::other("poisoned"))?;
@@ -233,25 +255,30 @@ impl Journal {
             .append(true)
             .mode(0o600)
             .open(&self.path)?;
-        let mut bytes = Vec::new();
+        let mut needs_newline = false;
         let length = file.metadata()?.len();
         if length > 0 {
             file.seek(SeekFrom::Start(length - 1))?;
             let mut last = [0u8; 1];
             file.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                bytes.push(b'\n');
-            }
+            needs_newline = last[0] != b'\n';
         }
-        bytes.extend(serde_json::to_vec(line).map_err(std::io::Error::other)?);
-        bytes.push(b'\n');
-        file.write_all(&bytes)?;
-        file.sync_all()
+        Ok(JournalAppend {
+            _held: held,
+            file,
+            needs_newline,
+        })
+    }
+
+    /// Appends one line. A file that is not a private regular file is refused; a torn last line is closed first, so the
+    /// new line starts on its own.
+    pub fn append(&self, line: &Value) -> std::io::Result<()> {
+        self.prepare_append()?.write_lines(&[line])
     }
 
     /// Reads every line that parses as a JSON object, failing closed on any metadata, open, file-type, or I/O read error.
-    /// Only a missing journal (`NotFound`) counts as empty. A torn last line (no newline after it) is skipped; any other
-    /// line that does not read, or is longer than 8 MiB, is skipped and logged.
+    /// Only a missing journal (`NotFound`) counts as empty. An unparseable or truncated unterminated final line is
+    /// skipped; any other line that does not read, or is longer than 8 MiB, is skipped and logged.
     pub fn try_lines(&self) -> Result<Vec<Value>, String> {
         let _held = self.lock.lock();
         let meta = match fs::symlink_metadata(&self.path) {
@@ -2371,19 +2398,30 @@ impl Moves {
                 })
             })
             .collect();
+        // Prepare the journal handle and tail-newline check BEFORE spending the grant so no journal read occurs
+        // after consumption and an unwritable/non-private journal never burns the grant.
+        let mut journal = self.journal.prepare_append().map_err(|error| {
+            eprintln!("arca: could not prepare the move journal: {error}");
+            refused(
+                "JournalUnwritable",
+                "the move journal could not be written, so the move did not begin and nothing moved",
+            )
+        })?;
         let proposal = spend(&self.kernel, ActionKind::InstanceMove.as_str(), args, grant)?;
         // Without its plan and begin lines in the journal a move cannot be settled after a stop: it does not begin.
-        let written = self.note(json!({ "event": "plan", "at": now, "move": id, "plan": plan }))
-            && self.note(json!({
-                "event": "begin", "at": now, "move": id, "plan": digest, "target": target_name,
-                "proposal": proposal, "instances": instances,
-            }));
-        if !written {
+        let plan_line = json!({ "event": "plan", "at": now, "move": id, "plan": plan });
+        let begin_line = json!({
+            "event": "begin", "at": now, "move": id, "plan": digest, "target": target_name,
+            "proposal": proposal, "instances": instances,
+        });
+        if let Err(error) = journal.write_lines(&[&plan_line, &begin_line]) {
+            eprintln!("arca: could not write the move journal: {error}");
             return Err(refused(
                 "JournalUnwritable",
                 "the move journal could not be written, so the move did not begin and nothing moved",
             ));
         }
+        drop(journal);
         if let Ok(mut running) = self.running.lock() {
             running.push(id.clone());
         }

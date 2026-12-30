@@ -2715,27 +2715,68 @@ fn a_move_that_cannot_be_journaled_does_not_begin() {
         .expect("unspent grant succeeds once journal is readable");
     rig.wait(started["move"].as_str().unwrap());
 
-    // Genuine write failure (readable regular file that refuses append) still returns JournalUnwritable.
+    // Non-private regular journal (0o644) refuses unconditionally with JournalUnwritable (even as root),
+    // and keeps a direct grant unspent because prepare_append runs before spend().
     let rig2 = Rig::new(vec![web()], 100);
     let plan2 = rig2.plan(&["web"]);
     let proposal3 = rig2.propose_move(&plan2).expect("proposed");
-    let ro_journal = rig2.dir.join("state").join(arca::instance_move::MOVES_FILE);
-    fs::write(&ro_journal, "").expect("empty regular journal");
-    let mut perms = fs::metadata(&ro_journal).unwrap().permissions();
-    perms.set_mode(0o444);
-    fs::set_permissions(&ro_journal, perms).expect("read-only journal");
+    let bad_mode_journal = rig2.dir.join("state").join(arca::instance_move::MOVES_FILE);
+    fs::write(&bad_mode_journal, "").expect("empty regular journal");
+    let mut perms = fs::metadata(&bad_mode_journal).unwrap().permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&bad_mode_journal, perms).expect("non-private journal");
+    let id3 = proposal3["id"].as_str().expect("id").to_string();
+    let statement3 = arca::handlers::action_statement(
+        HOST,
+        &id3,
+        proposal3["action"].as_str().expect("action"),
+        proposal3["argsDigest"].as_str().expect("digest"),
+        NOW,
+        &Digest::of(format!("{id3}-unwritable").as_bytes()).to_hex()[..32],
+    )
+    .expect("statement");
+    let approved3 = {
+        let mut kernel = rig2.kernel.lock().unwrap();
+        arca::handlers::approve_action(
+            &mut kernel,
+            &json!({ "plan": id3, "approval": approve_statement(&rig2.key, &statement3) }),
+            NOW,
+        )
+        .expect("mint grant")
+    };
+    let mut args3 = approved3.args.clone();
+    args3["approval"] = json!(approved3.grant);
+    assert_eq!(
+        refusal_code(rig2.call_as(Scope::Doctor, "instance_move", args3.clone())),
+        "JournalUnwritable"
+    );
+    assert!(rig2.source.pushes().is_empty());
+    assert!(rig2.source.writes().is_empty() && rig2.target.writes().is_empty());
+
+    // Private read-only regular journal (0o400) exercises genuine EACCES on append when non-root,
+    // still keeping the same grant unspent.
+    let mut ro = fs::metadata(&bad_mode_journal).unwrap().permissions();
+    ro.set_mode(0o400);
+    fs::set_permissions(&bad_mode_journal, ro).expect("read-only private journal");
     if fs::OpenOptions::new()
         .append(true)
-        .open(&ro_journal)
+        .open(&bad_mode_journal)
         .is_err()
     {
-        assert_eq!(refusal_code(rig2.approve(&proposal3)), "JournalUnwritable");
+        assert_eq!(
+            refusal_code(rig2.call_as(Scope::Doctor, "instance_move", args3.clone())),
+            "JournalUnwritable"
+        );
         assert!(rig2.source.pushes().is_empty());
         assert!(rig2.source.writes().is_empty() && rig2.target.writes().is_empty());
     }
-    let mut restore = fs::metadata(&ro_journal).unwrap().permissions();
+    let mut restore = fs::metadata(&bad_mode_journal).unwrap().permissions();
     restore.set_mode(0o600);
-    let _ = fs::set_permissions(&ro_journal, restore);
+    fs::set_permissions(&bad_mode_journal, restore).expect("restore journal mode");
+    let started2 = rig2
+        .call_as(Scope::Doctor, "instance_move", args3)
+        .expect("same grant succeeds once journal is writable");
+    rig2.wait(started2["move"].as_str().unwrap());
 }
 
 /// M7: a failed round's receiving operation still holds the copy for a while; the rollback waits for it to end before
