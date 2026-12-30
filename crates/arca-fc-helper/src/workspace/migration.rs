@@ -524,7 +524,11 @@ pub(super) fn mac(text: &str) -> Option<Mac> {
     let bytes: Vec<u8> = text
         .trim()
         .split(':')
-        .map(|part| u8::from_str_radix(part, 16).ok())
+        .map(|part| {
+            (part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then(|| u8::from_str_radix(part, 16).ok())
+                .flatten()
+        })
         .collect::<Option<_>>()?;
     bytes.try_into().ok()
 }

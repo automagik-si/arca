@@ -58,14 +58,21 @@ pub(super) fn ask(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(err(error)),
     };
-    let (Some(index), Some(tap)) = (read("ifindex")?, read("address")?) else {
+    let index = read("ifindex")?
+        .map(|text| {
+            text.trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|&index| index > 0)
+                .ok_or_else(|| "the guest tap has no valid ifindex".to_string())
+        })
+        .transpose()?;
+    let tap = read("address")?
+        .map(|text| mac(&text).ok_or_else(|| "the guest tap has no valid MAC address".to_string()))
+        .transpose()?;
+    let (Some(index), Some(tap)) = (index, tap) else {
         return Ok(Answers::default());
     };
-    let index = index
-        .trim()
-        .parse()
-        .map_err(|_| "the guest tap has no valid ifindex".to_string())?;
-    let tap = mac(&tap).ok_or_else(|| "the guest tap has no valid MAC address".to_string())?;
     let mut random = [0; 6];
     getrandom::fill(&mut random).map_err(err)?;
     let [a, b, c, d, e, f] = random;
@@ -176,13 +183,31 @@ fn exchange<T>(
     frame: &[u8],
     read: impl Fn(&[u8]) -> Option<T>,
 ) -> rustix::io::Result<Option<T>> {
+    exchange_with(
+        socket,
+        frame,
+        |bytes| send(socket, bytes, SendFlags::empty()),
+        read,
+    )
+}
+
+fn exchange_with<T>(
+    socket: &OwnedFd,
+    frame: &[u8],
+    mut transmit: impl FnMut(&[u8]) -> rustix::io::Result<usize>,
+    read: impl Fn(&[u8]) -> Option<T>,
+) -> rustix::io::Result<Option<T>> {
     set_socket_timeout(socket, Timeout::Recv, Some(SLICE))?;
     // Longer than any answer. The rest of a longer frame is dropped.
     let mut buffer = [0; 256];
+    let mut sent = false;
+    let mut last_send_err = None;
     for _ in 0..TRIES {
-        match send(socket, frame, SendFlags::empty()) {
-            // The queue to the guest is full.
-            Ok(_) | Err(Errno::NOBUFS) => (),
+        match transmit(frame) {
+            Ok(size) if size == frame.len() => sent = true,
+            Ok(_) => return Err(Errno::MSGSIZE),
+            // The queue to the guest is full; wait for traffic and retry before giving up.
+            Err(Errno::NOBUFS) => last_send_err = Some(Errno::NOBUFS),
             Err(error) => return Err(error),
         }
         let until = Instant::now() + WAIT;
@@ -197,6 +222,9 @@ fn exchange<T>(
                 Err(error) => return Err(error),
             }
         }
+    }
+    if !sent {
+        return Err(last_send_err.unwrap_or(Errno::NOBUFS));
     }
     Ok(None)
 }
@@ -590,19 +618,105 @@ mod tests {
             let path = host.0.join("net").join(workspace_tap(ID)).join(file);
             fs::remove_file(&path).unwrap();
             fs::create_dir(&path).unwrap();
-            assert!(
-                host.ask(absent).is_err(),
-                "unreadable {file} must fail closed instead of returning empty answers"
-            );
+            let error = host.ask(absent).unwrap_err();
+            assert!(!error.is_empty(), "unreadable {file}: {error}");
         }
-        for (file, bad) in [("ifindex", "not-a-number\n"), ("address", "not-a-mac\n")] {
+        for (file, bad, needle) in [
+            ("ifindex", "not-a-number\n", "valid ifindex"),
+            ("ifindex", "0\n", "valid ifindex"),
+            ("ifindex", "-1\n", "valid ifindex"),
+            ("address", "not-a-mac\n", "valid MAC address"),
+            ("address", "2:0:0:0:0:1\n", "valid MAC address"),
+            ("address", "02:00:00:00:00:01:02\n", "valid MAC address"),
+            ("address", "+2:00:00:00:00:01\n", "valid MAC address"),
+        ] {
             let host = Host::new("192.0.2.2");
             let path = host.0.join("net").join(workspace_tap(ID)).join(file);
             fs::write(&path, bad).unwrap();
+            let error = host.ask(absent).unwrap_err();
             assert!(
-                host.ask(absent).is_err(),
-                "corrupt {file} must fail closed instead of returning empty answers"
+                error.contains(needle),
+                "corrupt {file}={bad:?} must fail with {needle:?}, got: {error}"
             );
         }
+        // A malformed present file must still fail closed even when its companion file is missing.
+        for (bad_file, bad, missing_file, needle) in [
+            ("ifindex", "0\n", "address", "valid ifindex"),
+            ("address", "2:0:0:0:0:1\n", "ifindex", "valid MAC address"),
+        ] {
+            let host = Host::new("192.0.2.2");
+            let tap = host.0.join("net").join(workspace_tap(ID));
+            fs::write(tap.join(bad_file), bad).unwrap();
+            fs::remove_file(tap.join(missing_file)).unwrap();
+            let error = host.ask(absent).unwrap_err();
+            assert!(
+                error.contains(needle),
+                "{bad_file}={bad:?} with missing {missing_file} must fail closed, got: {error}"
+            );
+        }
+        // Unreadable companion file with the other file missing must also fail closed.
+        let host = Host::new("192.0.2.2");
+        let tap = host.0.join("net").join(workspace_tap(ID));
+        fs::remove_file(tap.join("ifindex")).unwrap();
+        fs::remove_file(tap.join("address")).unwrap();
+        fs::create_dir(tap.join("address")).unwrap();
+        assert!(host.ask(absent).is_err());
+
+        // Single missing file with a valid companion still counts as an absent tap.
+        for missing in ["ifindex", "address"] {
+            let host = Host::new("192.0.2.2");
+            fs::remove_file(host.0.join("net").join(workspace_tap(ID)).join(missing)).unwrap();
+            assert_eq!(host.ask(absent), Ok(Answers::default()));
+        }
+    }
+
+    #[test]
+    fn exhausted_nobufs_on_send_is_an_error_not_silence() {
+        let (ours, _theirs) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let frame = [0u8; 42];
+        let mut attempts = 0u32;
+        let result: rustix::io::Result<Option<()>> = exchange_with(
+            &ours,
+            &frame,
+            |_| {
+                attempts += 1;
+                Err(Errno::NOBUFS)
+            },
+            |_| None,
+        );
+        assert_eq!(attempts, TRIES);
+        assert_eq!(result, Err(Errno::NOBUFS));
+
+        // If a later try transmits and receives no reply, honest silence still returns Ok(None).
+        let (ours, theirs) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let mut attempts = 0u32;
+        let result: rustix::io::Result<Option<()>> = exchange_with(
+            &ours,
+            &frame,
+            |bytes| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(Errno::NOBUFS)
+                } else {
+                    send(&ours, bytes, SendFlags::empty())
+                }
+            },
+            |_| None,
+        );
+        drop(theirs);
+        assert_eq!(attempts, TRIES);
+        assert_eq!(result, Ok(None));
     }
 }
