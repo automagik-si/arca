@@ -4,6 +4,16 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
+- **A machine whose disk hangs for a while no longer drops out of the fleet view for that reason.** Arca waited for the small
+  files of its link to the other machines on the same threads that send its heartbeats. On a machine with one or two cores,
+  and at times on a larger one, the others then showed it as suspect or silent although it ran. Nothing was stopped or moved.
+- When you make a pairing link, or join or remove a machine, on a node with such a disk, Arca no longer says that it failed
+  while the disk still makes the change. It waits for the disk and says what was saved, so the answer can take longer. If the
+  machine that joins has already given up before the node starts to write its files, its pairing link stays usable and
+  neither side lists the other.
+- A machine that you remove is now disconnected at once, also at the moment it connects or if your node opened the
+  connection. It could stay connected.
+
 ## 0.167.0 (2026-12-29)
 
 - **A public route can serve a customer's own domain, wherever its DNS is.** Add the route with

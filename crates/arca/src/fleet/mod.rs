@@ -259,6 +259,11 @@ impl Fleet {
     }
 }
 
+/// The monotonic clock of the runtime, so that a test which stops that clock stops the age of a heartbeat too.
+fn clock() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 fn topic(cluster: &str) -> TopicId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"arca-fleet-v1");
@@ -329,7 +334,7 @@ impl Publisher {
                     }
                 },
                 _ = expiry.tick() => {
-                    let now = Instant::now();
+                    let now = clock();
                     self.fleet.update(&self.fleet.directory.lock().expect("fleet directory"), now, now_ms());
                 },
                 changed = self.peers.changed(), if watching_peers => {
@@ -369,7 +374,7 @@ impl Publisher {
         );
         let mut directory = self.fleet.directory.lock().expect("fleet directory");
         directory.retain(&self.paired);
-        self.fleet.update(&directory, Instant::now(), now_ms());
+        self.fleet.update(&directory, clock(), now_ms());
     }
 
     async fn tick(&mut self, now: tokio::time::Instant) -> Result<(), iroh_gossip::Error> {
@@ -381,7 +386,7 @@ impl Publisher {
         let peers = self.paired.iter().copied().filter(|id| *id != own);
         let unreachable: BTreeSet<_> = {
             let directory = self.fleet.directory.lock().expect("fleet directory");
-            let observed_at = Instant::now();
+            let observed_at = clock();
             peers
                 .clone()
                 .filter(|id| {
@@ -414,7 +419,7 @@ impl Publisher {
     }
 
     fn receive(&mut self, wire: &[u8], delivered: EndpointId, direct: bool) {
-        let now = Instant::now();
+        let now = clock();
         let mut directory = self.fleet.directory.lock().expect("fleet directory");
         if let Ok(arrived) = directory.receive_update(
             wire,
