@@ -318,9 +318,13 @@ impl State {
         Ok(peer)
     }
 
+    /// Marks a paired peer as seen. `still_connected` is asked once the lock is held, and the wait for it can be long.
     #[cfg(feature = "transport")]
-    pub(crate) fn admit(&self, id: &str) -> Result<bool> {
+    pub(crate) fn admit(&self, id: &str, still_connected: impl FnOnce() -> bool) -> Result<bool> {
         let _lock = self.lock()?;
+        if !still_connected() {
+            return Err(Error::Runtime("the connection is closed"));
+        }
         let mut peers = self.peers()?;
         let Some(peer) = peers.iter_mut().find(|p| p.id == id) else {
             return Ok(false);

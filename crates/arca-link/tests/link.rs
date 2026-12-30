@@ -1415,6 +1415,170 @@ async fn a_change_that_the_disk_makes_late_is_not_reported_as_failed() {
     .expect("late change test deadline");
 }
 
+/// Returns once a regular look at the files has just ended. The next one begins two seconds later, so what asks for the
+/// files now is the first to wait for them.
+async fn a_look_ends(temp: &Temp) {
+    let paths = temp.0.join("paths.json");
+    let written = || fs::metadata(&paths).and_then(|file| file.modified()).ok();
+    let before = written();
+    let next = async {
+        while written() == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(LOADED, next)
+        .await
+        .expect("the link never looked at its files");
+}
+
+/// A host whose files were held once paired a guest that had given up: the guest's caller heard that nothing was
+/// paired, and the host used up the code and listed the guest.
+#[tokio::test]
+async fn a_host_does_not_pair_a_guest_that_gave_up_while_its_files_were_held() {
+    timeout(LOADED, async {
+        let (a, b) = (Temp::new(), Temp::new());
+        let host = node(&a, "first", false).await;
+        let guest = node(&b, "second", false).await;
+        let text = invite(&a, &host);
+        let link = PairLink::parse(&text).unwrap();
+        let code = || fs::read(a.0.join("pairing.json")).unwrap();
+        let before = code();
+        a_look_ends(&a).await;
+        let (let_go, holder) = hold_files(&a, LOADED);
+        let begun = Instant::now();
+        assert!(guest.join(&link).await.is_err());
+        assert!(
+            begun.elapsed() >= Duration::from_secs(10),
+            "the guest did not wait for the held files"
+        );
+        // The host needs a moment to hear that the guest is gone.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = let_go.send(());
+        assert!(holder.join().unwrap());
+        // The host works on its files in the order it was asked, so once this is answered the pairing is over.
+        assert_eq!(
+            arca_link::remove_running(&a.state(), "nobody")
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(a.state().peers().unwrap().is_empty());
+        assert!(b.state().peers().unwrap().is_empty());
+        assert_eq!(code(), before, "the code was used up or counted against");
+        guest.join(&link).await.unwrap();
+        assert_members(&a, &[&guest]);
+        assert_members(&b, &[&host]);
+        guest.shutdown().await;
+        host.shutdown().await;
+    })
+    .await
+    .expect("abandoned pairing test deadline");
+}
+
+/// A link that stopped once dropped the local requests it had taken. The caller of a removal heard that it had failed,
+/// and then the disk made it.
+#[tokio::test]
+async fn a_link_that_stops_answers_a_removal_it_has_begun() {
+    timeout(LOADED, async {
+        let (a, b) = (Temp::new(), Temp::new());
+        let host = node(&a, "first", false).await;
+        let guest = node(&b, "second", false).await;
+        paired(&a, &host, &guest).await;
+        let endpoint = host.endpoint().clone();
+        let (let_go, holder) = hold_files(&a, LOADED);
+        let state = a.state();
+        let removing =
+            tokio::spawn(async move { arca_link::remove_running(&state, "second").await });
+        // The link has the request by then, and the held files keep it from the change.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // This client never says what it wants. The link must not wait for it.
+        let idle = tokio::net::UnixStream::connect(a.0.join(".link-control.sock"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let stopping = tokio::spawn(host.shutdown());
+        closes(&endpoint).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!stopping.is_finished(), "the link left the removal behind");
+        assert!(!removing.is_finished(), "the removal was cut off");
+        let _ = let_go.send(());
+        assert!(holder.join().unwrap());
+        assert_eq!(removing.await.unwrap().unwrap(), 1);
+        timeout(Duration::from_secs(5), stopping)
+            .await
+            .expect("the link waited for a client that asked for nothing")
+            .unwrap();
+        assert!(a.state().peers().unwrap().is_empty());
+        assert!(!a.0.join("status.json").exists());
+        drop(idle);
+        guest.shutdown().await;
+    })
+    .await
+    .expect("removal during stop test deadline");
+}
+
+/// Only the connections that others opened were on record, so a removed peer kept those that this node had opened.
+#[tokio::test]
+async fn a_removal_closes_the_connections_this_node_opened() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    const MCP: &str = "arca/mcp/1";
+    timeout(LOADED, async {
+        let (a, b) = (Temp::new(), Temp::new());
+        let socket = a.0.join("echo.sock");
+        let echo_task = tokio::spawn(echo(UnixListener::bind(&socket).unwrap()));
+        let config = Config {
+            forward: BTreeMap::from([(MCP.to_string(), socket)]),
+            ..Config::default()
+        };
+        let host = node_with(&a, "first", config).await;
+        let guest = node(&b, "second", false).await;
+        paired(&a, &host, &guest).await;
+
+        let opened = guest.connect("first", MCP.as_bytes()).await.unwrap();
+        let (mut send, mut recv) = opened.open_bi().await.unwrap();
+        let mut bytes = [0; 4];
+        send.write_all(b"live").await.unwrap();
+        recv.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"live");
+
+        // The same for a connection opened for another local process.
+        let control = tokio::net::UnixStream::connect(b.0.join(".link-control.sock"))
+            .await
+            .unwrap();
+        let mut dialled = BufReader::new(control);
+        dialled.write_all(b"{\"dial\":\"first\"}\n").await.unwrap();
+        let mut reply = String::new();
+        dialled.read_line(&mut reply).await.unwrap();
+        assert_eq!(reply, "{\"ok\":true}\n");
+        dialled.write_all(b"ping").await.unwrap();
+        dialled.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ping");
+
+        assert_eq!(
+            arca_link::remove_running(&b.state(), "first")
+                .await
+                .unwrap(),
+            1
+        );
+        // The removal is answered after its sweep, so nothing is left to wait for.
+        assert_eq!(
+            opened.close_reason(),
+            Some(iroh::endpoint::ConnectionError::LocallyClosed),
+            "the removed peer is still connected"
+        );
+        let left = timeout(Duration::from_secs(5), dialled.read(&mut bytes))
+            .await
+            .expect("the removed peer still serves a local process");
+        assert!(matches!(left, Ok(0) | Err(_)), "{left:?}");
+        guest.shutdown().await;
+        host.shutdown().await;
+        echo_task.abort();
+    })
+    .await
+    .expect("outbound removal test deadline");
+}
+
 #[tokio::test]
 async fn gossip_dial_requires_cached_pairing_and_updates_seen() {
     use arca_link::{ConnectionHandler, Handler};

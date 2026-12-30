@@ -142,13 +142,19 @@ impl State {
         })
     }
 
-    pub(crate) fn redeem(
+    /// Redeems the pending code. `still_connected` is asked once the lock is held: a requester that gave up while the
+    /// files were busy has told its caller that nothing was paired, so then neither the code nor the peers change.
+    pub(crate) fn redeem_while(
         &self,
         id: EndpointId,
         request: Request,
         ticket: Option<String>,
+        still_connected: impl FnOnce() -> bool,
     ) -> Result<Response> {
         let _lock = self.lock()?;
+        if !still_connected() {
+            return Err(Error::Runtime("the requester is gone"));
+        }
         let Some(mut pending): Option<Pending> = self.read("pairing.json")? else {
             return Ok(Response::refused("no pending code"));
         };
@@ -251,12 +257,14 @@ pub(crate) async fn write_line_bounded<W: AsyncWrite + Unpin, T: Serialize>(
     runtime(send.write_all(&bytes).await)
 }
 
+/// Joins the node that made `link`. Once `closed` is done, the other node is no longer waited for.
 pub(crate) async fn join(
     endpoint: &Endpoint,
     state: &State,
     name: &str,
     connections: &Connections,
     link: &PairLink,
+    closed: impl Future<Output = ()>,
 ) -> Result<Peer> {
     let operation = async {
         let connection = runtime(
@@ -288,8 +296,12 @@ pub(crate) async fn join(
         connection.close(0u32.into(), b"done");
         result
     };
-    let (id, host_name) =
-        runtime(tokio::time::timeout(std::time::Duration::from_secs(10), operation).await)??;
+    let bounded = tokio::time::timeout(std::time::Duration::from_secs(10), operation);
+    let (id, host_name) = tokio::select! {
+        biased;
+        answered = bounded => runtime(answered)??,
+        _ = closed => return Err(Error::Runtime("the link stops")),
+    };
     // The deadline is for the other node. From here the disk decides, and the caller hears what it did.
     let (ticket, connections) = (link.ticket.to_string(), connections.clone());
     let add = move |state: &State| {

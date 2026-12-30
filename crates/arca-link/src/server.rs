@@ -78,7 +78,8 @@ impl ConnectionState {
     }
 
     /// Admits a paired peer and puts its connection on record as one step. A sweep between the two would miss the
-    /// connection, and a peer removed at that moment would stay connected.
+    /// connection, and a peer removed at that moment would stay connected. A connection that closed while the files were
+    /// busy is refused, and leaves the peer's record as it is.
     fn admit(
         &self,
         state: &State,
@@ -87,12 +88,31 @@ impl ConnectionState {
         connection: WeakConnectionHandle,
     ) -> Result<bool> {
         let _refresh = self.refresh.lock().expect("peer refresh lock");
-        let paired = state.admit(peer)?;
-        if paired {
+        let paired = state.admit(peer, || is_open(&connection))?;
+        if paired && is_open(&connection) {
             self.remember(id, connection);
         }
         Ok(paired)
     }
+}
+
+fn is_open(connection: &WeakConnectionHandle) -> bool {
+    connection
+        .upgrade()
+        .is_some_and(|connection| connection.close_reason().is_none())
+}
+
+/// Admits a connection by what the files say now and puts it on record, whichever side opened it. The peer may have been
+/// removed since it was dialled, and a sweep closes only the connections on record.
+async fn admit(state: &State, connections: &Connections, connection: &Connection) -> Result<()> {
+    let (id, weak) = (connection.stable_id(), connection.weak_handle());
+    let (peer, connections) = (connection.remote_id().to_string(), connections.clone());
+    let admit = move |state: &State| connections.admit(state, &peer, id, weak);
+    if !state.blocking(admit).await? {
+        connection.close(1u32.into(), b"not paired");
+        return Err(Error::Runtime("not paired"));
+    }
+    Ok(())
 }
 
 /// Handles one stream after Link admission, with the authenticated peer identity.
@@ -324,6 +344,7 @@ impl Link {
             .await?;
         let addr = self.named.dial(peer, addr);
         let connection = runtime(self.endpoint.connect(addr, alpn).await)?;
+        admit(&self.state, &self.connections, &connection).await?;
         self.named.track(&connection);
         Ok(connection)
     }
@@ -350,6 +371,7 @@ impl Link {
             &self.name,
             &self.connections,
             link,
+            std::future::pending(),
         )
         .await?;
         self.refresh.notify_one();
@@ -448,6 +470,9 @@ async fn run(
 ) {
     let guard = Guard::default();
     let mut tasks = JoinSet::new();
+    // Local requests are kept apart from the network's: one that began a change is answered before the link stops.
+    let mut controls = JoinSet::new();
+    let (closing, closed) = watch::channel(false);
     let mut poll = tokio::time::interval(Duration::from_secs(2));
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut periodic = tokio::time::interval_at(
@@ -504,12 +529,16 @@ async fn run(
                 if let Ok((client, _)) = client {
                     let (endpoint, state, name) = (endpoint.clone(), state.clone(), name.clone());
                     let (connections, refresh, named) = (connections.clone(), refresh.clone(), named.clone());
-                    tasks.spawn(async move { let _ = control(client, endpoint, state, name, named, connections, refresh).await; });
+                    let closed = closed.clone();
+                    controls.spawn(async move { let _ = control(client, endpoint, state, name, named, connections, refresh, closed).await; });
                 }
             },
             _ = tasks.join_next(), if !tasks.is_empty() => {},
+            _ = controls.join_next(), if !controls.is_empty() => {},
         }
     }
+    // No new local request arrives from here on.
+    drop(listener);
     looking.abort_all();
     while looking.join_next().await.is_some() {}
     syncing.abort_all();
@@ -517,6 +546,10 @@ async fn run(
     endpoint.close().await;
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    // This ends the local requests that still wait for their client or for another node. A change to the files goes on,
+    // and its caller hears what came of it.
+    closing.send_replace(true);
+    while controls.join_next().await.is_some() {}
     // No task is left to begin work on the files, but an aborted one can leave begun work behind. The cleanup takes its
     // turn after it, and only then can another link serve this directory.
     let clean = move |_: &State| {
@@ -621,19 +654,13 @@ async fn handle(
         let connection = runtime(early.handshake_completed().await)?;
         let is_pair = connection.alpn() == PAIR_ALPN;
         if !is_pair && !admission {
-            let (id, weak) = (connection.stable_id(), connection.weak_handle());
-            registered = Some(id);
-            let (peer, connections) = (connection.remote_id().to_string(), connections.clone());
-            let admit = move |state: &State| connections.admit(state, &peer, id, weak);
-            if !state.blocking(admit).await? {
-                connection.close(1u32.into(), b"not paired");
-                return Err(Error::Runtime("not paired"));
-            }
+            registered = Some(connection.stable_id());
+            admit(&state, &connections, &connection).await?;
             named.track(&connection);
         }
         if let Some(Handler::Connection(handler)) = protocols.get(connection.alpn()) {
             slot.trust();
-            return Ok((connection, Session::Protocol(handler.clone())));
+            return Ok::<_, Error>((connection, Session::Protocol(handler.clone())));
         }
         let (mut send, mut recv) = runtime(connection.accept_bi().await)?;
         if !is_pair {
@@ -679,11 +706,8 @@ async fn handle(
             registered = Some(id);
             let live = connections.clone();
             let redeem = move |state: &State| {
-                // A requester that gave up while the files were busy has told its caller that nothing was paired.
-                if weak.upgrade().is_none_or(|c| c.close_reason().is_some()) {
-                    return Err(Error::Runtime("the requester is gone"));
-                }
-                let response = state.redeem(peer, request, Some(ticket))?;
+                let connected = || is_open(&weak);
+                let response = state.redeem_while(peer, request, Some(ticket), connected)?;
                 if response.ok {
                     live.remember(id, weak);
                     sweep(state, &live);
@@ -814,7 +838,13 @@ async fn proxy(
     }
 }
 
+/// Returns once the link has closed its endpoint.
+async fn wait_closed(closed: &mut watch::Receiver<bool>) {
+    let _ = closed.wait_for(|closed| *closed).await;
+}
+
 // A same-user local request lets the CLI reuse the running endpoint and its key.
+#[allow(clippy::too_many_arguments)]
 async fn control(
     mut socket: UnixStream,
     endpoint: Endpoint,
@@ -823,6 +853,7 @@ async fn control(
     named: Hints,
     connections: Connections,
     refresh: Arc<Notify>,
+    mut closed: watch::Receiver<bool>,
 ) -> Result<()> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -835,7 +866,11 @@ async fn control(
         "arca/mcp/1".into()
     }
     let deadline = Instant::now() + Duration::from_secs(12);
-    let text = runtime(timeout_at(deadline, read_line(&mut socket)).await)??;
+    let text = tokio::select! {
+        biased;
+        text = timeout_at(deadline, read_line(&mut socket)) => runtime(text)??,
+        _ = wait_closed(&mut closed) => return Ok(()),
+    };
     if let Ok(request) = serde_json::from_slice::<Dial>(&text) {
         let operation = async {
             let result: Result<_> = async {
@@ -855,6 +890,7 @@ async fn control(
                 let addr = state.blocking(move |state| state.peer_addr(&peer)).await?;
                 let addr = named.dial(&request.dial, addr);
                 let connection = runtime(endpoint.connect(addr, alpn.as_bytes()).await)?;
+                admit(&state, &connections, &connection).await?;
                 named.track(&connection);
                 let (send, recv) = runtime(connection.open_bi().await)?;
                 Ok((connection, send, recv))
@@ -875,8 +911,16 @@ async fn control(
                 }
             }
         };
-        if let Some((connection, send, recv)) = runtime(timeout_at(deadline, operation).await)?? {
-            proxy(socket, send, recv).await;
+        let opened = tokio::select! {
+            opened = timeout_at(deadline, operation) => runtime(opened)??,
+            _ = wait_closed(&mut closed) => return Ok(()),
+        };
+        if let Some((connection, send, recv)) = opened {
+            tokio::select! {
+                _ = proxy(socket, send, recv) => {},
+                // A client that does not read would keep the stream open after its connection has closed.
+                _ = wait_closed(&mut closed) => {},
+            }
             connection.close(0u32.into(), b"done");
         }
         return Ok(());
@@ -901,7 +945,10 @@ async fn control(
             .ok()
             .and_then(|s| PairLink::parse(s).ok())
         {
-            Some(link) => pairing::join(&endpoint, &state, &name, &connections, &link).await,
+            Some(link) => {
+                let closed = wait_closed(&mut closed);
+                pairing::join(&endpoint, &state, &name, &connections, &link, closed).await
+            }
             None => Err(Error::InvalidLink),
         };
         match result {
@@ -1055,6 +1102,31 @@ mod tests {
             Some(ConnectionError::LocallyClosed),
             "the removed peer is still connected"
         );
+        assert!(connections.live.lock().unwrap().is_empty());
+        link.shutdown().await;
+        client.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(files).unwrap();
+    }
+
+    /// Admission waits for the files, and the connection can close meanwhile. Its peer was once marked as seen then.
+    #[tokio::test]
+    async fn a_connection_that_closed_before_its_admission_leaves_no_trace() {
+        let (client, link, connection, dir) = connected().await;
+        let files = dir.with_extension("files");
+        let state = State::new(&files).unwrap();
+        let peer = Peer {
+            id: connection.remote_id().to_string(),
+            name: "peer".to_string(),
+            paired: 1,
+            seen: 1,
+            ticket: None,
+        };
+        state.write("peers.json", &[&peer]).unwrap();
+        let connections: Connections = Arc::default();
+        connection.close(0u32.into(), b"done");
+        assert!(admit(&state, &connections, &connection).await.is_err());
+        assert_eq!(state.peers().unwrap(), [peer]);
         assert!(connections.live.lock().unwrap().is_empty());
         link.shutdown().await;
         client.close().await;
