@@ -803,6 +803,9 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
         if let Err(error) = groups.spawn_connector_monitor() {
             eprintln!("arca: the group connector monitor did not start: {error}");
         }
+        if let Err(error) = crate::handlers::spawn_certificate_watch(&service_handlers) {
+            eprintln!("arca: the watch over the edge's certificates did not start: {error}");
+        }
     }
     if incus_writer.is_some()
         && cfg.kernel.service_cidr.is_some()
@@ -840,6 +843,12 @@ pub fn serve(flags: &Flags) -> Result<Option<Value>, Failure> {
     ));
     if incus_writer.is_some() {
         moves.recover();
+    } else if kernel_mode
+        && cfg.incus.is_none()
+        && cfg.kernel.workspace_microvm.is_some()
+        && let Err(error) = crate::handlers::cold_move::serve(&moves)
+    {
+        eprintln!("arca: this node takes no virtual machines from others: {error}");
     }
     let cx = if kernel_mode && cfg.cx.is_some() {
         // The helper's global pool sweep includes configured CX pools. Run it
@@ -1798,7 +1807,7 @@ fn owner_signers(cfg: &NodeConfig) -> Result<Vec<SignerLine>, Failure> {
 }
 
 /// The host name the approval statements name: the config's approval host when one is set, else the system's host name.
-fn approval_host(cfg: &NodeConfig) -> Result<String, Failure> {
+pub(crate) fn approval_host(cfg: &NodeConfig) -> Result<String, Failure> {
     if let Some(host) = &cfg.approval_host {
         return Ok(host.clone());
     }

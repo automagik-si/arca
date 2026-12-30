@@ -1,7 +1,7 @@
 //! Snapshot-backed extent discovery and positioned staging I/O.
 #![forbid(unsafe_code)]
 
-use arca_mvm_engine::helper::workspace::validate_block_device_path;
+use arca_fc_api::validate_block_device_path;
 use arca_storage::{
     CephRbdConfig, CommandRunner, SnapshotName, StorageError, VolumeId, drbd::valid_lv_name,
     valid_identifier,
@@ -330,8 +330,7 @@ fn rbd_path(path: &str) -> io::Result<PathBuf> {
         return Err(invalid("expected an RBD block device"));
     }
     let path = PathBuf::from(path);
-    arca_mvm_engine::helper::workspace::validate_block_device_path(&path)
-        .map_err(io::Error::other)?;
+    arca_fc_api::validate_block_device_path(&path).map_err(io::Error::other)?;
     Ok(path)
 }
 

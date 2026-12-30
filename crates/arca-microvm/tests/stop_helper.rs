@@ -60,6 +60,7 @@ fn stop_with_helper(wait_status: i32, wait_error: &str) -> (Result<StopOutcome, 
         id: WORKSPACE_ID,
         storage: Default::default(),
         kernel: "unused",
+        live_move: false,
     };
     let result = workspace.stop().map_err(|error| error.0);
     let calls = fs::read_to_string(root.join("calls")).unwrap();

@@ -1804,7 +1804,7 @@ fn an_update_of_an_edge_writes_the_routes_it_records_onto_the_new_root_before_it
     rig.template(
         "edge",
         json!({"name":"edge","kind":"oci","image":"registry.example/edge","digest":DIGEST,
-            "ports":[443],"env":{},"lan":{"port":443},"edge":true}),
+            "ports":[443],"env":{"CLOUDFLARE_API_TOKEN":"synthetic-credential"},"lan":{"port":443},"edge":true}),
     );
     rig.call("service_create", json!({"name":"edge","template":"edge"}))
         .expect("the edge");
@@ -1872,7 +1872,7 @@ fn an_edge_update_that_rolls_back_writes_its_routes_onto_the_old_root_too() {
     rig.template(
         "edge",
         json!({"name":"edge","kind":"oci","image":"registry.example/edge","digest":DIGEST,
-            "ports":[443],"env":{},"lan":{"port":443},"edge":true}),
+            "ports":[443],"env":{"CLOUDFLARE_API_TOKEN":"synthetic-credential"},"lan":{"port":443},"edge":true}),
     );
     rig.call("service_create", json!({"name":"edge","template":"edge"}))
         .expect("the edge");

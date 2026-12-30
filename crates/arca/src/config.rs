@@ -617,6 +617,10 @@ pub struct WorkspaceMicrovm {
     /// Restrict new Firecracker workspaces to this tenant when set.
     pub tenant: Option<String>,
     pub rootfs: String,
+    /// Boot guests on a local disk so that they can later move while they run, which is not finished.
+    /// Off, a guest boots as it always did, and a move stops it.
+    #[serde(default, rename = "liveMove")]
+    pub live_move: bool,
 }
 
 /// The `kernel.instanceImport` key. `sourcePool` is the one Ceph pool an import reads disks from; `cephClient` (default

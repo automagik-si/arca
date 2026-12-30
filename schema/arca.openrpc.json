@@ -4806,6 +4806,43 @@
                     "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
                     "type": "boolean"
                   },
+                  "instances": {
+                    "description": "With keep: the held machines that the choice is for. Absent: every held one of the move.",
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "name": {
+                          "description": "The Incus instance name.",
+                          "maxLength": 63,
+                          "minLength": 1,
+                          "pattern": "^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$",
+                          "type": "string"
+                        },
+                        "project": {
+                          "description": "The Incus project the instance is in, on this node.",
+                          "maxLength": 63,
+                          "minLength": 1,
+                          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "project",
+                        "name"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                  },
+                  "keep": {
+                    "description": "Imported virtual machines only: the owner's choice for a machine whose move is held, because it may have run on the target and failed its check there. target starts it there again, source gives it back and starts it here; what the other copy wrote is lost. Nothing else is finished. On the node that a machine was to go to, source ends a move whose source node is gone for good, for machines that were not handed over yet.",
+                    "enum": [
+                      "source",
+                      "target"
+                    ],
+                    "type": "string"
+                  },
                   "move": {
                     "description": "The move's id, as instance_move answered it: mv- and twelve hex digits.",
                     "maxLength": 15,
@@ -4822,7 +4859,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The args of route_add: Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval. Example: {\"hostname\":\"app.example.com\",\"instance\":\"web\",\"port\":8080}",
+                "description": "The args of route_add: Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With certificate tls-alpn a public route serves a domain whose DNS is not at Cloudflare, once its owner points one DNS record at this node. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval. Example: {\"hostname\":\"app.example.com\",\"instance\":\"web\",\"port\":8080}",
                 "examples": [
                   {
                     "hostname": "app.example.com",
@@ -4835,6 +4872,14 @@
                     "default": false,
                     "description": "With public reach and a configured Cloudflare tunnel, adopt an unmanaged CNAME for this exact hostname once.",
                     "type": "boolean"
+                  },
+                  "certificate": {
+                    "description": "tls-alpn is for a public route whose domain does not have its DNS at Cloudflare: its owner points one DNS record at this node, and the edge gets and renews the certificate over its own port 443, also when a Cloudflare tunnel is configured. Nothing is asked of the certificate authority until the name reaches this edge. cloudflare uses the edge's Cloudflare token or tunnel, or Tailscale under .ts.net. When left out, a route that exists keeps what it has and a new one is cloudflare.",
+                    "enum": [
+                      "cloudflare",
+                      "tls-alpn"
+                    ],
+                    "type": "string"
                   },
                   "hostname": {
                     "description": "A DNS name such as app.example.com: lowercase letters, digits and -, at least two labels, no wildcard.",
@@ -18861,7 +18906,7 @@
           "name": "instances",
           "required": true,
           "schema": {
-            "description": "The containers to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
+            "description": "The containers or imported virtual machines to move, in the order they move: 1 to 50 references. A batch is one plan and one card.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -18885,6 +18930,24 @@
                   "minLength": 2,
                   "pattern": "^/[A-Za-z0-9._/-]+$",
                   "type": "string"
+                },
+                "tenant": {
+                  "additionalProperties": false,
+                  "description": "Imported virtual machines only: take this one out of its tenant. A label alone makes a new tenant for it on the target; an id names one, which may be there already. The card names who is in it and what the machine loses. Absent: its own tenant, and the rest of that tenant stays where it is.",
+                  "properties": {
+                    "id": {
+                      "description": "The tenant's id: 8 lowercase base32 characters (a to z, 2 to 7). It is random, never a name.",
+                      "pattern": "^[a-z2-7]{8}$",
+                      "type": "string"
+                    },
+                    "label": {
+                      "description": "The tenant's display label, on one line without surrounding whitespace or control characters.",
+                      "maxLength": 63,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
                 }
               },
               "required": [
@@ -18906,6 +18969,14 @@
             "minLength": 1,
             "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$",
             "type": "string"
+          }
+        },
+        {
+          "name": "lowerLimits",
+          "required": false,
+          "schema": {
+            "description": "Imported virtual machines only: where the tenants' limits do not fit the target together, give new tenants there lower ones, at least what their moved machines need. The card names each. Absent: false, and such a batch is not planned.",
+            "type": "boolean"
           }
         },
         {
@@ -18971,6 +19042,12 @@
                 "null"
               ]
             },
+            "fitting": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "go": {
               "type": "boolean"
             },
@@ -18992,6 +19069,12 @@
             },
             "preflight": {
               "type": "object"
+            },
+            "reasons": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "target": {
               "type": "string"
@@ -19278,6 +19361,28 @@
                           },
                           "type": "array"
                         },
+                        "choices": {
+                          "items": {
+                            "properties": {
+                              "keep": {
+                                "enum": [
+                                  "source",
+                                  "target"
+                                ],
+                                "type": "string"
+                              },
+                              "loses": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "keep",
+                              "loses"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
                         "downtimeMs": {
                           "type": [
                             "integer",
@@ -19296,6 +19401,18 @@
                         },
                         "name": {
                           "type": "string"
+                        },
+                        "newAddress": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "oldAddress": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
                         },
                         "phase": {
                           "type": "string"
@@ -19322,6 +19439,7 @@
                                 "moved",
                                 "rolled_back",
                                 "failed",
+                                "held",
                                 "finished"
                               ],
                               "type": "string"
@@ -19396,6 +19514,21 @@
                         "roundsTotal": {
                           "minimum": 0,
                           "type": "integer"
+                        },
+                        "stop": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "guest_powered_off",
+                                "power_cut",
+                                "was_stopped"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         },
                         "timeLeftMs": {
                           "type": [
@@ -19504,6 +19637,51 @@
           "schema": {
             "description": "Optional. Absent or true: the call runs as without it. False: the call is refused, nothing changes and no approval is spent. It is never part of what an approval binds.",
             "type": "boolean"
+          }
+        },
+        {
+          "name": "instances",
+          "required": false,
+          "schema": {
+            "description": "With keep: the held machines that the choice is for. Absent: every held one of the move.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "description": "The Incus instance name.",
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$",
+                  "type": "string"
+                },
+                "project": {
+                  "description": "The Incus project the instance is in, on this node.",
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "project",
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          }
+        },
+        {
+          "name": "keep",
+          "required": false,
+          "schema": {
+            "description": "Imported virtual machines only: the owner's choice for a machine whose move is held, because it may have run on the target and failed its check there. target starts it there again, source gives it back and starts it here; what the other copy wrote is lost. Nothing else is finished. On the node that a machine was to go to, source ends a move whose source node is gone for good, for machines that were not handed over yet.",
+            "enum": [
+              "source",
+              "target"
+            ],
+            "type": "string"
           }
         }
       ],
@@ -22334,6 +22512,18 @@
           }
         },
         {
+          "name": "certificate",
+          "required": false,
+          "schema": {
+            "description": "tls-alpn is for a public route whose domain does not have its DNS at Cloudflare: its owner points one DNS record at this node, and the edge gets and renews the certificate over its own port 443, also when a Cloudflare tunnel is configured. Nothing is asked of the certificate authority until the name reaches this edge. cloudflare uses the edge's Cloudflare token or tunnel, or Tailscale under .ts.net. When left out, a route that exists keeps what it has and a new one is cloudflare.",
+            "enum": [
+              "cloudflare",
+              "tls-alpn"
+            ],
+            "type": "string"
+          }
+        },
+        {
           "name": "pathPrefix",
           "required": false,
           "schema": {
@@ -22386,6 +22576,26 @@
             },
             "applied": {
               "type": "boolean"
+            },
+            "certificate": {
+              "enum": [
+                "tls-alpn"
+              ],
+              "type": "string"
+            },
+            "certificateNote": {
+              "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+              "type": "string"
+            },
+            "certificateState": {
+              "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+              "enum": [
+                "waiting",
+                "requested",
+                "issued",
+                "failed"
+              ],
+              "type": "string"
             },
             "cloudflareNote": {
               "type": "string"
@@ -22456,7 +22666,7 @@
           "type": "object"
         }
       },
-      "summary": "Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval.",
+      "summary": "Serve a hostname from this node's edge to an Incus instance or Firecracker workspace on one TCP port. Private (default) allows RFC1918 and 100.64.0.0/10 over host HTTPS, lan allows RFC1918, and tailnet uses embedded Tailscale. Public uses a configured Cloudflare tunnel or direct HTTPS. With certificate tls-alpn a public route serves a domain whose DNS is not at Cloudflare, once its owner points one DNS record at this node. With a tunnel, adopt_unmanaged_dns explicitly adopts the hostname's unmanaged CNAME once. A node Incus service needs an edge link. A workspace firewall opens only this port from the edge. Reusing the hostname replaces the route. Requires a doctor token or owner approval.",
       "x-arca-additional-properties": true,
       "x-arca-class": "L",
       "x-arca-read-only-hint": false,
@@ -22495,6 +22705,26 @@
             },
             "applied": {
               "type": "boolean"
+            },
+            "certificate": {
+              "enum": [
+                "tls-alpn"
+              ],
+              "type": "string"
+            },
+            "certificateNote": {
+              "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+              "type": "string"
+            },
+            "certificateState": {
+              "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+              "enum": [
+                "waiting",
+                "requested",
+                "issued",
+                "failed"
+              ],
+              "type": "string"
             },
             "cloudflareNote": {
               "type": "string"
@@ -22639,6 +22869,10 @@
                     "null"
                   ]
                 },
+                "configNote": {
+                  "description": "Caddy refused the newest config, so the edge serves the last one it took.",
+                  "type": "string"
+                },
                 "ipv4": {
                   "type": "string"
                 },
@@ -22664,6 +22898,26 @@
               "items": {
                 "properties": {
                   "address": {
+                    "type": "string"
+                  },
+                  "certificate": {
+                    "enum": [
+                      "tls-alpn"
+                    ],
+                    "type": "string"
+                  },
+                  "certificateNote": {
+                    "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                    "type": "string"
+                  },
+                  "certificateState": {
+                    "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                    "enum": [
+                      "waiting",
+                      "requested",
+                      "issued",
+                      "failed"
+                    ],
                     "type": "string"
                   },
                   "hostname": {
@@ -23242,6 +23496,26 @@
                           "address": {
                             "type": "string"
                           },
+                          "certificate": {
+                            "enum": [
+                              "tls-alpn"
+                            ],
+                            "type": "string"
+                          },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                            "type": "string"
+                          },
+                          "certificateState": {
+                            "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                            "enum": [
+                              "waiting",
+                              "requested",
+                              "issued",
+                              "failed"
+                            ],
+                            "type": "string"
+                          },
                           "hostname": {
                             "type": "string"
                           },
@@ -23299,6 +23573,26 @@
                       "items": {
                         "properties": {
                           "address": {
+                            "type": "string"
+                          },
+                          "certificate": {
+                            "enum": [
+                              "tls-alpn"
+                            ],
+                            "type": "string"
+                          },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                            "type": "string"
+                          },
+                          "certificateState": {
+                            "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                            "enum": [
+                              "waiting",
+                              "requested",
+                              "issued",
+                              "failed"
+                            ],
                             "type": "string"
                           },
                           "hostname": {
@@ -23360,6 +23654,26 @@
                           "address": {
                             "type": "string"
                           },
+                          "certificate": {
+                            "enum": [
+                              "tls-alpn"
+                            ],
+                            "type": "string"
+                          },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                            "type": "string"
+                          },
+                          "certificateState": {
+                            "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                            "enum": [
+                              "waiting",
+                              "requested",
+                              "issued",
+                              "failed"
+                            ],
+                            "type": "string"
+                          },
                           "hostname": {
                             "type": "string"
                           },
@@ -23417,6 +23731,26 @@
                       "items": {
                         "properties": {
                           "address": {
+                            "type": "string"
+                          },
+                          "certificate": {
+                            "enum": [
+                              "tls-alpn"
+                            ],
+                            "type": "string"
+                          },
+                          "certificateNote": {
+                            "description": "What the certificate still needs, that the node's last look at an issued one failed, or that its renewal is late.",
+                            "type": "string"
+                          },
+                          "certificateState": {
+                            "description": "waiting: the name does not reach this edge yet, so nothing was asked of the certificate authority. requested: it was asked. issued: it gave the certificate, which the edge renews. failed: it gave none, and only the same route_add asks again.",
+                            "enum": [
+                              "waiting",
+                              "requested",
+                              "issued",
+                              "failed"
+                            ],
                             "type": "string"
                           },
                           "hostname": {

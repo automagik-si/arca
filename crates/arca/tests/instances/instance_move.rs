@@ -1871,7 +1871,7 @@ fn a_batch_with_one_failing_instance_rolls_that_one_back_and_moves_the_others() 
     let plan = rig.plan(&["web", "api"]);
     assert_eq!(plan["go"], true, "{plan}");
     let proposal = rig.propose_move(&plan).expect("one card for the batch");
-    assert_eq!(proposal["summary"], "Move 2 containers to node-b");
+    assert_eq!(proposal["summary"], "Move 2 instances to node-b");
     let id = rig.approve(&proposal).expect("started")["move"]
         .as_str()
         .unwrap()

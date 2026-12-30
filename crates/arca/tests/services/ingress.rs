@@ -164,6 +164,21 @@ fn reload(rig: &Rig) {
         .script_exec(ExecScript::new(ExecCommand::EdgeReload.argv(), 0, ""));
 }
 
+/// Gives the edge the token of the DNS challenge, and an ingress token that Arca refuses to use: every route can be
+/// added, and nothing is sent to Cloudflare.
+fn dns_token_only(rig: &Rig) {
+    for (key, value) in [
+        ("CLOUDFLARE_API_TOKEN", "synthetic-dns-credential"),
+        ("CLOUDFLARE_INGRESS_TOKEN", "not usable"),
+    ] {
+        call(
+            rig,
+            "service_secret_set",
+            json!({"name":"edge", "key":key, "value":value}),
+        );
+    }
+}
+
 fn add(rig: &Rig, hostname: &str, instance: &str, reach: &str) -> Value {
     reload(rig);
     call(
@@ -339,7 +354,8 @@ fn setup_and_secret_set_prepare_all_four_reaches_and_viewer_status_is_safe() {
             json!({"name":name, "key":key, "value":value}),
         );
     }
-    // With no Cloudflare API credential, the route writes stay entirely local.
+    // With no usable ingress credential, the route writes stay entirely local.
+    dns_token_only(&rig);
     rig.fake.set_instance_status(PROJECT, "edge", "Running");
     rig.fake.set_instance_status(PROJECT, "tunnel", "Running");
     for (reach, hostname) in [
@@ -534,6 +550,7 @@ fn sync_refreshes_only_running_backends_and_keeps_failed_dns_removals_for_retry(
         &rig,
         json!({"tailnet_hostname":"edge","cloudflare":config()}),
     );
+    dns_token_only(&rig);
     rig.fake.set_instance_status(PROJECT, "edge", "Running");
     add(&rig, "active.example.com", "site", "public");
     add(&rig, "gone.example.com", "site", "public");

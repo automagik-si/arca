@@ -641,12 +641,11 @@ impl ServiceHandler {
         };
         let original_consumer = consumer.clone();
         let original_provider = provider.clone();
-        let edge_linked = provider.incoming.clone();
         let to_edge = provider.edge.is_some();
         let edge = |mut answer: Value| {
             if to_edge
                 && !matches!(change, LinkChange::Ingress(_))
-                && let Some(view) = self.edge_relinked(&pe.id, &edge_linked, caller)
+                && let Some(view) = self.edge_relinked(&pe.id, caller)
             {
                 answer["edge"] = view;
             }

@@ -6,11 +6,11 @@ use std::os::unix::fs::DirBuilderExt;
 
 const SIZE: u64 = 20 * 1024 * 1024 * 1024;
 
-fn directory(settings: &Settings) -> PathBuf {
+pub(super) fn directory(settings: &Settings) -> PathBuf {
     settings.store.join(".workspace-data")
 }
 
-fn private_dir(path: &Path) -> Result<bool, String> {
+pub(super) fn private_dir(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.mode() & 0o7777 == 0o700 => {
             crate::workload::protected(path)?;
@@ -47,6 +47,11 @@ fn create_with_sync(
     id: &str,
     sync_publish: impl FnOnce(&fs::File) -> std::io::Result<()>,
 ) -> Result<(), String> {
+    let dir = ensure_directory(settings)?;
+    publish_disk(&dir, id, |file| file.set_len(SIZE), sync_publish)
+}
+
+pub(super) fn ensure_directory(settings: &Settings) -> Result<fs::File, String> {
     let path = directory(settings);
     match fs::DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => {
@@ -58,8 +63,7 @@ fn create_with_sync(
         Err(error) => return Err(error.to_string()),
     }
     private_dir(&path)?;
-    let dir = open_volume_dir(&path)?;
-    publish_disk(&dir, id, |file| file.set_len(SIZE), sync_publish)
+    open_volume_dir(&path)
 }
 
 fn publish_disk(
@@ -203,14 +207,17 @@ impl Disk {
     }
 }
 
-pub(super) fn remove(settings: &Settings, id: &str) -> Result<(), String> {
+pub(super) const SYS_BLOCK: &str = "/sys/block";
+
+/// `sys_block` lists the block devices, as [`SYS_BLOCK`] does: none of them may still use the disk.
+pub(super) fn remove(settings: &Settings, id: &str, sys_block: &Path) -> Result<(), String> {
     let dir = directory(settings);
     if private_dir(&dir)? {
         clear_staging(&open_volume_dir(&dir)?, id).map_err(|error| error.to_string())?;
         remove_volume(
             &dir,
             &format!("ws-{id}.img"),
-            Path::new("/sys/block"),
+            sys_block,
             crate::loop_status::backing_identity,
         )?;
     }
