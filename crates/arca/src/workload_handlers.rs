@@ -3098,10 +3098,14 @@ mod tests {
 
         /// A workit app, as an approved create records it, with its master key set and one private route.
         fn add_app(&self, start: bool) -> ServiceConfig {
+            self.add_named_app("workit", start)
+        }
+
+        fn add_named_app(&self, name: &str, start: bool) -> ServiceConfig {
             let content =
                 service::load_template_content(&self.cfg.state_dir.join("templates"), "workit")
                     .unwrap();
-            let mut cfg = base("workit", "workit", UPDATE_NOW).unwrap();
+            let mut cfg = base(name, "workit", UPDATE_NOW).unwrap();
             let template = &content.template;
             cfg.ports.clone_from(&template.ports);
             cfg.health.clone_from(&template.health);
@@ -3125,7 +3129,7 @@ mod tests {
                 service::secret_reference(&id, "WK_MCP_MASTER_KEY"),
             );
             cfg.workload_routes.insert(
-                "workit.example.com".into(),
+                format!("{name}.example.com"),
                 WorkloadRoute {
                     port: template.ports[0],
                     path_prefix: "/".into(),
@@ -3498,6 +3502,59 @@ mod tests {
         assert!(!rig.record("workit").start);
         rig.execute("instance_restart", instance).unwrap();
         assert!(rig.record("workit").start && runs());
+        keeper.abort();
+        rig.node.shutdown().await;
+    }
+
+    /// Reproduces the race between `stop_app` and `start_app` during `instance_restart`:
+    /// while `Workloads::restart` is live, the keeper must stay off so the restart's own start
+    /// runs first, and the keeper only takes over once the failed restart drops its guard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restart_holds_the_keeper_until_its_own_start_finishes() {
+        let rig = update_rig();
+        let mut app = rig.add_app(true);
+        app.autostart = true;
+        put(&mut rig.kernel.lock().unwrap(), &app, UPDATE_NOW).unwrap();
+        let id = app.entry_id();
+        let runs = || rig.node.app_address(&id).is_some();
+        let keeper = rig.keep();
+        until("the app runs", runs).await;
+        assert_eq!(rig.helper.app_starts().len(), 1);
+
+        let restart = rig.node.restart(&id);
+        tokio::task::block_in_place(|| rig.node.stop_app(&id)).unwrap();
+        // Add a second autostart app sorted after `app` in `wanted` (BTreeMap): once the keeper
+        // starts it, we know at least one full keeper pass inspected `app` while `restart` held it.
+        let mut canary = rig.add_named_app("z-canary", true);
+        canary.autostart = true;
+        put(&mut rig.kernel.lock().unwrap(), &canary, UPDATE_NOW).unwrap();
+        let canary_id = canary.entry_id();
+        assert!(canary_id > id);
+        until("the keeper starts the canary past the held app", || {
+            rig.node.app_address(&canary_id).is_some()
+        })
+        .await;
+        assert!(
+            !runs(),
+            "the keeper must not start the app while a restart is under way"
+        );
+        assert_eq!(
+            rig.helper.app_starts().len(),
+            2,
+            "only the initial app start and the canary start should have run"
+        );
+        rig.helper.fail_app_starts(1);
+        let err = tokio::task::block_in_place(|| rig.node.start_app(app.clone())).unwrap_err();
+        assert!(
+            err.contains("app start failed"),
+            "the restart's own start must hit the armed start failure, got: {err}"
+        );
+        assert!(!runs());
+        drop(restart);
+        until("the keeper starts it after the failed restart", runs).await;
+        assert_eq!(rig.helper.app_starts().len(), 3);
+        assert!(rig.pinned(&app));
+        assert!(rig.routed());
         keeper.abort();
         rig.node.shutdown().await;
     }

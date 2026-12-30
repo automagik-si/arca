@@ -1,4 +1,8 @@
-use crate::{Error, PAIR_ALPN, Peer, Result, State, now_ms, runtime, state::Pending};
+use crate::{
+    Error, PAIR_ALPN, Peer, Result, State, now_ms, runtime,
+    server::{Connections, sweep},
+    state::Pending,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{Endpoint, EndpointId};
 use iroh_tickets::endpoint::EndpointTicket;
@@ -105,17 +109,22 @@ fn decode(text: &str) -> Result<String> {
 
 impl State {
     pub fn pair(&self, minutes: u64) -> Result<PairOutput> {
-        self.pair_at(minutes, now_ms())
+        self.pair_with(minutes, now_ms)
     }
 
     /// Allows callers to supply a clock, including expiry tests without sleeping.
     pub fn pair_at(&self, minutes: u64, now: u64) -> Result<PairOutput> {
+        self.pair_with(minutes, || now)
+    }
+
+    /// Asks `clock` once the lock is held: the wait for it can be long, and must not use up the code's minutes.
+    fn pair_with(&self, minutes: u64, clock: impl FnOnce() -> u64) -> Result<PairOutput> {
         let _lock = self.lock()?;
         let endpoint = self.running_endpoint()?;
         let mut random = [0; 16];
         runtime(getrandom::fill(&mut random))?;
         let code = URL_SAFE_NO_PAD.encode(random);
-        let expires = now.saturating_add(minutes.clamp(1, 60) * 60_000);
+        let expires = clock().saturating_add(minutes.clamp(1, 60) * 60_000);
         self.write(
             "pairing.json",
             &Pending {
@@ -138,13 +147,20 @@ impl State {
         })
     }
 
-    pub(crate) fn redeem(
+    /// Redeems the pending code. `still_connected` is asked once the lock is held, and again right before the pairing's
+    /// first write, as the read can be slow too: a requester that gave up while the files were busy has told its caller
+    /// that nothing was paired, so then neither the code nor the peers change.
+    pub(crate) fn redeem_while(
         &self,
         id: EndpointId,
         request: Request,
         ticket: Option<String>,
+        still_connected: impl Fn() -> bool,
     ) -> Result<Response> {
         let _lock = self.lock()?;
+        if !still_connected() {
+            return Err(Error::Runtime("the requester is gone"));
+        }
         let Some(mut pending): Option<Pending> = self.read("pairing.json")? else {
             return Ok(Response::refused("no pending code"));
         };
@@ -162,6 +178,9 @@ impl State {
             *pending.tries.entry(id).or_default() += 1;
             self.write("pairing.json", &pending)?;
             return Ok(Response::refused("wrong code"));
+        }
+        if !still_connected() {
+            return Err(Error::Runtime("the requester is gone"));
         }
         self.delete("pairing.json")?;
         let device: String = request
@@ -247,11 +266,14 @@ pub(crate) async fn write_line_bounded<W: AsyncWrite + Unpin, T: Serialize>(
     runtime(send.write_all(&bytes).await)
 }
 
+/// Joins the node that made `link`. Once `closed` is done, the other node is no longer waited for.
 pub(crate) async fn join(
     endpoint: &Endpoint,
     state: &State,
     name: &str,
+    connections: &Connections,
     link: &PairLink,
+    closed: impl Future<Output = ()>,
 ) -> Result<Peer> {
     let operation = async {
         let connection = runtime(
@@ -277,17 +299,26 @@ pub(crate) async fn join(
             let host_name = response
                 .name
                 .ok_or(Error::Runtime("invalid pairing reply"))?;
-            state.add(
-                connection.remote_id().to_string(),
-                host_name,
-                Some(link.ticket.to_string()),
-            )
+            Ok((connection.remote_id().to_string(), host_name))
         }
         .await;
         connection.close(0u32.into(), b"done");
         result
     };
-    runtime(tokio::time::timeout(std::time::Duration::from_secs(10), operation).await)?
+    let bounded = tokio::time::timeout(std::time::Duration::from_secs(10), operation);
+    let (id, host_name) = tokio::select! {
+        biased;
+        answered = bounded => runtime(answered)??,
+        _ = closed => return Err(Error::Runtime("the link stops")),
+    };
+    // The deadline is for the other node. From here the disk decides, and the caller hears what it did.
+    let (ticket, connections) = (link.ticket.to_string(), connections.clone());
+    let add = move |state: &State| {
+        let peer = state.add(id, host_name, Some(ticket))?;
+        sweep(state, &connections);
+        Ok(peer)
+    };
+    state.blocking(add).await
 }
 
 /// A quiet zone of four modules; two rows per terminal character.

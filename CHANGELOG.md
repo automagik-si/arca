@@ -4,25 +4,15 @@ What changed in each release of Automagik Arca, in plain words. The newest relea
 
 ## Unreleased
 
-- **Imported virtual machines move from one Arca node to another, with one approval.** `instance_move_plan` on a node without
-  Incus checks a whole batch against a paired node and lists everything that speaks against it. The disks go over Arca Link
-  while the guests run. Then each guest stops, boots on the other node and must answer there as it did before. At most one
-  copy ever runs, and the old one stays until you finish the move. A guest that may have worked on the other node and
-  failed its check is held until you choose a copy.
-- One machine can leave a shared tenant on the way and get a new one of its own.
-- While a move uses a machine, both nodes refuse to remove it or its tenant, and say which move it is. What a failed move left on
-  the other node goes by itself once the two nodes reach each other. If the source is gone for good, you end the move there.
-- After a step back to an older release, a machine that was handed over stays stopped on its old node, so it never runs twice.
-- Both nodes need this release. A moved machine gets a new address when the two nodes use different ranges. Machines with
-  secrets, routes, links, published ports or extra volumes do not move yet; the plan names each. See "Moving imported virtual
-  machines to a paired node" in `docs/OPERATING.md`.
-- **An operator can move a running workspace to a linked host, as an experiment.** `arca fc-migrate prepare`, `send`,
-  `settle` and `finish` move a guest whose disk is a local file, with its memory and its open files. The two hosts sign each
-  step, so the guest never runs on both, and `status` says on each host what to do next. Both need the same Firecracker
-  version, kernel series and CPU model. The target's Arca does not list the guest yet, so do not use this for a guest that Arca
-  must keep managing. It is off by default: `kernel.workspaceMicrovm.liveMove` turns it on, and a guest must have started after that.
-- `arca fc-migrate resolve` is gone, and with it the option to resume the source on an operator's word. After a cut, `settle`
-  asks the target for its signed record. Settle any open move with the old release before you update.
+- **A machine whose disk hangs for a while no longer drops out of the fleet view for that reason.** Arca waited for the small
+  files of its link to the other machines on the same threads that send its heartbeats. On a machine with one or two cores,
+  and at times on a larger one, the others then showed it as suspect or silent although it ran. Nothing was stopped or moved.
+- When you make a pairing link, or join or remove a machine, on a node with such a disk, Arca no longer says that it failed
+  while the disk still makes the change. It waits for the disk and says what was saved, so the answer can take longer. If the
+  machine that joins has already given up before the node starts to write its files, its pairing link stays usable and
+  neither side lists the other.
+- A machine that you remove is now disconnected at once, also at the moment it connects or if your node opened the
+  connection. It could stay connected.
 
 ## 0.167.0 (2026-12-29)
 

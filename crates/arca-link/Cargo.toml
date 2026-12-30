@@ -8,7 +8,7 @@ description = "The Automagik Arca node link: one endpoint, one-time pairing and 
 
 [features]
 default = ["transport"]
-transport = ["dep:iroh", "dep:qrcodegen", "dep:sha2", "dep:subtle", "dep:tokio"]
+transport = ["dep:futures-util", "dep:iroh", "dep:qrcodegen", "dep:sha2", "dep:subtle", "dep:tokio"]
 
 [[test]]
 name = "link"
@@ -16,6 +16,7 @@ required-features = ["transport"]
 
 [dependencies]
 base64.workspace = true
+futures-util = { workspace = true, optional = true, features = ["alloc"] }
 getrandom.workspace = true
 iroh = { workspace = true, optional = true }
 iroh-base.workspace = true

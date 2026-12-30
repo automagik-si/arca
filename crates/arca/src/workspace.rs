@@ -127,7 +127,6 @@ fn with<T>(
         Some(ServiceBackend::Imported { .. }) => WorkspaceStorage::Local,
         None => WorkspaceStorage::Rbd,
     };
-    let live_move = (node.kernel.workspace_microvm.as_ref()).is_some_and(|spaces| spaces.live_move);
     #[cfg(test)]
     if let Some(helper) = TEST_HELPER.with(|helper| helper.borrow().clone()) {
         return action(Workspace {
@@ -135,7 +134,6 @@ fn with<T>(
             kernel,
             id: id(config)?,
             storage,
-            live_move,
         })
         .map_err(refused);
     }
@@ -145,7 +143,6 @@ fn with<T>(
         kernel,
         id: id(config)?,
         storage,
-        live_move,
     })
     .map_err(refused)
 }
@@ -263,33 +260,16 @@ const COPIED_LOCK: Duration = Duration::from_millis(200);
 
 /// Take this workspace's lock without waiting for a start under the node's write gate.
 pub(crate) fn start_lock(node: &NodeConfig, config: &ServiceConfig) -> Result<File, CallError> {
-    let dir = state_dir(node, config);
-    fs::create_dir_all(&dir).map_err(refused)?;
-    match config.id.as_deref() {
-        Some(id) if arca_mvm_engine::helper::workspace::validate_id(id).is_ok() => {
-            lock_lifecycle(&node.state_dir, id)
-        }
-        _ => lock_path(&dir, "start.lock"),
-    }
-}
-
-/// The CLI and receiving Link handler only have the workspace ID.
-pub(crate) fn lock_lifecycle(state: &std::path::Path, id: &str) -> Result<File, CallError> {
-    arca_mvm_engine::helper::workspace::validate_id(id).map_err(refused)?;
-    let dir = state.join("workspace-microvms").join(".lifecycle");
-    fs::create_dir_all(&dir).map_err(refused)?;
-    lock_path(&dir, id)
-}
-
-fn lock_path(dir: &std::path::Path, name: &str) -> Result<File, CallError> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
+    let dir = state_dir(node, config);
+    fs::create_dir_all(&dir).map_err(refused)?;
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(dir.join(name))
+        .open(dir.join("start.lock"))
         .map_err(refused)?;
     let until = Instant::now() + COPIED_LOCK;
     loop {
@@ -300,7 +280,7 @@ fn lock_path(dir: &std::path::Path, name: &str) -> Result<File, CallError> {
             }
             Err(TryLockError::WouldBlock) => {
                 return Err(refused(
-                    "the workspace is still starting, stopping or moving; retry after it finishes",
+                    "the workspace is still starting; retry after it finishes",
                 ));
             }
             Err(TryLockError::Error(error)) => return Err(refused(error)),
@@ -890,7 +870,6 @@ mod tests {
         let cfg = WorkspaceMicrovm {
             tenant: Some("aaaaaaaa".into()),
             rootfs: "workspace.ext4".into(),
-            live_move: false,
         };
         assert_eq!(
             selected(Some(&cfg), Some("aaaaaaaa"), TEMPLATE, Some("cloud")),
@@ -915,40 +894,5 @@ mod tests {
             selected(Some(&cfg), Some("aaaaaaaa"), TEMPLATE, Some("tailnet")),
             None
         );
-    }
-
-    #[test]
-    fn lock_path_waits_out_a_copied_lock_and_names_moves_when_still_held() {
-        let dir =
-            std::env::temp_dir().join(format!("arca-ws-lock-{}-{}", std::process::id(), now_ms()));
-        fs::create_dir_all(&dir).unwrap();
-
-        // A lock held longer than COPIED_LOCK refuses with the combined starting/stopping/moving message.
-        let held = lock_path(&dir, "ws-busy").unwrap();
-        let err = lock_path(&dir, "ws-busy").unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                CallError::Refused { message, .. }
-                    if message == "the workspace is still starting, stopping or moving; retry after it finishes"
-            ),
-            "unexpected refusal: {err:?}"
-        );
-        drop(held);
-
-        // A transient copied lock released within COPIED_LOCK succeeds once released.
-        let brief = lock_path(&dir, "ws-brief").unwrap();
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(40));
-            drop(brief);
-        });
-        let acquired = lock_path(&dir, "ws-brief");
-        releaser.join().unwrap();
-        assert!(
-            acquired.is_ok(),
-            "expected copied lock to clear: {acquired:?}"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

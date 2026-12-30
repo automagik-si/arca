@@ -1032,7 +1032,7 @@ fn every_argument_of_every_allowed_verb_is_in_details() {
             );
             assert_eq!(
                 action.summary(&prepared),
-                "Move the instance shop/web to node-b"
+                "Move the container shop/web to node-b"
             );
             continue;
         }

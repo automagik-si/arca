@@ -32,8 +32,6 @@ pub struct Workspace<'a> {
     pub id: &'a str,
     pub kernel: &'a str,
     pub storage: WorkspaceStorage,
-    /// Boot so that the guest can later move while it runs. It costs a little speed.
-    pub live_move: bool,
 }
 
 #[derive(Deserialize)]
@@ -149,7 +147,6 @@ mod tests {
             id: "test-id",
             storage: WorkspaceStorage::Rbd,
             kernel: "vmlinux",
-            live_move: false,
         };
         let steps = RefCell::new(Vec::new());
         let address = "192.0.2.10".parse().unwrap();
@@ -253,7 +250,6 @@ mod tests {
             id: "test-id",
             storage: WorkspaceStorage::Rbd,
             kernel: "vmlinux",
-            live_move: false,
         };
         assert_eq!(
             workspace

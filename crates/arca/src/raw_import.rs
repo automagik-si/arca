@@ -35,16 +35,6 @@ pub(crate) fn protocols(node: &NodeConfig) -> Vec<Protocol> {
     [ALPN, EXPORT_ALPN]
         .into_iter()
         .map(|alpn| protocol(alpn, helper.clone(), slots.clone()))
-        .chain(std::iter::once(crate::fc_migrate::protocol(
-            helper.clone(),
-            node.state_dir.clone(),
-        )))
-        // Only the daemon of a node without Incus answers these.
-        .chain(
-            node.incus
-                .is_none()
-                .then(|| crate::handlers::cold_move::link::protocol(node.state_dir.clone())),
-        )
         .collect()
 }
 
@@ -98,7 +88,7 @@ async fn frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn image_helper(
+fn image_helper(
     helper: &[String],
     command: WorkspaceCommand,
 ) -> io::Result<tokio::process::Command> {
@@ -230,11 +220,7 @@ fn accepted(v: Value) -> io::Result<Value> {
     Ok(v)
 }
 
-pub(crate) fn dial(
-    state: &Path,
-    peer: &str,
-    alpn: &[u8],
-) -> io::Result<(UnixStream, BufReader<UnixStream>)> {
+fn dial(state: &Path, peer: &str, alpn: &[u8]) -> io::Result<(UnixStream, BufReader<UnixStream>)> {
     let mut socket = UnixStream::connect(state.join(".link-control.sock"))?;
     let alpn = std::str::from_utf8(alpn).expect("VM transfer ALPN is ASCII");
     writeln!(socket, "{}", json!({"dial":peer,"alpn":alpn}))?;

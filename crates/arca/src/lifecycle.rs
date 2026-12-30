@@ -1766,7 +1766,6 @@ mod tests {
         node.kernel.workspace_microvm = Some(WorkspaceMicrovm {
             tenant: None,
             rootfs: "workspace.ext4".into(),
-            live_move: false,
         });
         let tenant = "aaaaaaaa";
         record.name = "legacy".into();
@@ -1909,7 +1908,6 @@ mod tests {
         node.kernel.workspace_microvm = configured.map(|rootfs| WorkspaceMicrovm {
             tenant: None,
             rootfs: rootfs.into(),
-            live_move: false,
         });
         // The stored root file may be gone when the start takes the current one.
         for file in ["vmlinux", expected] {
@@ -2194,7 +2192,6 @@ mod tests {
         node.kernel.workspace_microvm = configured.map(|rootfs| WorkspaceMicrovm {
             tenant: None,
             rootfs: rootfs.into(),
-            live_move: false,
         });
         record.backend = Some(serde_json::from_value(backend).unwrap());
         let lock = crate::workspace::start_lock(&node, &record).unwrap();
@@ -2235,7 +2232,6 @@ mod tests {
         node.kernel.workspace_microvm = Some(WorkspaceMicrovm {
             tenant: None,
             rootfs: "new.ext4".into(),
-            live_move: false,
         });
         let lock = crate::workspace::start_lock(&node, &record).unwrap();
         let answer = crate::workspace::start(&node, &Mutex::new(kernel), &record, lock);

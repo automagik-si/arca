@@ -355,6 +355,32 @@ async fn pairing_redeems_a_real_link_and_refuses_malformed_and_expired_links() {
     target.local.shutdown_link().await;
 }
 
+/// Saving the code once had a deadline: the caller heard that no pairing link was made, and then the disk replaced the
+/// pending code all the same.
+#[tokio::test]
+async fn a_pairing_link_that_the_disk_saves_late_is_not_reported_as_failed() {
+    let node = Fixture::new().await;
+    let input = || Some(json!({"minutes": 5}));
+    let first = node.request("/api/local/cluster/pair", input()).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    // Holds the link's files as another process can.
+    let lock = fs::File::open(node.local.state_dir.join(".link.lock")).unwrap();
+    lock.lock().unwrap();
+    let release = async move {
+        tokio::time::sleep(JOIN_BUDGET + Duration::from_secs(1)).await;
+        drop(lock);
+    };
+    let (late, ()) = tokio::join!(node.request("/api/local/cluster/pair", input()), release);
+    assert_eq!(late.status, 200, "{}", late.body);
+    let pending: Value =
+        serde_json::from_slice(&fs::read(node.local.state_dir.join("pairing.json")).unwrap())
+            .unwrap();
+    let code = format!("&c={}&", pending["code"].as_str().unwrap());
+    assert!(late.json()["link"].as_str().unwrap().contains(&code));
+    assert!(!first.json()["link"].as_str().unwrap().contains(&code));
+    node.local.shutdown_link().await;
+}
+
 #[tokio::test]
 async fn incus_free_nodes_can_pair() {
     let source = Fixture::start("http://localhost:1", false).await;

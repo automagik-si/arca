@@ -3,10 +3,10 @@ use crate::{
     Status,
     guard::{Guard, Slot},
     mesh,
-    pairing::{self, Request, Response, read_line, write_line},
+    pairing::{self, Request, Response, read_line, write_line, write_line_bounded},
     path::{self, Hints, Prefer},
     runtime,
-    state::RunningEndpoint,
+    state::{Removed, RunningEndpoint, Snapshot},
 };
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode,
@@ -33,7 +33,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     sync::{Notify, watch},
     task::{JoinHandle, JoinSet},
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, MissedTickBehavior, timeout, timeout_at},
 };
 
 /// Production uses N0 discovery and relays; tests can bind only a local direct socket.
@@ -55,16 +55,73 @@ impl Network {
     }
 }
 
-type Connections = Arc<ConnectionState>;
+pub(crate) type Connections = Arc<ConnectionState>;
 type PairedPeers = BTreeMap<EndpointId, Peer>;
 
+/// The open connections and the membership they were admitted under.
+///
+/// Locks are taken in this order: the turn of [`State::blocking`], `refresh`, the lock on the files, `live`, `seen`.
 #[derive(Default)]
-struct ConnectionState {
+pub(crate) struct ConnectionState {
     live: Mutex<BTreeMap<usize, WeakConnectionHandle>>,
     peers: watch::Sender<Arc<PairedPeers>>,
     membership_readable: AtomicBool,
     seen: Mutex<BTreeMap<String, u64>>,
     refresh: Mutex<()>,
+}
+
+impl ConnectionState {
+    /// Puts a connection on record, so that a sweep closes it once its peer is removed.
+    fn remember(&self, id: usize, connection: WeakConnectionHandle) {
+        let mut live = self.live.lock().expect("connections lock");
+        live.insert(id, connection);
+    }
+
+    /// Takes a connection that is over off the record.
+    pub(crate) fn forget(&self, id: usize) {
+        self.live.lock().expect("connections lock").remove(&id);
+    }
+
+    /// Admits a paired peer and puts its connection on record as one step. A sweep between the two would miss the
+    /// connection, and a peer removed at that moment would stay connected. A connection that closed while the files were
+    /// busy is refused, and leaves the peer's record as it is.
+    fn admit(
+        &self,
+        state: &State,
+        peer: &str,
+        id: usize,
+        connection: WeakConnectionHandle,
+    ) -> Result<bool> {
+        let _refresh = self.refresh.lock().expect("peer refresh lock");
+        let paired = state.admit(peer, || is_open(&connection))?;
+        if paired && is_open(&connection) {
+            self.remember(id, connection);
+        }
+        Ok(paired)
+    }
+}
+
+fn is_open(connection: &WeakConnectionHandle) -> bool {
+    connection
+        .upgrade()
+        .is_some_and(|connection| connection.close_reason().is_none())
+}
+
+/// Admits a connection by what the files say now and puts it on record, whichever side opened it. The peer may have been
+/// removed since it was dialled, and a sweep closes only the connections on record.
+pub(crate) async fn admit(
+    state: &State,
+    connections: &Connections,
+    connection: &Connection,
+) -> Result<()> {
+    let (id, weak) = (connection.stable_id(), connection.weak_handle());
+    let (peer, connections) = (connection.remote_id().to_string(), connections.clone());
+    let admit = move |state: &State| connections.admit(state, &peer, id, weak);
+    if !state.blocking(admit).await? {
+        connection.close(1u32.into(), b"not paired");
+        return Err(Error::Runtime("not paired"));
+    }
+    Ok(())
 }
 
 /// Handles one stream after Link admission, with the authenticated peer identity.
@@ -289,8 +346,14 @@ impl Link {
 
     /// Open a connection to a paired peer by name.
     pub async fn connect(&self, peer: &str, alpn: &[u8]) -> Result<Connection> {
-        let addr = self.named.dial(peer, self.state.peer_addr(peer)?);
+        let name = peer.to_string();
+        let addr = self
+            .state
+            .blocking(move |state| state.peer_addr(&name))
+            .await?;
+        let addr = self.named.dial(peer, addr);
         let connection = runtime(self.endpoint.connect(addr, alpn).await)?;
+        admit(&self.state, &self.connections, &connection).await?;
         self.named.track(&connection);
         Ok(connection)
     }
@@ -311,8 +374,16 @@ impl Link {
         self.connections.peers.subscribe()
     }
     pub async fn join(&self, link: &PairLink) -> Result<Peer> {
-        let peer = pairing::join(&self.endpoint, &self.state, &self.name, link).await?;
-        self.refresh_peers();
+        let peer = pairing::join(
+            &self.endpoint,
+            &self.state,
+            &self.name,
+            &self.connections,
+            link,
+            std::future::pending(),
+        )
+        .await?;
+        self.refresh.notify_one();
         Ok(peer)
     }
     /// Exchange full membership snapshots; unreachable members never fail a sync.
@@ -321,11 +392,18 @@ impl Link {
     }
     /// Like [`Self::sync_peers`], bounding each per-peer exchange by `peer_timeout`.
     pub async fn sync_peers_within(&self, peer_timeout: Duration) -> Result<()> {
-        mesh::sync_within(&self.endpoint, &self.state, &self.named, peer_timeout).await?;
-        self.refresh_peers();
+        mesh::sync_within(
+            &self.endpoint,
+            &self.state,
+            &self.named,
+            &self.connections,
+            peer_timeout,
+        )
+        .await?;
+        self.refresh.notify_one();
         Ok(())
     }
-    /// Reload membership and revoke removed connections immediately.
+    /// Reload membership and revoke removed connections immediately. It waits for the files on the calling thread.
     pub fn refresh_peers(&self) {
         sweep(&self.state, &self.connections);
         self.refresh.notify_one();
@@ -394,45 +472,59 @@ async fn run(
     listener: UnixListener,
     mut stop: watch::Receiver<bool>,
     refresh: Arc<Notify>,
-    _cleanup: Cleanup,
+    cleanup: Cleanup,
     protocols: Protocols,
     connections: Connections,
     admission: bool,
 ) {
     let guard = Guard::default();
     let mut tasks = JoinSet::new();
+    // Local requests are kept apart from the network's: one that began a change is answered before the link stops.
+    let mut controls = JoinSet::new();
+    let (closing, closed) = watch::channel(false);
     let mut poll = tokio::time::interval(Duration::from_secs(2));
+    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut periodic = tokio::time::interval_at(
         Instant::now() + Duration::from_secs(30),
         Duration::from_secs(30),
     );
     let mut syncing = JoinSet::new();
+    let mut looking = JoinSet::new();
     let mut needs_sync = true;
-    let mut last_removed = state.snapshot().ok().map(|s| s.removed);
-    loop {
+    let mut last_removed = tokio::select! {
+        _ = stop.changed() => None,
+        snapshot = state.blocking(State::snapshot) => snapshot.ok().map(|s| s.removed),
+    };
+    // A link told to stop while it started does not begin a sync.
+    while !*stop.borrow() {
         if needs_sync && syncing.is_empty() {
             needs_sync = false;
             let (endpoint, state, refresh) = (endpoint.clone(), state.clone(), refresh.clone());
             let (connections, named) = (connections.clone(), named.clone());
             syncing.spawn(async move {
-                if matches!(mesh::sync(&endpoint, &state, &named).await, Ok(true)) {
+                let changed = mesh::sync(&endpoint, &state, &named, &connections).await;
+                if matches!(changed, Ok(true)) {
                     refresh.notify_one();
                 }
-                sweep(&state, &connections);
             });
         }
         tokio::select! {
             _ = stop.changed() => break,
-            _ = refresh.notified() => { sweep(&state, &connections); needs_sync = true; },
+            // Whoever notifies has swept: a new peer can be dialled only once a sweep let it in.
+            _ = refresh.notified() => needs_sync = true,
             _ = periodic.tick() => needs_sync = true,
             _ = syncing.join_next(), if !syncing.is_empty() => {},
-            _ = poll.tick() => {
-                sweep(&state, &connections);
-                let removed = state.snapshot().ok().map(|s| s.removed);
+            _ = poll.tick(), if looking.is_empty() => {
+                let (endpoint, state, name) = (endpoint.clone(), state.clone(), name.clone());
+                let (connections, named) = (connections.clone(), named.clone());
+                looking.spawn(async move {
+                    let look = move |state: &State| look(&endpoint, state, &name, &named, &connections);
+                    state.blocking(look).await
+                });
+            },
+            Some(looked) = looking.join_next(), if !looking.is_empty() => {
+                let Ok(Ok(removed)) = looked else { break };
                 if removed != last_removed { last_removed = removed; needs_sync = true; }
-                if publish(&state, &endpoint, &name).is_err() { break; }
-                let peers = state.peers().unwrap_or_default();
-                let _ = state.write("paths.json", &path::now(&peers, &named));
             },
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
@@ -446,20 +538,55 @@ async fn run(
                 if let Ok((client, _)) = client {
                     let (endpoint, state, name) = (endpoint.clone(), state.clone(), name.clone());
                     let (connections, refresh, named) = (connections.clone(), refresh.clone(), named.clone());
-                    tasks.spawn(async move { let _ = control(client, endpoint, state, name, named, connections, refresh).await; });
+                    let closed = closed.clone();
+                    controls.spawn(async move { let _ = control(client, endpoint, state, name, named, connections, refresh, closed).await; });
                 }
             },
             _ = tasks.join_next(), if !tasks.is_empty() => {},
+            _ = controls.join_next(), if !controls.is_empty() => {},
         }
     }
+    // No new local request arrives from here on.
+    drop(listener);
+    looking.abort_all();
+    while looking.join_next().await.is_some() {}
     syncing.abort_all();
     while syncing.join_next().await.is_some() {}
     endpoint.close().await;
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    // This ends the local requests that still wait for their client or for another node. A change to the files goes on,
+    // and its caller hears what came of it.
+    closing.send_replace(true);
+    while controls.join_next().await.is_some() {}
+    // No task is left to begin work on the files, but an aborted one can leave begun work behind. The cleanup takes its
+    // turn after it, and only then can another link serve this directory.
+    let clean = move |_: &State| {
+        drop(cleanup);
+        Ok(())
+    };
+    let _ = state.blocking(clean).await;
 }
 
-fn sweep(state: &State, connections: &Connections) {
+/// Applies what the files say now, and writes the running link's address and paths. Returns the removals on record.
+fn look(
+    endpoint: &Endpoint,
+    state: &State,
+    name: &str,
+    named: &Hints,
+    connections: &Connections,
+) -> Result<Option<Vec<Removed>>> {
+    sweep(state, connections);
+    let removed = state.snapshot().ok().map(|s| s.removed);
+    publish(state, endpoint, name)?;
+    let peers = state.peers().unwrap_or_default();
+    let _ = state.write("paths.json", &path::now(&peers, named));
+    Ok(removed)
+}
+
+/// Loads the membership and closes the connections of removed peers. Work that changes the membership ends with a sweep
+/// in the same turn on the files, so nothing comes between the change and its effect. It waits for the files.
+pub(crate) fn sweep(state: &State, connections: &Connections) {
     // Serialize refreshes, but leave the connection lock free during disk I/O.
     let _refresh = connections.refresh.lock().expect("peer refresh lock");
     let seen = std::mem::take(&mut *connections.seen.lock().expect("seen lock"));
@@ -504,6 +631,8 @@ fn sweep(state: &State, connections: &Connections) {
 }
 
 enum Session {
+    Pair(Request, SendStream, RecvStream),
+    Peers(Snapshot, SendStream, RecvStream),
     Reply,
     Forward(std::path::PathBuf, SendStream, RecvStream),
     Protocol(ConnectionHandler),
@@ -534,22 +663,13 @@ async fn handle(
         let connection = runtime(early.handshake_completed().await)?;
         let is_pair = connection.alpn() == PAIR_ALPN;
         if !is_pair && !admission {
-            if !state.admit(&connection.remote_id().to_string())? {
-                connection.close(1u32.into(), b"not paired");
-                return Err(Error::Runtime("not paired"));
-            }
-            let id = connection.stable_id();
-            connections
-                .live
-                .lock()
-                .expect("connections lock")
-                .insert(id, connection.weak_handle());
+            registered = Some(connection.stable_id());
+            admit(&state, &connections, &connection).await?;
             named.track(&connection);
-            registered = Some(id);
         }
         if let Some(Handler::Connection(handler)) = protocols.get(connection.alpn()) {
             slot.trust();
-            return Ok((connection, Session::Protocol(handler.clone())));
+            return Ok::<_, Error>((connection, Session::Protocol(handler.clone())));
         }
         let (mut send, mut recv) = runtime(connection.accept_bi().await)?;
         if !is_pair {
@@ -557,43 +677,17 @@ async fn handle(
         }
         if is_pair {
             let line = read_line(&mut recv).await?;
-            let response = match serde_json::from_slice::<Request>(&line) {
-                Ok(request) => state.redeem(
-                    connection.remote_id(),
-                    request,
-                    Some(
-                        EndpointTicket::new(EndpointAddr::from_parts(
-                            connection.remote_id(),
-                            [remote_addr.into()],
-                        ))
-                        .to_string(),
-                    ),
-                )?,
-                Err(_) => Response::refused("invalid request"),
-            };
-            if response.ok {
-                slot.trust();
-                let id = connection.stable_id();
-                connections
-                    .live
-                    .lock()
-                    .expect("connections lock")
-                    .insert(id, connection.weak_handle());
-                registered = Some(id);
-                sweep(&state, &connections);
+            match serde_json::from_slice::<Request>(&line) {
+                Ok(request) => Ok((connection, Session::Pair(request, send, recv))),
+                Err(_) => {
+                    write_line(&mut send, &Response::refused("invalid request")).await?;
+                    runtime(send.finish())?;
+                    Ok((connection, Session::Reply))
+                }
             }
-            write_line(&mut send, &response).await?;
-            runtime(send.finish())?;
-            if response.ok {
-                refresh.notify_one();
-            }
-            Ok((connection, Session::Reply))
         } else if connection.alpn() == PEERS_ALPN {
-            if mesh::receive(&state, &own_id, &mut send, &mut recv).await? {
-                sweep(&state, &connections);
-                refresh.notify_one();
-            }
-            Ok((connection, Session::Reply))
+            let snapshot = mesh::receive(&mut recv).await?;
+            Ok((connection, Session::Peers(snapshot, send, recv)))
         } else if let Some(Handler::Stream(handler)) = protocols.get(connection.alpn()) {
             handler(connection.remote_id(), send, recv).await?;
             Ok((connection, Session::Reply))
@@ -611,11 +705,51 @@ async fn handle(
     match timeout_at(deadline, prepare).await {
         Err(_) => early.close(1u32.into(), b"too slow"),
         Ok(Err(_)) => early.close(1u32.into(), b"link refused"),
-        Ok(Ok((connection, Session::Reply))) => {
-            // Keep the reply alive until acknowledged or the requester closes.
-            let _ = timeout(Duration::from_secs(10), connection.closed()).await;
-            connection.close(0u32.into(), b"done");
+        // The deadline is for the requester. Once its request is in, the disk may take its time: the answer then says
+        // what the files hold.
+        Ok(Ok((connection, Session::Pair(request, mut send, _recv)))) => {
+            let peer = connection.remote_id();
+            let addr = EndpointAddr::from_parts(peer, [remote_addr.into()]);
+            let ticket = EndpointTicket::new(addr).to_string();
+            let (id, weak) = (connection.stable_id(), connection.weak_handle());
+            registered = Some(id);
+            let live = connections.clone();
+            let redeem = move |state: &State| {
+                let connected = || is_open(&weak);
+                let response = state.redeem_while(peer, request, Some(ticket), connected)?;
+                if response.ok {
+                    live.remember(id, weak);
+                    sweep(state, &live);
+                }
+                Ok(response)
+            };
+            let response = state.blocking(redeem).await;
+            let paired = response.as_ref().is_ok_and(|response| response.ok);
+            if paired {
+                slot.trust();
+            }
+            answer(&connection, &mut send, response).await;
+            if paired {
+                refresh.notify_one();
+            }
+            acknowledged(&connection).await;
         }
+        Ok(Ok((connection, Session::Peers(snapshot, mut send, _recv)))) => {
+            let (live, sender_id) = (connections.clone(), connection.remote_id().to_string());
+            let merge = move |state: &State| {
+                let changed = mesh::merge(state, &live, snapshot, &own_id, &sender_id)?;
+                Ok((changed, state.snapshot()))
+            };
+            let merged = state.blocking(merge).await;
+            let changed = matches!(merged, Ok((true, _)));
+            let snapshot = merged.and_then(|(_, snapshot)| snapshot);
+            answer(&connection, &mut send, snapshot).await;
+            if changed {
+                refresh.notify_one();
+            }
+            acknowledged(&connection).await;
+        }
+        Ok(Ok((connection, Session::Reply))) => acknowledged(&connection).await,
         Ok(Ok((connection, Session::Protocol(handler)))) => {
             if handler(connection.clone()).await.is_ok() {
                 connection.closed().await;
@@ -641,12 +775,30 @@ async fn handle(
         }
     }
     if let Some(id) = registered {
-        connections
-            .live
-            .lock()
-            .expect("connections lock")
-            .remove(&id);
+        connections.forget(id);
     }
+}
+
+/// Sends what the work on the files came to. Refuses the connection if it failed or the requester does not take it.
+async fn answer<T: serde::Serialize>(
+    connection: &Connection,
+    send: &mut SendStream,
+    outcome: Result<T>,
+) {
+    let sending = async {
+        write_line_bounded(send, &outcome?, mesh::LINE_LIMIT).await?;
+        runtime(send.finish())
+    };
+    let sent = timeout(Duration::from_secs(10), sending).await;
+    if !matches!(sent, Ok(Ok(()))) {
+        connection.close(1u32.into(), b"link refused");
+    }
+}
+
+/// Keep the reply alive until acknowledged or the requester closes.
+async fn acknowledged(connection: &Connection) {
+    let _ = timeout(Duration::from_secs(10), connection.closed()).await;
+    connection.close(0u32.into(), b"done");
 }
 
 async fn forward(
@@ -691,7 +843,13 @@ async fn proxy(
     }
 }
 
+/// Returns once the link has closed its endpoint.
+async fn wait_closed(closed: &mut watch::Receiver<bool>) {
+    let _ = closed.wait_for(|closed| *closed).await;
+}
+
 // A same-user local request lets the CLI reuse the running endpoint and its key.
+#[allow(clippy::too_many_arguments)]
 async fn control(
     mut socket: UnixStream,
     endpoint: Endpoint,
@@ -700,6 +858,7 @@ async fn control(
     named: Hints,
     connections: Connections,
     refresh: Arc<Notify>,
+    mut closed: watch::Receiver<bool>,
 ) -> Result<()> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -711,30 +870,33 @@ async fn control(
     fn default_dial_alpn() -> String {
         "arca/mcp/1".into()
     }
-    let operation = async {
-        let text = read_line(&mut socket).await?;
-        if let Ok(request) = serde_json::from_slice::<Dial>(&text) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let text = tokio::select! {
+        biased;
+        text = timeout_at(deadline, read_line(&mut socket)) => runtime(text)??,
+        _ = wait_closed(&mut closed) => return Ok(()),
+    };
+    if let Ok(request) = serde_json::from_slice::<Dial>(&text) {
+        let operation = async {
             let result: Result<_> = async {
                 let alpn = request.alpn.as_str();
                 if !matches!(
                     alpn,
-                    "arca/mcp/1"
-                        | "arca/http/1"
-                        | "arca/vm-import/1"
-                        | "arca/vm-export/1"
-                        | "arca/fc-migrate/1"
-                        | "arca/vm-move/1"
+                    "arca/mcp/1" | "arca/http/1" | "arca/vm-import/1" | "arca/vm-export/1"
                 ) {
                     return Err(Error::Config("unsupported dial ALPN"));
                 }
-                let addr = named.dial(&request.dial, state.peer_addr(&request.dial)?);
+                let peer = request.dial.clone();
+                let addr = state.blocking(move |state| state.peer_addr(&peer)).await?;
+                let addr = named.dial(&request.dial, addr);
                 let connection = runtime(endpoint.connect(addr, alpn.as_bytes()).await)?;
+                admit(&state, &connections, &connection).await?;
                 named.track(&connection);
                 let (send, recv) = runtime(connection.open_bi().await)?;
                 Ok((connection, send, recv))
             }
             .await;
-            return match result {
+            match result {
                 Ok(stream) => {
                     write_line(&mut socket, &serde_json::json!({"ok": true})).await?;
                     Ok(Some(stream))
@@ -747,66 +909,86 @@ async fn control(
                     .await?;
                     Ok(None)
                 }
-            };
-        }
-        let remove = serde_json::from_slice::<RemoveRequest>(&text).ok();
-        let reply = if let Some(request) = remove {
-            match state.remove(&request.remove) {
-                Ok(count) => {
-                    sweep(&state, &connections);
-                    refresh.notify_one();
-                    serde_json::json!({"removed": count})
-                }
-                Err(_) => serde_json::json!({"error": "removal failed"}),
             }
-        } else {
-            let result = match std::str::from_utf8(&text)
-                .ok()
-                .and_then(|s| PairLink::parse(s).ok())
-            {
-                Some(link) => pairing::join(&endpoint, &state, &name, &link).await,
-                None => Err(Error::InvalidLink),
-            };
-            result
-                .map(|p| {
-                    sweep(&state, &connections);
-                    refresh.notify_one();
-                    serde_json::json!({"id": p.id, "name": p.name})
-                })
-                .unwrap_or_else(|_| serde_json::json!({"error": "pairing failed"}))
         };
-        write_line(&mut socket, &reply).await?;
-        Ok(None)
-    };
-    if let Some((connection, send, recv)) =
-        runtime(timeout(Duration::from_secs(12), operation).await)??
-    {
-        proxy(socket, send, recv).await;
-        connection.close(0u32.into(), b"done");
+        let opened = tokio::select! {
+            opened = timeout_at(deadline, operation) => runtime(opened)??,
+            _ = wait_closed(&mut closed) => return Ok(()),
+        };
+        if let Some((connection, send, recv)) = opened {
+            tokio::select! {
+                _ = proxy(socket, send, recv) => {},
+                // A client that does not read would keep the stream open after its connection has closed.
+                _ = wait_closed(&mut closed) => {},
+            }
+            connection.close(0u32.into(), b"done");
+        }
+        return Ok(());
     }
-    Ok(())
+    // These change the files, so no deadline cuts them off: a change that goes on after the answer would make the
+    // answer untrue. Pairing bounds its own wait for the other node.
+    let reply = if let Ok(request) = serde_json::from_slice::<RemoveRequest>(&text) {
+        let remove = move |state: &State| {
+            let count = state.remove(&request.remove)?;
+            sweep(state, &connections);
+            Ok(count)
+        };
+        match state.blocking(remove).await {
+            Ok(count) => {
+                refresh.notify_one();
+                serde_json::json!({"removed": count})
+            }
+            Err(_) => serde_json::json!({"error": "removal failed"}),
+        }
+    } else {
+        let result = match std::str::from_utf8(&text)
+            .ok()
+            .and_then(|s| PairLink::parse(s).ok())
+        {
+            Some(link) => {
+                let closed = wait_closed(&mut closed);
+                pairing::join(&endpoint, &state, &name, &connections, &link, closed).await
+            }
+            None => Err(Error::InvalidLink),
+        };
+        match result {
+            Ok(p) => {
+                refresh.notify_one();
+                serde_json::json!({"id": p.id, "name": p.name})
+            }
+            Err(_) => serde_json::json!({"error": "pairing failed"}),
+        }
+    };
+    write_line(&mut socket, &reply).await
+}
+
+/// Hands a change to the running link and returns its answer. Only the handing over has a deadline: the link bounds its
+/// wait for other nodes itself, and after that the change goes on for as long as the disk takes, whoever still waits.
+async fn ask_running(state: &State, request: &[u8]) -> Result<serde_json::Value> {
+    let hand_over = async {
+        let mut socket = runtime(UnixStream::connect(state.dir.join(".link-control.sock")).await)?;
+        runtime(socket.write_all(request).await)?;
+        runtime(socket.write_all(b"\n").await)?;
+        Ok::<_, Error>(socket)
+    };
+    let mut socket = runtime(timeout(Duration::from_secs(15), hand_over).await)??;
+    runtime(serde_json::from_slice(&read_line(&mut socket).await?))
 }
 
 /// Join through the existing node endpoint when `serve` holds the node lock.
 pub async fn join_running(state: &State, text: &str) -> Result<Peer> {
     PairLink::parse(text)?;
-    state.status()?;
-    let operation = async {
-        let mut socket = runtime(UnixStream::connect(state.dir.join(".link-control.sock")).await)?;
-        runtime(socket.write_all(text.as_bytes()).await)?;
-        runtime(socket.write_all(b"\n").await)?;
-        let value: serde_json::Value =
-            runtime(serde_json::from_slice(&read_line(&mut socket).await?))?;
-        let (Some(id), Some(name)) = (value["id"].as_str(), value["name"].as_str()) else {
-            return Err(Error::Runtime("pairing failed"));
-        };
-        state
-            .peers()?
-            .into_iter()
-            .find(|p| p.id == id && p.name == name)
-            .ok_or(Error::Runtime("paired peer is absent"))
+    state.blocking(State::status).await?;
+    let value = ask_running(state, text.as_bytes()).await?;
+    let (Some(id), Some(name)) = (value["id"].as_str(), value["name"].as_str()) else {
+        return Err(Error::Runtime("pairing failed"));
     };
-    runtime(timeout(Duration::from_secs(15), operation).await)?
+    state
+        .blocking(State::peers)
+        .await?
+        .into_iter()
+        .find(|p| p.id == id && p.name == name)
+        .ok_or(Error::Runtime("paired peer is absent"))
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -817,32 +999,24 @@ struct RemoveRequest {
 
 /// Remove through the running server so admission and existing streams change immediately.
 pub async fn remove_running(state: &State, name: &str) -> Result<usize> {
-    state.status()?;
-    let operation = async {
-        let mut socket = runtime(UnixStream::connect(state.dir.join(".link-control.sock")).await)?;
-        write_line(
-            &mut socket,
-            &RemoveRequest {
-                remove: name.to_string(),
-            },
-        )
-        .await?;
-        let value: serde_json::Value =
-            runtime(serde_json::from_slice(&read_line(&mut socket).await?))?;
-        value["removed"]
-            .as_u64()
-            .map(|n| n as usize)
-            .ok_or(Error::Runtime("removal failed"))
+    state.blocking(State::status).await?;
+    let request = RemoveRequest {
+        remove: name.to_string(),
     };
-    runtime(timeout(Duration::from_secs(15), operation).await)?
+    let value = ask_running(state, &runtime(serde_json::to_vec(&request))?).await?;
+    value["removed"]
+        .as_u64()
+        .map(|n| n as usize)
+        .ok_or(Error::Runtime("removal failed"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::endpoint::ConnectionError;
 
-    #[tokio::test]
-    async fn sweep_skips_read_errors_and_revokes_after_a_successful_read() {
+    /// A client that is connected to a running link, and the directory of the link.
+    async fn connected() -> (Endpoint, Link, Connection, std::path::PathBuf) {
         let client = Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
             .clear_ip_transports()
@@ -854,7 +1028,7 @@ mod tests {
         let id = client.id().to_string();
         let dir = std::env::temp_dir().join(format!("arca-sweep-{}", &id[..16]));
         let state = State::new(&dir).unwrap();
-        let link = Link::start(state.clone(), Config::default(), Network::local())
+        let link = Link::start(state, Config::default(), Network::local())
             .await
             .unwrap();
         let connection = client
@@ -865,6 +1039,105 @@ mod tests {
             )
             .await
             .unwrap();
+        (client, link, connection, dir)
+    }
+
+    /// Waits on the calling thread for what other threads do.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let begun = std::time::Instant::now();
+        while !done() {
+            assert!(begun.elapsed() < Duration::from_secs(30), "never: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A sweep that ran after an admission had read the files and before its connection was on record missed that
+    /// connection: a peer removed at that moment stayed connected.
+    #[tokio::test]
+    async fn a_removal_during_an_admission_closes_the_admitted_connection() {
+        let (client, link, connection, dir) = connected().await;
+        let files = dir.with_extension("files");
+        let state = State::new(&files).unwrap();
+        let peer = Peer {
+            id: connection.remote_id().to_string(),
+            name: "peer".to_string(),
+            paired: 1,
+            seen: 1,
+            ticket: None,
+        };
+        state.write("peers.json", &[&peer]).unwrap();
+        let connections: Connections = Arc::default();
+        {
+            // Holds the admission where the files say it is admitted and its connection is not on record yet.
+            let live = connections.live.lock().unwrap();
+            let admitting = std::thread::spawn({
+                let (state, connections) = (state.clone(), connections.clone());
+                let (id, weak) = (connection.stable_id(), connection.weak_handle());
+                move || connections.admit(&state, &peer.id, id, weak)
+            });
+            wait_until("the admission is in the files", || {
+                state.peers().unwrap()[0].seen > 1
+            });
+            assert!(
+                connections.refresh.try_lock().is_err(),
+                "a sweep can run while an admitted connection is not on record"
+            );
+            let removing = std::thread::spawn({
+                let (state, connections) = (state.clone(), connections.clone());
+                move || {
+                    let removed = state.remove("peer");
+                    sweep(&state, &connections);
+                    removed
+                }
+            });
+            wait_until("the removal is in the files", || {
+                state.peers().unwrap().is_empty()
+            });
+            drop(live);
+            assert!(admitting.join().unwrap().unwrap());
+            assert_eq!(removing.join().unwrap().unwrap(), 1);
+        }
+        assert_eq!(
+            connection.close_reason(),
+            Some(ConnectionError::LocallyClosed),
+            "the removed peer is still connected"
+        );
+        assert!(connections.live.lock().unwrap().is_empty());
+        link.shutdown().await;
+        client.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(files).unwrap();
+    }
+
+    /// Admission waits for the files, and the connection can close meanwhile. Its peer was once marked as seen then.
+    #[tokio::test]
+    async fn a_connection_that_closed_before_its_admission_leaves_no_trace() {
+        let (client, link, connection, dir) = connected().await;
+        let files = dir.with_extension("files");
+        let state = State::new(&files).unwrap();
+        let peer = Peer {
+            id: connection.remote_id().to_string(),
+            name: "peer".to_string(),
+            paired: 1,
+            seen: 1,
+            ticket: None,
+        };
+        state.write("peers.json", &[&peer]).unwrap();
+        let connections: Connections = Arc::default();
+        connection.close(0u32.into(), b"done");
+        assert!(admit(&state, &connections, &connection).await.is_err());
+        assert_eq!(state.peers().unwrap(), [peer]);
+        assert!(connections.live.lock().unwrap().is_empty());
+        link.shutdown().await;
+        client.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(files).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sweep_skips_read_errors_and_revokes_after_a_successful_read() {
+        let (client, link, connection, dir) = connected().await;
+        let state = State::new(&dir).unwrap();
         let connections: Connections = Arc::default();
         connections
             .live

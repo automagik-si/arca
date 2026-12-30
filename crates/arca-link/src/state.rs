@@ -113,11 +113,21 @@ pub(crate) struct Pending {
 #[derive(Clone)]
 pub struct State {
     pub(crate) dir: PathBuf,
+    #[cfg(feature = "transport")]
+    turn: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl State {
+    fn at(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            #[cfg(feature = "transport")]
+            turn: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
-        let state = Self { dir: dir.into() };
+        let state = Self::at(dir.into());
         runtime(
             fs::DirBuilder::new()
                 .recursive(true)
@@ -129,7 +139,7 @@ impl State {
 
     /// Opens an existing state directory for reads without creating it.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
-        let state = Self { dir: dir.into() };
+        let state = Self::at(dir.into());
         let metadata = runtime(fs::metadata(&state.dir))?;
         if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::Config("link state directory must have mode 0700"));
@@ -148,6 +158,25 @@ impl State {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(Error::Runtime("cannot read link secret file")),
         }
+    }
+
+    /// Works on the files away from the async threads. The lock waits for other processes and a write waits for the
+    /// disk, each for seconds when the disk is busy, and an async thread that waits with them runs nothing else.
+    ///
+    /// The work of this state and its clones is done one after another, in the order it was asked for, so a disk that
+    /// hangs holds one thread. Work that has begun ends even if the caller is gone, and later work waits for it.
+    #[cfg(feature = "transport")]
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let turn = runtime(self.turn.clone().acquire_owned().await)?;
+        let state = self.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work(&state)
+        });
+        runtime(work.await)?
     }
 
     pub(crate) fn lock(&self) -> Result<File> {
@@ -289,9 +318,13 @@ impl State {
         Ok(peer)
     }
 
+    /// Marks a paired peer as seen. `still_connected` is asked once the lock is held, and the wait for it can be long.
     #[cfg(feature = "transport")]
-    pub(crate) fn admit(&self, id: &str) -> Result<bool> {
+    pub(crate) fn admit(&self, id: &str, still_connected: impl FnOnce() -> bool) -> Result<bool> {
         let _lock = self.lock()?;
+        if !still_connected() {
+            return Err(Error::Runtime("the connection is closed"));
+        }
         let mut peers = self.peers()?;
         let Some(peer) = peers.iter_mut().find(|p| p.id == id) else {
             return Ok(false);
@@ -366,9 +399,32 @@ impl State {
         })
     }
 
-    /// Any admitted member may introduce peers. Validate before mutating any state.
+    /// Merges the snapshot that `sender_id` sent. The sender may have been removed since it was admitted, so it must
+    /// still be paired once the lock is held.
     #[cfg(feature = "transport")]
-    pub(crate) fn merge(&self, snapshot: Snapshot, own_id: &str) -> Result<bool> {
+    pub(crate) fn merge_from(
+        &self,
+        snapshot: Snapshot,
+        own_id: &str,
+        sender_id: &str,
+    ) -> Result<bool> {
+        self.merge_snapshot(snapshot, own_id, Some(sender_id))
+    }
+
+    /// Merges a snapshot whoever sent it.
+    #[cfg(all(test, feature = "transport"))]
+    fn merge(&self, snapshot: Snapshot, own_id: &str) -> Result<bool> {
+        self.merge_snapshot(snapshot, own_id, None)
+    }
+
+    /// Any paired member may introduce peers. Validate before mutating any state.
+    #[cfg(feature = "transport")]
+    fn merge_snapshot(
+        &self,
+        snapshot: Snapshot,
+        own_id: &str,
+        sender_id: Option<&str>,
+    ) -> Result<bool> {
         for peer in &snapshot.peers {
             peer.addr()?;
         }
@@ -377,6 +433,9 @@ impl State {
         }
         let _lock = self.lock()?;
         let mut peers = self.peers()?;
+        if sender_id.is_some_and(|id| !peers.iter().any(|p| p.id == id)) {
+            return Err(Error::Runtime("not paired"));
+        }
         let mut removed = self.removed()?;
         let before = (peers.clone(), removed.clone());
         let now = now_ms();
@@ -571,6 +630,47 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn work_on_the_files_keeps_its_order_even_if_a_caller_is_gone() {
+        let fixture = Fixture::new();
+        let state = &fixture.0;
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (begun, has_begun) = tokio::sync::oneshot::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let work = |number: u8| {
+            let (state, done) = (state.clone(), done.clone());
+            async move {
+                let work = move |_: &State| {
+                    done.lock().unwrap().push(number);
+                    Ok(())
+                };
+                state.blocking(work).await
+            }
+        };
+        let first = tokio::spawn({
+            let (state, done) = (state.clone(), done.clone());
+            async move {
+                let work = move |_: &State| {
+                    let _ = begun.send(());
+                    let _ = wait.recv();
+                    done.lock().unwrap().push(1);
+                    Ok(())
+                };
+                state.blocking(work).await
+            }
+        });
+        has_begun.await.unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let (second, third) = (tokio::spawn(work(2)), tokio::spawn(work(3)));
+        tokio::task::yield_now().await;
+        assert!(done.lock().unwrap().is_empty());
+        go.send(()).unwrap();
+        second.await.unwrap().unwrap();
+        third.await.unwrap().unwrap();
+        assert_eq!(*done.lock().unwrap(), [1, 2, 3]);
+    }
+
     #[test]
     fn merge_timestamps_tombstones_and_legacy_records() {
         let fixture = Fixture::new();
@@ -622,6 +722,52 @@ mod tests {
         let added = state.add(id.clone(), "first".to_string(), None).unwrap();
         assert!(state.removed().unwrap().is_empty());
         assert!(added.paired > now + 1);
+    }
+
+    /// A merge waits for its turn on the files. A peer removed in that time once had its snapshot applied all the same.
+    #[tokio::test]
+    async fn a_merge_queued_behind_the_removal_of_its_sender_changes_nothing() {
+        let fixture = Fixture::new();
+        let state = &fixture.0;
+        let now = now_ms();
+        let (sender, kept, introduced) = (peer(0, now), peer(1, now), peer(2, now));
+        state.write("peers.json", &[&sender, &kept]).unwrap();
+        // It introduces a peer, removes another one and would bring its sender back.
+        let snapshot = Snapshot {
+            peers: vec![
+                introduced.clone(),
+                Peer {
+                    paired: now + 2 * REMOVED_SKEW_MS,
+                    ..sender.clone()
+                },
+            ],
+            removed: vec![Removed {
+                id: kept.id.clone(),
+                at: now,
+            }],
+        };
+        let merge = |snapshot: Snapshot| {
+            let sender_id = sender.id.clone();
+            state.blocking(move |state| state.merge_from(snapshot, "self", &sender_id))
+        };
+        // The snapshot is here already, and the removal has the turn before its merge.
+        let (removal, merged) = tokio::join!(
+            state.blocking(|state| {
+                state.remove("peer-0")?;
+                state.removed()
+            }),
+            merge(snapshot.clone())
+        );
+        assert_eq!(merged.unwrap_err().to_string(), "not paired");
+        assert_eq!(state.peers().unwrap(), [kept]);
+        assert_eq!(state.removed().unwrap(), removal.unwrap());
+        // Once its sender is paired again, the same snapshot is applied.
+        state
+            .add(sender.id.clone(), sender.name.clone(), None)
+            .unwrap();
+        assert!(merge(snapshot).await.unwrap());
+        let ids: Vec<_> = state.peers().unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, [sender.id.clone(), introduced.id]);
     }
 
     #[test]
