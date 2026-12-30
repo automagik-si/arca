@@ -440,7 +440,7 @@ impl Rig {
     }
 
     fn journal(&self) -> Vec<Value> {
-        self.moves.journal().lines()
+        self.moves.journal().try_lines().expect("move journal")
     }
 
     fn events(&self, id: &str) -> Vec<String> {
@@ -2666,17 +2666,117 @@ fn a_copy_without_its_address_fails_the_network_check() {
     );
 }
 
-/// M6: a move whose plan and begin cannot be journaled does not begin.
+/// M6: a move whose journal cannot be read or written does not begin, and an unreadable journal keeps the grant unspent.
 #[test]
 fn a_move_that_cannot_be_journaled_does_not_begin() {
+    use std::os::unix::fs::PermissionsExt;
     let rig = Rig::new(vec![web()], 100);
     let plan = rig.plan(&["web"]);
     let proposal = rig.propose_move(&plan).expect("proposed");
-    fs::create_dir(rig.dir.join("state").join(arca::instance_move::MOVES_FILE))
-        .expect("a folder in its place");
-    assert_eq!(refusal_code(rig.approve(&proposal)), "JournalUnwritable");
+    let journal = rig.dir.join("state").join(arca::instance_move::MOVES_FILE);
+    fs::create_dir(&journal).expect("a folder in its place");
+    assert_eq!(refusal_code(rig.approve(&proposal)), "JournalUnreadable");
     assert!(rig.source.pushes().is_empty());
     assert!(rig.source.writes().is_empty() && rig.target.writes().is_empty());
+
+    // Direct grant preservation on Incus: an unreadable journal refuses with JournalUnreadable without spending the
+    // grant, and the exact same grant succeeds once the journal path is clear.
+    fs::remove_dir(&journal).expect("clear folder");
+    let proposal2 = rig.propose_move(&plan).expect("proposed");
+    let id = proposal2["id"].as_str().expect("id").to_string();
+    let statement = arca::handlers::action_statement(
+        HOST,
+        &id,
+        proposal2["action"].as_str().expect("action"),
+        proposal2["argsDigest"].as_str().expect("digest"),
+        NOW,
+        &Digest::of(format!("{id}-direct").as_bytes()).to_hex()[..32],
+    )
+    .expect("statement");
+    let approved = {
+        let mut kernel = rig.kernel.lock().unwrap();
+        arca::handlers::approve_action(
+            &mut kernel,
+            &json!({ "plan": id, "approval": approve_statement(&rig.key, &statement) }),
+            NOW,
+        )
+        .expect("mint grant")
+    };
+    let mut call_args = approved.args.clone();
+    call_args["approval"] = json!(approved.grant);
+    fs::create_dir(&journal).expect("a folder in its place");
+    assert_eq!(
+        refusal_code(rig.call_as(Scope::Doctor, "instance_move", call_args.clone())),
+        "JournalUnreadable"
+    );
+    fs::remove_dir(&journal).expect("restore");
+    let started = rig
+        .call_as(Scope::Doctor, "instance_move", call_args)
+        .expect("unspent grant succeeds once journal is readable");
+    rig.wait(started["move"].as_str().unwrap());
+
+    // Non-private regular journal (0o644) refuses unconditionally with JournalUnwritable (even as root),
+    // and keeps a direct grant unspent because prepare_append runs before spend().
+    let rig2 = Rig::new(vec![web()], 100);
+    let plan2 = rig2.plan(&["web"]);
+    let proposal3 = rig2.propose_move(&plan2).expect("proposed");
+    let bad_mode_journal = rig2.dir.join("state").join(arca::instance_move::MOVES_FILE);
+    fs::write(&bad_mode_journal, "").expect("empty regular journal");
+    let mut perms = fs::metadata(&bad_mode_journal).unwrap().permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&bad_mode_journal, perms).expect("non-private journal");
+    let id3 = proposal3["id"].as_str().expect("id").to_string();
+    let statement3 = arca::handlers::action_statement(
+        HOST,
+        &id3,
+        proposal3["action"].as_str().expect("action"),
+        proposal3["argsDigest"].as_str().expect("digest"),
+        NOW,
+        &Digest::of(format!("{id3}-unwritable").as_bytes()).to_hex()[..32],
+    )
+    .expect("statement");
+    let approved3 = {
+        let mut kernel = rig2.kernel.lock().unwrap();
+        arca::handlers::approve_action(
+            &mut kernel,
+            &json!({ "plan": id3, "approval": approve_statement(&rig2.key, &statement3) }),
+            NOW,
+        )
+        .expect("mint grant")
+    };
+    let mut args3 = approved3.args.clone();
+    args3["approval"] = json!(approved3.grant);
+    assert_eq!(
+        refusal_code(rig2.call_as(Scope::Doctor, "instance_move", args3.clone())),
+        "JournalUnwritable"
+    );
+    assert!(rig2.source.pushes().is_empty());
+    assert!(rig2.source.writes().is_empty() && rig2.target.writes().is_empty());
+
+    // Private read-only regular journal (0o400) exercises genuine EACCES on append when non-root,
+    // still keeping the same grant unspent.
+    let mut ro = fs::metadata(&bad_mode_journal).unwrap().permissions();
+    ro.set_mode(0o400);
+    fs::set_permissions(&bad_mode_journal, ro).expect("read-only private journal");
+    if fs::OpenOptions::new()
+        .append(true)
+        .open(&bad_mode_journal)
+        .is_err()
+    {
+        assert_eq!(
+            refusal_code(rig2.call_as(Scope::Doctor, "instance_move", args3.clone())),
+            "JournalUnwritable"
+        );
+        assert!(rig2.source.pushes().is_empty());
+        assert!(rig2.source.writes().is_empty() && rig2.target.writes().is_empty());
+    }
+    let mut restore = fs::metadata(&bad_mode_journal).unwrap().permissions();
+    restore.set_mode(0o600);
+    fs::set_permissions(&bad_mode_journal, restore).expect("restore journal mode");
+    let started2 = rig2
+        .call_as(Scope::Doctor, "instance_move", args3)
+        .expect("same grant succeeds once journal is writable");
+    rig2.wait(started2["move"].as_str().unwrap());
 }
 
 /// M7: a failed round's receiving operation still holds the copy for a while; the rollback waits for it to end before

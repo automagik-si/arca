@@ -115,7 +115,7 @@ impl Source {
             plan: None,
         };
         let entries = lock(&moves.kernel)?.entries().to_vec();
-        let records = fold(&moves.journal.lines());
+        let records = fold(&super::read_journal(&moves.journal)?);
         let peer = self.wire.peer(&asked.target);
         let own = known("this node's Link identity", self.wire.own_key());
         let mut vms: Vec<Moved> = Vec::new();
@@ -135,14 +135,18 @@ impl Source {
                 // A machine that got a tenant of its own when it came goes home to the one that it left.
                 if into.is_none()
                     && let Ok(peer) = &peer
-                    && let Some(home) = target::origin(&moves.cfg.state_dir, vm.id(), &peer.key)
-                    && home != vm.tenant.id
                 {
-                    vm.into = Some(fit::Into {
-                        id: home,
-                        label: None,
-                        expect: Expect::Home,
-                    });
+                    match target::origin(&moves.cfg.state_dir, vm.id(), &peer.key) {
+                        Ok(Some(home)) if home != vm.tenant.id => {
+                            vm.into = Some(fit::Into {
+                                id: home,
+                                label: None,
+                                expect: Expect::Home,
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(why) => whys.push(said(why)),
+                    }
                 }
                 if vms.iter().any(|other| other.id() == vm.id()) {
                     whys.push("it is named twice".into());
@@ -282,19 +286,22 @@ impl Source {
         }
         let folder = moves.cfg.state_dir.join("secrets").join(record.entry_id());
         match std::fs::read_dir(folder) {
-            Ok(files) => {
-                let names: Vec<String> = files
-                    .flatten()
-                    .map(|file| file.file_name().to_string_lossy().into_owned())
-                    .filter(|name| !record.secret_refs.contains_key(name))
-                    .collect();
-                if !names.is_empty() {
-                    whys.push(format!(
-                        "it has secrets in Arca ({}), which does not move yet",
-                        names.join(", ")
-                    ));
+            Ok(files) => match files.collect::<Result<Vec<_>, _>>() {
+                Ok(files) => {
+                    let names: Vec<String> = files
+                        .into_iter()
+                        .map(|file| file.file_name().to_string_lossy().into_owned())
+                        .filter(|name| !record.secret_refs.contains_key(name))
+                        .collect();
+                    if !names.is_empty() {
+                        whys.push(format!(
+                            "it has secrets in Arca ({}), which does not move yet",
+                            names.join(", ")
+                        ));
+                    }
                 }
-            }
+                Err(error) => whys.push(format!("whether it has secrets is not known ({error})")),
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => whys.push(format!("whether it has secrets is not known ({error})")),
         }
@@ -361,8 +368,16 @@ impl Source {
     /// then a target must take the move for open, and refuses to remove what it has of them.
     fn tidy(self: &Arc<Self>, moves: &Arc<Moves>) {
         let mut tidying = self.tidying.lock().unwrap_or_else(PoisonError::into_inner);
-        if *tidying || untold(moves).is_empty() {
+        if *tidying {
             return;
+        }
+        match untold(moves) {
+            Ok(list) if list.is_empty() => return,
+            Ok(_) => {}
+            Err(why) => {
+                eprintln!("arca: cold-move tidy: cannot read move journal: {why}");
+                return;
+            }
         }
         let (source, moves) = (self.clone(), moves.clone());
         let spawned = thread::Builder::new()
@@ -370,12 +385,19 @@ impl Source {
             .spawn(move || {
                 let mut wait = 5;
                 loop {
-                    for record in untold(&moves) {
-                        let Ok(plan) = plan_of(&moves, &record) else {
-                            continue;
-                        };
-                        if let Ok(vms) = machines(&plan) {
-                            source.clean(&moves, &peer_of(&record, &plan), &record, &vms);
+                    match untold(&moves) {
+                        Ok(records) => {
+                            for record in records {
+                                let Ok(plan) = plan_of(&moves, &record) else {
+                                    continue;
+                                };
+                                if let Ok(vms) = machines(&plan) {
+                                    source.clean(&moves, &peer_of(&record, &plan), &record, &vms);
+                                }
+                            }
+                        }
+                        Err(why) => {
+                            eprintln!("arca: cold-move tidy: cannot read move journal: {why}");
                         }
                     }
                     source.host.sleep(Duration::from_secs(wait));
@@ -383,9 +405,15 @@ impl Source {
                     // A move that ends from here on sees that no thread is at work.
                     let mut tidying =
                         (source.tidying.lock()).unwrap_or_else(PoisonError::into_inner);
-                    if untold(&moves).is_empty() {
-                        *tidying = false;
-                        return;
+                    match untold(&moves) {
+                        Ok(list) if list.is_empty() => {
+                            *tidying = false;
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(why) => {
+                            eprintln!("arca: cold-move tidy: cannot read move journal: {why}");
+                        }
                     }
                 }
             });
@@ -536,7 +564,7 @@ impl Source {
         }
         self.still_holds(moves, plan)?;
         let _starting = moves.starting.lock().map_err(|_| internal())?;
-        for record in fold(&moves.journal.lines()).values() {
+        for record in fold(&super::read_journal(&moves.journal)?).values() {
             if record.plan == digest {
                 return Err(refused(
                     "AlreadyRun",
@@ -620,7 +648,14 @@ impl Source {
 
     /// Go on with every move that a restart of this node cut.
     pub(crate) fn recover(self: &Arc<Self>, moves: &Arc<Moves>) {
-        for record in fold(&moves.journal.lines()).into_values() {
+        let lines = match moves.journal.try_lines() {
+            Ok(lines) => lines,
+            Err(why) => {
+                eprintln!("arca: cold-move recovery: cannot read move journal: {why}");
+                return;
+            }
+        };
+        for record in fold(&lines).into_values() {
             if record.link
                 && record.ended_at.is_none()
                 && self.spawn(moves, &record.id, None).is_err()
@@ -633,13 +668,25 @@ impl Source {
 
     /// The whole move, one machine after the other, from wherever it stands.
     fn run(&self, moves: &Moves, id: &str, signed: Option<Signed>) {
-        let lines = moves.journal.lines();
+        let lines = match moves.journal.try_lines() {
+            Ok(lines) => lines,
+            Err(why) => {
+                eprintln!("arca: cold-move {id}: cannot read move journal: {why}");
+                return;
+            }
+        };
         let plan = lines
             .iter()
             .rev()
             .find(|line| line["event"] == "plan" && line["move"] == id)
             .map(|line| line["plan"].clone());
-        let read = || fold(&moves.journal.lines()).remove(id);
+        let read = || match moves.journal.try_lines() {
+            Ok(lines) => fold(&lines).remove(id),
+            Err(why) => {
+                eprintln!("arca: cold-move {id}: cannot read move journal: {why}");
+                None
+            }
+        };
         let (Some(plan), Some(record)) = (plan, read()) else {
             return;
         };
@@ -1061,8 +1108,14 @@ impl Source {
         // The fence keeps it from starting here. This only spares each start of this node the try.
         let _ = lock_patiently(&*self.host, &vm.record)
             .and_then(|lock| self.host.intend(&vm.record, &lock, false));
-        let stopped = fold(&moves.journal.lines())
-            .remove(&record.id)
+        let stopped = moves
+            .journal
+            .try_lines()
+            .map_err(|why| {
+                eprintln!("arca: cold-move: cannot read move journal for downtime: {why}")
+            })
+            .ok()
+            .and_then(|lines| fold(&lines).remove(&record.id))
             .and_then(|record| {
                 record
                     .instances
@@ -1177,11 +1230,8 @@ impl Source {
         grant: &str,
     ) -> Result<Value, CallError> {
         let mut record = record.clone();
-        note_later(
-            &moves.cfg.state_dir,
-            &fold(&moves.journal.lines()),
-            &mut record,
-        );
+        let records = fold(&super::read_journal(&moves.journal)?);
+        note_later(&moves.cfg.state_dir, &records, &mut record)?;
         let record = &record;
         let plan = plan_of(moves, record)?;
         let peer = peer_of(record, &plan);
@@ -1294,12 +1344,12 @@ fn owes_drop(record: &MoveRecord, one: &InstanceRecord) -> bool {
 }
 
 /// The moves that ended, and whose target was not told so yet.
-fn untold(moves: &Moves) -> Vec<MoveRecord> {
-    fold(&moves.journal.lines())
+fn untold(moves: &Moves) -> Result<Vec<MoveRecord>, String> {
+    Ok(fold(&moves.journal.try_lines()?)
         .into_values()
         .filter(|record| record.ended_at.is_some())
         .filter(|record| record.instances.iter().any(|one| owes_drop(record, one)))
-        .collect()
+        .collect())
 }
 
 /// The target as the plan names it.
@@ -1321,9 +1371,7 @@ fn machines(plan: &Value) -> Result<Vec<Moved>, CallError> {
 }
 
 fn plan_of(moves: &Moves, record: &MoveRecord) -> Result<Value, CallError> {
-    moves
-        .journal
-        .lines()
+    super::read_journal(&moves.journal)?
         .into_iter()
         .rev()
         .find(|line| line["event"] == "plan" && line["move"] == *record.id)
@@ -1526,19 +1574,30 @@ pub(crate) fn note_later(
     state: &Path,
     records: &BTreeMap<String, MoveRecord>,
     record: &mut MoveRecord,
+) -> Result<(), CallError> {
+    if !record.link {
+        return Ok(());
+    }
+    let arrived = target::batches(state)?;
+    note_later_with(&arrived, records, record);
+    Ok(())
+}
+
+pub(crate) fn note_later_with(
+    arrived: &[target::Saved],
+    records: &BTreeMap<String, MoveRecord>,
+    record: &mut MoveRecord,
 ) {
     if !record.link {
         return;
     }
-    // If they do not read, the finish itself says so and deletes nothing.
-    let arrived = target::batches(state).unwrap_or_default();
     let since = record.started_at;
     let moved = |one: &&mut InstanceRecord| one.result.as_deref() == Some("moved");
     for one in record.instances.iter_mut().filter(moved) {
         let id = one.uuid.as_deref().unwrap_or_default();
-        one.came_home = target::came(&arrived, id, since);
+        one.came_home = target::came(arrived, id, since);
         one.later = leaving(records, id)
-            .or_else(|| target::arriving(&arrived, id).map(target::Saved::move_id));
+            .or_else(|| target::arriving(arrived, id).map(target::Saved::move_id));
     }
 }
 
@@ -1775,13 +1834,13 @@ pub(crate) fn proposal(
         let plan = crate::instance_move::approved_plan(&plans, args, now)?;
         return card_rows(&plan);
     }
-    let lines = crate::instance_move::Journal::at(&cfg.state_dir).lines();
+    let lines = super::read_journal(&crate::instance_move::Journal::at(&cfg.state_dir))?;
     let id = args["move"].as_str().unwrap_or_default();
     let records = fold(&lines);
     let Some(mut record) = (records.get(id).cloned()).filter(|record| record.link) else {
         return target::proposal(&cfg.state_dir, id, args);
     };
-    note_later(&cfg.state_dir, &records, &mut record);
+    note_later(&cfg.state_dir, &records, &mut record)?;
     if let Some(keep) = args["keep"].as_str() {
         let target = &record.target;
         let (stays, loses) = if keep == "target" {

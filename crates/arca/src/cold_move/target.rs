@@ -53,7 +53,7 @@ struct Machine {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Saved {
+pub(crate) struct Saved {
     digest: String,
     /// The Link identity of the source.
     peer: String,
@@ -121,21 +121,43 @@ fn path(state: &Path, digest: &str) -> PathBuf {
     state.join(BATCHES).join(format!("{digest}.json"))
 }
 
-fn read(state: &Path) -> impl Iterator<Item = Result<Saved, CallError>> {
-    std::fs::read_dir(state.join(BATCHES))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(move |file| {
-            let name = file.file_name().into_string().ok()?;
-            find(state, name.strip_suffix(".json")?).transpose()
-        })
+fn unread_dir(dir: &Path, why: &io::Error) -> CallError {
+    eprintln!(
+        "arca: cold-move: cannot read move folder {}: {why}",
+        dir.display()
+    );
+    workspace::refused(
+        "the move folder of this node does not read here, so what open moves still need is not known",
+    )
+}
+
+fn read(state: &Path) -> Result<Vec<Result<Saved, CallError>>, CallError> {
+    let dir = state.join(BATCHES);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unread_dir(&dir, &error)),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let file = entry.map_err(|error| unread_dir(&dir, &error))?;
+        let Ok(name) = file.file_name().into_string() else {
+            continue;
+        };
+        let Some(digest) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if let Some(saved) = find(state, digest).transpose() {
+            out.push(saved);
+        }
+    }
+    Ok(out)
 }
 
 /// Every batch that this node took. One that does not read, as after a step back from a later release, may hold any
 /// machine, so without it nothing is known of any.
-pub(super) fn batches(state: &Path) -> Result<Vec<Saved>, CallError> {
-    read(state).collect()
+pub(crate) fn batches(state: &Path) -> Result<Vec<Saved>, CallError> {
+    read(state)?.into_iter().collect()
 }
 
 fn find(state: &Path, digest: &str) -> Result<Option<Saved>, CallError> {
@@ -144,10 +166,13 @@ fn find(state: &Path, digest: &str) -> Result<Option<Saved>, CallError> {
     }
     let path = path(state, digest);
     let unread = |why: String| {
-        workspace::refused(format!(
-            "a move to this node does not read here, so what it still needs is not known ({}: {why}). If a later release of Arca wrote it, update this node again",
+        eprintln!(
+            "arca: cold-move: cannot read move batch {}: {why}",
             path.display()
-        ))
+        );
+        workspace::refused(
+            "a move to this node does not read here, so what it still needs is not known. If a later release of Arca wrote it, update this node again",
+        )
     };
     match std::fs::read(&path) {
         Ok(bytes) => {
@@ -263,7 +288,21 @@ impl Target {
 
     /// Go on with every trial that a restart cut. The source may ask about them too.
     pub(crate) fn resume(self: &Arc<Self>) {
-        for saved in read(&self.cfg.state_dir).flatten() {
+        let batches = match read(&self.cfg.state_dir) {
+            Ok(batches) => batches,
+            Err(error) => {
+                eprintln!("arca: could not read incoming moves: {}", said(error));
+                return;
+            }
+        };
+        for batch in batches {
+            let saved = match batch {
+                Ok(saved) => saved,
+                Err(error) => {
+                    eprintln!("arca: could not read an incoming move: {}", said(error));
+                    continue;
+                }
+            };
             for (id, machine) in &saved.machines {
                 if machine.end.is_none()
                     && !machine.dropped
@@ -1194,16 +1233,20 @@ pub(super) fn came(batches: &[Saved], id: &str, since: u64) -> bool {
 }
 
 /// The tenant that a machine left on the node `peer` when it came here, if it is in another one here.
-pub(super) fn origin(state: &Path, id: &str, peer: &str) -> Option<String> {
-    (batches(state).ok()?)
+pub(super) fn origin(state: &Path, id: &str, peer: &str) -> Result<Option<String>, CallError> {
+    let Some(saved) = batches(state)?
         .into_iter()
         .filter(|saved| saved.peer == peer)
         .filter(|saved| (saved.machines.get(id)).is_some_and(|one| one.end == Some(End::Runs)))
         .max_by_key(|saved| saved.opened_at)
-        .and_then(|saved| saved.moved().ok())?
+    else {
+        return Ok(None);
+    };
+    let moved = saved.moved()?;
+    Ok(moved
         .into_iter()
         .find(|one| one.id() == id && one.into.is_some())
-        .map(|one| one.tenant.id)
+        .map(|one| one.tenant.id))
 }
 
 /// Whether this batch made the record.

@@ -88,13 +88,13 @@ fn erase(path: &Path) -> Result<(), StoreError> {
 /// The word in the ownership marker of a disk that a move has fenced on its source.
 pub(super) const MOVED: &[u8] = b"moved";
 
-fn has_word(marker: &Path) -> bool {
-    fs::read(marker).is_ok_and(|word| word == MOVED)
+fn has_word(marker: &Path) -> Result<bool, StoreError> {
+    read(marker).map(|bytes| bytes.as_deref() == Some(MOVED))
 }
 
 /// Keep older releases from the disk. Only a disk without a block-device owner moves, so no owner's word is lost.
 fn bar(marker: &Path) -> Result<(), StoreError> {
-    if has_word(marker) {
+    if has_word(marker)? {
         return Ok(());
     }
     match absent(marker) {
@@ -104,7 +104,7 @@ fn bar(marker: &Path) -> Result<(), StoreError> {
 }
 
 fn lift(marker: &Path) -> Result<(), StoreError> {
-    if has_word(marker) {
+    if has_word(marker)? {
         erase(marker)
     } else {
         Ok(())
@@ -668,5 +668,31 @@ mod tests {
         assert!(
             Certificate::sign(&source, &target.id(), CertKind::Aborted, tuple(1, 100)).is_err()
         );
+    }
+
+    #[test]
+    fn an_unreadable_marker_is_not_treated_as_absent() {
+        let dir = Dir::new();
+        // A directory in place of the marker file fails closed even as root.
+        fs::create_dir(dir.marker()).unwrap();
+        assert_eq!(bar(&dir.marker()), Err(StoreError::UnrecognizedState));
+        assert_eq!(lift(&dir.marker()), Err(StoreError::UnrecognizedState));
+        assert!(lift_stale(&dir.marker()).is_err());
+
+        // A symlink in place of the marker file also fails closed (O_NOFOLLOW).
+        let linked = Dir::new();
+        let target = linked.0.join("elsewhere");
+        fs::write(&target, MOVED).unwrap();
+        std::os::unix::fs::symlink(&target, linked.marker()).unwrap();
+        assert_eq!(bar(&linked.marker()), Err(StoreError::UnrecognizedState));
+        assert_eq!(lift(&linked.marker()), Err(StoreError::UnrecognizedState));
+        assert!(lift_stale(&linked.marker()).is_err());
+
+        // A normal marker held by another owner still reports Conflict on bar and is preserved by lift.
+        let owned = Dir::new();
+        fs::write(owned.marker(), b"helper").unwrap();
+        assert_eq!(bar(&owned.marker()), Err(StoreError::Conflict));
+        assert_eq!(lift(&owned.marker()), Ok(()));
+        assert_eq!(fs::read(owned.marker()).unwrap(), b"helper");
     }
 }

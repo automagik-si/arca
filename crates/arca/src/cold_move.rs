@@ -53,8 +53,15 @@ struct Open {
     way: String,
 }
 
+pub(crate) fn read_journal(
+    journal: &crate::instance_move::Journal,
+) -> Result<Vec<Value>, CallError> {
+    crate::instance_move::read_journal(journal)
+}
+
 fn moving(state: &Path, id: &str) -> Result<Option<Open>, CallError> {
-    let records = crate::instance_move::fold(&crate::instance_move::Journal::at(state).lines());
+    let lines = read_journal(&crate::instance_move::Journal::at(state))?;
+    let records = crate::instance_move::fold(&lines);
     if let Some(id) = source::leaving(&records, id) {
         let way = "see instance_move_status".into();
         return Ok(Some(Open { id, way }));
