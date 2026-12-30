@@ -21,14 +21,15 @@ pub(crate) async fn receive(recv: &mut RecvStream) -> Result<Snapshot> {
     ))
 }
 
-/// Merges what another member knows and applies it to the open connections, as one piece of work on the files.
+/// Merges what the member `sender_id` knows and applies it to the open connections, as one piece of work on the files.
 pub(crate) fn merge(
     state: &State,
     connections: &Connections,
     snapshot: Snapshot,
     own_id: &str,
+    sender_id: &str,
 ) -> Result<bool> {
-    let changed = state.merge(snapshot, own_id)?;
+    let changed = state.merge_from(snapshot, own_id, sender_id)?;
     if changed {
         sweep(state, connections);
     }
@@ -53,7 +54,7 @@ async fn exchange(
                 .await,
         )?;
         registered = Some(connection.stable_id());
-        let result: Result<Snapshot> = async {
+        let result: Result<_> = async {
             // The peer may have been removed since the members were read.
             admit(&state, &connections, &connection).await?;
             named.track(&connection);
@@ -61,7 +62,8 @@ async fn exchange(
             let snapshot = state.blocking(State::snapshot).await?;
             write_line_bounded(&mut send, &snapshot, LINE_LIMIT).await?;
             runtime(send.finish())?;
-            receive(&mut recv).await
+            let snapshot = receive(&mut recv).await?;
+            Ok((snapshot, connection.remote_id().to_string()))
         }
         .await;
         connection.close(0u32.into(), b"done");
@@ -71,11 +73,11 @@ async fn exchange(
     if let Some(id) = registered {
         connections.forget(id);
     }
-    let snapshot = runtime(exchanged)??;
+    let (snapshot, sender_id) = runtime(exchanged)??;
     // The deadline is for the other member. A merge that has begun is waited for, so its outcome is known.
     let own_id = endpoint.id().to_string();
     state
-        .blocking(move |state| merge(state, &connections, snapshot, &own_id))
+        .blocking(move |state| merge(state, &connections, snapshot, &own_id, &sender_id))
         .await
 }
 

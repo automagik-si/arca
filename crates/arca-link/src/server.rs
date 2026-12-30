@@ -735,9 +735,9 @@ async fn handle(
             acknowledged(&connection).await;
         }
         Ok(Ok((connection, Session::Peers(snapshot, mut send, _recv)))) => {
-            let live = connections.clone();
+            let (live, sender_id) = (connections.clone(), connection.remote_id().to_string());
             let merge = move |state: &State| {
-                let changed = mesh::merge(state, &live, snapshot, &own_id)?;
+                let changed = mesh::merge(state, &live, snapshot, &own_id, &sender_id)?;
                 Ok((changed, state.snapshot()))
             };
             let merged = state.blocking(merge).await;

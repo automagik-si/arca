@@ -147,14 +147,15 @@ impl State {
         })
     }
 
-    /// Redeems the pending code. `still_connected` is asked once the lock is held: a requester that gave up while the
-    /// files were busy has told its caller that nothing was paired, so then neither the code nor the peers change.
+    /// Redeems the pending code. `still_connected` is asked once the lock is held, and again right before the pairing's
+    /// first write, as the read can be slow too: a requester that gave up while the files were busy has told its caller
+    /// that nothing was paired, so then neither the code nor the peers change.
     pub(crate) fn redeem_while(
         &self,
         id: EndpointId,
         request: Request,
         ticket: Option<String>,
-        still_connected: impl FnOnce() -> bool,
+        still_connected: impl Fn() -> bool,
     ) -> Result<Response> {
         let _lock = self.lock()?;
         if !still_connected() {
@@ -177,6 +178,9 @@ impl State {
             *pending.tries.entry(id).or_default() += 1;
             self.write("pairing.json", &pending)?;
             return Ok(Response::refused("wrong code"));
+        }
+        if !still_connected() {
+            return Err(Error::Runtime("the requester is gone"));
         }
         self.delete("pairing.json")?;
         let device: String = request
