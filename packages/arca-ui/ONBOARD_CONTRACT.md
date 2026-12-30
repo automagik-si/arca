@@ -89,10 +89,25 @@ preserves the conversation. Pairing is available through the cluster API.
 }
 ```
 
-`idStatus.mode` is `deferred` or `ready`. `providerUrl` is the Automagik ID
-service URL supplied at runtime. In `ready` mode, the arrival screen links
-to the HTTPS service or shows the connected identity from bootstrap. In
-`deferred` mode, the user continues locally. Each cluster peer has a string
+The local node owns the identity state. Recognizing a name in this wizard
+only changes the next step in Doctor setup. It grants no service access,
+fleet enrollment, capacity sharing or approval rights.
+
+- `mode: "deferred"` keeps local setup available. The node currently returns
+  this mode. The other states below are exercised with browser fixtures.
+- With `mode: "ready"` and `connected: false`, the node can advertise
+  `startPath: "/api/local/identity/start"`. Only a click starts a relative
+  POST with JSON `{}`. The UI expects `{ "authorizeUrl": "…" }` on the
+  Automagik ID origin and navigates in the same tab. This is an optional
+  interface for the identity adapter. The node does not implement it yet.
+  Without `startPath`, a valid `providerUrl` opens in a separate tab.
+  Both destinations must be on `https://id.automagik.si`.
+- After a return, focus change or manual refresh, bootstrap remains authoritative.
+  Only `mode: "ready"` with `connected: true` shows the recognized account.
+  `userName` is optional. Only an explicit `offline: true` on that account
+  shows offline recognition. A missing identity or failed read clears the name.
+
+Each cluster peer has a string
 `name` and boolean `connected` field. The chat offers the project prompt only
 when `hasProjects` is true.
 
