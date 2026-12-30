@@ -60,9 +60,10 @@ pub(super) fn ask(
     };
     let index = read("ifindex")?
         .map(|text| {
-            text.trim()
-                .parse::<i32>()
-                .ok()
+            let trimmed = text.trim();
+            (trimmed.bytes().all(|byte| byte.is_ascii_digit()) && !trimmed.is_empty())
+                .then(|| trimmed.parse::<i32>().ok())
+                .flatten()
                 .filter(|&index| index > 0)
                 .ok_or_else(|| "the guest tap has no valid ifindex".to_string())
         })
@@ -85,11 +86,8 @@ pub(super) fn ask(
         port: 61000 + u16::from_be_bytes([a, b]) % 4000,
         sequence: u32::from_be_bytes([c, d, e, f]),
     };
-    match call.answers(|ethertype| open(index, ethertype)) {
-        // A stop took the tap away.
-        Err(Errno::NODEV | Errno::NXIO | Errno::NETDOWN) => Ok(Answers::default()),
-        answers => answers.map_err(err),
-    }
+    call.answers(|ethertype| open(index, ethertype))
+        .map_err(err)
 }
 
 struct Call {
@@ -106,9 +104,19 @@ impl Call {
         open: impl Fn(u16) -> rustix::io::Result<OwnedFd>,
     ) -> rustix::io::Result<Answers> {
         let here = |frame: &[u8]| self.is_here(frame).then_some(());
-        if exchange(&open(ARP)?, &self.who_has(), here)?.is_none() {
+        let arp_answered =
+            match open(ARP).and_then(|socket| exchange(&socket, &self.who_has(), here)) {
+                Ok(Some(())) => true,
+                Ok(None) => false,
+                // A stop took the tap away before any reply proved the guest was reachable.
+                Err(Errno::NODEV | Errno::NXIO | Errno::NETDOWN) => false,
+                Err(error) => return Err(error),
+            };
+        if !arp_answered {
             return Ok(Answers::default());
         }
+        // ARP already confirmed the guest was reachable: propagate every IPv4/SSH error (including
+        // tap disappearance) instead of collapsing the confirmed ARP reply into silence.
         let socket = open(IPV4)?;
         let syn = self.segment(self.sequence, SYN);
         let ssh = exchange(&socket, &syn, |frame| self.port_is_open(frame))? == Some(true);
@@ -201,13 +209,12 @@ fn exchange_with<T>(
     // Longer than any answer. The rest of a longer frame is dropped.
     let mut buffer = [0; 256];
     let mut sent = false;
-    let mut last_send_err = None;
     for _ in 0..TRIES {
         match transmit(frame) {
             Ok(size) if size == frame.len() => sent = true,
             Ok(_) => return Err(Errno::MSGSIZE),
             // The queue to the guest is full; wait for traffic and retry before giving up.
-            Err(Errno::NOBUFS) => last_send_err = Some(Errno::NOBUFS),
+            Err(Errno::NOBUFS) => (),
             Err(error) => return Err(error),
         }
         let until = Instant::now() + WAIT;
@@ -224,7 +231,7 @@ fn exchange_with<T>(
         }
     }
     if !sent {
-        return Err(last_send_err.unwrap_or(Errno::NOBUFS));
+        return Err(Errno::NOBUFS);
     }
     Ok(None)
 }
@@ -625,6 +632,7 @@ mod tests {
             ("ifindex", "not-a-number\n", "valid ifindex"),
             ("ifindex", "0\n", "valid ifindex"),
             ("ifindex", "-1\n", "valid ifindex"),
+            ("ifindex", "+7\n", "valid ifindex"),
             ("address", "not-a-mac\n", "valid MAC address"),
             ("address", "2:0:0:0:0:1\n", "valid MAC address"),
             ("address", "02:00:00:00:00:01:02\n", "valid MAC address"),
@@ -718,5 +726,99 @@ mod tests {
         drop(theirs);
         assert_eq!(attempts, TRIES);
         assert_eq!(result, Ok(None));
+
+        // Successful first try followed by ENOBUFS on the retry still reports honest silence.
+        let (ours, theirs) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let mut attempts = 0u32;
+        let result: rustix::io::Result<Option<()>> = exchange_with(
+            &ours,
+            &frame,
+            |bytes| {
+                attempts += 1;
+                if attempts == 1 {
+                    send(&ours, bytes, SendFlags::empty())
+                } else {
+                    Err(Errno::NOBUFS)
+                }
+            },
+            |_| None,
+        );
+        drop(theirs);
+        assert_eq!(attempts, TRIES);
+        assert_eq!(result, Ok(None));
+
+        // A valid reply arriving during an ENOBUFS wait still succeeds immediately.
+        let (ours, theirs) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        send(&theirs, &[1, 2, 3], SendFlags::empty()).unwrap();
+        let mut attempts = 0u32;
+        let result: rustix::io::Result<Option<usize>> = exchange_with(
+            &ours,
+            &frame,
+            |_| {
+                attempts += 1;
+                Err(Errno::NOBUFS)
+            },
+            |reply| (reply == [1, 2, 3]).then_some(reply.len()),
+        );
+        drop(theirs);
+        assert_eq!(attempts, 1);
+        assert_eq!(result, Ok(Some(3)));
+
+        // A partial send fails closed with MSGSIZE.
+        let (ours, _theirs) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let result: rustix::io::Result<Option<()>> =
+            exchange_with(&ours, &frame, |_| Ok(frame.len() - 1), |_| None);
+        assert_eq!(result, Err(Errno::MSGSIZE));
+    }
+
+    #[test]
+    fn tap_disappearing_after_arp_is_an_error_not_silence() {
+        for gone in [Errno::NODEV, Errno::NXIO, Errno::NETDOWN] {
+            let host = Host::new("192.0.2.2");
+            let threads = RefCell::new(vec![]);
+            let outcome = host.ask(|_, ethertype| {
+                if ethertype == IPV4 {
+                    return Err(gone);
+                }
+                let (ours, theirs) = socketpair(
+                    AddressFamily::UNIX,
+                    SocketType::SEQPACKET,
+                    SocketFlags::CLOEXEC,
+                    None,
+                )?;
+                threads.borrow_mut().push(spawn(move || {
+                    let mut buffer = [0; 256];
+                    if recv(&theirs, &mut buffer, RecvFlags::empty()).is_ok() {
+                        let _ = send(&theirs, &arp_reply(), SendFlags::empty());
+                    }
+                }));
+                Ok(ours)
+            });
+            for thread in threads.take() {
+                thread.join().unwrap();
+            }
+            assert!(
+                outcome.is_err(),
+                "tap disappearing ({gone:?}) after a confirmed ARP reply must fail closed, got: {outcome:?}"
+            );
+        }
     }
 }
