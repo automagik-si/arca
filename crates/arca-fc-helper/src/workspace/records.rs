@@ -687,5 +687,12 @@ mod tests {
         assert_eq!(bar(&linked.marker()), Err(StoreError::UnrecognizedState));
         assert_eq!(lift(&linked.marker()), Err(StoreError::UnrecognizedState));
         assert!(lift_stale(&linked.marker()).is_err());
+
+        // A normal marker held by another owner still reports Conflict on bar and is preserved by lift.
+        let owned = Dir::new();
+        fs::write(owned.marker(), b"helper").unwrap();
+        assert_eq!(bar(&owned.marker()), Err(StoreError::Conflict));
+        assert_eq!(lift(&owned.marker()), Ok(()));
+        assert_eq!(fs::read(owned.marker()).unwrap(), b"helper");
     }
 }

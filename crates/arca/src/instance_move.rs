@@ -249,8 +249,9 @@ impl Journal {
         file.sync_all()
     }
 
-    /// Reads the move journal, failing closed on any metadata, open, file-type, or I/O read error.
-    /// Only a missing journal (`NotFound`) counts as empty.
+    /// Reads every line that parses as a JSON object, failing closed on any metadata, open, file-type, or I/O read error.
+    /// Only a missing journal (`NotFound`) counts as empty. A torn last line (no newline after it) is skipped; any other
+    /// line that does not read, or is longer than 8 MiB, is skipped and logged.
     pub fn try_lines(&self) -> Result<Vec<Value>, String> {
         let _held = self.lock.lock();
         let meta = match fs::symlink_metadata(&self.path) {
@@ -2247,11 +2248,12 @@ impl Moves {
     }
 
     /// Starts an approved plan's run in the background, after every check that refuses it.
-    fn start(self: &Arc<Self>, plan: Value, proposal: Option<String>) -> Result<Value, CallError> {
+    fn start(self: &Arc<Self>, plan: Value, args: &Value, grant: &str) -> Result<Value, CallError> {
         let digest = plan["digest"].as_str().unwrap_or_default().to_string();
         let id = Self::move_id(&digest);
         let refs = refs_pairs(&plan);
-        // From here to the `begin` line no other start passes these checks.
+        // From here to the `begin` line no other start passes these checks, and the grant stays unspent until every
+        // journal and pre-start validation succeeds.
         let _starting = self.starting.lock().map_err(|_| internal())?;
         let lines = read_journal(&self.journal)?;
         let probe = |target: &str, project: &str, name: &str, uuid: &str| {
@@ -2369,6 +2371,7 @@ impl Moves {
                 })
             })
             .collect();
+        let proposal = spend(&self.kernel, ActionKind::InstanceMove.as_str(), args, grant)?;
         // Without its plan and begin lines in the journal a move cannot be settled after a stop: it does not begin.
         let written = self.note(json!({ "event": "plan", "at": now, "move": id, "plan": plan }))
             && self.note(json!({
@@ -5144,21 +5147,8 @@ impl ToolHandler for MoveHandler {
         if let Some(source) = link {
             return source.begin(&self.moves, &plan, args, &grant);
         }
-        // A plan that ran, an instance another move holds, or one with a copy that may run keeps the grant unspent.
-        let probe = |target: &str, project: &str, name: &str, uuid: &str| {
-            probe_copy(&self.moves.cfg, target, project, name, uuid)
-        };
-        let lines = read_journal(&self.moves.journal)?;
-        if let Some(refusal) = start_refusal(
-            &lines,
-            plan["digest"].as_str().unwrap_or_default(),
-            &refs_pairs(&plan),
-            &probe,
-        ) {
-            return Err(refusal);
-        }
-        let proposal = spend(&self.moves.kernel, verb, &args, &grant)?;
-        self.moves.start(plan, proposal)
+        // Every journal check, start refusal, and plan re-check runs under the start lock before spending the grant.
+        self.moves.start(plan, &args, &grant)
     }
 }
 
