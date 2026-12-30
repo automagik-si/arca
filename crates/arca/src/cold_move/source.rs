@@ -135,14 +135,18 @@ impl Source {
                 // A machine that got a tenant of its own when it came goes home to the one that it left.
                 if into.is_none()
                     && let Ok(peer) = &peer
-                    && let Some(home) = target::origin(&moves.cfg.state_dir, vm.id(), &peer.key)
-                    && home != vm.tenant.id
                 {
-                    vm.into = Some(fit::Into {
-                        id: home,
-                        label: None,
-                        expect: Expect::Home,
-                    });
+                    match target::origin(&moves.cfg.state_dir, vm.id(), &peer.key) {
+                        Ok(Some(home)) if home != vm.tenant.id => {
+                            vm.into = Some(fit::Into {
+                                id: home,
+                                label: None,
+                                expect: Expect::Home,
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(why) => whys.push(said(why)),
+                    }
                 }
                 if vms.iter().any(|other| other.id() == vm.id()) {
                     whys.push("it is named twice".into());
@@ -1180,11 +1184,8 @@ impl Source {
         grant: &str,
     ) -> Result<Value, CallError> {
         let mut record = record.clone();
-        note_later(
-            &moves.cfg.state_dir,
-            &fold(&moves.journal.lines()),
-            &mut record,
-        );
+        let records = fold(&super::read_journal(&moves.journal)?);
+        note_later(&moves.cfg.state_dir, &records, &mut record)?;
         let record = &record;
         let plan = plan_of(moves, record)?;
         let peer = peer_of(record, &plan);
@@ -1529,12 +1530,11 @@ pub(crate) fn note_later(
     state: &Path,
     records: &BTreeMap<String, MoveRecord>,
     record: &mut MoveRecord,
-) {
+) -> Result<(), CallError> {
     if !record.link {
-        return;
+        return Ok(());
     }
-    // If they do not read, the finish itself says so and deletes nothing.
-    let arrived = target::batches(state).unwrap_or_default();
+    let arrived = target::batches(state)?;
     let since = record.started_at;
     let moved = |one: &&mut InstanceRecord| one.result.as_deref() == Some("moved");
     for one in record.instances.iter_mut().filter(moved) {
@@ -1543,6 +1543,7 @@ pub(crate) fn note_later(
         one.later = leaving(records, id)
             .or_else(|| target::arriving(&arrived, id).map(target::Saved::move_id));
     }
+    Ok(())
 }
 
 /// The machines that moved and whose old copy is still here.
@@ -1778,13 +1779,13 @@ pub(crate) fn proposal(
         let plan = crate::instance_move::approved_plan(&plans, args, now)?;
         return card_rows(&plan);
     }
-    let lines = crate::instance_move::Journal::at(&cfg.state_dir).lines();
+    let lines = super::read_journal(&crate::instance_move::Journal::at(&cfg.state_dir))?;
     let id = args["move"].as_str().unwrap_or_default();
     let records = fold(&lines);
     let Some(mut record) = (records.get(id).cloned()).filter(|record| record.link) else {
         return target::proposal(&cfg.state_dir, id, args);
     };
-    note_later(&cfg.state_dir, &records, &mut record);
+    note_later(&cfg.state_dir, &records, &mut record)?;
     if let Some(keep) = args["keep"].as_str() {
         let target = &record.target;
         let (stays, loses) = if keep == "target" {

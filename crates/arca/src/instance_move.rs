@@ -249,19 +249,25 @@ impl Journal {
         file.sync_all()
     }
 
-    /// Every line that reads as a JSON object, however long the journal grows. A torn last line (no newline after it)
-    /// is skipped; any other line that does not read, or is longer than 8 MiB, is skipped and said on the log.
-    pub fn lines(&self) -> Vec<Value> {
+    /// Reads the move journal, failing closed on any metadata, open, file-type, or I/O read error.
+    /// Only a missing journal (`NotFound`) counts as empty.
+    pub fn try_lines(&self) -> Result<Vec<Value>, String> {
         let _held = self.lock.lock();
-        let Ok(meta) = fs::symlink_metadata(&self.path) else {
-            return Vec::new();
+        let meta = match fs::symlink_metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("{}: {error}", self.path.display())),
         };
         if !meta.is_file() {
-            eprintln!("arca: the move journal is not a regular file; it is not read");
-            return Vec::new();
+            return Err(format!(
+                "the move journal is not a regular file ({})",
+                self.path.display()
+            ));
         }
-        let Ok(file) = fs::File::open(&self.path) else {
-            return Vec::new();
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("{}: {error}", self.path.display())),
         };
         let mut reader = BufReader::new(file);
         let mut out = Vec::new();
@@ -272,14 +278,17 @@ impl Journal {
                 .take(MAX_LINE_BYTES as u64 + 1)
                 .read_until(b'\n', &mut row);
             match read {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(error) => return Err(format!("{}: {error}", self.path.display())),
                 Ok(_) => {}
             }
             let complete = row.last() == Some(&b'\n');
             if !complete && row.len() > MAX_LINE_BYTES {
                 eprintln!("arca: a line of the move journal is longer than 8 MiB and is skipped");
                 let mut rest = Vec::new();
-                let _ = reader.read_until(b'\n', &mut rest);
+                if let Err(error) = reader.read_until(b'\n', &mut rest) {
+                    return Err(format!("{}: {error}", self.path.display()));
+                }
                 continue;
             }
             match serde_json::from_slice::<Value>(&row) {
@@ -288,7 +297,19 @@ impl Journal {
                 _ => eprintln!("arca: a line of the move journal does not read and is skipped"),
             }
         }
-        out
+        Ok(out)
+    }
+
+    /// Every line that reads as a JSON object, however long the journal grows. A torn last line (no newline after it)
+    /// is skipped; any other line that does not read, or is longer than 8 MiB, is skipped and said on the log.
+    pub fn lines(&self) -> Vec<Value> {
+        match self.try_lines() {
+            Ok(lines) => lines,
+            Err(why) => {
+                eprintln!("arca: the move journal does not read ({why})");
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -3983,7 +4004,9 @@ impl Moves {
         list.into_iter()
             .map(|record| {
                 let mut record = record.clone();
-                source::note_later(&self.cfg.state_dir, &records, &mut record);
+                if let Err(why) = source::note_later(&self.cfg.state_dir, &records, &mut record) {
+                    eprintln!("arca: cold-move: could not read later moves for status: {why:?}");
+                }
                 record.json(now, running.contains(&record.id), &live)
             })
             .collect()

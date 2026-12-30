@@ -604,7 +604,7 @@ fn one_machine_leaves_a_shared_tenant_and_comes_home() {
     assert!(pair.runs(0, 0) && pair.runs(0, 2));
     assert_eq!(pair.world.calls(0, "stop"), 1);
     // The way back leads to the tenant that it left.
-    let left = target::origin(&pair.world.dirs[1], &pair.ids[1], &pair.line.own);
+    let left = target::origin(&pair.world.dirs[1], &pair.ids[1], &pair.line.own).unwrap();
     assert_eq!(left.as_deref(), Some(SHARED));
 }
 
@@ -1424,26 +1424,32 @@ fn an_unreadable_move_folder_still_holds_its_machines() {
     let batch: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let digest = batch["digest"].clone();
 
-    let source = pair.moves.link.get().unwrap();
+    let target = pair.line.target.lock().unwrap().clone();
     let vms = pair.moves.journal().lines();
     let vms = vms.iter().find(|line| line["event"] == "plan").unwrap()["plan"]["vms"].clone();
-    let ask = |ask: Value| {
-        let peer = source.wire.peer(NODES[1]).unwrap();
-        format!("{:?}", source.wire.ask(&peer, &ask))
+    let target_dir = pair.world.dirs[1].to_string_lossy().into_owned();
+    let ask = |ask: Value| match target.answer(&pair.line.own, &ask) {
+        Ok(value) => format!("Ok({value})"),
+        Err(why) => said(why),
     };
     let assert_refused = || {
+        // Keep the simulated link down throughout filesystem swaps so background drop
+        // tasks cannot race; invoke the target handler directly for fit/drop checks.
+        assert!(pair.line.down.load(Ordering::SeqCst));
         for verb in ["service_remove", "tenant_remove"] {
             let why = pair.removal(1, verb);
             assert!(why.contains("does not read"), "{verb}: {why}");
+            assert!(!why.contains(&target_dir), "path leaked in {verb}: {why}");
         }
-        // Only bring the link up while vm-moves is already unreadable so the background
-        // drop thread cannot race with the directory swaps below.
-        pair.line.down.store(false, Ordering::SeqCst);
         let fit = ask(json!({"op": "fit", "vms": vms, "lower": false, "passkeys": []}));
         assert!(fit.contains("does not read"), "{fit}");
+        assert!(!fit.contains(&target_dir), "path leaked in fit: {fit}");
         let dropped = ask(json!({"op": "drop", "digest": digest, "id": pair.ids[0]}));
         assert!(dropped.contains("does not read"), "{dropped}");
-        pair.line.down.store(true, Ordering::SeqCst);
+        assert!(
+            !dropped.contains(&target_dir),
+            "path leaked in drop: {dropped}"
+        );
     };
 
     // Non-directory in place of vm-moves fails read_dir with ENOTDIR even when running as root.
@@ -1478,6 +1484,74 @@ fn an_unreadable_move_folder_still_holds_its_machines() {
     // Once readable again, normal cleanup succeeds.
     mend(&pair);
     wait_for(|| pair.records(1).is_empty().then_some(()));
+}
+
+#[test]
+fn an_unreadable_move_folder_refuses_finish_and_origin() {
+    let pair = Pair::new(1);
+    let id = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&id)["phase"], "moved");
+
+    // On source node 0, place a regular file at vm-moves (ENOTDIR even as root).
+    let folder0 = pair.world.dirs[0].join("vm-moves");
+    std::fs::write(&folder0, b"not a directory").unwrap();
+    let why = pair
+        .card(ActionKind::InstanceMoveFinish, &json!({"move": id}))
+        .unwrap_err();
+    assert!(why.contains("does not read"), "proposal: {why}");
+    assert!(
+        !why.contains(pair.world.dirs[0].to_string_lossy().as_ref()),
+        "path leaked in proposal: {why}"
+    );
+    let finish_err = source::note_later(
+        &pair.world.dirs[0],
+        &fold(&pair.moves.journal().lines()),
+        &mut fold(&pair.moves.journal().lines()).remove(&id).unwrap(),
+    )
+    .unwrap_err();
+    assert!(said(finish_err).contains("does not read"));
+    assert!(pair.world.copy(0, &pair.ids[0]).disk);
+    std::fs::remove_file(&folder0).unwrap();
+
+    // On target node 1, replace vm-moves with a regular file: target::origin must refuse
+    // instead of silently returning None and changing tenant selection.
+    let folder1 = pair.world.dirs[1].join("vm-moves");
+    let saved1 = pair.world.dirs[1].join("vm-moves.saved");
+    std::fs::rename(&folder1, &saved1).unwrap();
+    std::fs::write(&folder1, b"not a directory").unwrap();
+    let origin_err = target::origin(&pair.world.dirs[1], &pair.ids[0], &pair.line.own).unwrap_err();
+    let origin_msg = said(origin_err);
+    assert!(origin_msg.contains("does not read"), "{origin_msg}");
+    assert!(
+        !origin_msg.contains(pair.world.dirs[1].to_string_lossy().as_ref()),
+        "path leaked in origin: {origin_msg}"
+    );
+    std::fs::remove_file(&folder1).unwrap();
+    std::fs::rename(&saved1, &folder1).unwrap();
+}
+
+#[test]
+fn an_unreadable_move_journal_still_holds_its_machines() {
+    let pair = Pair::new(1);
+    let id = pair.begin(pair.refs());
+    assert_eq!(pair.wait(&id)["phase"], "moved");
+    let journal = pair.world.dirs[0].join("instance-moves.jsonl");
+    let saved = pair.world.dirs[0].join("instance-moves.jsonl.saved");
+    std::fs::rename(&journal, &saved).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    let dir0 = pair.world.dirs[0].to_string_lossy().into_owned();
+    for verb in ["service_remove", "tenant_remove"] {
+        let why = pair.removal(0, verb);
+        assert!(why.contains("does not read"), "{verb}: {why}");
+        assert!(!why.contains(&dir0), "path leaked in {verb}: {why}");
+    }
+    let why = pair
+        .card(ActionKind::InstanceMoveFinish, &json!({"move": id}))
+        .unwrap_err();
+    assert!(why.contains("does not read"), "proposal: {why}");
+    assert!(!why.contains(&dir0), "path leaked in proposal: {why}");
+    std::fs::remove_dir(&journal).unwrap();
+    std::fs::rename(&saved, &journal).unwrap();
 }
 
 /// End a move on its target, as the owner does who takes the source for gone.

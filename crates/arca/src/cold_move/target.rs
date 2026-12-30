@@ -122,10 +122,13 @@ fn path(state: &Path, digest: &str) -> PathBuf {
 }
 
 fn unread_dir(dir: &Path, why: &io::Error) -> CallError {
-    workspace::refused(format!(
-        "the move folder of this node does not read here, so what open moves still need is not known ({}: {why})",
+    eprintln!(
+        "arca: cold-move: cannot read move folder {}: {why}",
         dir.display()
-    ))
+    );
+    workspace::refused(
+        "the move folder of this node does not read here, so what open moves still need is not known",
+    )
 }
 
 fn read(state: &Path) -> Result<Vec<Result<Saved, CallError>>, CallError> {
@@ -163,10 +166,13 @@ fn find(state: &Path, digest: &str) -> Result<Option<Saved>, CallError> {
     }
     let path = path(state, digest);
     let unread = |why: String| {
-        workspace::refused(format!(
-            "a move to this node does not read here, so what it still needs is not known ({}: {why}). If a later release of Arca wrote it, update this node again",
+        eprintln!(
+            "arca: cold-move: cannot read move batch {}: {why}",
             path.display()
-        ))
+        );
+        workspace::refused(
+            "a move to this node does not read here, so what it still needs is not known. If a later release of Arca wrote it, update this node again",
+        )
     };
     match std::fs::read(&path) {
         Ok(bytes) => {
@@ -1227,16 +1233,20 @@ pub(super) fn came(batches: &[Saved], id: &str, since: u64) -> bool {
 }
 
 /// The tenant that a machine left on the node `peer` when it came here, if it is in another one here.
-pub(super) fn origin(state: &Path, id: &str, peer: &str) -> Option<String> {
-    (batches(state).ok()?)
+pub(super) fn origin(state: &Path, id: &str, peer: &str) -> Result<Option<String>, CallError> {
+    let Some(saved) = batches(state)?
         .into_iter()
         .filter(|saved| saved.peer == peer)
         .filter(|saved| (saved.machines.get(id)).is_some_and(|one| one.end == Some(End::Runs)))
         .max_by_key(|saved| saved.opened_at)
-        .and_then(|saved| saved.moved().ok())?
+    else {
+        return Ok(None);
+    };
+    let moved = saved.moved()?;
+    Ok(moved
         .into_iter()
         .find(|one| one.id() == id && one.into.is_some())
-        .map(|one| one.tenant.id)
+        .map(|one| one.tenant.id))
 }
 
 /// Whether this batch made the record.
